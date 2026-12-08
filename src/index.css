@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: #030704;
+    color: #ecfdf5;
+    font-family: var(--font-sans);
+  }
+}
+
+/* Custom slim scrollbar for dark terminal viewports */
+.terminal-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.terminal-scroll::-webkit-scrollbar-track {
+  background: rgba(3, 7, 4, 0.4);
+}
+
+.terminal-scroll::-webkit-scrollbar-thumb {
+  background: rgba(34, 197, 94, 0.28);
+  border-radius: 3px;
+}
+
+.terminal-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 197, 94, 0.48);
+}

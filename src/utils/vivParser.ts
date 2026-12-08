@@ -1,0 +1,323 @@
+export type VivMediaType = 'image' | 'video' | 'audio';
+
+export interface UnwrappedViewOnceMedia {
+  mediaType: VivMediaType;
+  mediaNode: Record<string, unknown>;
+  normalizedMessage: Record<string, unknown>;
+  caption: string;
+  mimetype: string;
+  ptt: boolean;
+  wasViewOnceFlagged: boolean;
+}
+
+export interface QuotedContextInfo {
+  quotedMessage: Record<string, unknown> | null;
+  stanzaId: string | null;
+  participant: string | null;
+}
+
+export function isVivCommand(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  return (
+    trimmed === '.viv' ||
+    trimmed.startsWith('.viv ') ||
+    trimmed === '.vv' ||
+    trimmed.startsWith('.vv ') ||
+    trimmed === 'open' ||
+    trimmed.startsWith('open ')
+  );
+}
+
+export function sanitizePhoneForPairing(
+  input: string
+): { ok: true; digits: string } | { ok: false; error: string } {
+  const digits = input.replace(/[^\d]/g, '');
+  if (digits.length < 7 || digits.length > 15) {
+    return {
+      ok: false,
+      error:
+        'Enter a valid international phone number (7 to 15 digits with country code, e.g. 15551234567).',
+    };
+  }
+  return { ok: true, digits };
+}
+
+export function normalizeOwnerDmJid(rawUserId: string | undefined): string | null {
+  if (!rawUserId) return null;
+  const trimmed = rawUserId.trim();
+  if (!trimmed) return null;
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex === -1) return null;
+  const userPart = trimmed.slice(0, atIndex);
+  const serverPart = trimmed.slice(atIndex + 1);
+  const colonIdx = userPart.indexOf(':');
+  const cleanUser = colonIdx === -1 ? userPart : userPart.slice(0, colonIdx);
+  if (!cleanUser || !serverPart) return null;
+  return `${cleanUser}@${serverPart}`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+export function unwrapContainer(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): Record<string, unknown> | null {
+  if (!message || depth > 6) return null;
+
+  const wrapperKeys = [
+    'deviceSentMessage',
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'editedMessage',
+    'associatedChildMessage',
+  ];
+
+  for (const key of wrapperKeys) {
+    const innerWrapper = asRecord(message[key]);
+    const innerMessage = asRecord(innerWrapper?.message);
+    if (innerMessage) {
+      return unwrapContainer(innerMessage, depth + 1);
+    }
+  }
+
+  return message;
+}
+
+export function extractMessageText(message: unknown): string {
+  const rec = asRecord(message);
+  if (!rec) return '';
+
+  const unwrapped = unwrapContainer(rec);
+  if (!unwrapped) return '';
+
+  if (typeof unwrapped.conversation === 'string') {
+    return unwrapped.conversation;
+  }
+
+  const ext = asRecord(unwrapped.extendedTextMessage);
+  if (typeof ext?.text === 'string') {
+    return ext.text;
+  }
+
+  const img = asRecord(unwrapped.imageMessage);
+  if (typeof img?.caption === 'string') {
+    return img.caption;
+  }
+
+  const vid = asRecord(unwrapped.videoMessage);
+  if (typeof vid?.caption === 'string') {
+    return vid.caption;
+  }
+
+  return '';
+}
+
+export function extractQuotedContext(message: unknown): QuotedContextInfo {
+  const rec = asRecord(message);
+  if (!rec) {
+    return { quotedMessage: null, stanzaId: null, participant: null };
+  }
+
+  const unwrapped = unwrapContainer(rec);
+  if (!unwrapped) {
+    return { quotedMessage: null, stanzaId: null, participant: null };
+  }
+
+  const candidates = [
+    'extendedTextMessage',
+    'imageMessage',
+    'videoMessage',
+    'audioMessage',
+    'documentMessage',
+  ];
+
+  for (const key of candidates) {
+    const node = asRecord(unwrapped[key]);
+    const ctx = asRecord(node?.contextInfo);
+    if (!ctx) continue;
+
+    const quotedMessage = asRecord(ctx.quotedMessage);
+    const stanzaId = typeof ctx.stanzaId === 'string' && ctx.stanzaId ? ctx.stanzaId : null;
+    const participant =
+      typeof ctx.participant === 'string' && ctx.participant ? ctx.participant : null;
+
+    if (quotedMessage || stanzaId) {
+      return { quotedMessage, stanzaId, participant };
+    }
+  }
+
+  return { quotedMessage: null, stanzaId: null, participant: null };
+}
+
+export function extractQuotedMessage(message: unknown): Record<string, unknown> | null {
+  return extractQuotedContext(message).quotedMessage;
+}
+
+function hasViewOnceWrapper(message: Record<string, unknown>, depth = 0): boolean {
+  if (depth > 6) return false;
+  if (
+    message.viewOnceMessage ||
+    message.viewOnceMessageV2 ||
+    message.viewOnceMessageV2Extension
+  ) {
+    return true;
+  }
+  for (const nestedKey of [
+    'ephemeralMessage',
+    'deviceSentMessage',
+    'editedMessage',
+    'associatedChildMessage',
+  ]) {
+    const wrapper = asRecord(message[nestedKey]);
+    const inner = asRecord(wrapper?.message);
+    if (inner && hasViewOnceWrapper(inner, depth + 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasNonEmptyValue(value: unknown): boolean {
+  if (!value) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (value instanceof Uint8Array || Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if (rec.type === 'Buffer' && Array.isArray(rec.data)) {
+      return rec.data.length > 0;
+    }
+    return Object.keys(rec).length > 0;
+  }
+  return false;
+}
+
+function pickNonEmpty<T>(primary: T, fallback: T): T {
+  return hasNonEmptyValue(primary) ? primary : fallback;
+}
+
+export function hasDecryptableMediaKeys(node: Record<string, unknown> | null | undefined): boolean {
+  if (!node) return false;
+  return (
+    hasNonEmptyValue(node.mediaKey) &&
+    (hasNonEmptyValue(node.directPath) || hasNonEmptyValue(node.url))
+  );
+}
+
+export function isViewOnceMessagePayload(message: unknown): boolean {
+  const rec = asRecord(message);
+  if (!rec) return false;
+  if (hasViewOnceWrapper(rec)) return true;
+  const inner = unwrapContainer(rec);
+  if (!inner) return false;
+  for (const key of ['imageMessage', 'videoMessage', 'audioMessage']) {
+    const node = asRecord(inner[key]);
+    if (node?.viewOnce === true) return true;
+  }
+  return false;
+}
+
+/**
+ * Unwraps View-Once media (including already-opened or older View-Once messages
+ * where WhatsApp stripped the outer viewOnce wrapper/flag) so .vv/.viv/open can
+ * recover and decrypt them when explicitly quoted by the user.
+ */
+export function unwrapViewOnceMedia(
+  quotedMessage: unknown,
+  options: { requireViewOnceFlag?: boolean } = {}
+): UnwrappedViewOnceMedia | null {
+  const rec = asRecord(quotedMessage);
+  if (!rec) return null;
+
+  const wrappedInViewOnce = hasViewOnceWrapper(rec);
+  const inner = unwrapContainer(rec);
+  if (!inner) return null;
+
+  const candidates: { key: string; mediaType: VivMediaType; defaultMime: string }[] = [
+    { key: 'imageMessage', mediaType: 'image', defaultMime: 'image/jpeg' },
+    { key: 'videoMessage', mediaType: 'video', defaultMime: 'video/mp4' },
+    { key: 'audioMessage', mediaType: 'audio', defaultMime: 'audio/ogg; codecs=opus' },
+  ];
+
+  for (const candidate of candidates) {
+    const node = asRecord(inner[candidate.key]);
+    if (!node) continue;
+
+    const flagged = wrappedInViewOnce || node.viewOnce === true;
+    if (options.requireViewOnceFlag && !flagged) {
+      return null;
+    }
+
+    // Must have encrypted media metadata (mediaKey + directPath/url) to be decryptable
+    const hasMediaLocation = hasDecryptableMediaKeys(node);
+    if (!hasMediaLocation && !flagged) {
+      return null;
+    }
+
+    const directPath = typeof node.directPath === 'string' ? node.directPath : undefined;
+    const existingUrl = typeof node.url === 'string' && node.url ? node.url : undefined;
+    const resolvedUrl =
+      existingUrl ?? (directPath ? `https://mmg.whatsapp.net${directPath}` : undefined);
+
+    const cleanedNode = {
+      ...node,
+      viewOnce: false,
+      ...(resolvedUrl ? { url: resolvedUrl } : {}),
+    };
+
+    return {
+      mediaType: candidate.mediaType,
+      mediaNode: cleanedNode,
+      normalizedMessage: { [candidate.key]: cleanedNode },
+      caption: typeof node.caption === 'string' ? node.caption : '',
+      mimetype: typeof node.mimetype === 'string' ? node.mimetype : candidate.defaultMime,
+      ptt: Boolean(node.ptt),
+      wasViewOnceFlagged: flagged,
+    };
+  }
+
+  return null;
+}
+
+export function mergeQuotedWithStoredMessage(
+  quotedMessage: Record<string, unknown> | null,
+  storedMessage: Record<string, unknown> | null
+): Record<string, unknown> | null {
+  if (!quotedMessage && !storedMessage) return null;
+  if (!storedMessage) return quotedMessage;
+  if (!quotedMessage) return storedMessage;
+
+  const quotedInner = unwrapContainer(quotedMessage) ?? quotedMessage;
+  const storedInner = unwrapContainer(storedMessage) ?? storedMessage;
+
+  for (const key of ['imageMessage', 'videoMessage', 'audioMessage']) {
+    const qNode = asRecord(quotedInner[key]);
+    const sNode = asRecord(storedInner[key]);
+    if (qNode && sNode) {
+      return {
+        [key]: {
+          ...sNode,
+          ...qNode,
+          mediaKey: pickNonEmpty(qNode.mediaKey, sNode.mediaKey),
+          directPath: pickNonEmpty(qNode.directPath, sNode.directPath),
+          url: pickNonEmpty(qNode.url, sNode.url),
+          fileSha256: pickNonEmpty(qNode.fileSha256, sNode.fileSha256),
+          fileEncSha256: pickNonEmpty(qNode.fileEncSha256, sNode.fileEncSha256),
+          mimetype: pickNonEmpty(qNode.mimetype, sNode.mimetype),
+        },
+      };
+    }
+    if (sNode && !qNode) {
+      return { [key]: sNode };
+    }
+  }
+
+  return quotedMessage;
+}

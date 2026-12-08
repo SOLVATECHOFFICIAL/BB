@@ -1,0 +1,6 @@
+{
+  "name": "CipherBot — Matrix Code Rain & Developer Bot Console",
+  "description": "An interactive developer automation bot workbench over a customizable, live Matrix-style falling code animation background.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
