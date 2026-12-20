@@ -19,27 +19,72 @@ export interface QuotedContextInfo {
 export function isVivCommand(text: string): boolean {
   const trimmed = text.trim().toLowerCase();
   return (
-    trimmed === '.viv' ||
-    trimmed.startsWith('.viv ') ||
-    trimmed === '.vv' ||
-    trimmed.startsWith('.vv ') ||
     trimmed === 'open' ||
-    trimmed.startsWith('open ')
+    trimmed.startsWith('open ') ||
+    trimmed === '.open' ||
+    trimmed.startsWith('.open ')
   );
 }
 
 export function sanitizePhoneForPairing(
-  input: string
+  input: string,
+  countryDialCode?: string
 ): { ok: true; digits: string } | { ok: false; error: string } {
-  const digits = input.replace(/[^\d]/g, '');
-  if (digits.length < 7 || digits.length > 15) {
+  const trimmed = input.trim();
+  const rawDigits = trimmed.replace(/[^\d]/g, '');
+  const dialCode = (countryDialCode ?? '').replace(/[^\d]/g, '');
+
+  if (!dialCode) {
+    const clean = trimmed.startsWith('00') ? rawDigits.slice(2) : rawDigits;
+    if (clean.length < 7 || clean.length > 15) {
+      return {
+        ok: false,
+        error:
+          'Enter a valid phone number (choose your country and enter your local number, e.g. 07083838373 or 9063248637).',
+      };
+    }
+    return { ok: true, digits: clean };
+  }
+
+  let local = rawDigits;
+  if (trimmed.startsWith('00') && local.startsWith('00')) {
+    local = local.slice(2);
+  }
+
+  // If the user already typed the selected country code (e.g. +234... or 2348012345678),
+  // strip it once so we do not double-prepend the country code.
+  if (
+    local.startsWith(dialCode) &&
+    (trimmed.startsWith('+') || local.length > 10) &&
+    local.length - dialCode.length >= 6
+  ) {
+    local = local.slice(dialCode.length);
+  }
+
+  // Strip local trunk '0' prefix (e.g. 07083838373 -> 7083838373), except Ivory Coast (+225)
+  // where 10-digit mobile numbers keep their leading 01/05/07.
+  const keepLeadingZero =
+    dialCode === '225' && /^(01|05|07)\d{8}$/.test(local);
+  if (!keepLeadingZero) {
+    local = local.replace(/^0+/, '');
+  }
+
+  if (local.length < 5) {
     return {
       ok: false,
-      error:
-        'Enter a valid international phone number (7 to 15 digits with country code, e.g. 15551234567).',
+      error: 'Enter your local WhatsApp phone number (e.g. 07083838373 or 9063248637).',
     };
   }
-  return { ok: true, digits };
+
+  const combined = `${dialCode}${local}`;
+  if (combined.length < 7 || combined.length > 15) {
+    return {
+      ok: false,
+      error: `Number with +${dialCode} must be 7 to 15 digits total (got ${combined.length}). Check your country or number.`,
+    };
+  }
+
+  return { ok: true, digits: combined };
 }
 
 export function normalizeOwnerDmJid(rawUserId: string | undefined): string | null {
@@ -78,6 +123,11 @@ export function unwrapContainer(
     'documentWithCaptionMessage',
     'editedMessage',
     'associatedChildMessage',
+    'groupStatusMessage',
+    'groupStatusMessageV2',
+    'botInvokeMessage',
+    'lottieStickerMessage',
+    'audioStickerMessage',
   ];
 
   for (const key of wrapperKeys) {
@@ -154,6 +204,21 @@ export function extractQuotedContext(message: unknown): QuotedContextInfo {
     }
   }
 
+  for (const value of Object.values(unwrapped)) {
+    const node = asRecord(value);
+    const ctx = asRecord(node?.contextInfo);
+    if (!ctx) continue;
+
+    const quotedMessage = asRecord(ctx.quotedMessage);
+    const stanzaId = typeof ctx.stanzaId === 'string' && ctx.stanzaId ? ctx.stanzaId : null;
+    const participant =
+      typeof ctx.participant === 'string' && ctx.participant ? ctx.participant : null;
+
+    if (quotedMessage || stanzaId) {
+      return { quotedMessage, stanzaId, participant };
+    }
+  }
+
   return { quotedMessage: null, stanzaId: null, participant: null };
 }
 
@@ -161,12 +226,13 @@ export function extractQuotedMessage(message: unknown): Record<string, unknown> 
   return extractQuotedContext(message).quotedMessage;
 }
 
-function hasViewOnceWrapper(message: Record<string, unknown>, depth = 0): boolean {
-  if (depth > 6) return false;
+export function hasViewOnceWrapper(message: unknown, depth = 0): boolean {
+  const rec = asRecord(message);
+  if (!rec || depth > 6) return false;
   if (
-    message.viewOnceMessage ||
-    message.viewOnceMessageV2 ||
-    message.viewOnceMessageV2Extension
+    rec.viewOnceMessage ||
+    rec.viewOnceMessageV2 ||
+    rec.viewOnceMessageV2Extension
   ) {
     return true;
   }
@@ -175,8 +241,11 @@ function hasViewOnceWrapper(message: Record<string, unknown>, depth = 0): boolea
     'deviceSentMessage',
     'editedMessage',
     'associatedChildMessage',
+    'groupStatusMessage',
+    'groupStatusMessageV2',
+    'botInvokeMessage',
   ]) {
-    const wrapper = asRecord(message[nestedKey]);
+    const wrapper = asRecord(rec[nestedKey]);
     const inner = asRecord(wrapper?.message);
     if (inner && hasViewOnceWrapper(inner, depth + 1)) {
       return true;
@@ -226,8 +295,8 @@ export function isViewOnceMessagePayload(message: unknown): boolean {
 
 /**
  * Unwraps View-Once media (including already-opened or older View-Once messages
- * where WhatsApp stripped the outer viewOnce wrapper/flag) so .vv/.viv/open can
- * recover and decrypt them when explicitly quoted by the user.
+ * where WhatsApp stripped the outer viewOnce wrapper/flag) so `open` can
+ * recover and decrypt them from any day when explicitly quoted by the user.
  */
 export function unwrapViewOnceMedia(
   quotedMessage: unknown,
@@ -261,14 +330,24 @@ export function unwrapViewOnceMedia(
       return null;
     }
 
-    const directPath = typeof node.directPath === 'string' ? node.directPath : undefined;
-    const existingUrl = typeof node.url === 'string' && node.url ? node.url : undefined;
+    const rawDirectPath =
+      typeof node.directPath === 'string' && node.directPath.trim()
+        ? node.directPath.trim()
+        : undefined;
+    const directPath = rawDirectPath
+      ? rawDirectPath.startsWith('/')
+        ? rawDirectPath
+        : `/${rawDirectPath}`
+      : undefined;
+    const existingUrl =
+      typeof node.url === 'string' && node.url.trim() ? node.url.trim() : undefined;
     const resolvedUrl =
       existingUrl ?? (directPath ? `https://mmg.whatsapp.net${directPath}` : undefined);
 
     const cleanedNode = {
       ...node,
       viewOnce: false,
+      ...(directPath ? { directPath } : {}),
       ...(resolvedUrl ? { url: resolvedUrl } : {}),
     };
 
@@ -277,7 +356,10 @@ export function unwrapViewOnceMedia(
       mediaNode: cleanedNode,
       normalizedMessage: { [candidate.key]: cleanedNode },
       caption: typeof node.caption === 'string' ? node.caption : '',
-      mimetype: typeof node.mimetype === 'string' ? node.mimetype : candidate.defaultMime,
+      mimetype:
+        typeof node.mimetype === 'string' && node.mimetype.trim()
+          ? node.mimetype
+          : candidate.defaultMime,
       ptt: Boolean(node.ptt),
       wasViewOnceFlagged: flagged,
     };
@@ -311,6 +393,7 @@ export function mergeQuotedWithStoredMessage(
           fileSha256: pickNonEmpty(qNode.fileSha256, sNode.fileSha256),
           fileEncSha256: pickNonEmpty(qNode.fileEncSha256, sNode.fileEncSha256),
           mimetype: pickNonEmpty(qNode.mimetype, sNode.mimetype),
+          ptt: Boolean(qNode.ptt || sNode.ptt),
         },
       };
     }

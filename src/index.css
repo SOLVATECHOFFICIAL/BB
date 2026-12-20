@@ -3,6 +3,11 @@
 @theme {
   --font-sans: "Outfit", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-app-canvas: #0A0E14;
+  --color-app-surface: #111822;
+  --color-app-elevated: #17212E;
+  --color-app-hover: #1E2B3B;
 }
 
 @layer base {
@@ -10,27 +15,41 @@
   body,
   #root {
     min-height: 100%;
-    background-color: #030704;
-    color: #ecfdf5;
+    background-color: #0A0E14;
+    color: #F1F5F9;
     font-family: var(--font-sans);
+  }
+
+  body {
+    background-image: radial-gradient(
+      ellipse 80% 50% at 50% -10%,
+      rgba(34, 197, 94, 0.08),
+      transparent 65%
+    );
+    background-attachment: fixed;
   }
 }
 
-/* Custom slim scrollbar for dark terminal viewports */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Custom slim scrollbar for dark slate surfaces */
 .terminal-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 .terminal-scroll::-webkit-scrollbar-track {
-  background: rgba(3, 7, 4, 0.4);
+  background: rgba(15, 23, 42, 0.35);
 }
 
 .terminal-scroll::-webkit-scrollbar-thumb {
-  background: rgba(34, 197, 94, 0.28);
-  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 9999px;
 }
 
 .terminal-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(34, 197, 94, 0.48);
+  background: rgba(148, 163, 184, 0.45);
 }
+

@@ -36,9 +36,11 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/connect/pairing', async (req, res) => {
     const phone = typeof req.body?.phone === 'string' ? req.body.phone : '';
-    const profile = req.body?.deviceProfile === 'ubuntu' ? 'ubuntu' : 'android';
+    const countryCode =
+      typeof req.body?.countryCode === 'string' ? req.body.countryCode : undefined;
+    const profile = req.body?.deviceProfile === 'android' ? 'android' : 'ubuntu';
     try {
-      const state = await baileys.connectWithPairingCode(phone, profile);
+      const state = await baileys.connectWithPairingCode(phone, profile, countryCode);
       res.json(state);
     } catch (err) {
       res.status(400).json({
@@ -66,6 +68,376 @@ async function bootstrap() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to disconnect WhatsApp session.',
+      });
+    }
+  });
+
+  app.get('/api/whatsapp/media/:id', async (req, res) => {
+    const info = await baileys.getMediaFile(req.params.id);
+    if (!info) {
+      res.status(404).json({ error: 'Decrypted media file not found.' });
+      return;
+    }
+    res.setHeader('Content-Type', info.mimetype || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="${info.filename.replace(/"/g, '')}"`
+    );
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(info.filePath);
+  });
+
+  app.delete('/api/whatsapp/media/:id', async (req, res) => {
+    try {
+      const state = await baileys.deleteMediaItem(req.params.id);
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to delete media item.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/groups/refresh', async (_req, res) => {
+    try {
+      const state = await baileys.refreshGroups();
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh WhatsApp groups.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-react/emojis', async (req, res) => {
+    const raw = req.body?.emojis;
+    if (typeof raw !== 'string' && !Array.isArray(raw)) {
+      res.status(400).json({ error: 'Provide emojis as a string or array of strings.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAutoReactEmojis(
+        Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : raw
+      );
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update emoji pool.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-react/group', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    const enabled =
+      typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined;
+    const mode =
+      req.body?.mode === 'all' || req.body?.mode === 'reply_or_mention'
+        ? req.body.mode
+        : undefined;
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAutoReactGroup(jid, { enabled, mode });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update group auto-react.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-react/bulk', async (req, res) => {
+    const rawJids = req.body?.jids;
+    if (!Array.isArray(rawJids)) {
+      res.status(400).json({ error: 'Provide an array of group JIDs.' });
+      return;
+    }
+    const jids = rawJids.filter(
+      (v): v is string => typeof v === 'string' && v.endsWith('@g.us')
+    );
+    const enabled =
+      typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined;
+    const mode =
+      req.body?.mode === 'all' || req.body?.mode === 'reply_or_mention'
+        ? req.body.mode
+        : undefined;
+    try {
+      const state = await baileys.bulkUpdateAutoReactGroups({ jids, enabled, mode });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update groups.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-delete/direct', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAntiDeleteDirect(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update 1v1 anti-delete setting.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-delete/group', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    if (!jid.endsWith('@g.us') || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a valid group JID and boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAntiDeleteGroup(jid, req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update group anti-delete setting.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-delete/bulk', async (req, res) => {
+    const rawJids = req.body?.jids;
+    if (!Array.isArray(rawJids) || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide an array of group JIDs and a boolean enabled flag.' });
+      return;
+    }
+    const jids = rawJids.filter(
+      (v): v is string => typeof v === 'string' && v.endsWith('@g.us')
+    );
+    try {
+      const state = await baileys.bulkUpdateAntiDeleteGroups({
+        jids,
+        enabled: req.body.enabled,
+      });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update group anti-delete settings.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/update', async (_req, res) => {
+    try {
+      const result = await baileys.applyLiveUpdate();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to apply live bot update.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-edit/direct', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAntiEditDirect(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update 1v1 anti-edit setting.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-edit/group', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    if (!jid.endsWith('@g.us') || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a valid group JID and boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAntiEditGroup(jid, req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update group anti-edit setting.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/anti-edit/bulk', async (req, res) => {
+    const rawJids = req.body?.jids;
+    if (!Array.isArray(rawJids) || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide an array of group JIDs and a boolean enabled flag.' });
+      return;
+    }
+    const jids = rawJids.filter(
+      (v): v is string => typeof v === 'string' && v.endsWith('@g.us')
+    );
+    try {
+      const state = await baileys.bulkUpdateAntiEditGroups({
+        jids,
+        enabled: req.body.enabled,
+      });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update group anti-edit settings.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/status-automation', async (req, res) => {
+    const patch: {
+      autoViewEnabled?: boolean;
+      autoLikeEnabled?: boolean;
+    } = {};
+    if (typeof req.body?.autoViewEnabled === 'boolean') {
+      patch.autoViewEnabled = req.body.autoViewEnabled;
+    }
+    if (typeof req.body?.autoLikeEnabled === 'boolean') {
+      patch.autoLikeEnabled = req.body.autoLikeEnabled;
+    }
+    try {
+      const state = await baileys.updateStatusAutomation(patch);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update status automation settings.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-reply/enabled', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateAutoReplyEnabled(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update auto-reply switch.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/auto-reply/rules', async (req, res) => {
+    try {
+      const state = await baileys.addAutoReplyRule(req.body ?? {});
+      res.json(state);
+    } catch (err) {
+      const e = err as Error & { statusCode?: number; conflict?: unknown };
+      res.status(e.statusCode === 409 ? 409 : 400).json({
+        error: err instanceof Error ? err.message : 'Failed to add auto-reply rule.',
+        ...(e.conflict ? { conflict: e.conflict } : {}),
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-reply/rules/:id', async (req, res) => {
+    try {
+      const state = await baileys.updateAutoReplyRule(req.params.id, req.body ?? {});
+      res.json(state);
+    } catch (err) {
+      const e = err as Error & { statusCode?: number; conflict?: unknown };
+      res.status(e.statusCode === 409 ? 409 : 400).json({
+        error: err instanceof Error ? err.message : 'Failed to update auto-reply rule.',
+        ...(e.conflict ? { conflict: e.conflict } : {}),
+      });
+    }
+  });
+
+  app.delete('/api/whatsapp/auto-reply/rules/:id', async (req, res) => {
+    try {
+      const state = await baileys.deleteAutoReplyRule(req.params.id);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to delete auto-reply rule.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/greetings/master', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateGroupGreetingsMaster(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update greetings master switch.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/greetings/group', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateGroupGreetingSettings(jid, req.body ?? {});
+      res.json(state);
+    } catch (err) {
+      const e = err as Error & { statusCode?: number; claimedBy?: unknown };
+      const status = e.statusCode === 403 || e.statusCode === 409 ? e.statusCode : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to update group greeting settings.',
+        ...(e.claimedBy ? { claimedBy: e.claimedBy } : {}),
+      });
+    }
+  });
+
+  app.delete('/api/whatsapp/greetings/claim/:jid', async (req, res) => {
+    try {
+      const state = await baileys.releaseGroupGreetingClaim(decodeURIComponent(req.params.jid));
+      res.json(state);
+    } catch (err) {
+      const e = err as Error & { statusCode?: number };
+      res.status(e.statusCode === 403 ? 403 : 400).json({
+        error: err instanceof Error ? err.message : 'Failed to release group greeting claim.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/backup/enabled', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateOfflineBackupEnabled(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update 24h backup switch.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/backup/catchup', async (_req, res) => {
+    try {
+      const state = await baileys.runOfflineBackupCatchUpNow();
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to run 24h catch-up.',
       });
     }
   });

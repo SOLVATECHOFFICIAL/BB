@@ -1,0 +1,178 @@
+import { type VivMediaType } from '../utils/vivParser';
+import {
+  type AutoReactConfig,
+  type AutoReactLogEntry,
+  type WhatsAppGroupSummary,
+} from '../utils/autoReact';
+import { type TagAllLogEntry } from '../utils/tagAll';
+import {
+  type AntiDeleteConfig,
+  type AntiDeleteLogEntry,
+} from '../utils/antiDelete';
+import { type SendStatusLogEntry } from '../utils/sendStatus';
+import {
+  type AntiEditConfig,
+  type AntiEditLogEntry,
+} from '../utils/antiEdit';
+import {
+  type StatusAutomationConfig,
+  type StatusAutomationLogEntry,
+} from '../utils/statusAutomation';
+import {
+  type AutoReplyConfig,
+  type AutoReplyLogEntry,
+} from '../utils/autoReply';
+import { type StickerLogEntry } from '../utils/stickers';
+import {
+  type GreetingLogEntry,
+  type GroupGreetingsConfig,
+} from '../utils/groupGreetings';
+import { type OfflineBackupSummary } from '../utils/offlineBackup';
+
+export type AppTabId = 'pair' | 'groups' | 'automation' | 'vault';
+
+export type WhatsAppConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'qr'
+  | 'pairing'
+  | 'connected'
+  | 'error';
+
+export type DeviceProfile = 'android' | 'ubuntu';
+
+export interface DecryptedMediaRecord {
+  id: string;
+  timestamp: string;
+  triggerWord: string;
+  mediaType: VivMediaType;
+  mimetype: string;
+  filename: string;
+  mediaUrl: string;
+  sizeBytes: number;
+  chatJid: string;
+  chatLabel: string;
+  senderJid: string;
+  caption?: string;
+  dmStatus: 'sent' | 'failed' | 'skipped';
+  deliveredTo?: string;
+  dmError?: string;
+}
+
+export interface VivLogEntry {
+  id: string;
+  timestamp: string;
+  status: 'decrypted' | 'ignored' | 'error';
+  triggerWord?: string;
+  triggerDeleted?: boolean;
+  mediaType?: VivMediaType;
+  sizeBytes?: number;
+  chatJid: string;
+  chatLabel?: string;
+  senderJid: string;
+  deliveredTo?: string;
+  dmStatus?: 'sent' | 'failed' | 'skipped';
+  dmError?: string;
+  mediaUrl?: string;
+  mimetype?: string;
+  filename?: string;
+  caption?: string;
+  steps?: string[];
+  detail: string;
+}
+
+export interface WhatsAppStateSnapshot {
+  status: WhatsAppConnectionStatus;
+  socketLive: boolean;
+  qrDataUrl: string | null;
+  pairingCode: string | null;
+  pairingTargetPhone: string | null;
+  pairingConfirmedByServer: boolean;
+  connectedUser: { jid: string; name: string } | null;
+  hasSavedSession: boolean;
+  removedFromPhone: boolean;
+  lastConnectedAt: string | null;
+  deviceProfile: DeviceProfile;
+  browserProfile: string;
+  storedMessageCount: number;
+  vaultCount: number;
+  lastError: string | null;
+  vivLogs: VivLogEntry[];
+  decryptedMedia: DecryptedMediaRecord[];
+  autoReactConfig: AutoReactConfig;
+  groups: WhatsAppGroupSummary[];
+  groupsLoading: boolean;
+  groupsLastUpdatedAt: string | null;
+  autoReactLogs: AutoReactLogEntry[];
+  tagAllLogs: TagAllLogEntry[];
+  antiDeleteConfig: AntiDeleteConfig;
+  antiDeleteLogs: AntiDeleteLogEntry[];
+  antiEditConfig: AntiEditConfig;
+  antiEditLogs: AntiEditLogEntry[];
+  statusAutomationConfig: StatusAutomationConfig;
+  statusAutomationLogs: StatusAutomationLogEntry[];
+  autoReplyConfig: AutoReplyConfig;
+  autoReplyLogs: AutoReplyLogEntry[];
+  groupGreetingsConfig: GroupGreetingsConfig;
+  greetingLogs: GreetingLogEntry[];
+  offlineBackup: OfflineBackupSummary;
+  sendStatusLogs: SendStatusLogEntry[];
+  stickerLogs: StickerLogEntry[];
+  waVersion: string | null;
+  botUpdating: boolean;
+  lastBotUpdateAt: string | null;
+  lastBotUpdateSummary: string | null;
+}
+
+export function formatShortTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour12: false });
+  } catch {
+    return iso;
+  }
+}
+
+export function formatReadablePhone(jid: string | null | undefined): string {
+  if (!jid) return 'Not linked';
+  const raw = jid.split('@')[0]?.split(':')[0] ?? '';
+  if (!raw) return jid;
+  return /^\d+$/.test(raw) ? `+${raw}` : raw;
+}
+
+export function getUserInitials(name: string | null | undefined): string {
+  if (!name || !name.trim()) return 'CB';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
+}
+
+export function getConnectionSummary(
+  state: WhatsAppStateSnapshot,
+  serverOnline: boolean
+): { label: string; tone: 'connected' | 'pending' | 'error' | 'idle' } {
+  if (!serverOnline) {
+    return { label: 'Server Offline', tone: 'pending' };
+  }
+  if (state.status === 'connected' && state.socketLive) {
+    return { label: 'Connected', tone: 'connected' };
+  }
+  if (state.status === 'connecting') {
+    return { label: 'Connecting...', tone: 'pending' };
+  }
+  if (state.status === 'qr') {
+    return { label: 'Scan QR Code', tone: 'pending' };
+  }
+  if (state.status === 'pairing') {
+    return { label: 'Enter Pairing Code', tone: 'pending' };
+  }
+  if (state.removedFromPhone) {
+    return { label: 'Removed from Phone', tone: 'error' };
+  }
+  if (state.status === 'error') {
+    return { label: 'Connection Error', tone: 'error' };
+  }
+  if (state.hasSavedSession) {
+    return { label: 'Disconnected', tone: 'pending' };
+  }
+  return { label: 'Not Paired', tone: 'idle' };
+}

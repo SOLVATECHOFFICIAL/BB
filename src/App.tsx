@@ -1,10 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Pause, Play } from 'lucide-react';
 import { MatrixRainCanvas } from './components/MatrixRainCanvas';
+import { AppHeader } from './components/AppHeader';
+import { BottomTabBar } from './components/BottomTabBar';
+import { PairTabView } from './components/PairTabView';
+import { GroupsTabView } from './components/GroupsTabView';
+import { AutomationTabView } from './components/AutomationTabView';
+import { VaultTabView } from './components/VaultTabView';
+import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
+import { type AutoReactMode } from './utils/autoReact';
 import {
-  WhatsAppBotView,
-  type WhatsAppStateSnapshot,
-} from './components/WhatsAppBotView';
+  DEFAULT_STATUS_AUTOMATION_CONFIG,
+  type StatusAutomationConfig,
+} from './utils/statusAutomation';
+import {
+  DEFAULT_AUTO_REPLY_CONFIG,
+  type AutoReplyRule,
+} from './utils/autoReply';
+import {
+  DEFAULT_GROUP_GREETINGS_CONFIG,
+  type GroupGreetingSettings,
+} from './utils/groupGreetings';
+import { createDefaultOfflineBackupSummary } from './utils/offlineBackup';
 import {
   DEFAULT_MATRIX_CONFIG,
   type MatrixConfig,
@@ -12,22 +28,50 @@ import {
 } from './utils/matrixEngine';
 
 const STORAGE_CONFIG_KEY = 'cipherbot_matrix_config_v1';
+const STORAGE_TAB_KEY = 'cipherbot_active_tab_v1';
+const STORAGE_RAIN_KEY = 'cipherbot_show_rain_v1';
 
 const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   status: 'disconnected',
   socketLive: false,
   qrDataUrl: null,
   pairingCode: null,
+  pairingTargetPhone: null,
+  pairingConfirmedByServer: false,
   connectedUser: null,
   hasSavedSession: false,
   removedFromPhone: false,
   lastConnectedAt: null,
-  deviceProfile: 'android',
-  browserProfile: 'Android · CipherBot',
+  deviceProfile: 'ubuntu',
+  browserProfile: 'Chrome · CipherBot',
   storedMessageCount: 0,
   vaultCount: 0,
   lastError: null,
   vivLogs: [],
+  decryptedMedia: [],
+  autoReactConfig: { emojis: [], groups: {} },
+  groups: [],
+  groupsLoading: false,
+  groupsLastUpdatedAt: null,
+  autoReactLogs: [],
+  tagAllLogs: [],
+  antiDeleteConfig: { directChatsEnabled: false, groups: {} },
+  antiDeleteLogs: [],
+  antiEditConfig: { directChatsEnabled: false, groups: {} },
+  antiEditLogs: [],
+  statusAutomationConfig: DEFAULT_STATUS_AUTOMATION_CONFIG,
+  statusAutomationLogs: [],
+  autoReplyConfig: { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] },
+  autoReplyLogs: [],
+  groupGreetingsConfig: { ...DEFAULT_GROUP_GREETINGS_CONFIG, groups: {}, claims: {} },
+  greetingLogs: [],
+  offlineBackup: createDefaultOfflineBackupSummary(),
+  sendStatusLogs: [],
+  stickerLogs: [],
+  waVersion: null,
+  botUpdating: false,
+  lastBotUpdateAt: null,
+  lastBotUpdateSummary: null,
 };
 
 function loadSavedConfig(): MatrixConfig {
@@ -40,50 +84,62 @@ function loadSavedConfig(): MatrixConfig {
   }
 }
 
-function getHeaderStatusSummary(
-  state: WhatsAppStateSnapshot,
-  serverOnline: boolean
-): { label: string; colorClass: string } {
-  if (!serverOnline) {
-    return {
-      label: 'Server Offline · Waking...',
-      colorClass: 'text-amber-300',
-    };
+function loadSavedTab(): AppTabId {
+  try {
+    const saved = localStorage.getItem(STORAGE_TAB_KEY);
+    if (
+      saved === 'pair' ||
+      saved === 'groups' ||
+      saved === 'automation' ||
+      saved === 'vault'
+    ) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage issues
   }
-  if (state.status === 'connected' && state.socketLive) {
-    return {
-      label: state.connectedUser
-        ? `Connected · ${state.connectedUser.name}`
-        : 'Connected · Live',
-      colorClass: 'text-emerald-400',
-    };
+  return 'pair';
+}
+
+function loadSavedShowRain(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_RAIN_KEY) === 'true';
+  } catch {
+    return false;
   }
-  if (state.status === 'connecting') {
-    return { label: 'Connecting to WhatsApp...', colorClass: 'text-amber-300' };
-  }
-  if (state.status === 'pairing') {
-    return { label: 'Waiting for Pairing Code', colorClass: 'text-amber-300' };
-  }
-  if (state.status === 'qr') {
-    return { label: 'Scan QR Code to Pair', colorClass: 'text-amber-300' };
-  }
-  if (state.removedFromPhone) {
-    return { label: 'Removed from Phone · Re-Pair', colorClass: 'text-rose-300' };
-  }
-  if (state.hasSavedSession) {
-    return { label: 'Disconnected · Tap Reconnect', colorClass: 'text-amber-300' };
-  }
-  return { label: 'Not Paired', colorClass: 'text-emerald-200/75' };
 }
 
 export default function App() {
-  const [matrixConfig, setMatrixConfig] = useState<MatrixConfig>(loadSavedConfig);
+  const [matrixConfig] = useState<MatrixConfig>(loadSavedConfig);
+  const [showRain, setShowRain] = useState<boolean>(loadSavedShowRain);
+  const [activeTab, setActiveTab] = useState<AppTabId>(loadSavedTab);
   const [whatsappState, setWhatsappState] =
     useState<WhatsAppStateSnapshot>(INITIAL_WHATSAPP_STATE);
   const [serverOnline, setServerOnline] = useState<boolean>(true);
   const [whatsappBusy, setWhatsappBusy] = useState(false);
+  const [updatingBot, setUpdatingBot] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState<{
+    tone: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
   const [whatsappActionError, setWhatsappActionError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_TAB_KEY, activeTab);
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_RAIN_KEY, String(showRain));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [showRain]);
 
   useEffect(() => {
     try {
@@ -196,6 +252,34 @@ export default function App() {
     };
   }, [refreshNonce]);
 
+  useEffect(() => {
+    const activeTransition =
+      whatsappState.status === 'connecting' ||
+      whatsappState.status === 'qr' ||
+      whatsappState.status === 'pairing';
+    if (!activeTransition) return;
+
+    let cancelled = false;
+    const pollId = window.setInterval(async () => {
+      try {
+        const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as WhatsAppStateSnapshot;
+        if (!cancelled && data) {
+          setServerOnline(true);
+          setWhatsappState(data);
+        }
+      } catch {
+        // Ignore transient poll errors; WS/main handler tracks offline state
+      }
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollId);
+    };
+  }, [whatsappState.status]);
+
   const handleRefreshStatus = useCallback(async () => {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
@@ -243,14 +327,14 @@ export default function App() {
   }, []);
 
   const handleConnectPairing = useCallback(
-    async (phone: string, deviceProfile: 'android' | 'ubuntu') => {
+    async (phone: string, deviceProfile: 'android' | 'ubuntu', countryCode?: string) => {
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
         const res = await fetch('/api/whatsapp/connect/pairing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone, deviceProfile }),
+          body: JSON.stringify({ phone, deviceProfile, countryCode }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -294,120 +378,645 @@ export default function App() {
     }
   }, []);
 
-  const handleDisconnectWhatsApp = useCallback(async (resetAuth: boolean) => {
-    setWhatsappBusy(true);
+  const handleDeleteMedia = useCallback(async (mediaId: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/disconnect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ resetAuth }),
+      const res = await fetch(`/api/whatsapp/media/${encodeURIComponent(mediaId)}`, {
+        method: 'DELETE',
       });
       const data = await res.json();
       if (!res.ok) {
-        setWhatsappActionError(data.error || 'Failed to disconnect WhatsApp session.');
+        setWhatsappActionError(data.error || 'Failed to delete saved media item.');
       } else {
         setServerOnline(true);
         setWhatsappState(data as WhatsAppStateSnapshot);
       }
     } catch {
       setServerOnline(false);
-      setWhatsappActionError('Network error while disconnecting WhatsApp.');
-    } finally {
-      setWhatsappBusy(false);
+      setWhatsappActionError('Network error while deleting saved media item.');
     }
   }, []);
 
-  const toggleMatrixPause = useCallback(() => {
-    setMatrixConfig((prev) => clampMatrixConfig({ paused: !prev.paused }, prev));
+  const handleRefreshGroups = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/groups/refresh', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to refresh WhatsApp groups.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while loading WhatsApp groups.');
+    }
   }, []);
 
-  const headerStatus = getHeaderStatusSummary(whatsappState, serverOnline);
+  const handleUpdateEmojis = useCallback(async (emojis: string[]) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/auto-react/emojis', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ emojis }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update emoji pool.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating emoji pool.');
+    }
+  }, []);
+
+  const handleUpdateGroup = useCallback(
+    async (jid: string, patch: { enabled?: boolean; mode?: AutoReactMode }) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/auto-react/group', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, ...patch }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group auto-react.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group settings.');
+      }
+    },
+    []
+  );
+
+  const handleBulkUpdateGroups = useCallback(
+    async (params: { jids: string[]; enabled?: boolean; mode?: AutoReactMode }) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/auto-react/bulk', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update groups.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating groups.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateAntiDeleteDirect = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/anti-delete/direct', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update 1v1 anti-delete.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating 1v1 anti-delete.');
+    }
+  }, []);
+
+  const handleUpdateAntiDeleteGroup = useCallback(
+    async (jid: string, enabled: boolean) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/anti-delete/group', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, enabled }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group anti-delete.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group anti-delete.');
+      }
+    },
+    []
+  );
+
+  const handleBulkUpdateAntiDeleteGroups = useCallback(
+    async (params: { jids: string[]; enabled: boolean }) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/anti-delete/bulk', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group anti-delete.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group anti-delete.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateAntiEditDirect = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/anti-edit/direct', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update 1v1 anti-edit.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating 1v1 anti-edit.');
+    }
+  }, []);
+
+  const handleUpdateAntiEditGroup = useCallback(
+    async (jid: string, enabled: boolean) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/anti-edit/group', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, enabled }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group anti-edit.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group anti-edit.');
+      }
+    },
+    []
+  );
+
+  const handleBulkUpdateAntiEditGroups = useCallback(
+    async (params: { jids: string[]; enabled: boolean }) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/anti-edit/bulk', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group anti-edit.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group anti-edit.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateStatusAutomation = useCallback(
+    async (patch: Partial<StatusAutomationConfig>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/status-automation', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update status automation.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating status automation.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateAutoReplyEnabled = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/auto-reply/enabled', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to toggle auto-reply.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while toggling auto-reply.');
+    }
+  }, []);
+
+  const handleAddAutoReplyRule = useCallback(async (rule: Partial<AutoReplyRule>) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/auto-reply/rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(rule),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to add auto-reply rule.');
+        return false;
+      }
+      setServerOnline(true);
+      setWhatsappState(data as WhatsAppStateSnapshot);
+      return true;
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while adding auto-reply rule.');
+      return false;
+    }
+  }, []);
+
+  const handleUpdateAutoReplyRule = useCallback(
+    async (ruleId: string, patch: Partial<AutoReplyRule>): Promise<boolean> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch(
+          `/api/whatsapp/auto-reply/rules/${encodeURIComponent(ruleId)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update auto-reply rule.');
+          return false;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating auto-reply rule.');
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleDeleteAutoReplyRule = useCallback(async (ruleId: string) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch(
+        `/api/whatsapp/auto-reply/rules/${encodeURIComponent(ruleId)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to delete auto-reply rule.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while deleting auto-reply rule.');
+    }
+  }, []);
+
+  const handleUpdateGreetingsMaster = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/greetings/master', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to toggle group greetings.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating group greetings.');
+    }
+  }, []);
+
+  const handleUpdateGroupGreeting = useCallback(
+    async (jid: string, patch: Partial<GroupGreetingSettings>): Promise<boolean> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/greetings/group', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, ...patch }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update group greeting settings.');
+          return false;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group greeting settings.');
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleUpdateOfflineBackupEnabled = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/backup/enabled', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to toggle 24h backup.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating 24h backup.');
+    }
+  }, []);
+
+  const handleRunOfflineBackupCatchUp = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/backup/catchup', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to run 24h catch-up.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while running 24h catch-up.');
+    }
+  }, []);
+
+  const handleUpdateBot = useCallback(async () => {
+    setUpdatingBot(true);
+    setWhatsappActionError(null);
+    setUpdateNotice(null);
+    try {
+      const res = await fetch('/api/whatsapp/update', {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update bot.');
+        return;
+      }
+      setServerOnline(true);
+      if (data?.state) {
+        setWhatsappState(data.state as WhatsAppStateSnapshot);
+      }
+      if (data?.report?.summary) {
+        setUpdateNotice({
+          tone: data.report.diskCodeNewer ? 'warn' : 'ok',
+          text: data.report.summary,
+        });
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while applying live bot update.');
+    } finally {
+      setUpdatingBot(false);
+    }
+  }, []);
+
+  const handleToggleRain = useCallback(() => {
+    setShowRain((prev) => !prev);
+  }, []);
+
+  const isReallyConnected =
+    serverOnline &&
+    whatsappState.status === 'connected' &&
+    whatsappState.socketLive;
+
+  // Automatically fetch groups when entering Groups tab while connected if none are loaded yet
+  useEffect(() => {
+    if (
+      activeTab === 'groups' &&
+      isReallyConnected &&
+      whatsappState.groups.length === 0 &&
+      !whatsappState.groupsLoading
+    ) {
+      void handleRefreshGroups();
+    }
+  }, [
+    activeTab,
+    isReallyConnected,
+    whatsappState.groups.length,
+    whatsappState.groupsLoading,
+    handleRefreshGroups,
+  ]);
+
+  const antiDeleteGroupCount = whatsappState.groups.filter((g) =>
+    Boolean(whatsappState.antiDeleteConfig.groups[g.jid])
+  ).length;
+  const antiEditGroupCount = whatsappState.groups.filter((g) =>
+    Boolean(whatsappState.antiEditConfig.groups[g.jid])
+  ).length;
 
   return (
     <div
       data-testid="app-shell"
-      className="relative min-h-screen flex flex-col text-emerald-50"
+      className="relative min-h-screen flex flex-col bg-[#0A0E14] text-slate-100"
     >
-      {/* Live Matrix Falling Code Background */}
-      <MatrixRainCanvas config={matrixConfig} />
-
-      {/* Three-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-20 bg-[#040905]/85 backdrop-blur-md border-b border-emerald-500/20">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-          {/* Zone 1: Brand Identity */}
-          <div className="flex items-baseline gap-2.5 shrink-0">
-            <span className="text-lg font-bold tracking-tight text-emerald-50">
-              CipherBot
-            </span>
-            <span className="hidden sm:inline text-xs font-mono text-emerald-400/80">
-              View-Once Bot
-            </span>
-          </div>
-
-          {/* Zone 2: Live Connection Readout */}
-          <div
-            data-testid="header-connection-status"
-            className={`text-xs font-mono font-medium truncate ${headerStatus.colorClass}`}
-          >
-            {headerStatus.label}
-          </div>
-
-          {/* Zone 3: Background Rain Toggle */}
-          <button
-            type="button"
-            onClick={toggleMatrixPause}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#050b06]/90 hover:bg-emerald-950/70 text-emerald-100 border border-emerald-500/25 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
-          >
-            {matrixConfig.paused ? (
-              <>
-                <Play className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                Resume Rain
-              </>
-            ) : (
-              <>
-                <Pause className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                Pause Rain
-              </>
-            )}
-          </button>
+      {/* Optional subtle code rain backdrop (off by default for crisp modern UI) */}
+      {showRain && (
+        <div className="fixed inset-0 z-0 opacity-20 pointer-events-none">
+          <MatrixRainCanvas
+            config={clampMatrixConfig({ paused: false }, matrixConfig)}
+            interactiveSurface={false}
+          />
         </div>
-      </header>
+      )}
 
-      {/* Main View-Once Bot Workspace */}
-      <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-        {/* Focused Bot Header */}
-        <section className="rounded-xl bg-[#050b06]/85 backdrop-blur-md border border-emerald-500/25 px-5 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="space-y-1 max-w-2xl">
-            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-emerald-50 [text-wrap:balance]">
-              WhatsApp View-Once Bot
-            </h1>
-            <p className="text-xs sm:text-sm text-emerald-200/80 leading-relaxed">
-              Reply <span className="font-mono text-emerald-300">open</span>,{' '}
-              <span className="font-mono text-emerald-300">.vv</span>, or{' '}
-              <span className="font-mono text-emerald-300">.viv</span> to any View-Once voice note, picture, or video — decrypted media goes straight to your DM first, then your trigger message is deleted.
-            </p>
-          </div>
+      {/* Compact Sticky Top Header + Single-Layer Top-Right User Profile */}
+      <AppHeader
+        activeTab={activeTab}
+        state={whatsappState}
+        serverOnline={serverOnline}
+        updatingBot={updatingBot}
+        rainEnabled={showRain}
+        onUpdateBot={handleUpdateBot}
+        onToggleRain={handleToggleRain}
+      />
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-emerald-300/85 tabular-nums shrink-0">
-            <span>{whatsappState.browserProfile}</span>
-            <span aria-hidden="true">·</span>
-            <span>{whatsappState.vaultCount} View-Once vaulted</span>
-          </div>
-        </section>
+      {/* Main Active Tab Content with clearance for fixed bottom bar */}
+      <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 pt-3.5 sm:pt-5 pb-20">
+        {activeTab === 'pair' && (
+          <PairTabView
+            state={whatsappState}
+            serverOnline={serverOnline}
+            busyAction={whatsappBusy}
+            updatingBot={updatingBot}
+            updateNotice={updateNotice}
+            actionError={whatsappActionError}
+            onConnectQr={handleConnectQr}
+            onConnectPairing={handleConnectPairing}
+            onReconnect={handleReconnectWhatsApp}
+            onRefreshStatus={handleRefreshStatus}
+            onUpdateBot={handleUpdateBot}
+            onNavigateTab={setActiveTab}
+          />
+        )}
 
-        <WhatsAppBotView
-          state={whatsappState}
-          serverOnline={serverOnline}
-          busyAction={whatsappBusy}
-          actionError={whatsappActionError}
-          onConnectQr={handleConnectQr}
-          onConnectPairing={handleConnectPairing}
-          onReconnect={handleReconnectWhatsApp}
-          onDisconnect={handleDisconnectWhatsApp}
-          onRefreshStatus={handleRefreshStatus}
-        />
+        {activeTab === 'groups' && (
+          <GroupsTabView
+            connected={isReallyConnected}
+            connectedAdminJid={whatsappState.connectedUser?.jid ?? ''}
+            config={whatsappState.autoReactConfig}
+            groups={whatsappState.groups}
+            groupsLoading={whatsappState.groupsLoading}
+            groupsLastUpdatedAt={whatsappState.groupsLastUpdatedAt}
+            logs={whatsappState.autoReactLogs}
+            antiDeleteConfig={whatsappState.antiDeleteConfig}
+            antiEditConfig={whatsappState.antiEditConfig}
+            groupGreetingsConfig={whatsappState.groupGreetingsConfig}
+            actionError={whatsappActionError}
+            onRefreshGroups={handleRefreshGroups}
+            onUpdateEmojis={handleUpdateEmojis}
+            onUpdateGroup={handleUpdateGroup}
+            onBulkUpdateGroups={handleBulkUpdateGroups}
+            onUpdateAntiDeleteGroup={handleUpdateAntiDeleteGroup}
+            onBulkUpdateAntiDeleteGroups={handleBulkUpdateAntiDeleteGroups}
+            onUpdateAntiEditGroup={handleUpdateAntiEditGroup}
+            onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
+            onUpdateGroupGreeting={handleUpdateGroupGreeting}
+            onGoToPair={() => setActiveTab('pair')}
+          />
+        )}
+
+        {activeTab === 'automation' && (
+          <AutomationTabView
+            connected={isReallyConnected}
+            totalGroups={whatsappState.groups.length}
+            antiDeleteGroupCount={antiDeleteGroupCount}
+            antiEditGroupCount={antiEditGroupCount}
+            greetingEnabledGroupCount={
+              whatsappState.groups.filter(
+                (g) =>
+                  g.isAdmin &&
+                  Boolean(whatsappState.groupGreetingsConfig.groups[g.jid]?.enabled)
+              ).length
+            }
+            antiDeleteConfig={whatsappState.antiDeleteConfig}
+            antiDeleteLogs={whatsappState.antiDeleteLogs}
+            antiEditConfig={whatsappState.antiEditConfig}
+            antiEditLogs={whatsappState.antiEditLogs}
+            statusAutomationConfig={whatsappState.statusAutomationConfig}
+            statusAutomationLogs={whatsappState.statusAutomationLogs}
+            autoReplyConfig={whatsappState.autoReplyConfig}
+            autoReplyLogs={whatsappState.autoReplyLogs}
+            groupGreetingsConfig={whatsappState.groupGreetingsConfig}
+            greetingLogs={whatsappState.greetingLogs}
+            offlineBackup={whatsappState.offlineBackup}
+            sendStatusLogs={whatsappState.sendStatusLogs}
+            stickerLogs={whatsappState.stickerLogs}
+            tagAllLogs={whatsappState.tagAllLogs}
+            onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
+            onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
+            onUpdateStatusAutomation={handleUpdateStatusAutomation}
+            onUpdateAutoReplyEnabled={handleUpdateAutoReplyEnabled}
+            onAddAutoReplyRule={handleAddAutoReplyRule}
+            onUpdateAutoReplyRule={handleUpdateAutoReplyRule}
+            onDeleteAutoReplyRule={handleDeleteAutoReplyRule}
+            onUpdateGreetingsMaster={handleUpdateGreetingsMaster}
+            onUpdateOfflineBackupEnabled={handleUpdateOfflineBackupEnabled}
+            onRunOfflineBackupCatchUp={handleRunOfflineBackupCatchUp}
+          />
+        )}
+
+        {activeTab === 'vault' && (
+          <VaultTabView
+            connected={isReallyConnected}
+            decryptedMedia={whatsappState.decryptedMedia}
+            vivLogs={whatsappState.vivLogs}
+            onDeleteMedia={handleDeleteMedia}
+          />
+        )}
       </main>
+
+      {/* Fixed Bottom Tab Navigation Bar */}
+      <BottomTabBar
+        activeTab={activeTab}
+        onChangeTab={setActiveTab}
+        connected={isReallyConnected}
+        groupsCount={whatsappState.groups.length}
+        vaultCount={whatsappState.decryptedMedia.length}
+      />
     </div>
   );
 }

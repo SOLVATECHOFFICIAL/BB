@@ -1,12 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import makeWASocket, {
+  type BinaryNode,
   Browsers,
   BufferJSON,
   DisconnectReason,
   type DownloadableMessage,
   type WAMessage,
   type WAMessageKey,
+  WAMessageStubType,
   type WASocket,
   downloadContentFromMessage,
   downloadMediaMessage,
@@ -17,10 +20,12 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import {
+  type UnwrappedViewOnceMedia,
   type VivMediaType,
   extractMessageText,
   extractQuotedContext,
   hasDecryptableMediaKeys,
+  hasViewOnceWrapper,
   isViewOnceMessagePayload,
   isVivCommand,
   mergeQuotedWithStoredMessage,
@@ -29,6 +34,113 @@ import {
   unwrapContainer,
   unwrapViewOnceMedia,
 } from '../src/utils/vivParser.ts';
+import {
+  type AutoReactConfig,
+  type AutoReactLogEntry,
+  type AutoReactMode,
+  MAX_AUTO_REACT_EMOJIS,
+  type WhatsAppGroupSummary,
+  evaluateAutoReactTrigger,
+  isOwnerAdminInParticipants,
+  parseEmojiPool,
+  pickRandomEmoji,
+} from '../src/utils/autoReact.ts';
+import {
+  type TagAllLogEntry,
+  buildTagAllMentions,
+  isFromConnectedAccount,
+  parseTagAllCommand,
+} from '../src/utils/tagAll.ts';
+import {
+  type AntiDeleteConfig,
+  type AntiDeleteLogEntry,
+  type ContactDirectoryEntry,
+  buildAntiDeleteReport,
+  buildBotMenuText,
+  extractDeletedContent,
+  isAntiDeleteEnabledForChat,
+  parseMenuCommand,
+  resolveSenderDisplay,
+} from '../src/utils/antiDelete.ts';
+import {
+  type SendStatusLogEntry,
+  extractQuotedRemoteJid,
+  parseSendCommand,
+  resolveSendTargetJid,
+} from '../src/utils/sendStatus.ts';
+import {
+  type AntiEditConfig,
+  type AntiEditLogEntry,
+  buildAntiEditReport,
+  extractEditedMessageText,
+  extractMessageEditEvent,
+  isAntiEditEnabledForChat,
+} from '../src/utils/antiEdit.ts';
+import {
+  DEFAULT_STATUS_AUTOMATION_CONFIG,
+  STATUS_LIKE_EMOJI,
+  type StatusAutomationConfig,
+  type StatusAutomationLogEntry,
+  isStatusBroadcastJid,
+  sanitizeStatusAutomationConfig,
+} from '../src/utils/statusAutomation.ts';
+import {
+  DEFAULT_AUTO_REPLY_CONFIG,
+  MAX_AUTO_REPLY_RULES,
+  type AutoReplyConfig,
+  type AutoReplyLogEntry,
+  type AutoReplyRule,
+  findAutoReplyRuleConflict,
+  matchAutoReplyRule,
+  sanitizeAutoReplyConfig,
+  sanitizeAutoReplyRule,
+} from '../src/utils/autoReply.ts';
+import {
+  type StickerLogEntry,
+  type StickerOriginalRecord,
+  canChatCarryStickerSound,
+  findStickerOriginal,
+  normalizeFileSha256Hex,
+  parseStickerCommand,
+  validateStickerTarget,
+} from '../src/utils/stickers.ts';
+import {
+  DEFAULT_GROUP_GREETINGS_CONFIG,
+  type GreetingAction,
+  type GreetingLogEntry,
+  type GreetingSyncLedgerEntry,
+  type GroupGreetingSettings,
+  type GroupGreetingsConfig,
+  type PendingGreetingEvent,
+  buildGreetingBatchPlans,
+  clampBatchWindowSeconds,
+  createDefaultGroupGreetingSettings,
+  diffGroupParticipants,
+  evaluateGreetingAdminAccess,
+  isParticipantRecentlyGreeted,
+  normalizeAdminJid,
+  pruneGreetingLedger,
+  sanitizeGroupGreetingSettings,
+  sanitizeGroupGreetingsConfig,
+} from '../src/utils/groupGreetings.ts';
+import {
+  BACKUP_WINDOW_SECONDS,
+  DEFAULT_OFFLINE_BACKUP_CONFIG,
+  type OfflineBackupConfig,
+  type OfflineBackupSummary,
+  buildBackupSummaryText,
+  hasTimestampedId,
+  isWithinBackupWindowMs,
+  isWithinBackupWindowSeconds,
+  pruneTimestampedIds,
+  sanitizeOfflineBackupConfig,
+  toOfflineBackupSummary,
+} from '../src/utils/offlineBackup.ts';
+import {
+  convertImageToFullSticker,
+  convertStickerToMedia,
+  convertVideoToAnimatedSticker,
+} from './mediaConverter.ts';
 
 export type WhatsAppConnectionStatus =
   | 'disconnected'
@@ -37,6 +149,24 @@ export type WhatsAppConnectionStatus =
   | 'pairing'
   | 'connected'
   | 'error';
+
+export interface DecryptedMediaRecord {
+  id: string;
+  timestamp: string;
+  triggerWord: string;
+  mediaType: VivMediaType;
+  mimetype: string;
+  filename: string;
+  mediaUrl: string;
+  sizeBytes: number;
+  chatJid: string;
+  chatLabel: string;
+  senderJid: string;
+  caption?: string;
+  dmStatus: 'sent' | 'failed' | 'skipped';
+  deliveredTo?: string;
+  dmError?: string;
+}
 
 export interface VivLogEntry {
   id: string;
@@ -47,8 +177,16 @@ export interface VivLogEntry {
   mediaType?: VivMediaType;
   sizeBytes?: number;
   chatJid: string;
+  chatLabel?: string;
   senderJid: string;
   deliveredTo?: string;
+  dmStatus?: 'sent' | 'failed' | 'skipped';
+  dmError?: string;
+  mediaUrl?: string;
+  mimetype?: string;
+  filename?: string;
+  caption?: string;
+  steps?: string[];
   detail: string;
 }
 
@@ -59,6 +197,8 @@ export interface WhatsAppStateSnapshot {
   socketLive: boolean;
   qrDataUrl: string | null;
   pairingCode: string | null;
+  pairingTargetPhone: string | null;
+  pairingConfirmedByServer: boolean;
   connectedUser: { jid: string; name: string } | null;
   hasSavedSession: boolean;
   removedFromPhone: boolean;
@@ -69,6 +209,44 @@ export interface WhatsAppStateSnapshot {
   vaultCount: number;
   lastError: string | null;
   vivLogs: VivLogEntry[];
+  decryptedMedia: DecryptedMediaRecord[];
+  autoReactConfig: AutoReactConfig;
+  groups: WhatsAppGroupSummary[];
+  groupsLoading: boolean;
+  groupsLastUpdatedAt: string | null;
+  autoReactLogs: AutoReactLogEntry[];
+  tagAllLogs: TagAllLogEntry[];
+  antiDeleteConfig: AntiDeleteConfig;
+  antiDeleteLogs: AntiDeleteLogEntry[];
+  antiEditConfig: AntiEditConfig;
+  antiEditLogs: AntiEditLogEntry[];
+  statusAutomationConfig: StatusAutomationConfig;
+  statusAutomationLogs: StatusAutomationLogEntry[];
+  autoReplyConfig: AutoReplyConfig;
+  autoReplyLogs: AutoReplyLogEntry[];
+  groupGreetingsConfig: GroupGreetingsConfig;
+  greetingLogs: GreetingLogEntry[];
+  offlineBackup: OfflineBackupSummary;
+  sendStatusLogs: SendStatusLogEntry[];
+  stickerLogs: StickerLogEntry[];
+  waVersion: string | null;
+  botUpdating: boolean;
+  lastBotUpdateAt: string | null;
+  lastBotUpdateSummary: string | null;
+}
+
+export interface BotUpdateReport {
+  updatedAt: string;
+  waVersion: string | null;
+  previousWaVersion: string | null;
+  waVersionChanged: boolean;
+  socketSoftReconnected: boolean;
+  groupsSynced: number;
+  contactsCount: number;
+  commandsActive: number;
+  sessionKeptAlive: boolean;
+  diskCodeNewer: boolean;
+  summary: string;
 }
 
 type StateListener = (snapshot: WhatsAppStateSnapshot) => void;
@@ -77,13 +255,56 @@ const AUTH_DIR = path.resolve(process.cwd(), '.baileys_auth');
 const MSG_STORE_PATH = path.resolve(AUTH_DIR, 'msg-store.json');
 const VO_VAULT_PATH = path.resolve(AUTH_DIR, 'vo-vault.json');
 const VIV_LOGS_PATH = path.resolve(AUTH_DIR, 'viv-logs.json');
+const AUTO_REACT_CONFIG_PATH = path.resolve(AUTH_DIR, 'auto-react.json');
+const ANTI_DELETE_CONFIG_PATH = path.resolve(AUTH_DIR, 'anti-delete.json');
+const ANTI_DELETE_LOGS_PATH = path.resolve(AUTH_DIR, 'anti-delete-logs.json');
+const ANTI_EDIT_CONFIG_PATH = path.resolve(AUTH_DIR, 'anti-edit.json');
+const ANTI_EDIT_LOGS_PATH = path.resolve(AUTH_DIR, 'anti-edit-logs.json');
+const STATUS_AUTOMATION_CONFIG_PATH = path.resolve(AUTH_DIR, 'status-automation.json');
+const AUTO_REPLY_CONFIG_PATH = path.resolve(AUTH_DIR, 'auto-reply.json');
+const GROUP_GREETINGS_CONFIG_PATH = path.resolve(AUTH_DIR, 'group-greetings.json');
+const GROUP_PARTICIPANTS_SNAPSHOT_PATH = path.resolve(AUTH_DIR, 'group-participants-snapshot.json');
+const GREETING_LEDGER_PATH = path.resolve(AUTH_DIR, 'greeting-ledger.json');
+const GREETING_LOGS_PATH = path.resolve(AUTH_DIR, 'greeting-logs.json');
+const OFFLINE_BACKUP_CONFIG_PATH = path.resolve(AUTH_DIR, 'offline-backup.json');
+const CONTACTS_CACHE_PATH = path.resolve(AUTH_DIR, 'contacts.json');
+const DECRYPTED_MEDIA_DIR = path.resolve(AUTH_DIR, 'decrypted_media');
+const DECRYPTED_MEDIA_INDEX_PATH = path.resolve(AUTH_DIR, 'decrypted-media.json');
+const STICKER_ORIGINALS_DIR = path.resolve(AUTH_DIR, 'sticker_originals');
+const STICKER_ORIGINALS_INDEX_PATH = path.resolve(AUTH_DIR, 'sticker-originals.json');
 const PROFILE_PATH = path.resolve(AUTH_DIR, 'profile.json');
-const MAX_STORED_MESSAGES = 800;
-const MAX_VAULT_MESSAGES = 500;
+const MAX_GREETING_LOGS = 50;
+const MAX_STORED_MESSAGES = 1200;
+const MAX_VAULT_MESSAGES = 2000;
+const MAX_DECRYPTED_MEDIA = 100;
+const MAX_STICKER_ORIGINALS = 60;
+const MAX_STICKER_ORIGINALS_TOTAL_BYTES = 250 * 1024 * 1024;
+const MAX_AUTO_REACT_LOGS = 40;
+const MAX_TAG_ALL_LOGS = 25;
+const MAX_ANTI_DELETE_LOGS = 50;
+const MAX_ANTI_EDIT_LOGS = 50;
+const MAX_STATUS_AUTOMATION_LOGS = 40;
+const MAX_AUTO_REPLY_LOGS = 40;
+const MAX_SEND_STATUS_LOGS = 30;
+const MAX_STICKER_LOGS = 30;
+const MAX_CONTACTS_CACHE = 3000;
 const logger = pino({ level: 'silent' });
 
 function browserLabelFor(profile: DeviceProfile): string {
-  return profile === 'android' ? 'Android · CipherBot' : 'Ubuntu · Chrome';
+  return profile === 'android' ? 'Android · CipherBot' : 'Chrome · CipherBot';
+}
+
+function formatWhatsAppPairingError(code: string, text: string): string {
+  if (code === '429') {
+    return 'WhatsApp temporarily rate-limited pairing requests for this number. Wait a few minutes and try again.';
+  }
+  if (code === '400' || code === '401' || code === '404') {
+    return 'WhatsApp rejected this phone number. Check your country and local number and confirm WhatsApp or WhatsApp Business is active on it.';
+  }
+  if (code === '405' || code === '406') {
+    return 'WhatsApp blocked this pairing attempt. Wait a moment and try again or use QR Code.';
+  }
+  return `WhatsApp rejected the pairing request (${code || 'server error'}${text ? `: ${text}` : ''}).`;
 }
 
 function formatPairingCode(code: string): string {
@@ -108,25 +329,98 @@ export class BaileysManager {
   private status: WhatsAppConnectionStatus = 'disconnected';
   private qrDataUrl: string | null = null;
   private pairingCode: string | null = null;
+  private pairingTargetPhone: string | null = null;
+  private pairingConfirmedByServer = false;
   private connectedUser: { jid: string; name: string } | null = null;
   private hasSavedSession = false;
   private removedFromPhone = false;
   private lastConnectedAt: string | null = null;
-  private deviceProfile: DeviceProfile = 'android';
+  private deviceProfile: DeviceProfile = 'ubuntu';
   private lastError: string | null = null;
   private vivLogs: VivLogEntry[] = [];
+  private decryptedMedia: DecryptedMediaRecord[] = [];
+  private autoReactConfig: AutoReactConfig = { emojis: [], groups: {} };
+  private groups: WhatsAppGroupSummary[] = [];
+  private groupsLoading = false;
+  private groupsLastUpdatedAt: string | null = null;
+  private autoReactLogs: AutoReactLogEntry[] = [];
+  private tagAllLogs: TagAllLogEntry[] = [];
+  private antiDeleteConfig: AntiDeleteConfig = { directChatsEnabled: false, groups: {} };
+  private antiDeleteLogs: AntiDeleteLogEntry[] = [];
+  private antiEditConfig: AntiEditConfig = { directChatsEnabled: false, groups: {} };
+  private antiEditLogs: AntiEditLogEntry[] = [];
+  private statusAutomationConfig: StatusAutomationConfig = {
+    ...DEFAULT_STATUS_AUTOMATION_CONFIG,
+  };
+  private statusAutomationLogs: StatusAutomationLogEntry[] = [];
+  private autoReplyConfig: AutoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] };
+  private autoReplyLogs: AutoReplyLogEntry[] = [];
+  private autoReplyCooldowns = new Map<string, number>();
+  private autoReplySentIds = new Set<string>();
+  private groupGreetingsConfig: GroupGreetingsConfig = {
+    ...DEFAULT_GROUP_GREETINGS_CONFIG,
+    groups: {},
+    claims: {},
+  };
+  private greetingLogs: GreetingLogEntry[] = [];
+  private groupParticipantsSnapshot: Record<string, string[]> = {};
+  private greetingLedger: GreetingSyncLedgerEntry[] = [];
+  private pendingGreetingEvents: PendingGreetingEvent[] = [];
+  private greetingFlushTimers = new Map<string, NodeJS.Timeout>();
+  private greetingFlushingKeys = new Set<string>();
+  private greetingSentIds = new Set<string>();
+  private offlineBackupConfig: OfflineBackupConfig = {
+    ...DEFAULT_OFFLINE_BACKUP_CONFIG,
+    deliveredViewOnceIds: [],
+    replayedCommandIds: [],
+    stats: { ...DEFAULT_OFFLINE_BACKUP_CONFIG.stats },
+  };
+  private backupCatchUpInProgress = false;
+  private sendStatusLogs: SendStatusLogEntry[] = [];
+  private stickerLogs: StickerLogEntry[] = [];
+  private stickerOriginals: StickerOriginalRecord[] = [];
+  private contactDirectory = new Map<string, ContactDirectoryEntry>();
+  private lidToPn = new Map<string, string>();
   private listeners = new Set<StateListener>();
   private processedMsgIds = new Set<string>();
+  private tagAllProcessedIds = new Set<string>();
+  private tagAllSentIds = new Set<string>();
+  private sendProcessedIds = new Set<string>();
+  private sendSentIds = new Set<string>();
+  private stickerProcessedIds = new Set<string>();
+  private stickerSentIds = new Set<string>();
+  private statusProcessedIds = new Set<string>();
+  private antiEditProcessedIds = new Set<string>();
+  private menuProcessedIds = new Set<string>();
+  private menuSentIds = new Set<string>();
+  private botDeletedIds = new Set<string>();
+  private antiDeleteProcessedIds = new Set<string>();
+  private autoReactedMsgIds = new Set<string>();
+  private autoCapturedSuccessIds = new Set<string>();
+  private autoCapturedMissingKeyIds = new Set<string>();
   private withheldViewOnceIds = new Set<string>();
+  private pdoAttemptedIds = new Set<string>();
+  private stubKeys = new Map<string, WAMessageKey>();
+  private pdoWaiters = new Map<string, Array<(msg: WAMessage) => void>>();
+  private groupNames = new Map<string, string>();
   private pendingPairingPhone: string | null = null;
+  private pendingPairingResolve: ((snapshot: WhatsAppStateSnapshot) => void) | null = null;
+  private pendingPairingReject: ((err: Error) => void) | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private storePersistTimer: NodeJS.Timeout | null = null;
+  private contactsPersistTimer: NodeJS.Timeout | null = null;
+  private groupRefreshTimer: NodeJS.Timeout | null = null;
   private manualDisconnect = false;
   private sessionSeq = 0;
+  private currentWaVersion: string | null = null;
+  private botUpdating = false;
+  private lastBotUpdateAt: string | null = null;
+  private lastBotUpdateSummary: string | null = null;
+  private readonly loadedAtMs = Date.now();
 
   // Stores original incoming & synced messages so older or already-opened view-once
-  // messages retain their full mediaKey/directPath for .vv / .viv / open decryption.
+  // messages retain their full mediaKey/directPath for `open` decryption on any day.
   private msgStore = new Map<string, WAMessage>();
   private msgIdIndex = new Map<string, string>();
   private voVault = new Map<string, WAMessage>();
@@ -160,6 +454,57 @@ export class BaileysManager {
     } catch {
       // Ignore corrupt log file
     }
+
+    await this.reloadSavedConfigs();
+    try {
+      if (await fileExists(ANTI_DELETE_LOGS_PATH)) {
+        const rawAdLogs = await fs.readFile(ANTI_DELETE_LOGS_PATH, 'utf8');
+        const parsedAdLogs = JSON.parse(rawAdLogs) as AntiDeleteLogEntry[];
+        if (Array.isArray(parsedAdLogs)) {
+          this.antiDeleteLogs = parsedAdLogs.slice(0, MAX_ANTI_DELETE_LOGS);
+        }
+      }
+    } catch {
+      // Ignore corrupt anti-delete logs
+    }
+    try {
+      if (await fileExists(ANTI_EDIT_LOGS_PATH)) {
+        const rawAeLogs = await fs.readFile(ANTI_EDIT_LOGS_PATH, 'utf8');
+        const parsedAeLogs = JSON.parse(rawAeLogs) as AntiEditLogEntry[];
+        if (Array.isArray(parsedAeLogs)) {
+          this.antiEditLogs = parsedAeLogs.slice(0, MAX_ANTI_EDIT_LOGS);
+        }
+      }
+    } catch {
+      // Ignore corrupt anti-edit logs
+    }
+
+    try {
+      if (await fileExists(DECRYPTED_MEDIA_INDEX_PATH)) {
+        const rawMedia = await fs.readFile(DECRYPTED_MEDIA_INDEX_PATH, 'utf8');
+        const parsedMedia = JSON.parse(rawMedia) as DecryptedMediaRecord[];
+        if (Array.isArray(parsedMedia)) {
+          const validMedia: DecryptedMediaRecord[] = [];
+          for (const item of parsedMedia.slice(0, MAX_DECRYPTED_MEDIA)) {
+            if (!item?.id || !item?.filename || !/^[a-zA-Z0-9-]+$/.test(item.id)) {
+              continue;
+            }
+            const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(item.filename));
+            if (
+              safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep) &&
+              (await fileExists(safeFile))
+            ) {
+              validMedia.push(item);
+            }
+          }
+          this.decryptedMedia = validMedia;
+        }
+      }
+    } catch {
+      // Ignore corrupt decrypted media index
+    }
+
+    await this.loadStickerOriginals();
 
     try {
       if (await fileExists(VO_VAULT_PATH)) {
@@ -227,6 +572,82 @@ export class BaileysManager {
     }
   }
 
+  private async persistDecryptedMedia(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        DECRYPTED_MEDIA_INDEX_PATH,
+        JSON.stringify(this.decryptedMedia),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistAutoReactConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        AUTO_REACT_CONFIG_PATH,
+        JSON.stringify(this.autoReactConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistAntiDeleteConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        ANTI_DELETE_CONFIG_PATH,
+        JSON.stringify(this.antiDeleteConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistAntiDeleteLogs(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        ANTI_DELETE_LOGS_PATH,
+        JSON.stringify(this.antiDeleteLogs),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private schedulePersistContacts(): void {
+    if (this.contactsPersistTimer) return;
+    this.contactsPersistTimer = setTimeout(() => {
+      this.contactsPersistTimer = null;
+      void this.persistContactsCache();
+    }, 1500);
+  }
+
+  private async persistContactsCache(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        CONTACTS_CACHE_PATH,
+        JSON.stringify({
+          contacts: Array.from(this.contactDirectory.entries()),
+          lidToPn: Array.from(this.lidToPn.entries()),
+        }),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
   private async saveDeviceProfile(profile: DeviceProfile): Promise<void> {
     this.deviceProfile = profile;
     try {
@@ -247,26 +668,23 @@ export class BaileysManager {
 
     const flaggedUnavailableViewOnce =
       Boolean((msg.key as { isViewOnce?: boolean }).isViewOnce) && !msg.message;
+    const isAbsentCiphertextStub =
+      !msg.message &&
+      msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT &&
+      msg.messageStubParameters?.[0] === 'Message absent from node';
 
-    if (flaggedUnavailableViewOnce && !fromHistory) {
+    if ((flaggedUnavailableViewOnce || isAbsentCiphertextStub) && !fromHistory) {
+      this.trackStubKey(msgId, msg.key);
       if (!this.withheldViewOnceIds.has(msgId)) {
         this.withheldViewOnceIds.add(msgId);
         if (this.withheldViewOnceIds.size > 300) {
           const oldest = this.withheldViewOnceIds.values().next().value;
           if (oldest) this.withheldViewOnceIds.delete(oldest);
         }
-        const chatJid = msg.key.remoteJid || 'unknown';
-        const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
-        this.pushVivLog({
-          status: 'error',
-          triggerDeleted: false,
-          chatJid,
-          senderJid,
-          detail:
-            this.deviceProfile === 'ubuntu'
-              ? 'WhatsApp withheld a live View-Once payload from Ubuntu · Chrome (view_once_unavailable_fanout). Unpair and Re-Pair using Android Companion mode.'
-              : 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) without sending decryption keys.',
-        });
+        void this.triggerPlaceholderResend(msg.key);
+        if (flaggedUnavailableViewOnce) {
+          void this.logWithheldViewOnceEnvelope(msg);
+        }
       }
       return;
     }
@@ -321,12 +739,136 @@ export class BaileysManager {
       }
     }
 
+    if (hasKeys) {
+      this.notifyPdoWaiters(msgId, msg);
+    }
+
     if (enteredVault) {
       void this.persistMessageStore();
       this.emitState();
     } else if (persist) {
       this.schedulePersistStore();
     }
+  }
+
+  private trackStubKey(msgId: string, key: WAMessageKey): void {
+    if (this.stubKeys.has(msgId)) {
+      this.stubKeys.delete(msgId);
+    }
+    this.stubKeys.set(msgId, key);
+    while (this.stubKeys.size > 1000) {
+      const oldest = this.stubKeys.keys().next().value;
+      if (!oldest) break;
+      this.stubKeys.delete(oldest);
+    }
+  }
+
+  private notifyPdoWaiters(msgId: string, msg: WAMessage): void {
+    const waiters = this.pdoWaiters.get(msgId);
+    if (!waiters || waiters.length === 0) return;
+    this.pdoWaiters.delete(msgId);
+    for (const cb of waiters) {
+      cb(msg);
+    }
+  }
+
+  private async triggerPlaceholderResend(key: WAMessageKey): Promise<void> {
+    const msgId = key.id;
+    if (!msgId || this.pdoAttemptedIds.has(msgId)) return;
+    this.pdoAttemptedIds.add(msgId);
+    if (this.pdoAttemptedIds.size > 500) {
+      const oldest = this.pdoAttemptedIds.values().next().value;
+      if (oldest) this.pdoAttemptedIds.delete(oldest);
+    }
+    const requester = (
+      this.sock as unknown as {
+        requestPlaceholderResend?: (messageKey: WAMessageKey) => Promise<unknown>;
+      } | null
+    )?.requestPlaceholderResend;
+    if (typeof requester !== 'function') return;
+    try {
+      await requester(key);
+    } catch {
+      // Ignore background PDO failures when phone is offline or blocks view-once resend
+    }
+  }
+
+  private async recoverMissingViewOnceMessage(
+    sock: WASocket,
+    key: WAMessageKey,
+    msgId: string,
+    timeoutMs = 4500
+  ): Promise<WAMessage | null> {
+    const existing = this.getStoredMessage(key.remoteJid || 'unknown', msgId);
+    if (existing && this.hasMessageMediaKey(existing)) {
+      return existing;
+    }
+
+    const requester = (
+      sock as unknown as {
+        requestPlaceholderResend?: (messageKey: WAMessageKey) => Promise<unknown>;
+      }
+    ).requestPlaceholderResend;
+    if (typeof requester !== 'function') {
+      return null;
+    }
+
+    return new Promise<WAMessage | null>((resolve) => {
+      let finished = false;
+      const finish = (msg: WAMessage | null) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        const list = this.pdoWaiters.get(msgId);
+        if (list) {
+          const remaining = list.filter((fn) => fn !== onRecovered);
+          if (remaining.length > 0) {
+            this.pdoWaiters.set(msgId, remaining);
+          } else {
+            this.pdoWaiters.delete(msgId);
+          }
+        }
+        resolve(msg);
+      };
+
+      const onRecovered = (msg: WAMessage) => finish(msg);
+      const list = this.pdoWaiters.get(msgId) ?? [];
+      list.push(onRecovered);
+      this.pdoWaiters.set(msgId, list);
+
+      const timer = setTimeout(() => {
+        const storedNow = this.getStoredMessage(key.remoteJid || 'unknown', msgId);
+        finish(storedNow && this.hasMessageMediaKey(storedNow) ? storedNow : null);
+      }, timeoutMs);
+
+      void requester(key).catch(() => {
+        // Let timeout resolve cleanly if PDO request fails immediately
+      });
+    });
+  }
+
+  private async resolveGroupLabel(sock: WASocket, chatJid: string): Promise<string> {
+    if (!chatJid.endsWith('@g.us')) return chatJid;
+    const cached = this.groupNames.get(chatJid);
+    if (cached) return `${cached} (${chatJid})`;
+    try {
+      const metadata = await Promise.race([
+        sock.groupMetadata(chatJid),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      const subject = metadata?.subject?.trim();
+      if (subject) {
+        this.groupNames.set(chatJid, subject);
+        if (this.groupNames.size > 300) {
+          const oldest = this.groupNames.keys().next().value;
+          if (oldest) this.groupNames.delete(oldest);
+        }
+        return `${subject} (${chatJid})`;
+      }
+    } catch {
+      // Ignore metadata fetch issues
+    }
+    return chatJid;
   }
 
   private getStoredMessage(chatJid: string, stanzaId: string | null): WAMessage | null {
@@ -401,6 +943,8 @@ export class BaileysManager {
       socketLive,
       qrDataUrl: this.qrDataUrl,
       pairingCode: this.pairingCode,
+      pairingTargetPhone: this.pairingTargetPhone,
+      pairingConfirmedByServer: this.pairingConfirmedByServer,
       connectedUser: effectiveStatus === 'connected' ? this.connectedUser : null,
       hasSavedSession: this.hasSavedSession,
       removedFromPhone: this.removedFromPhone,
@@ -411,6 +955,33 @@ export class BaileysManager {
       vaultCount: this.voVault.size,
       lastError: this.lastError,
       vivLogs: this.vivLogs,
+      decryptedMedia: this.decryptedMedia,
+      autoReactConfig: this.autoReactConfig,
+      groups: this.groups,
+      groupsLoading: this.groupsLoading,
+      groupsLastUpdatedAt: this.groupsLastUpdatedAt,
+      autoReactLogs: this.autoReactLogs,
+      tagAllLogs: this.tagAllLogs,
+      antiDeleteConfig: this.antiDeleteConfig,
+      antiDeleteLogs: this.antiDeleteLogs,
+      antiEditConfig: this.antiEditConfig,
+      antiEditLogs: this.antiEditLogs,
+      statusAutomationConfig: this.statusAutomationConfig,
+      statusAutomationLogs: this.statusAutomationLogs,
+      autoReplyConfig: this.autoReplyConfig,
+      autoReplyLogs: this.autoReplyLogs,
+      groupGreetingsConfig: this.groupGreetingsConfig,
+      greetingLogs: this.greetingLogs,
+      offlineBackup: toOfflineBackupSummary(
+        this.offlineBackupConfig,
+        this.backupCatchUpInProgress
+      ),
+      sendStatusLogs: this.sendStatusLogs,
+      stickerLogs: this.stickerLogs,
+      waVersion: this.currentWaVersion,
+      botUpdating: this.botUpdating,
+      lastBotUpdateAt: this.lastBotUpdateAt,
+      lastBotUpdateSummary: this.lastBotUpdateSummary,
     };
   }
 
@@ -421,7 +992,7 @@ export class BaileysManager {
     }
   }
 
-  private pushVivLog(entry: Omit<VivLogEntry, 'id' | 'timestamp'>): void {
+  private pushVivLog(entry: Omit<VivLogEntry, 'id' | 'timestamp'>): VivLogEntry {
     const record: VivLogEntry = {
       ...entry,
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -430,6 +1001,122 @@ export class BaileysManager {
     this.vivLogs = [record, ...this.vivLogs.slice(0, 49)];
     void this.persistVivLogs();
     this.emitState();
+    return record;
+  }
+
+  private extensionForMedia(mediaType: VivMediaType, mimetype: string): string {
+    const lower = mimetype.toLowerCase();
+    if (mediaType === 'image') {
+      if (lower.includes('png')) return 'png';
+      if (lower.includes('webp')) return 'webp';
+      if (lower.includes('gif')) return 'gif';
+      return 'jpg';
+    }
+    if (mediaType === 'video') {
+      if (lower.includes('webm')) return 'webm';
+      if (lower.includes('quicktime') || lower.includes('mov')) return 'mov';
+      return 'mp4';
+    }
+    if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+    if (lower.includes('mp4') || lower.includes('aac') || lower.includes('m4a')) return 'm4a';
+    if (lower.includes('wav')) return 'wav';
+    return 'ogg';
+  }
+
+  private async saveDecryptedMediaToWebsite(params: {
+    buffer: Buffer;
+    triggerWord: string;
+    mediaType: VivMediaType;
+    mimetype: string;
+    chatJid: string;
+    chatLabel: string;
+    senderJid: string;
+    caption?: string;
+  }): Promise<DecryptedMediaRecord> {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ext = this.extensionForMedia(params.mediaType, params.mimetype);
+    const filename = `viewonce-${id}.${ext}`;
+    await fs.mkdir(DECRYPTED_MEDIA_DIR, { recursive: true });
+    const filePath = path.resolve(DECRYPTED_MEDIA_DIR, filename);
+    await fs.writeFile(filePath, params.buffer);
+
+    const record: DecryptedMediaRecord = {
+      id,
+      timestamp: new Date().toISOString(),
+      triggerWord: params.triggerWord,
+      mediaType: params.mediaType,
+      mimetype: params.mimetype,
+      filename,
+      mediaUrl: `/api/whatsapp/media/${id}`,
+      sizeBytes: params.buffer.byteLength,
+      chatJid: params.chatJid,
+      chatLabel: params.chatLabel,
+      senderJid: params.senderJid,
+      ...(params.caption ? { caption: params.caption } : {}),
+      dmStatus: 'skipped',
+    };
+
+    const next = [record, ...this.decryptedMedia];
+    const pruned = next.slice(MAX_DECRYPTED_MEDIA);
+    this.decryptedMedia = next.slice(0, MAX_DECRYPTED_MEDIA);
+
+    for (const oldItem of pruned) {
+      const oldPath = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(oldItem.filename));
+      if (oldPath.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) {
+        await fs.unlink(oldPath).catch(() => {});
+      }
+    }
+
+    await this.persistDecryptedMedia();
+    this.emitState();
+    return record;
+  }
+
+  private async updateDecryptedMediaStatus(
+    id: string,
+    patch: Partial<Pick<DecryptedMediaRecord, 'dmStatus' | 'deliveredTo' | 'dmError'>>
+  ): Promise<void> {
+    const idx = this.decryptedMedia.findIndex((item) => item.id === id);
+    if (idx === -1) return;
+    this.decryptedMedia[idx] = {
+      ...this.decryptedMedia[idx],
+      ...patch,
+    };
+    await this.persistDecryptedMedia();
+    this.emitState();
+  }
+
+  public async getMediaFile(
+    mediaId: string
+  ): Promise<{ filePath: string; mimetype: string; filename: string } | null> {
+    if (!/^[a-zA-Z0-9-]+$/.test(mediaId)) return null;
+    const record = this.decryptedMedia.find((item) => item.id === mediaId);
+    if (!record) return null;
+    const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(record.filename));
+    if (!safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) return null;
+    if (!(await fileExists(safeFile))) return null;
+    return {
+      filePath: safeFile,
+      mimetype: record.mimetype,
+      filename: record.filename,
+    };
+  }
+
+  public async deleteMediaItem(mediaId: string): Promise<WhatsAppStateSnapshot> {
+    if (!/^[a-zA-Z0-9-]+$/.test(mediaId)) {
+      return this.getSnapshot();
+    }
+    const target = this.decryptedMedia.find((item) => item.id === mediaId);
+    if (target) {
+      this.decryptedMedia = this.decryptedMedia.filter((item) => item.id !== mediaId);
+      const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(target.filename));
+      if (safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) {
+        await fs.unlink(safeFile).catch(() => {});
+      }
+      await this.persistDecryptedMedia();
+      this.emitState();
+    }
+    return this.getSnapshot();
   }
 
   private clearTimers(): void {
@@ -441,11 +1128,25 @@ export class BaileysManager {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
+    if (this.groupRefreshTimer) {
+      clearTimeout(this.groupRefreshTimer);
+      this.groupRefreshTimer = null;
+    }
   }
 
-  private async teardownSocket(): Promise<void> {
+  private settlePendingPairingError(err: Error): void {
+    const reject = this.pendingPairingReject;
+    this.pendingPairingResolve = null;
+    this.pendingPairingReject = null;
+    if (reject) reject(err);
+  }
+
+  private async teardownSocket(cancelPendingPairing = true): Promise<void> {
     this.clearTimers();
     this.sessionSeq += 1;
+    if (cancelPendingPairing) {
+      this.settlePendingPairingError(new Error('WhatsApp pairing session was cancelled.'));
+    }
     if (this.sock) {
       const current = this.sock;
       this.sock = null;
@@ -453,7 +1154,14 @@ export class BaileysManager {
         current.ev.removeAllListeners('connection.update');
         current.ev.removeAllListeners('creds.update');
         current.ev.removeAllListeners('messages.upsert');
+        current.ev.removeAllListeners('messages.update');
         current.ev.removeAllListeners('messaging-history.set');
+        current.ev.removeAllListeners('contacts.upsert');
+        current.ev.removeAllListeners('contacts.update');
+        current.ev.removeAllListeners('lid-mapping.update');
+        current.ev.removeAllListeners('groups.upsert');
+        current.ev.removeAllListeners('groups.update');
+        current.ev.removeAllListeners('group-participants.update');
         await current.end(undefined);
       } catch {
         // Ignore socket teardown errors
@@ -475,20 +1183,72 @@ export class BaileysManager {
     this.msgIdIndex.clear();
     this.voVault.clear();
     this.withheldViewOnceIds.clear();
+    this.pdoAttemptedIds.clear();
+    this.stubKeys.clear();
+    this.groupNames.clear();
+    this.autoReactedMsgIds.clear();
+    this.autoCapturedSuccessIds.clear();
+    this.autoCapturedMissingKeyIds.clear();
+    this.groups = [];
+    this.groupsLoading = false;
+    this.groupsLastUpdatedAt = null;
+    this.autoReactLogs = [];
+    this.tagAllLogs = [];
+    this.tagAllProcessedIds.clear();
+    this.tagAllSentIds.clear();
+    this.sendStatusLogs = [];
+    this.sendProcessedIds.clear();
+    this.sendSentIds.clear();
+    this.stickerLogs = [];
+    this.stickerProcessedIds.clear();
+    this.stickerSentIds.clear();
+    this.statusProcessedIds.clear();
+    this.antiEditProcessedIds.clear();
+    this.antiEditLogs = [];
+    this.antiEditConfig = { directChatsEnabled: false, groups: {} };
+    this.statusAutomationLogs = [];
+    this.statusAutomationConfig = { ...DEFAULT_STATUS_AUTOMATION_CONFIG };
+    this.autoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] };
+    this.autoReplyLogs = [];
+    this.autoReplyCooldowns.clear();
+    this.autoReplySentIds.clear();
+    this.menuProcessedIds.clear();
+    this.menuSentIds.clear();
+    this.botDeletedIds.clear();
+    this.antiDeleteProcessedIds.clear();
+    this.antiDeleteLogs = [];
+    this.antiDeleteConfig = { directChatsEnabled: false, groups: {} };
+    this.contactDirectory.clear();
+    this.lidToPn.clear();
+    this.autoReactConfig = { emojis: [], groups: {} };
+    this.decryptedMedia = [];
+    this.vivLogs = [];
     this.hasSavedSession = false;
   }
 
-  public async connectWithQr(deviceProfile?: DeviceProfile): Promise<WhatsAppStateSnapshot> {
+  public async connectWithQr(deviceProfile: DeviceProfile = 'ubuntu'): Promise<WhatsAppStateSnapshot> {
     this.manualDisconnect = false;
     this.removedFromPhone = false;
     this.pendingPairingPhone = null;
     this.pairingCode = null;
+    this.pairingTargetPhone = null;
+    this.pairingConfirmedByServer = false;
     this.lastError = null;
-    if (deviceProfile && deviceProfile !== this.deviceProfile && !this.hasSavedSession) {
-      await this.saveDeviceProfile(deviceProfile);
-    } else if (deviceProfile && deviceProfile !== this.deviceProfile) {
+    if (
+      deviceProfile !== this.deviceProfile ||
+      this.status === 'connected' ||
+      this.hasSavedSession
+    ) {
+      if (this.sock && this.status === 'connected') {
+        try {
+          await this.sock.logout('Switching WhatsApp link mode');
+        } catch {
+          // Continue teardown if logout times out
+        }
+      }
       await this.teardownSocket();
       await this.wipeAuthDir();
+      this.connectedUser = null;
       await this.saveDeviceProfile(deviceProfile);
     }
     await this.startSocket({ mode: 'qr' });
@@ -497,9 +1257,10 @@ export class BaileysManager {
 
   public async connectWithPairingCode(
     phoneInput: string,
-    deviceProfile: DeviceProfile = 'android'
+    _deviceProfile: DeviceProfile = 'ubuntu',
+    countryCode?: string
   ): Promise<WhatsAppStateSnapshot> {
-    const check = sanitizePhoneForPairing(phoneInput);
+    const check = sanitizePhoneForPairing(phoneInput, countryCode);
     if (!check.ok) {
       this.lastError = check.error;
       this.status = 'error';
@@ -507,19 +1268,192 @@ export class BaileysManager {
       throw new Error(check.error);
     }
 
-    // Pairing code requires a fresh unregistered session
+    // Pairing code requires a fresh unregistered session using canonical Chrome
+    // Web pairing so WhatsApp reliably delivers real push notifications across
+    // Personal WhatsApp, Switch Account, and WhatsApp Business.
     this.manualDisconnect = false;
     this.removedFromPhone = false;
     await this.teardownSocket();
     await this.wipeAuthDir();
-    await this.saveDeviceProfile(deviceProfile);
+    await this.saveDeviceProfile('ubuntu');
 
     this.pendingPairingPhone = check.digits;
     this.qrDataUrl = null;
     this.pairingCode = null;
+    this.pairingTargetPhone = check.digits;
+    this.pairingConfirmedByServer = false;
     this.lastError = null;
-    await this.startSocket({ mode: 'pairing' });
-    return this.getSnapshot();
+
+    const pairingPromise = new Promise<WhatsAppStateSnapshot>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (this.pendingPairingReject === rejectWrapped) {
+          this.pendingPairingResolve = null;
+          this.pendingPairingReject = null;
+          reject(
+            new Error(
+              'Timed out waiting for WhatsApp servers to confirm pairing notification. Please try again.'
+            )
+          );
+        }
+      }, 25000);
+
+      const resolveWrapped = (snapshot: WhatsAppStateSnapshot) => {
+        clearTimeout(timeout);
+        resolve(snapshot);
+      };
+      const rejectWrapped = (err: Error) => {
+        clearTimeout(timeout);
+        reject(err);
+      };
+
+      this.pendingPairingResolve = resolveWrapped;
+      this.pendingPairingReject = rejectWrapped;
+    });
+
+    try {
+      await this.startSocket({ mode: 'pairing', preservePendingPairing: true });
+    } catch (err) {
+      const errorObj =
+        err instanceof Error ? err : new Error('Failed to start WhatsApp pairing socket.');
+      this.lastError = errorObj.message;
+      this.status = 'error';
+      this.emitState();
+      this.settlePendingPairingError(errorObj);
+    }
+    return pairingPromise;
+  }
+
+  private async requestVerifiedPairingCode(
+    sock: WASocket,
+    digits: string,
+    mySeq: number
+  ): Promise<string> {
+    const ws = (
+      sock as unknown as {
+        ws?: {
+          isOpen?: boolean;
+          on?: (event: string, listener: (...args: unknown[]) => void) => void;
+          off?: (event: string, listener: (...args: unknown[]) => void) => void;
+          removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
+        };
+      }
+    ).ws;
+
+    if (!ws || !ws.isOpen || typeof ws.on !== 'function') {
+      throw new Error('WhatsApp socket closed before pairing request could be confirmed.');
+    }
+
+    return new Promise<string>((resolve, reject) => {
+      let settled = false;
+      let serverConfirmed = false;
+      let localCode: string | null = null;
+
+      const detach = (event: string, fn: (...args: unknown[]) => void) => {
+        if (typeof ws.off === 'function') {
+          ws.off(event, fn);
+        } else if (typeof ws.removeListener === 'function') {
+          ws.removeListener(event, fn);
+        }
+      };
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        detach('CB:iq,type:result', onIqResult);
+        detach('CB:iq,type:error', onIqError);
+        detach('close', onWsClose);
+      };
+
+      const tryResolve = () => {
+        if (settled || !serverConfirmed || !localCode) return;
+        settled = true;
+        cleanup();
+        resolve(formatPairingCode(localCode));
+      };
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onIqResult = (node: unknown) => {
+        if (mySeq !== this.sessionSeq) {
+          fail(new Error('WhatsApp pairing session was superseded.'));
+          return;
+        }
+        const binary = node as BinaryNode | undefined;
+        const from = binary?.attrs?.from;
+        const hasCompanionReg = Array.isArray(binary?.content)
+          ? (binary.content as BinaryNode[]).some(
+              (c) => c?.tag === 'link_code_companion_reg'
+            )
+          : false;
+        if (
+          hasCompanionReg ||
+          !from ||
+          from === 's.whatsapp.net' ||
+          from === '@s.whatsapp.net'
+        ) {
+          serverConfirmed = true;
+          tryResolve();
+        }
+      };
+
+      const onIqError = (node: unknown) => {
+        const binary = node as BinaryNode | undefined;
+        const from = binary?.attrs?.from;
+        if (from && from !== 's.whatsapp.net' && from !== '@s.whatsapp.net') return;
+        const errorChild = Array.isArray(binary?.content)
+          ? (binary.content as BinaryNode[]).find((c) => c?.tag === 'error')
+          : undefined;
+        const code = String(errorChild?.attrs?.code ?? binary?.attrs?.code ?? '');
+        const text = String(errorChild?.attrs?.text ?? '');
+        fail(new Error(formatWhatsAppPairingError(code, text)));
+      };
+
+      const onWsClose = () => {
+        fail(
+          new Error(
+            'WhatsApp closed the connection before confirming the pairing notification.'
+          )
+        );
+      };
+
+      const timer = setTimeout(() => {
+        fail(
+          new Error(
+            'WhatsApp servers did not confirm the pairing notification in time. Check your number and try again.'
+          )
+        );
+      }, 15000);
+
+      ws.on!('CB:iq,type:result', onIqResult);
+      ws.on!('CB:iq,type:error', onIqError);
+      ws.on!('close', onWsClose);
+
+      sock
+        .requestPairingCode(digits)
+        .then((rawCode) => {
+          if (mySeq !== this.sessionSeq) {
+            fail(new Error('WhatsApp pairing session was cancelled.'));
+            return;
+          }
+          if (!rawCode) {
+            fail(new Error('WhatsApp did not return a pairing code.'));
+            return;
+          }
+          localCode = rawCode;
+          tryResolve();
+        })
+        .catch((err) => {
+          fail(
+            err instanceof Error
+              ? err
+              : new Error('Failed to send pairing request to WhatsApp.')
+          );
+        });
+    });
   }
 
   public async reconnect(): Promise<WhatsAppStateSnapshot> {
@@ -568,22 +1502,86 @@ export class BaileysManager {
     this.status = 'disconnected';
     this.qrDataUrl = null;
     this.pairingCode = null;
+    this.pairingTargetPhone = null;
+    this.pairingConfirmedByServer = false;
     this.connectedUser = null;
     this.lastError = null;
     this.emitState();
     return this.getSnapshot();
   }
 
+  private coerceBinaryField(value: unknown): Buffer | unknown {
+    if (Buffer.isBuffer(value)) return value;
+    if (value instanceof Uint8Array) return Buffer.from(value);
+    if (Array.isArray(value)) {
+      return Buffer.from(value.map((n) => Number(n) & 0xff));
+    }
+    if (typeof value === 'string' && value.trim()) {
+      return Buffer.from(value.trim(), 'base64');
+    }
+    if (
+      value &&
+      typeof value === 'object' &&
+      (value as { type?: string }).type === 'Buffer' &&
+      Array.isArray((value as { data?: unknown[] }).data)
+    ) {
+      return Buffer.from((value as { data: number[] }).data);
+    }
+    if (value && typeof value === 'object') {
+      const entries = Object.entries(value as Record<string, unknown>).filter(([k]) =>
+        /^\d+$/.test(k)
+      );
+      if (entries.length > 0) {
+        entries.sort((a, b) => Number(a[0]) - Number(b[0]));
+        return Buffer.from(entries.map(([, v]) => Number(v) & 0xff));
+      }
+    }
+    return value;
+  }
+
+  private normalizeMediaNodeBuffers(mediaNode: Record<string, unknown>): Record<string, unknown> {
+    const normalized: Record<string, unknown> = { ...mediaNode };
+    for (const key of ['mediaKey', 'fileSha256', 'fileEncSha256']) {
+      if (key in normalized && normalized[key] !== undefined) {
+        normalized[key] = this.coerceBinaryField(normalized[key]);
+      }
+    }
+    return normalized;
+  }
+
   private async downloadDecryptedBuffer(
     sock: WASocket,
     targetMsg: WAMessage,
     mediaNode: Record<string, unknown>,
-    mediaType: VivMediaType
+    mediaType: VivMediaType,
+    steps?: string[]
   ): Promise<Buffer> {
-    // Tier 1: Baileys downloadMediaMessage with automatic reupload support
+    const safeNode = this.normalizeMediaNodeBuffers(mediaNode);
+    const mediaMsgKey =
+      mediaType === 'image'
+        ? 'imageMessage'
+        : mediaType === 'video'
+        ? 'videoMessage'
+        : 'audioMessage';
+    const safeTargetMsg: WAMessage = {
+      ...targetMsg,
+      message: { [mediaMsgKey]: safeNode } as proto.IMessage,
+    };
+
+    const socketTyped = sock as unknown as {
+      downloadMediaMessage?: typeof downloadMediaMessage;
+      downloadContentFromMessage?: typeof downloadContentFromMessage;
+    };
+    const downloadMediaFn = socketTyped.downloadMediaMessage ?? downloadMediaMessage;
+    const downloadStreamFn =
+      socketTyped.downloadContentFromMessage ?? downloadContentFromMessage;
+
+    let lastFailure: Error | null = null;
+
+    // Tier 1: Baileys per-socket downloadMediaMessage (with media_conn host & reupload)
     try {
-      const buf = await downloadMediaMessage(
-        targetMsg,
+      const buf = await downloadMediaFn(
+        safeTargetMsg,
         'buffer',
         {},
         {
@@ -592,16 +1590,19 @@ export class BaileysManager {
         }
       );
       if (buf && buf.byteLength > 0) {
+        steps?.push(`Download tier 1 (standard media download) succeeded (${buf.byteLength} bytes).`);
         return buf;
       }
-    } catch {
-      // Fall through to explicit reupload request
+      steps?.push('Download tier 1 returned an empty buffer.');
+    } catch (err) {
+      lastFailure = err instanceof Error ? err : new Error(String(err));
+      steps?.push(`Download tier 1 failed: ${lastFailure.message}`);
     }
 
     // Tier 2: Explicitly ask WhatsApp / sender device to reupload expired/opened media
     try {
-      const refreshed = await sock.updateMediaMessage(targetMsg);
-      const buf = await downloadMediaMessage(
+      const refreshed = await sock.updateMediaMessage(safeTargetMsg);
+      const buf = await downloadMediaFn(
         refreshed,
         'buffer',
         {},
@@ -611,30 +1612,71 @@ export class BaileysManager {
         }
       );
       if (buf && buf.byteLength > 0) {
+        steps?.push(`Download tier 2 (media reupload request) succeeded (${buf.byteLength} bytes).`);
         return buf;
       }
-    } catch {
-      // Fall through to direct stream download
+      steps?.push('Download tier 2 returned an empty buffer.');
+    } catch (err) {
+      lastFailure = err instanceof Error ? err : new Error(String(err));
+      steps?.push(`Download tier 2 failed: ${lastFailure.message}`);
     }
 
-    // Tier 3: Direct encrypted CDN stream download using mediaKey + directPath/url
-    const stream = await downloadContentFromMessage(
-      mediaNode as DownloadableMessage,
-      mediaType
+    // Tier 3: Direct encrypted CDN stream download using mediaKey + url/directPath
+    try {
+      const stream = await downloadStreamFn(
+        safeNode as DownloadableMessage,
+        mediaType
+      );
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const directBuf = Buffer.concat(chunks);
+      if (directBuf.byteLength > 0) {
+        steps?.push(`Download tier 3 (direct CDN stream) succeeded (${directBuf.byteLength} bytes).`);
+        return directBuf;
+      }
+      steps?.push('Download tier 3 returned an empty stream.');
+    } catch (err) {
+      lastFailure = err instanceof Error ? err : new Error(String(err));
+      steps?.push(`Download tier 3 failed: ${lastFailure.message}`);
+    }
+
+    // Tier 4: Retry directPath without stale url so Baileys resolves live media_conn host
+    if (safeNode.directPath && safeNode.url) {
+      try {
+        const { url: _ignoredUrl, ...pathOnlyNode } = safeNode;
+        const stream = await downloadStreamFn(
+          pathOnlyNode as DownloadableMessage,
+          mediaType
+        );
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+          chunks.push(Buffer.from(chunk));
+        }
+        const pathOnlyBuf = Buffer.concat(chunks);
+        if (pathOnlyBuf.byteLength > 0) {
+          steps?.push(`Download tier 4 (fresh CDN host via directPath) succeeded (${pathOnlyBuf.byteLength} bytes).`);
+          return pathOnlyBuf;
+        }
+        steps?.push('Download tier 4 returned an empty stream.');
+      } catch (err) {
+        lastFailure = err instanceof Error ? err : new Error(String(err));
+        steps?.push(`Download tier 4 failed: ${lastFailure.message}`);
+      }
+    }
+
+    throw (
+      lastFailure ??
+      new Error('Downloaded media buffer was empty (media expired on WhatsApp servers).')
     );
-    const chunks: Buffer[] = [];
-    for await (const chunk of stream) {
-      chunks.push(Buffer.from(chunk));
-    }
-    const directBuf = Buffer.concat(chunks);
-    if (directBuf.byteLength === 0) {
-      throw new Error('Downloaded media buffer was empty (media expired on WhatsApp servers).');
-    }
-    return directBuf;
   }
 
-  private async startSocket(options: { mode: 'qr' | 'pairing' }): Promise<void> {
-    await this.teardownSocket();
+  private async startSocket(options: {
+    mode: 'qr' | 'pairing';
+    preservePendingPairing?: boolean;
+  }): Promise<void> {
+    await this.teardownSocket(!options.preservePendingPairing);
     const mySeq = this.sessionSeq;
 
     this.status = 'connecting';
@@ -649,8 +1691,10 @@ export class BaileysManager {
     try {
       const latest = await fetchLatestBaileysVersion();
       version = latest.version;
+      this.currentWaVersion = version ? version.join('.') : null;
     } catch {
       version = undefined;
+      this.currentWaVersion = null;
     }
 
     const sock = makeWASocket({
@@ -682,13 +1726,121 @@ export class BaileysManager {
       this.hasSavedSession = Boolean(state.creds?.registered);
     });
 
-    sock.ev.on('messaging-history.set', ({ messages }) => {
+    sock.ev.on('messaging-history.set', ({ messages, contacts, lidPnMappings }) => {
       if (mySeq !== this.sessionSeq) return;
+      if (Array.isArray(lidPnMappings)) {
+        for (const mapping of lidPnMappings) {
+          this.recordLidPnMapping(mapping?.lid, mapping?.pn);
+        }
+      }
+      if (Array.isArray(contacts)) {
+        for (const contact of contacts) {
+          this.recordContactEntry(contact);
+        }
+      }
       for (const m of messages) {
+        this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, true);
       }
+      this.schedulePersistContacts();
       this.schedulePersistStore();
       this.emitState();
+    });
+
+    sock.ev.on('contacts.upsert', (contacts) => {
+      if (mySeq !== this.sessionSeq) return;
+      for (const contact of contacts) {
+        this.recordContactEntry(contact);
+      }
+      this.schedulePersistContacts();
+    });
+
+    sock.ev.on('contacts.update', (updates) => {
+      if (mySeq !== this.sessionSeq) return;
+      for (const contact of updates) {
+        this.recordContactEntry(contact);
+      }
+      this.schedulePersistContacts();
+    });
+
+    sock.ev.on('lid-mapping.update', (mapping) => {
+      if (mySeq !== this.sessionSeq) return;
+      this.recordLidPnMapping(mapping?.lid, mapping?.pn);
+      this.schedulePersistContacts();
+    });
+
+    sock.ev.on('messages.update', (updates) => {
+      if (mySeq !== this.sessionSeq) return;
+      let updated = false;
+      for (const { key, update } of updates) {
+        if (key?.id && update?.messageStubType === WAMessageStubType.REVOKE) {
+          const chatJid = key.remoteJid;
+          if (chatJid) {
+            void this.handleMessageRevoke(sock, {
+              chatJid,
+              targetId: key.id,
+              revokeFromMe: Boolean(key.fromMe),
+              revokeParticipant: key.participant ?? undefined,
+            });
+          }
+          continue;
+        }
+        if (key?.id && update?.message) {
+          const updatedMsg = {
+            key,
+            message: update.message,
+            messageTimestamp: update.messageTimestamp ?? undefined,
+          } as WAMessage;
+          this.indexStoredMessage(updatedMsg, false, false);
+          void this.handleIncomingViewOnceAutoCapture(sock, updatedMsg, true);
+          updated = true;
+        }
+      }
+      if (updated) {
+        this.schedulePersistStore();
+      }
+    });
+
+    sock.ev.on('groups.upsert', () => {
+      if (mySeq !== this.sessionSeq) return;
+      this.scheduleGroupRefresh(500);
+    });
+
+    sock.ev.on('groups.update', (updates) => {
+      if (mySeq !== this.sessionSeq) return;
+      let changed = false;
+      for (const update of updates) {
+        if (!update.id) continue;
+        if (update.subject) {
+          this.groupNames.set(update.id, update.subject);
+          const idx = this.groups.findIndex((g) => g.jid === update.id);
+          if (idx !== -1 && this.groups[idx].subject !== update.subject) {
+            this.groups[idx] = { ...this.groups[idx], subject: update.subject };
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        this.emitState();
+      }
+    });
+
+    sock.ev.on('group-participants.update', (event) => {
+      if (mySeq !== this.sessionSeq) return;
+      if (event?.id && Array.isArray(event.participants) && event.participants.length > 0) {
+        const action = event.action;
+        if (action === 'add' || action === 'remove') {
+          this.handleLiveGroupParticipantEvent(
+            sock,
+            event.id,
+            action === 'add' ? 'join' : 'leave',
+            event.participants.map((p) =>
+              typeof p === 'string' ? p : (p as { id?: string; phoneNumber?: string })?.phoneNumber || (p as { id?: string })?.id || ''
+            )
+          );
+        }
+      }
+      this.scheduleGroupRefresh(600);
     });
 
     sock.ev.on('connection.update', async (update) => {
@@ -700,17 +1852,27 @@ export class BaileysManager {
           const digits = this.pendingPairingPhone;
           this.pendingPairingPhone = null;
           try {
-            const rawCode = await sock.requestPairingCode(digits);
+            const confirmedCode = await this.requestVerifiedPairingCode(sock, digits, mySeq);
             if (mySeq !== this.sessionSeq) return;
-            this.pairingCode = formatPairingCode(rawCode);
+            this.pairingCode = confirmedCode;
+            this.pairingTargetPhone = digits;
+            this.pairingConfirmedByServer = true;
             this.qrDataUrl = null;
             this.status = 'pairing';
             this.emitState();
+            const resolve = this.pendingPairingResolve;
+            this.pendingPairingResolve = null;
+            this.pendingPairingReject = null;
+            if (resolve) resolve(this.getSnapshot());
           } catch (err) {
-            this.lastError =
-              err instanceof Error ? err.message : 'Failed to request WhatsApp pairing code.';
+            const errorObj =
+              err instanceof Error ? err : new Error('Failed to request WhatsApp pairing code.');
+            this.lastError = errorObj.message;
+            this.pairingCode = null;
+            this.pairingConfirmedByServer = false;
             this.status = 'error';
             this.emitState();
+            this.settlePendingPairingError(errorObj);
           }
         } else if (options.mode === 'qr') {
           try {
@@ -723,6 +1885,8 @@ export class BaileysManager {
               },
             });
             this.pairingCode = null;
+            this.pairingTargetPhone = null;
+            this.pairingConfirmedByServer = false;
             this.status = 'qr';
             this.emitState();
           } catch {
@@ -736,6 +1900,8 @@ export class BaileysManager {
         this.status = 'connected';
         this.qrDataUrl = null;
         this.pairingCode = null;
+        this.pairingTargetPhone = null;
+        this.pairingConfirmedByServer = false;
         this.lastError = null;
         this.hasSavedSession = true;
         this.removedFromPhone = false;
@@ -745,6 +1911,13 @@ export class BaileysManager {
           name: sock.user?.name || ownerJid.split('@')[0] || 'WhatsApp User',
         };
         this.emitState();
+
+        // Automatically load all groups (both Admin and Member) on connect & diff missed joins/leaves
+        void this.refreshGroups().then(() => {
+          if (this.offlineBackupConfig.enabled && mySeq === this.sessionSeq) {
+            void this.runOfflineBackupCatchUp(sock);
+          }
+        });
 
         // Keep-alive check so real socket drops are reflected immediately and recovered
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
@@ -771,15 +1944,23 @@ export class BaileysManager {
 
         this.connectedUser = null;
         this.qrDataUrl = null;
+        this.offlineBackupConfig = {
+          ...this.offlineBackupConfig,
+          lastOfflineAt: new Date().toISOString(),
+        };
+        void this.persistOfflineBackupConfig();
 
         if (unlinkedFromPhone) {
           await this.wipeAuthDir();
           this.status = 'disconnected';
           this.removedFromPhone = true;
           this.pairingCode = null;
+          this.pairingTargetPhone = null;
+          this.pairingConfirmedByServer = false;
           this.lastError =
             'Device was removed from WhatsApp on your phone. Re-pair with Phone Code or QR Code below.';
           this.emitState();
+          this.settlePendingPairingError(new Error(this.lastError));
           return;
         }
 
@@ -791,15 +1972,23 @@ export class BaileysManager {
               : 'Connection interrupted — reconnecting to WhatsApp...';
           this.emitState();
           this.clearTimers();
+          const stillWaitingForPairingQr = Boolean(
+            options.mode === 'pairing' && this.pendingPairingPhone && this.pendingPairingReject
+          );
           this.reconnectTimer = setTimeout(() => {
             if (mySeq === this.sessionSeq && !this.manualDisconnect) {
-              void this.startSocket({ mode: 'qr' });
+              void this.startSocket(
+                stillWaitingForPairingQr
+                  ? { mode: 'pairing', preservePendingPairing: true }
+                  : { mode: 'qr' }
+              );
             }
           }, 1500);
         } else if (!this.manualDisconnect) {
           this.status = 'disconnected';
           this.lastError = 'WhatsApp closed this connection. Tap Reconnect to wake your session.';
           this.emitState();
+          this.settlePendingPairingError(new Error(this.lastError));
         }
       }
     });
@@ -807,10 +1996,12 @@ export class BaileysManager {
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (mySeq !== this.sessionSeq) return;
 
-      // Index all incoming/appended messages so old or opened view-once media remains recoverable
+      // Index all incoming/appended messages & sender display names
       for (const m of messages) {
+        this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, false);
       }
+      this.schedulePersistContacts();
       this.schedulePersistStore();
 
       if (type !== 'notify' && type !== 'append') return;
@@ -823,9 +2014,55 @@ export class BaileysManager {
 
         if (type === 'append') {
           const ts = Number(msg.messageTimestamp || 0);
-          if (!ts || nowSec - ts > 600) {
+          const windowSec = this.offlineBackupConfig.enabled ? BACKUP_WINDOW_SECONDS : 600;
+          if (!isWithinBackupWindowSeconds(ts, nowSec, windowSec)) {
             continue;
           }
+        }
+
+        // Intercept "Delete for Everyone" (REVOKE) protocol messages for Anti-Delete
+        // Intercept "Delete for Everyone" (REVOKE) protocol messages for Anti-Delete (never status@broadcast)
+        const protoMsg = msg.message.protocolMessage;
+        if (protoMsg?.type === proto.Message.ProtocolMessage.Type.REVOKE && protoMsg.key?.id) {
+          const targetKey = protoMsg.key;
+          const targetId = targetKey.id;
+          const chatJid = targetKey.remoteJid || msg.key.remoteJid;
+          if (chatJid && targetId && !isStatusBroadcastJid(chatJid)) {
+            const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
+            void this.handleMessageRevoke(sock, {
+              chatJid,
+              targetId,
+              revokeFromMe: Boolean(msg.key.fromMe),
+              revokeParticipant:
+                msg.key.participant || targetKey.participant || undefined,
+              revokeParticipantPn:
+                keyExtra.participantPn || keyExtra.senderPn || undefined,
+              revokePushName: msg.pushName ?? undefined,
+            });
+          }
+          continue;
+        }
+
+        // Intercept message edits (MESSAGE_EDIT) for Anti-Edit (groups & 1v1 only, never status@broadcast)
+        const editEvent = extractMessageEditEvent(msg.message as Record<string, unknown>);
+        if (editEvent) {
+          const editChatJid = editEvent.remoteJid || msg.key.remoteJid;
+          if (editChatJid && !isStatusBroadcastJid(editChatJid)) {
+            const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
+            void this.handleMessageEdit(sock, {
+              chatJid: editChatJid,
+              targetId: editEvent.targetId,
+              editFromMe: Boolean(msg.key.fromMe),
+              editParticipant:
+                msg.key.participant || editEvent.participant || undefined,
+              editParticipantPn:
+                keyExtra.participantPn || keyExtra.senderPn || undefined,
+              editPushName: msg.pushName ?? undefined,
+              newText: editEvent.newText,
+              newMessage: editEvent.newMessage,
+            });
+          }
+          continue;
         }
 
         if (this.processedMsgIds.has(msgId)) continue;
@@ -835,155 +2072,3885 @@ export class BaileysManager {
           if (oldest) this.processedMsgIds.delete(oldest);
         }
 
+        // 0. Status Automation (Auto-View + gated Auto-Like strictly under Auto-View)
+        if (type === 'notify' && isStatusBroadcastJid(msg.key.remoteJid)) {
+          void this.handleIncomingStatus(sock, msg);
+          continue;
+        }
+
+        // 0. Auto-react to live incoming group messages if enabled for that group
+        if (type === 'notify') {
+          void this.handleAutoReact(sock, msg);
+        }
+
         const text = extractMessageText(msg.message);
+
+        const allowOfflineCommandReplay =
+          type === 'append' &&
+          this.offlineBackupConfig.enabled &&
+          isFromConnectedAccount({
+            fromMe: msg.key?.fromMe,
+            participant: msg.key?.participant || msg.key?.remoteJid,
+            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
+            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
+          }) &&
+          !hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId);
+
+        // 0a. .menu command — connected account only
+        if ((type === 'notify' || allowOfflineCommandReplay) && !this.menuSentIds.has(msgId) && parseMenuCommand(text)) {
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          void this.handleMenuCommand(sock, msg);
+          continue;
+        }
+
+        // 0b. .send command — clean lossless status repost into chat, deletes .send instantly
+        if ((type === 'notify' || allowOfflineCommandReplay) && !this.sendSentIds.has(msgId) && parseSendCommand(text)) {
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          void this.handleSendStatusCommand(sock, msg);
+          continue;
+        }
+
+        // 0c. .sticker / .antisticker commands — connected account only, deletes trigger instantly
+        const stickerCmd = parseStickerCommand(text);
+        if ((type === 'notify' || allowOfflineCommandReplay) && !this.stickerSentIds.has(msgId) && stickerCmd) {
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          void this.handleStickerCommand(sock, msg, stickerCmd);
+          continue;
+        }
+
+        // 0d. Silent .tagall (hidetag) command — groups only, connected account only
+        if ((type === 'notify' || allowOfflineCommandReplay) && !this.tagAllSentIds.has(msgId) && parseTagAllCommand(text)) {
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          void this.handleTagAllCommand(sock, msg, text);
+          continue;
+        }
+
+        // 0e. Keyword Auto-Reply (ignores self, statuses, channels, and bot commands)
+        if (type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
+          void this.handleAutoReply(sock, msg, text);
+        }
+
+        // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (live or 24h append)
+        await this.handleIncomingViewOnceAutoCapture(sock, msg, false);
+
+        // 2. Manual open / .open trigger (strictly View-Once only — ignores normal media)
         if (!isVivCommand(text)) continue;
+        if (type === 'append') {
+          if (!this.offlineBackupConfig.enabled || hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
+            continue;
+          }
+          this.markReplayedCommand(msgId);
+        }
 
         const triggerWord = text.trim().split(/\s+/)[0].toLowerCase();
         const chatJid = msg.key.remoteJid || 'unknown';
         const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
+        const chatLabel = await this.resolveGroupLabel(sock, chatJid);
+        const isGroupChat = chatJid.endsWith('@g.us');
 
         const quotedCtx = extractQuotedContext(msg.message);
-        const storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
-        const mergedQuoted = mergeQuotedWithStoredMessage(
+        const targetSender = quotedCtx.participant || senderJid;
+        const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+        const ownerLidJid = normalizeOwnerDmJid(
+          (sock.user as { lid?: string } | undefined)?.lid
+        );
+        const quotedParticipantNormalized = normalizeOwnerDmJid(
+          quotedCtx.participant ?? undefined
+        );
+        const inferredFromMe = Boolean(
+          quotedParticipantNormalized &&
+            ((ownerDmJid && quotedParticipantNormalized === ownerDmJid) ||
+              (ownerLidJid && quotedParticipantNormalized === ownerLidJid))
+        );
+
+        let storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+        let mergedQuoted = mergeQuotedWithStoredMessage(
           quotedCtx.quotedMessage,
           (storedOriginal?.message as Record<string, unknown> | undefined) ?? null
         );
-        const media = unwrapViewOnceMedia(mergedQuoted);
+        let media = unwrapViewOnceMedia(mergedQuoted);
+
+        const steps: string[] = [
+          `Trigger "${triggerWord}" received in ${
+            isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+          } from ${senderJid}.`,
+        ];
+
+        if (!quotedCtx.stanzaId) {
+          steps.push(
+            `No quoted message ID was attached to "${triggerWord}" — you must swipe/reply directly on a View-Once photo, video, or voice note.`
+          );
+        } else {
+          steps.push(
+            `Quoted stanzaId=${quotedCtx.stanzaId} · quoted payload=${
+              quotedCtx.quotedMessage ? 'present' : 'missing'
+            } · local vault/store=${
+              storedOriginal
+                ? this.hasMessageMediaKey(storedOriginal)
+                  ? 'cached with decryption keys'
+                  : 'cached without decryption keys'
+                : 'not cached yet'
+            }.`
+          );
+        }
+
+        const looksLikeStubOrMissingKeys =
+          Boolean(quotedCtx.stanzaId) &&
+          (!media || (media.wasViewOnceFlagged && !hasDecryptableMediaKeys(media.mediaNode))) &&
+          (media !== null ||
+            this.withheldViewOnceIds.has(quotedCtx.stanzaId!) ||
+            this.stubKeys.has(quotedCtx.stanzaId!) ||
+            hasViewOnceWrapper(quotedCtx.quotedMessage));
+
+        if (looksLikeStubOrMissingKeys && quotedCtx.stanzaId) {
+          steps.push(
+            `Keys missing locally — requesting phone resend (PDO) for ${quotedCtx.stanzaId}...`
+          );
+          const recoveryKey: WAMessageKey =
+            storedOriginal?.key ??
+            this.stubKeys.get(quotedCtx.stanzaId) ?? {
+              remoteJid: chatJid,
+              id: quotedCtx.stanzaId,
+              fromMe: inferredFromMe,
+              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+            };
+          const recovered = await this.recoverMissingViewOnceMessage(
+            sock,
+            recoveryKey,
+            quotedCtx.stanzaId
+          );
+          if (recovered?.message) {
+            storedOriginal = recovered;
+            mergedQuoted = mergeQuotedWithStoredMessage(
+              quotedCtx.quotedMessage,
+              recovered.message as Record<string, unknown>
+            );
+            media = unwrapViewOnceMedia(mergedQuoted);
+            steps.push(
+              media && hasDecryptableMediaKeys(media.mediaNode)
+                ? 'Phone PDO recovery returned usable media decryption keys.'
+                : 'Phone PDO recovery returned a message, but decryption keys were still missing.'
+            );
+          } else {
+            steps.push(
+              'Phone PDO recovery timed out (4.5s) without returning decryption keys.'
+            );
+          }
+        }
 
         if (!media) {
+          const wasWithheldStub = Boolean(
+            quotedCtx.stanzaId &&
+              (this.withheldViewOnceIds.has(quotedCtx.stanzaId) ||
+                this.stubKeys.has(quotedCtx.stanzaId) ||
+                hasViewOnceWrapper(quotedCtx.quotedMessage))
+          );
+          if (wasWithheldStub) {
+            const detail =
+              this.deviceProfile === 'ubuntu'
+                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the Chrome Web link and your phone did not resend it. Tap Link via View-Once QR (Android) to test Android companion mode.'
+                : 'WhatsApp withheld the decryption key for this View-Once message (view_once_unavailable_fanout) before it reached your linked device.';
+            steps.push(detail);
+            this.pushVivLog({
+              status: 'error',
+              triggerWord,
+              triggerDeleted: false,
+              chatJid,
+              chatLabel,
+              senderJid: targetSender,
+              steps,
+              detail,
+            });
+          } else {
+            const quotedKeys = quotedCtx.quotedMessage
+              ? Object.keys(quotedCtx.quotedMessage).join(', ') || 'empty'
+              : 'none';
+            const detail = quotedCtx.stanzaId
+              ? `${triggerWord} ignored: quoted message (${quotedKeys}) is not a View-Once voice note, picture, or video.`
+              : `${triggerWord} ignored: reply directly to a View-Once voice note, picture, or video.`;
+            steps.push(detail);
+            this.pushVivLog({
+              status: 'ignored',
+              triggerWord,
+              triggerDeleted: false,
+              chatJid,
+              chatLabel,
+              senderJid: targetSender,
+              steps,
+              detail,
+            });
+          }
+          continue;
+        }
+
+        // Reject normal (non-View-Once) voice notes, pictures, and videos cleanly
+        if (!media.wasViewOnceFlagged) {
+          const normalLabel =
+            media.mediaType === 'image'
+              ? 'normal picture'
+              : media.mediaType === 'video'
+              ? 'normal video'
+              : 'normal voice note';
+          const detail = `Ignored: this is a ${normalLabel}, not a View-Once message.`;
+          steps.push(
+            `Detected ${normalLabel} (${media.mimetype}, viewOnce=false) — ${triggerWord} only decrypts View-Once messages.`
+          );
           this.pushVivLog({
             status: 'ignored',
             triggerWord,
             triggerDeleted: false,
+            mediaType: media.mediaType,
             chatJid,
-            senderJid,
-            detail: `${triggerWord} ignored: reply to a voice note, picture, or video View-Once message.`,
+            chatLabel,
+            senderJid: targetSender,
+            steps,
+            detail,
           });
           continue;
         }
+
+        steps.push(
+          `Detected View-Once ${media.mediaType} (${media.mimetype}) · mediaKey=${Boolean(
+            media.mediaNode.mediaKey
+          )} · directPath=${Boolean(media.mediaNode.directPath)} · url=${Boolean(
+            media.mediaNode.url
+          )}.`
+        );
 
         if (!hasDecryptableMediaKeys(media.mediaNode)) {
           const wasBlockedByFanout = Boolean(
             quotedCtx.stanzaId && this.withheldViewOnceIds.has(quotedCtx.stanzaId)
           );
+          const detail = wasBlockedByFanout
+            ? this.deviceProfile === 'ubuntu'
+              ? `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) on Chrome Web link. Tap Link via View-Once QR (Android) on the left to test Android companion mode.`
+              : `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) before it reached your linked device.`
+            : `WhatsApp stripped the decryption key for this View-Once ${media.mediaType} (blocked on linked devices or already opened before capture).`;
+          steps.push(detail);
           this.pushVivLog({
             status: 'error',
             triggerWord,
             triggerDeleted: false,
             mediaType: media.mediaType,
             chatJid,
-            senderJid,
-            detail: wasBlockedByFanout || this.deviceProfile === 'ubuntu'
-              ? `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout on ${browserLabelFor(
-                  this.deviceProfile
-                )}). Unpair and Re-Pair using Android Companion mode so WhatsApp delivers View-Once payloads.`
-              : `WhatsApp already stripped the decryption key for this ${media.mediaType} (opened or sent before the bot was connected).`,
-          });
-          continue;
-        }
-
-        const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
-        if (!ownerDmJid) {
-          this.pushVivLog({
-            status: 'error',
-            triggerWord,
-            triggerDeleted: false,
-            mediaType: media.mediaType,
-            chatJid,
-            senderJid,
-            detail: 'Cannot forward decrypted media: connected owner DM JID is unavailable.',
+            chatLabel,
+            senderJid: targetSender,
+            steps,
+            detail,
           });
           continue;
         }
 
         const targetWaMsg: WAMessage = {
-          key: storedOriginal?.key ?? {
+          key: storedOriginal?.key ??
+            (quotedCtx.stanzaId ? this.stubKeys.get(quotedCtx.stanzaId) : undefined) ?? {
+              remoteJid: chatJid,
+              id: quotedCtx.stanzaId || msgId,
+              fromMe: inferredFromMe,
+              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+            },
+          message: media.normalizedMessage as proto.IMessage,
+        };
+
+        await this.decryptSaveAndDeliverViewOnce({
+          sock,
+          media,
+          targetWaMsg,
+          chatJid,
+          chatLabel,
+          senderJid: targetSender,
+          triggerWord,
+          triggerMsgKey: msg.key,
+          steps,
+        });
+      }
+    });
+  }
+
+  private async logWithheldViewOnceEnvelope(msg: WAMessage): Promise<void> {
+    const chatJid = msg.key?.remoteJid || 'unknown';
+    const senderJid = msg.key?.participant || msg.key?.remoteJid || 'unknown';
+    const chatLabel = this.sock
+      ? await this.resolveGroupLabel(this.sock, chatJid)
+      : chatJid;
+    const isGroupChat = chatJid.endsWith('@g.us');
+    const detail =
+      this.deviceProfile === 'ubuntu'
+        ? 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) from the Chrome Web link. Trying phone recovery; if it fails, tap Link via View-Once QR (Android).'
+        : 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) without sending decryption keys to this linked device.';
+
+    this.pushVivLog({
+      status: 'error',
+      triggerWord: 'auto',
+      triggerDeleted: false,
+      chatJid,
+      chatLabel,
+      senderJid,
+      steps: [
+        `View-Once arrival detected in ${
+          isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+        } from ${senderJid}.`,
+        `WhatsApp server sent an empty View-Once stub (unavailable type=view_once_unavailable_fanout, no mediaKey) to ${browserLabelFor(
+          this.deviceProfile
+        )}.`,
+        'Requested phone PDO resend as fallback, but newer WhatsApp versions restrict View-Once keys away from linked Web/bot clients.',
+      ],
+      detail,
+    });
+  }
+
+  private async handleIncomingViewOnceAutoCapture(
+    sock: WASocket,
+    msg: WAMessage,
+    fromUpdateOnly: boolean
+  ): Promise<void> {
+    const msgId = msg.key?.id;
+    if (!msgId || !msg.message) return;
+    if (this.autoCapturedSuccessIds.has(msgId)) return;
+
+    const media = unwrapViewOnceMedia(msg.message as Record<string, unknown>);
+    if (!media || !media.wasViewOnceFlagged) return;
+
+    const hasKeys = hasDecryptableMediaKeys(media.mediaNode);
+    if (!hasKeys && fromUpdateOnly) return;
+
+    const chatJid = msg.key.remoteJid || 'unknown';
+    const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
+    const chatLabel = await this.resolveGroupLabel(sock, chatJid);
+    const isGroupChat = chatJid.endsWith('@g.us');
+
+    if (!hasKeys) {
+      if (this.autoCapturedMissingKeyIds.has(msgId)) return;
+      this.autoCapturedMissingKeyIds.add(msgId);
+      if (this.autoCapturedMissingKeyIds.size > 1000) {
+        const oldest = this.autoCapturedMissingKeyIds.values().next().value;
+        if (oldest) this.autoCapturedMissingKeyIds.delete(oldest);
+      }
+      void this.triggerPlaceholderResend(msg.key);
+      const detail =
+        this.deviceProfile === 'ubuntu'
+          ? `View-Once ${media.mediaType} arrived without decryption keys on Chrome Web link (${browserLabelFor(
+              this.deviceProfile
+            )}). Trying phone PDO recovery; switch to Link via View-Once QR (Android) to test Android mode.`
+          : `View-Once ${media.mediaType} arrived without decryption keys (stripped by WhatsApp server for linked devices).`;
+      this.pushVivLog({
+        status: 'error',
+        triggerWord: 'auto',
+        triggerDeleted: false,
+        mediaType: media.mediaType,
+        chatJid,
+        chatLabel,
+        senderJid,
+        steps: [
+          `Auto-capture detected incoming View-Once ${media.mediaType} in ${
+            isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+          } from ${senderJid}.`,
+          `Payload inspection: mimetype=${media.mimetype} · mediaKey=${Boolean(
+            media.mediaNode.mediaKey
+          )} · directPath=${Boolean(media.mediaNode.directPath)} · url=${Boolean(
+            media.mediaNode.url
+          )}.`,
+          detail,
+        ],
+        detail,
+      });
+      return;
+    }
+
+    this.autoCapturedSuccessIds.add(msgId);
+    if (this.autoCapturedSuccessIds.size > 1000) {
+      const oldest = this.autoCapturedSuccessIds.values().next().value;
+      if (oldest) this.autoCapturedSuccessIds.delete(oldest);
+    }
+
+    const steps: string[] = [
+      `Auto-capture detected incoming View-Once ${media.mediaType} in ${
+        isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+      } from ${senderJid} (before opening).`,
+      `Decryption keys present (${media.mimetype}) · starting automatic download & save...`,
+    ];
+
+    const targetWaMsg: WAMessage = {
+      key: msg.key,
+      message: media.normalizedMessage as proto.IMessage,
+    };
+
+    await this.decryptSaveAndDeliverViewOnce({
+      sock,
+      media,
+      targetWaMsg,
+      chatJid,
+      chatLabel,
+      senderJid,
+      triggerWord: 'auto',
+      steps,
+    });
+  }
+
+  private async decryptSaveAndDeliverViewOnce(params: {
+    sock: WASocket;
+    media: UnwrappedViewOnceMedia;
+    targetWaMsg: WAMessage;
+    chatJid: string;
+    chatLabel: string;
+    senderJid: string;
+    triggerWord: string;
+    triggerMsgKey?: WAMessageKey;
+    steps: string[];
+  }): Promise<void> {
+    const {
+      sock,
+      media,
+      targetWaMsg,
+      chatJid,
+      chatLabel,
+      senderJid,
+      triggerWord,
+      triggerMsgKey,
+      steps,
+    } = params;
+
+    let buffer: Buffer;
+    try {
+      buffer = await this.downloadDecryptedBuffer(
+        sock,
+        targetWaMsg,
+        media.mediaNode,
+        media.mediaType,
+        steps
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Media decryption failed.';
+      steps.push(`Media download/decryption aborted: ${reason}`);
+      this.pushVivLog({
+        status: 'error',
+        triggerWord,
+        triggerDeleted: false,
+        mediaType: media.mediaType,
+        chatJid,
+        chatLabel,
+        senderJid,
+        steps,
+        detail: `Failed to decrypt View-Once ${media.mediaType}: ${reason}`,
+      });
+      return;
+    }
+
+    let savedRecord: DecryptedMediaRecord;
+    try {
+      savedRecord = await this.saveDecryptedMediaToWebsite({
+        buffer,
+        triggerWord,
+        mediaType: media.mediaType,
+        mimetype: media.mimetype,
+        chatJid,
+        chatLabel,
+        senderJid,
+        caption: media.caption,
+      });
+      steps.push(
+        `Saved decrypted View-Once ${media.mediaType} (${(
+          buffer.byteLength / 1024
+        ).toFixed(1)} KB) to Website Viewer (${savedRecord.filename}).`
+      );
+    } catch (saveErr) {
+      const saveReason =
+        saveErr instanceof Error ? saveErr.message : 'Failed to save decrypted file.';
+      steps.push(`Website media save failed: ${saveReason}`);
+      this.pushVivLog({
+        status: 'error',
+        triggerWord,
+        triggerDeleted: false,
+        mediaType: media.mediaType,
+        chatJid,
+        chatLabel,
+        senderJid,
+        steps,
+        detail: `Decrypted View-Once ${media.mediaType} but failed to save to disk: ${saveReason}`,
+      });
+      return;
+    }
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (!ownerDmJid && !ownerLidJid) {
+      const dmError = 'Connected owner DM JID is unavailable.';
+      steps.push(
+        `Self DM delivery skipped (${dmError}) — view or download it on the website.`
+      );
+      await this.updateDecryptedMediaStatus(savedRecord.id, {
+        dmStatus: 'skipped',
+        dmError,
+      });
+      this.pushVivLog({
+        status: 'decrypted',
+        triggerWord,
+        triggerDeleted: false,
+        mediaType: media.mediaType,
+        sizeBytes: buffer.byteLength,
+        chatJid,
+        chatLabel,
+        senderJid,
+        dmStatus: 'skipped',
+        dmError,
+        mediaUrl: savedRecord.mediaUrl,
+        mimetype: savedRecord.mimetype,
+        filename: savedRecord.filename,
+        caption: savedRecord.caption,
+        steps,
+        detail: `Decrypted View-Once ${media.mediaType} (${(
+          buffer.byteLength / 1024
+        ).toFixed(1)} KB) from ${chatLabel} and displayed on website (DM skipped: ${dmError}).`,
+      });
+      return;
+    }
+
+    const primaryDmJid = ownerDmJid ?? ownerLidJid!;
+    const fallbackDmJid =
+      ownerLidJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
+
+    const captionLines = [
+      triggerWord === 'auto'
+        ? 'Auto-captured View-Once (before opening)'
+        : `Decrypted View-Once via ${triggerWord}`,
+      `Chat: ${chatLabel}`,
+      `Sender: ${senderJid}`,
+    ];
+    if (media.caption) {
+      captionLines.push(`Caption: ${media.caption}`);
+    }
+    const fullCaption = captionLines.join('\n');
+
+    const sendToOwnerDm = async (
+      content: Parameters<WASocket['sendMessage']>[1]
+    ): Promise<string> => {
+      try {
+        await sock.sendMessage(primaryDmJid, content);
+        return primaryDmJid;
+      } catch (primaryErr) {
+        steps.push(
+          `Primary DM (${primaryDmJid}) failed: ${
+            primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
+          }`
+        );
+        if (fallbackDmJid) {
+          await sock.sendMessage(fallbackDmJid, content);
+          return fallbackDmJid;
+        }
+        throw primaryErr;
+      }
+    };
+
+    try {
+      steps.push(
+        `Sending View-Once ${media.mediaType} to Self DM (${primaryDmJid}${
+          fallbackDmJid ? ` / fallback ${fallbackDmJid}` : ''
+        })...`
+      );
+      let deliveredDmJid = primaryDmJid;
+      if (media.mediaType === 'image') {
+        deliveredDmJid = await sendToOwnerDm({
+          image: buffer,
+          mimetype: media.mimetype,
+          caption: fullCaption,
+        });
+      } else if (media.mediaType === 'video') {
+        deliveredDmJid = await sendToOwnerDm({
+          video: buffer,
+          mimetype: media.mimetype,
+          caption: fullCaption,
+        });
+      } else {
+        deliveredDmJid = await sendToOwnerDm({
+          audio: buffer,
+          mimetype: media.mimetype,
+          ptt: media.ptt || media.mimetype.toLowerCase().includes('ogg'),
+        });
+        await sock.sendMessage(deliveredDmJid, { text: fullCaption });
+      }
+      steps.push(`Self DM delivery succeeded (${deliveredDmJid}).`);
+
+      let triggerDeleted = false;
+      if (triggerMsgKey) {
+        try {
+          if (triggerMsgKey.id) {
+            this.trackBotDeletedId(triggerMsgKey.id);
+          }
+          await sock.sendMessage(chatJid, { delete: triggerMsgKey });
+          triggerDeleted = true;
+          steps.push(`Deleted "${triggerWord}" trigger message in chat.`);
+        } catch (delErr) {
+          triggerDeleted = false;
+          steps.push(
+            `Could not delete "${triggerWord}" trigger message: ${
+              delErr instanceof Error ? delErr.message : String(delErr)
+            }`
+          );
+        }
+      }
+
+      await this.updateDecryptedMediaStatus(savedRecord.id, {
+        dmStatus: 'sent',
+        deliveredTo: deliveredDmJid,
+      });
+
+      const voKeyId = targetWaMsg.key?.id;
+      if (voKeyId) {
+        this.markDeliveredViewOnce(voKeyId);
+      }
+
+      this.pushVivLog({
+        status: 'decrypted',
+        triggerWord,
+        triggerDeleted,
+        mediaType: media.mediaType,
+        sizeBytes: buffer.byteLength,
+        chatJid,
+        chatLabel,
+        senderJid,
+        deliveredTo: deliveredDmJid,
+        dmStatus: 'sent',
+        mediaUrl: savedRecord.mediaUrl,
+        mimetype: savedRecord.mimetype,
+        filename: savedRecord.filename,
+        caption: savedRecord.caption,
+        steps,
+        detail: `${
+          triggerWord === 'auto' ? 'Auto-captured' : 'Decrypted'
+        } View-Once ${media.mediaType} (${(buffer.byteLength / 1024).toFixed(
+          1
+        )} KB) from ${chatLabel} · saved to website & sent to DM ${deliveredDmJid}${
+          triggerDeleted ? ` · then deleted ${triggerWord}` : ''
+        }.`,
+      });
+    } catch (dmErr) {
+      const dmReason =
+        dmErr instanceof Error ? dmErr.message : 'Failed to send to Self DM.';
+      steps.push(
+        `Self DM delivery failed (${dmReason}). Kept decrypted View-Once ${media.mediaType} on website so you can view/download it directly.`
+      );
+      await this.updateDecryptedMediaStatus(savedRecord.id, {
+        dmStatus: 'failed',
+        dmError: dmReason,
+      });
+      this.pushVivLog({
+        status: 'decrypted',
+        triggerWord,
+        triggerDeleted: false,
+        mediaType: media.mediaType,
+        sizeBytes: buffer.byteLength,
+        chatJid,
+        chatLabel,
+        senderJid,
+        dmStatus: 'failed',
+        dmError: dmReason,
+        mediaUrl: savedRecord.mediaUrl,
+        mimetype: savedRecord.mimetype,
+        filename: savedRecord.filename,
+        caption: savedRecord.caption,
+        steps,
+        detail: `Saved View-Once ${media.mediaType} (${(
+          buffer.byteLength / 1024
+        ).toFixed(1)} KB) from ${chatLabel} to Website Viewer, but DM send failed: ${dmReason}`,
+      });
+    }
+  }
+
+  private scheduleGroupRefresh(delayMs = 1500): void {
+    if (this.groupRefreshTimer) {
+      clearTimeout(this.groupRefreshTimer);
+    }
+    this.groupRefreshTimer = setTimeout(() => {
+      this.groupRefreshTimer = null;
+      if (this.isSocketLive()) {
+        void this.refreshGroups();
+      }
+    }, delayMs);
+  }
+
+  private pushAutoReactLog(entry: Omit<AutoReactLogEntry, 'id' | 'timestamp'>): void {
+    const record: AutoReactLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.autoReactLogs = [record, ...this.autoReactLogs.slice(0, MAX_AUTO_REACT_LOGS - 1)];
+    this.emitState();
+  }
+
+  public async refreshGroups(): Promise<WhatsAppStateSnapshot> {
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) {
+      return this.getSnapshot();
+    }
+    if (this.groupsLoading) {
+      return this.getSnapshot();
+    }
+
+    this.groupsLoading = true;
+    this.emitState();
+
+    try {
+      const participating = await sock.groupFetchAllParticipating();
+      const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+      const ownerLidJid = normalizeOwnerDmJid(
+        (sock.user as { lid?: string } | undefined)?.lid
+      );
+
+      const list: WhatsAppGroupSummary[] = [];
+      for (const metadata of Object.values(participating)) {
+        if (!metadata?.id || !metadata.id.endsWith('@g.us')) continue;
+        const subject = metadata.subject?.trim() || metadata.id;
+        this.groupNames.set(metadata.id, subject);
+        const participants = Array.isArray(metadata.participants)
+          ? metadata.participants
+          : [];
+        for (const p of participants) {
+          this.recordLidPnMapping(p?.lid, p?.phoneNumber);
+          if (p?.id) {
+            this.recordContactEntry({
+              id: p.id,
+              lid: p.lid,
+              phoneNumber: p.phoneNumber,
+            });
+          }
+        }
+        const { isAdmin, isSuperAdmin } = isOwnerAdminInParticipants(
+          participants,
+          ownerDmJid,
+          ownerLidJid
+        );
+        const participantJids = participants
+          .map((p) => p?.phoneNumber || p?.id || '')
+          .filter((jid) => Boolean(jid));
+
+        // 24h offline join/leave diff against saved baseline (only for Admin groups with Greetings ON)
+        const prevSnapshot = this.groupParticipantsSnapshot[metadata.id];
+        const diff = diffGroupParticipants({
+          previousJids: prevSnapshot,
+          currentJids: participantJids,
+        });
+        if (
+          this.offlineBackupConfig.enabled &&
+          diff.hasBaseline &&
+          isAdmin &&
+          this.isGreetingActiveForMyAdmin(metadata.id)
+        ) {
+          const nowMs = Date.now();
+          for (const jid of diff.joined) {
+            this.queueGreetingEvent({
+              groupJid: metadata.id,
+              action: 'join',
+              participantJid: jid,
+              displayName: this.resolveGreetingDisplayName(jid),
+              timestampMs: nowMs,
+              source: 'catchup_24h',
+            });
+          }
+          for (const jid of diff.left) {
+            this.queueGreetingEvent({
+              groupJid: metadata.id,
+              action: 'leave',
+              participantJid: jid,
+              displayName: this.resolveGreetingDisplayName(jid),
+              timestampMs: nowMs,
+              source: 'catchup_24h',
+            });
+          }
+        }
+        // Always update baseline snapshot so next reconnect diffs cleanly
+        this.groupParticipantsSnapshot[metadata.id] = participantJids;
+
+        list.push({
+          jid: metadata.id,
+          subject,
+          participantCount: participants.length || Number(metadata.size || 0),
+          isAdmin,
+          isSuperAdmin,
+        });
+      }
+
+      list.sort((a, b) => {
+        if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+        return a.subject.localeCompare(b.subject, undefined, { sensitivity: 'base' });
+      });
+
+      this.groups = list;
+      this.groupsLastUpdatedAt = new Date().toISOString();
+      void this.persistGroupParticipantsSnapshot();
+    } catch (err) {
+      this.lastError =
+        err instanceof Error ? err.message : 'Failed to load WhatsApp groups.';
+    } finally {
+      this.groupsLoading = false;
+      this.emitState();
+    }
+
+    return this.getSnapshot();
+  }
+
+  public async updateAutoReactEmojis(
+    rawInput: string | string[]
+  ): Promise<WhatsAppStateSnapshot> {
+    const parsed = parseEmojiPool(rawInput, MAX_AUTO_REACT_EMOJIS);
+    this.autoReactConfig = {
+      ...this.autoReactConfig,
+      emojis: parsed,
+    };
+    await this.persistAutoReactConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateAutoReactGroup(
+    chatJid: string,
+    patch: { enabled?: boolean; mode?: AutoReactMode }
+  ): Promise<WhatsAppStateSnapshot> {
+    if (!chatJid || !chatJid.endsWith('@g.us')) {
+      throw new Error('Invalid WhatsApp group JID.');
+    }
+    const existing = this.autoReactConfig.groups[chatJid] ?? {
+      enabled: false,
+      mode: 'all' as AutoReactMode,
+    };
+    const nextMode: AutoReactMode =
+      patch.mode === 'reply_or_mention'
+        ? 'reply_or_mention'
+        : patch.mode === 'all'
+        ? 'all'
+        : existing.mode;
+    const nextEnabled =
+      typeof patch.enabled === 'boolean' ? patch.enabled : existing.enabled;
+
+    this.autoReactConfig = {
+      ...this.autoReactConfig,
+      groups: {
+        ...this.autoReactConfig.groups,
+        [chatJid]: {
+          enabled: nextEnabled,
+          mode: nextMode,
+        },
+      },
+    };
+    await this.persistAutoReactConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async bulkUpdateAutoReactGroups(params: {
+    jids: string[];
+    enabled?: boolean;
+    mode?: AutoReactMode;
+  }): Promise<WhatsAppStateSnapshot> {
+    const nextGroups = { ...this.autoReactConfig.groups };
+    for (const jid of params.jids) {
+      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+      const existing = nextGroups[jid] ?? {
+        enabled: false,
+        mode: 'all' as AutoReactMode,
+      };
+      nextGroups[jid] = {
+        enabled: typeof params.enabled === 'boolean' ? params.enabled : existing.enabled,
+        mode:
+          params.mode === 'reply_or_mention'
+            ? 'reply_or_mention'
+            : params.mode === 'all'
+            ? 'all'
+            : existing.mode,
+      };
+    }
+    this.autoReactConfig = {
+      ...this.autoReactConfig,
+      groups: nextGroups,
+    };
+    await this.persistAutoReactConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async handleAutoReact(sock: WASocket, msg: WAMessage): Promise<void> {
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid;
+    if (!msgId || !chatJid || !chatJid.endsWith('@g.us') || !msg.message) return;
+
+    if (this.autoReactedMsgIds.has(msgId)) return;
+
+    const groupConfig = this.autoReactConfig.groups[chatJid];
+    if (!groupConfig?.enabled) return;
+
+    const emoji = pickRandomEmoji(this.autoReactConfig.emojis);
+    if (!emoji) return;
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    const storedOriginal = quotedCtx.stanzaId
+      ? this.getStoredMessage(chatJid, quotedCtx.stanzaId)
+      : null;
+
+    const evaluation = evaluateAutoReactTrigger({
+      mode: groupConfig.mode,
+      message: msg.message,
+      fromMe: msg.key.fromMe,
+      ownerDmJid,
+      ownerLidJid,
+      quotedIsFromMe: Boolean(storedOriginal?.key?.fromMe),
+    });
+
+    if (!evaluation.shouldReact || !evaluation.reason) return;
+
+    this.autoReactedMsgIds.add(msgId);
+    if (this.autoReactedMsgIds.size > 1500) {
+      const oldest = this.autoReactedMsgIds.values().next().value;
+      if (oldest) this.autoReactedMsgIds.delete(oldest);
+    }
+
+    const senderJid = msg.key.participant || chatJid;
+    const chatLabel = this.groupNames.get(chatJid) || chatJid;
+
+    try {
+      await sock.sendMessage(chatJid, {
+        react: {
+          text: emoji,
+          key: msg.key,
+        },
+      });
+      this.pushAutoReactLog({
+        emoji,
+        reason: evaluation.reason,
+        chatJid,
+        chatLabel,
+        senderJid,
+        status: 'reacted',
+      });
+    } catch (err) {
+      this.pushAutoReactLog({
+        emoji,
+        reason: evaluation.reason,
+        chatJid,
+        chatLabel,
+        senderJid,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Failed to send reaction.',
+      });
+    }
+  }
+
+  private pushTagAllLog(entry: Omit<TagAllLogEntry, 'id' | 'timestamp'>): void {
+    const record: TagAllLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.tagAllLogs = [record, ...this.tagAllLogs.slice(0, MAX_TAG_ALL_LOGS - 1)];
+    this.emitState();
+  }
+
+  private async handleTagAllCommand(
+    sock: WASocket,
+    msg: WAMessage,
+    rawText: string
+  ): Promise<void> {
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid;
+    if (!msgId || !chatJid || !chatJid.endsWith('@g.us') || !msg.message) return;
+
+    const parsed = parseTagAllCommand(rawText);
+    if (!parsed) return;
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (
+      !isFromConnectedAccount({
+        fromMe: msg.key.fromMe,
+        participant: msg.key.participant,
+        ownerDmJid,
+        ownerLidJid,
+      })
+    ) {
+      return;
+    }
+
+    if (this.tagAllProcessedIds.has(msgId)) return;
+    this.tagAllProcessedIds.add(msgId);
+    if (this.tagAllProcessedIds.size > 500) {
+      const oldest = this.tagAllProcessedIds.values().next().value;
+      if (oldest) this.tagAllProcessedIds.delete(oldest);
+    }
+
+    let chatLabel = this.groupNames.get(chatJid) || chatJid;
+    let triggerDeleted = false;
+
+    // Delete the .tagall command message immediately
+    try {
+      this.trackBotDeletedId(msgId);
+      await sock.sendMessage(chatJid, { delete: msg.key });
+      triggerDeleted = true;
+    } catch {
+      triggerDeleted = false;
+    }
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    const hasQuoted = Boolean(quotedCtx.stanzaId && quotedCtx.quotedMessage);
+    const mode: TagAllLogEntry['mode'] = parsed.text
+      ? 'text'
+      : hasQuoted
+      ? 'reply'
+      : 'bare';
+
+    let metadata;
+    try {
+      metadata = await sock.groupMetadata(chatJid);
+      if (metadata?.subject) {
+        chatLabel = metadata.subject;
+        this.groupNames.set(chatJid, metadata.subject);
+      }
+    } catch (err) {
+      this.pushTagAllLog({
+        chatJid,
+        chatLabel,
+        taggedCount: 0,
+        triggerDeleted,
+        mode,
+        status: 'error',
+        error:
+          err instanceof Error
+            ? `Failed to fetch group members: ${err.message}`
+            : 'Failed to fetch group members.',
+      });
+      return;
+    }
+
+    const participants = metadata.participants || [];
+    const ownerIsAdmin = isOwnerAdminInParticipants(
+      participants,
+      ownerDmJid,
+      ownerLidJid
+    );
+
+    if (metadata.announce && !ownerIsAdmin) {
+      this.pushTagAllLog({
+        chatJid,
+        chatLabel,
+        taggedCount: 0,
+        triggerDeleted,
+        mode,
+        status: 'error',
+        error: 'Group is set to Admins Only — WhatsApp blocks non-admins from sending.',
+      });
+      return;
+    }
+
+    const mentions = buildTagAllMentions(participants, ownerDmJid, ownerLidJid);
+    if (mentions.length === 0) {
+      this.pushTagAllLog({
+        chatJid,
+        chatLabel,
+        taggedCount: 0,
+        triggerDeleted,
+        mode,
+        status: 'error',
+        error: 'No other group members found to tag.',
+      });
+      return;
+    }
+
+    let quotedMsg: WAMessage | undefined;
+    if (hasQuoted && quotedCtx.stanzaId && quotedCtx.quotedMessage) {
+      const storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+      if (storedOriginal?.message) {
+        quotedMsg = storedOriginal;
+      } else {
+        const quotedIsFromMe = isFromConnectedAccount({
+          fromMe: false,
+          participant: quotedCtx.participant,
+          ownerDmJid,
+          ownerLidJid,
+        });
+        quotedMsg = {
+          key: {
+            remoteJid: chatJid,
+            id: quotedCtx.stanzaId,
+            fromMe: quotedIsFromMe,
+            ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+          },
+          message: quotedCtx.quotedMessage as proto.IMessage,
+        };
+      }
+    }
+
+    const bodyText =
+      parsed.text ||
+      (quotedMsg ? extractMessageText(quotedCtx.quotedMessage) || '\u200E' : '\u200E');
+    const cleanedPreview =
+      bodyText === '\u200E'
+        ? undefined
+        : bodyText.length > 80
+        ? `${bodyText.slice(0, 77)}...`
+        : bodyText;
+
+    try {
+      const sent = await sock.sendMessage(
+        chatJid,
+        { text: bodyText, mentions },
+        quotedMsg ? { quoted: quotedMsg } : undefined
+      );
+      const sentId = sent?.key?.id;
+      if (sentId) {
+        this.tagAllSentIds.add(sentId);
+        if (this.tagAllSentIds.size > 500) {
+          const oldest = this.tagAllSentIds.values().next().value;
+          if (oldest) this.tagAllSentIds.delete(oldest);
+        }
+      }
+      this.pushTagAllLog({
+        chatJid,
+        chatLabel,
+        taggedCount: mentions.length,
+        triggerDeleted,
+        mode,
+        status: 'sent',
+        preview: cleanedPreview,
+      });
+    } catch (err) {
+      this.pushTagAllLog({
+        chatJid,
+        chatLabel,
+        taggedCount: 0,
+        triggerDeleted,
+        mode,
+        status: 'error',
+        preview: cleanedPreview,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to send hidden mention message.',
+      });
+    }
+  }
+
+  private trackBotDeletedId(id: string): void {
+    this.botDeletedIds.add(id);
+    if (this.botDeletedIds.size > 1000) {
+      const oldest = this.botDeletedIds.values().next().value;
+      if (oldest) this.botDeletedIds.delete(oldest);
+    }
+  }
+
+  private recordLidPnMapping(lid?: string | null, pn?: string | null): void {
+    const lidNorm = normalizeOwnerDmJid(lid ?? undefined);
+    const pnNorm = normalizeOwnerDmJid(pn ?? undefined);
+    if (lidNorm && pnNorm && lidNorm.endsWith('@lid') && pnNorm.endsWith('@s.whatsapp.net')) {
+      this.lidToPn.set(lidNorm, pnNorm);
+      if (this.lidToPn.size > MAX_CONTACTS_CACHE) {
+        const oldest = this.lidToPn.keys().next().value;
+        if (oldest) this.lidToPn.delete(oldest);
+      }
+    }
+  }
+
+  private recordContactEntry(contact: Partial<{
+    id?: string;
+    lid?: string;
+    phoneNumber?: string;
+    name?: string;
+    notify?: string;
+    verifiedName?: string;
+    username?: string;
+  }>): void {
+    if (!contact) return;
+    this.recordLidPnMapping(contact.lid || (contact.id?.endsWith('@lid') ? contact.id : undefined), contact.phoneNumber || (contact.id?.endsWith('@s.whatsapp.net') ? contact.id : undefined));
+
+    const keys = [contact.id, contact.lid, contact.phoneNumber]
+      .map((raw) => normalizeOwnerDmJid(raw ?? undefined))
+      .filter((k): k is string => Boolean(k));
+
+    if (keys.length === 0) return;
+
+    const clean = (val?: string) => {
+      if (typeof val !== 'string') return undefined;
+      const trimmed = val.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    };
+
+    for (const key of keys) {
+      const existing = this.contactDirectory.get(key) ?? {};
+      const next: ContactDirectoryEntry = {
+        ...existing,
+        ...(clean(contact.name) ? { name: clean(contact.name) } : {}),
+        ...(clean(contact.notify) ? { notify: clean(contact.notify) } : {}),
+        ...(clean(contact.verifiedName) ? { verifiedName: clean(contact.verifiedName) } : {}),
+        ...(clean(contact.username) ? { username: clean(contact.username) } : {}),
+        ...(clean(contact.phoneNumber) ? { phoneNumber: clean(contact.phoneNumber) } : {}),
+        ...(clean(contact.lid) ? { lid: clean(contact.lid) } : {}),
+      };
+      this.contactDirectory.set(key, next);
+      if (this.contactDirectory.size > MAX_CONTACTS_CACHE) {
+        const oldest = this.contactDirectory.keys().next().value;
+        if (oldest) this.contactDirectory.delete(oldest);
+      }
+    }
+  }
+
+  private recordMessageContactMeta(msg: WAMessage | undefined | null): void {
+    if (!msg?.key) return;
+    const keyExtra = msg.key as {
+      participantPn?: string;
+      senderPn?: string;
+      remoteJidAlt?: string;
+    };
+    const isGroup = Boolean(msg.key.remoteJid?.endsWith('@g.us'));
+    const senderRaw = isGroup ? msg.key.participant : msg.key.remoteJid;
+    const pnRaw = isGroup
+      ? keyExtra.participantPn || keyExtra.senderPn
+      : keyExtra.remoteJidAlt || keyExtra.senderPn;
+
+    if (senderRaw && pnRaw) {
+      this.recordLidPnMapping(senderRaw, pnRaw);
+    }
+
+    if (msg.pushName && !msg.key.fromMe && senderRaw) {
+      this.recordContactEntry({
+        id: senderRaw,
+        ...(pnRaw ? { phoneNumber: pnRaw } : {}),
+        notify: msg.pushName,
+      });
+    } else if (senderRaw && pnRaw) {
+      this.recordContactEntry({ id: senderRaw, phoneNumber: pnRaw });
+    }
+  }
+
+  private lookupContactForSender(
+    senderJid?: string | null,
+    participantPn?: string | null
+  ): ContactDirectoryEntry | null {
+    const senderNorm = normalizeOwnerDmJid(senderJid ?? undefined);
+    const pnNorm =
+      normalizeOwnerDmJid(participantPn ?? undefined) ||
+      (senderNorm ? this.lidToPn.get(senderNorm) : undefined);
+
+    const primary = senderNorm ? this.contactDirectory.get(senderNorm) : undefined;
+    const secondary = pnNorm ? this.contactDirectory.get(pnNorm) : undefined;
+
+    if (!primary && !secondary) return null;
+    return {
+      ...secondary,
+      ...primary,
+      name: primary?.name || secondary?.name,
+      verifiedName: primary?.verifiedName || secondary?.verifiedName,
+      notify: primary?.notify || secondary?.notify,
+      username: primary?.username || secondary?.username,
+      phoneNumber:
+        primary?.phoneNumber ||
+        secondary?.phoneNumber ||
+        (pnNorm?.endsWith('@s.whatsapp.net') ? pnNorm : undefined),
+    };
+  }
+
+  private pushAntiDeleteLog(
+    entry: Omit<AntiDeleteLogEntry, 'id' | 'timestamp'>
+  ): void {
+    const record: AntiDeleteLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.antiDeleteLogs = [record, ...this.antiDeleteLogs.slice(0, MAX_ANTI_DELETE_LOGS - 1)];
+    void this.persistAntiDeleteLogs();
+    this.emitState();
+  }
+
+  public async updateAntiDeleteDirect(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    this.antiDeleteConfig = {
+      ...this.antiDeleteConfig,
+      directChatsEnabled: Boolean(enabled),
+    };
+    await this.persistAntiDeleteConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateAntiDeleteGroup(
+    chatJid: string,
+    enabled: boolean
+  ): Promise<WhatsAppStateSnapshot> {
+    if (!chatJid.endsWith('@g.us')) {
+      throw new Error('Only group JIDs (@g.us) can be configured individually.');
+    }
+    this.antiDeleteConfig = {
+      ...this.antiDeleteConfig,
+      groups: {
+        ...this.antiDeleteConfig.groups,
+        [chatJid]: Boolean(enabled),
+      },
+    };
+    await this.persistAntiDeleteConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async bulkUpdateAntiDeleteGroups(params: {
+    jids: string[];
+    enabled: boolean;
+  }): Promise<WhatsAppStateSnapshot> {
+    const nextGroups = { ...this.antiDeleteConfig.groups };
+    for (const jid of params.jids) {
+      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+      nextGroups[jid] = Boolean(params.enabled);
+    }
+    this.antiDeleteConfig = {
+      ...this.antiDeleteConfig,
+      groups: nextGroups,
+    };
+    await this.persistAntiDeleteConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async handleMenuCommand(sock: WASocket, msg: WAMessage): Promise<void> {
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid;
+    if (!msgId || !chatJid) return;
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (
+      !isFromConnectedAccount({
+        fromMe: msg.key.fromMe,
+        participant: msg.key.participant,
+        ownerDmJid,
+        ownerLidJid,
+      })
+    ) {
+      return;
+    }
+
+    if (this.menuProcessedIds.has(msgId)) return;
+    this.menuProcessedIds.add(msgId);
+    if (this.menuProcessedIds.size > 500) {
+      const oldest = this.menuProcessedIds.values().next().value;
+      if (oldest) this.menuProcessedIds.delete(oldest);
+    }
+
+    const autoReactEnabledGroups = this.groups.filter(
+      (g) => this.autoReactConfig.groups[g.jid]?.enabled
+    ).length;
+    const antiDeleteEnabledGroups = this.groups.filter((g) =>
+      Boolean(this.antiDeleteConfig.groups[g.jid])
+    ).length;
+    const antiEditEnabledGroups = this.groups.filter((g) =>
+      Boolean(this.antiEditConfig.groups[g.jid])
+    ).length;
+
+    const menuText = buildBotMenuText({
+      autoReactEmojiCount: this.autoReactConfig.emojis.length,
+      autoReactEnabledGroups,
+      totalGroups: this.groups.length,
+      antiDeleteDirectEnabled: this.antiDeleteConfig.directChatsEnabled,
+      antiDeleteEnabledGroups,
+      antiEditDirectEnabled: this.antiEditConfig.directChatsEnabled,
+      antiEditEnabledGroups,
+      statusAutoViewEnabled: this.statusAutomationConfig.autoViewEnabled,
+      statusAutoLikeEnabled: this.statusAutomationConfig.autoLikeEnabled,
+      statusLikeEmoji: this.statusAutomationConfig.likeEmoji,
+      autoReplyEnabled: this.autoReplyConfig.enabled,
+      autoReplyRuleCount: this.autoReplyConfig.rules.filter((r) => r.enabled).length,
+      greetingEnabledGroups: this.groups.filter(
+        (g) => g.isAdmin && this.groupGreetingsConfig.groups[g.jid]?.enabled
+      ).length,
+      backupEnabled: this.offlineBackupConfig.enabled,
+      deviceProfileLabel: browserLabelFor(this.deviceProfile),
+    });
+
+    try {
+      const sent = await sock.sendMessage(chatJid, { text: menuText }, { quoted: msg });
+      const sentId = sent?.key?.id;
+      if (sentId) {
+        this.menuSentIds.add(sentId);
+        if (this.menuSentIds.size > 500) {
+          const oldest = this.menuSentIds.values().next().value;
+          if (oldest) this.menuSentIds.delete(oldest);
+        }
+      }
+    } catch {
+      // Ignore send errors on menu reply
+    }
+  }
+
+  private formatTimestampShort(rawTs?: unknown): string | undefined {
+    if (rawTs === undefined || rawTs === null) return undefined;
+    const num =
+      typeof rawTs === 'object' && rawTs !== null && 'toNumber' in rawTs && typeof (rawTs as { toNumber: () => number }).toNumber === 'function'
+        ? (rawTs as { toNumber: () => number }).toNumber()
+        : Number(rawTs);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    const ms = num > 1e12 ? num : num * 1000;
+    try {
+      return new Date(ms).toLocaleString([], {
+        hour12: false,
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async downloadAnyMediaBuffer(
+    sock: WASocket,
+    storedMsg: WAMessage,
+    mediaType: 'image' | 'video' | 'audio' | 'sticker' | 'document',
+    mediaNodeKey:
+      | 'imageMessage'
+      | 'videoMessage'
+      | 'audioMessage'
+      | 'stickerMessage'
+      | 'documentMessage',
+    mediaNode: Record<string, unknown>
+  ): Promise<Buffer> {
+    const safeNode = { ...mediaNode };
+    if (typeof safeNode.directPath === 'string' && safeNode.directPath.length > 0 && !safeNode.directPath.startsWith('/')) {
+      safeNode.directPath = `/${safeNode.directPath}`;
+    }
+
+    const safeMsg: WAMessage = {
+      ...storedMsg,
+      message: { [mediaNodeKey]: safeNode } as proto.IMessage,
+    };
+
+    const socketTyped = sock as unknown as {
+      downloadMediaMessage?: typeof downloadMediaMessage;
+      downloadContentFromMessage?: typeof downloadContentFromMessage;
+    };
+    const downloadMediaFn = socketTyped.downloadMediaMessage ?? downloadMediaMessage;
+    const downloadStreamFn =
+      socketTyped.downloadContentFromMessage ?? downloadContentFromMessage;
+
+    let lastErr: Error | null = null;
+    try {
+      const buf = await downloadMediaFn(
+        safeMsg,
+        'buffer',
+        {},
+        { reuploadRequest: sock.updateMediaMessage, logger }
+      );
+      if (buf && buf.byteLength > 0) return buf;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+
+    try {
+      const stream = await downloadStreamFn(
+        safeNode as DownloadableMessage,
+        mediaType
+      );
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.from(chunk));
+      }
+      const directBuf = Buffer.concat(chunks);
+      if (directBuf.byteLength > 0) return directBuf;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+
+    throw lastErr ?? new Error('Media could not be downloaded (expired or missing keys).');
+  }
+
+  private async handleMessageRevoke(
+    sock: WASocket,
+    params: {
+      chatJid: string;
+      targetId: string;
+      revokeFromMe: boolean;
+      revokeParticipant?: string;
+      revokeParticipantPn?: string;
+      revokePushName?: string;
+    }
+  ): Promise<void> {
+    const { chatJid, targetId, revokeFromMe, revokeParticipant, revokeParticipantPn, revokePushName } =
+      params;
+
+    if (!isAntiDeleteEnabledForChat(this.antiDeleteConfig, chatJid)) return;
+    if (this.botDeletedIds.has(targetId) || this.tagAllSentIds.has(targetId) || this.menuSentIds.has(targetId)) {
+      return;
+    }
+    // Skip when the connected account itself deleted the message
+    if (revokeFromMe) return;
+
+    if (this.antiDeleteProcessedIds.has(targetId)) return;
+    this.antiDeleteProcessedIds.add(targetId);
+    if (this.antiDeleteProcessedIds.size > 1000) {
+      const oldest = this.antiDeleteProcessedIds.values().next().value;
+      if (oldest) this.antiDeleteProcessedIds.delete(oldest);
+    }
+
+    const isGroup = chatJid.endsWith('@g.us');
+    const groupName = isGroup
+      ? this.groupNames.get(chatJid) ||
+        (await this.resolveGroupLabel(sock, chatJid)).replace(/\s*\([^)]+@g\.us\)$/, '')
+      : undefined;
+    const chatLabel = isGroup ? groupName || chatJid : '1v1 Private Chat';
+
+    const stored = this.getStoredMessage(chatJid, targetId);
+    const storedKeyExtra = (stored?.key ?? {}) as {
+      participantPn?: string;
+      senderPn?: string;
+      remoteJidAlt?: string;
+    };
+
+    const senderJid =
+      (isGroup ? stored?.key?.participant || revokeParticipant : chatJid) ||
+      revokeParticipant ||
+      chatJid;
+    const senderPn = isGroup
+      ? storedKeyExtra.participantPn || storedKeyExtra.senderPn || revokeParticipantPn
+      : storedKeyExtra.remoteJidAlt || storedKeyExtra.senderPn || revokeParticipantPn;
+
+    const contact = this.lookupContactForSender(senderJid, senderPn);
+    const senderInfo = resolveSenderDisplay({
+      contact,
+      pushName: stored?.pushName || revokePushName,
+      participantPn: senderPn,
+      senderJid,
+    });
+
+    const deletedAtLabel = this.formatTimestampShort(Date.now()) || new Date().toISOString();
+    const sentAtLabel = this.formatTimestampShort(stored?.messageTimestamp);
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+    const primaryDmJid = ownerDmJid ?? ownerLidJid;
+    const fallbackDmJid =
+      ownerLidJid && primaryDmJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
+
+    if (!stored?.message) {
+      this.pushAntiDeleteLog({
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        messageType: 'other',
+        dmStatus: 'skipped',
+        status: 'missing',
+        error: 'Original message was not cached before deletion (sent before CipherBot connected).',
+      });
+      return;
+    }
+
+    const content = extractDeletedContent(stored.message as Record<string, unknown>);
+    let mediaBuffer: Buffer | null = null;
+    let mediaFailedNote: string | undefined;
+    let savedMediaRecord: DecryptedMediaRecord | null = null;
+
+    if (content.downloadableType && content.mediaNodeKey && content.mediaNode) {
+      try {
+        mediaBuffer = await this.downloadAnyMediaBuffer(
+          sock,
+          stored,
+          content.downloadableType,
+          content.mediaNodeKey,
+          content.mediaNode
+        );
+
+        if (
+          content.downloadableType === 'image' ||
+          content.downloadableType === 'video' ||
+          content.downloadableType === 'audio' ||
+          content.downloadableType === 'sticker'
+        ) {
+          const vivType: VivMediaType =
+            content.downloadableType === 'sticker' ? 'image' : content.downloadableType;
+          savedMediaRecord = await this.saveDecryptedMediaToWebsite({
+            buffer: mediaBuffer,
+            triggerWord: 'anti-delete',
+            mediaType: vivType,
+            mimetype: content.mimetype || (vivType === 'image' ? 'image/jpeg' : vivType === 'video' ? 'video/mp4' : 'audio/ogg; codecs=opus'),
+            chatJid,
+            chatLabel,
+            senderJid: senderInfo.displayName,
+            caption: content.caption,
+          });
+        }
+      } catch (err) {
+        mediaFailedNote = `Media file could not be downloaded (${
+          err instanceof Error ? err.message : 'expired on WhatsApp'
+        }).`;
+      }
+    }
+
+    const reportText = buildAntiDeleteReport({
+      senderName: senderInfo.displayName,
+      senderPhone: senderInfo.phoneDisplay,
+      senderUsername: senderInfo.username,
+      isGroup,
+      groupName,
+      messageType: content.messageType,
+      ptt: content.ptt,
+      text: content.text,
+      caption: content.caption,
+      filename: content.filename,
+      sentAtLabel,
+      deletedAtLabel,
+      mediaFailedNote,
+    });
+
+    if (!primaryDmJid) {
+      this.pushAntiDeleteLog({
+        ...(sentAtLabel ? { originalTimestamp: sentAtLabel } : {}),
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        messageType: content.messageType,
+        textPreview: content.text?.slice(0, 140),
+        caption: content.caption,
+        ...(savedMediaRecord ? { mediaUrl: savedMediaRecord.mediaUrl } : {}),
+        ...(content.mimetype ? { mimetype: content.mimetype } : {}),
+        ...(content.filename ? { filename: content.filename } : {}),
+        ...(mediaBuffer ? { sizeBytes: mediaBuffer.byteLength } : {}),
+        dmStatus: 'skipped',
+        dmError: 'Owner Self DM JID unavailable.',
+        status: 'recovered',
+      });
+      return;
+    }
+
+    const sendToOwnerDm = async (
+      payload: Parameters<WASocket['sendMessage']>[1]
+    ): Promise<string> => {
+      try {
+        await sock.sendMessage(primaryDmJid, payload);
+        return primaryDmJid;
+      } catch (primaryErr) {
+        if (fallbackDmJid) {
+          await sock.sendMessage(fallbackDmJid, payload);
+          return fallbackDmJid;
+        }
+        throw primaryErr;
+      }
+    };
+
+    try {
+      let deliveredTo = primaryDmJid;
+      if (mediaBuffer && content.downloadableType === 'image') {
+        deliveredTo = await sendToOwnerDm({
+          image: mediaBuffer,
+          mimetype: content.mimetype || 'image/jpeg',
+          caption: reportText,
+        });
+      } else if (mediaBuffer && content.downloadableType === 'video') {
+        deliveredTo = await sendToOwnerDm({
+          video: mediaBuffer,
+          mimetype: content.mimetype || 'video/mp4',
+          caption: reportText,
+        });
+      } else if (mediaBuffer && content.downloadableType === 'document') {
+        deliveredTo = await sendToOwnerDm({
+          document: mediaBuffer,
+          mimetype: content.mimetype || 'application/octet-stream',
+          fileName: content.filename || 'deleted-file',
+          caption: reportText,
+        });
+      } else if (mediaBuffer && content.downloadableType === 'audio') {
+        deliveredTo = await sendToOwnerDm({
+          audio: mediaBuffer,
+          mimetype: content.mimetype || 'audio/ogg; codecs=opus',
+          ptt: Boolean(content.ptt || content.mimetype?.toLowerCase().includes('ogg')),
+        });
+        await sock.sendMessage(deliveredTo, { text: reportText });
+      } else if (mediaBuffer && content.downloadableType === 'sticker') {
+        deliveredTo = await sendToOwnerDm({
+          sticker: mediaBuffer,
+        });
+        await sock.sendMessage(deliveredTo, { text: reportText });
+      } else {
+        deliveredTo = await sendToOwnerDm({ text: reportText });
+      }
+
+      if (savedMediaRecord) {
+        await this.updateDecryptedMediaStatus(savedMediaRecord.id, {
+          dmStatus: 'sent',
+          deliveredTo,
+        });
+      }
+
+      this.pushAntiDeleteLog({
+        ...(sentAtLabel ? { originalTimestamp: sentAtLabel } : {}),
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        messageType: content.messageType,
+        textPreview: content.text?.slice(0, 140),
+        caption: content.caption,
+        ...(savedMediaRecord ? { mediaUrl: savedMediaRecord.mediaUrl } : {}),
+        ...(content.mimetype ? { mimetype: content.mimetype } : {}),
+        ...(content.filename ? { filename: content.filename } : {}),
+        ...(mediaBuffer ? { sizeBytes: mediaBuffer.byteLength } : {}),
+        dmStatus: 'sent',
+        status: 'recovered',
+      });
+    } catch (err) {
+      const dmError = err instanceof Error ? err.message : 'Failed to forward to Self DM.';
+      if (savedMediaRecord) {
+        await this.updateDecryptedMediaStatus(savedMediaRecord.id, {
+          dmStatus: 'failed',
+          dmError,
+        });
+      }
+      this.pushAntiDeleteLog({
+        ...(sentAtLabel ? { originalTimestamp: sentAtLabel } : {}),
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        messageType: content.messageType,
+        textPreview: content.text?.slice(0, 140),
+        caption: content.caption,
+        ...(savedMediaRecord ? { mediaUrl: savedMediaRecord.mediaUrl } : {}),
+        ...(content.mimetype ? { mimetype: content.mimetype } : {}),
+        ...(content.filename ? { filename: content.filename } : {}),
+        ...(mediaBuffer ? { sizeBytes: mediaBuffer.byteLength } : {}),
+        dmStatus: 'failed',
+        dmError,
+        status: 'error',
+        error: dmError,
+      });
+    }
+  }
+
+  private async reloadSavedConfigs(): Promise<void> {
+    try {
+      if (await fileExists(AUTO_REACT_CONFIG_PATH)) {
+        const rawConfig = await fs.readFile(AUTO_REACT_CONFIG_PATH, 'utf8');
+        const parsedConfig = JSON.parse(rawConfig) as Partial<AutoReactConfig>;
+        const emojis = Array.isArray(parsedConfig?.emojis)
+          ? parseEmojiPool(parsedConfig.emojis, MAX_AUTO_REACT_EMOJIS)
+          : [];
+        const groups: AutoReactConfig['groups'] = {};
+        if (parsedConfig?.groups && typeof parsedConfig.groups === 'object') {
+          for (const [jid, val] of Object.entries(parsedConfig.groups)) {
+            if (!jid.endsWith('@g.us') || !val || typeof val !== 'object') continue;
+            const entry = val as { enabled?: unknown; mode?: unknown };
+            groups[jid] = {
+              enabled: Boolean(entry.enabled),
+              mode: entry.mode === 'reply_or_mention' ? 'reply_or_mention' : 'all',
+            };
+          }
+        }
+        this.autoReactConfig = { emojis, groups };
+      }
+    } catch {
+      // Ignore corrupt auto-react config
+    }
+
+    try {
+      if (await fileExists(ANTI_DELETE_CONFIG_PATH)) {
+        const rawAd = await fs.readFile(ANTI_DELETE_CONFIG_PATH, 'utf8');
+        const parsedAd = JSON.parse(rawAd) as Partial<AntiDeleteConfig>;
+        const groups: Record<string, boolean> = {};
+        if (parsedAd?.groups && typeof parsedAd.groups === 'object') {
+          for (const [jid, val] of Object.entries(parsedAd.groups)) {
+            if (!jid.endsWith('@g.us')) continue;
+            groups[jid] = Boolean(val);
+          }
+        }
+        this.antiDeleteConfig = {
+          directChatsEnabled: Boolean(parsedAd?.directChatsEnabled),
+          groups,
+        };
+      }
+    } catch {
+      // Ignore corrupt anti-delete config
+    }
+
+    try {
+      if (await fileExists(ANTI_EDIT_CONFIG_PATH)) {
+        const rawAe = await fs.readFile(ANTI_EDIT_CONFIG_PATH, 'utf8');
+        const parsedAe = JSON.parse(rawAe) as Partial<AntiEditConfig>;
+        const groups: Record<string, boolean> = {};
+        if (parsedAe?.groups && typeof parsedAe.groups === 'object') {
+          for (const [jid, val] of Object.entries(parsedAe.groups)) {
+            if (!jid.endsWith('@g.us')) continue;
+            groups[jid] = Boolean(val);
+          }
+        }
+        this.antiEditConfig = {
+          directChatsEnabled: Boolean(parsedAe?.directChatsEnabled),
+          groups,
+        };
+      }
+    } catch {
+      // Ignore corrupt anti-edit config
+    }
+
+    try {
+      if (await fileExists(STATUS_AUTOMATION_CONFIG_PATH)) {
+        const rawSt = await fs.readFile(STATUS_AUTOMATION_CONFIG_PATH, 'utf8');
+        const parsedSt = JSON.parse(rawSt) as Partial<StatusAutomationConfig>;
+        this.statusAutomationConfig = sanitizeStatusAutomationConfig(
+          parsedSt,
+          DEFAULT_STATUS_AUTOMATION_CONFIG
+        );
+      }
+    } catch {
+      // Ignore corrupt status automation config
+    }
+
+    try {
+      if (await fileExists(AUTO_REPLY_CONFIG_PATH)) {
+        const rawAr = await fs.readFile(AUTO_REPLY_CONFIG_PATH, 'utf8');
+        this.autoReplyConfig = sanitizeAutoReplyConfig(JSON.parse(rawAr));
+      }
+    } catch {
+      // Ignore corrupt auto-reply config
+    }
+
+    try {
+      if (await fileExists(GROUP_GREETINGS_CONFIG_PATH)) {
+        const rawGg = await fs.readFile(GROUP_GREETINGS_CONFIG_PATH, 'utf8');
+        this.groupGreetingsConfig = sanitizeGroupGreetingsConfig(JSON.parse(rawGg));
+      }
+    } catch {
+      // Ignore corrupt group greetings config
+    }
+
+    try {
+      if (await fileExists(GROUP_PARTICIPANTS_SNAPSHOT_PATH)) {
+        const rawSnap = await fs.readFile(GROUP_PARTICIPANTS_SNAPSHOT_PATH, 'utf8');
+        const parsedSnap = JSON.parse(rawSnap) as Record<string, string[]>;
+        if (parsedSnap && typeof parsedSnap === 'object') {
+          this.groupParticipantsSnapshot = parsedSnap;
+        }
+      }
+    } catch {
+      // Ignore corrupt participant snapshot
+    }
+
+    try {
+      if (await fileExists(GREETING_LEDGER_PATH)) {
+        const rawLedger = await fs.readFile(GREETING_LEDGER_PATH, 'utf8');
+        const parsedLedger = JSON.parse(rawLedger) as GreetingSyncLedgerEntry[];
+        if (Array.isArray(parsedLedger)) {
+          this.greetingLedger = pruneGreetingLedger(parsedLedger);
+        }
+      }
+    } catch {
+      // Ignore corrupt greeting ledger
+    }
+
+    try {
+      if (await fileExists(GREETING_LOGS_PATH)) {
+        const rawGLogs = await fs.readFile(GREETING_LOGS_PATH, 'utf8');
+        const parsedGLogs = JSON.parse(rawGLogs) as GreetingLogEntry[];
+        if (Array.isArray(parsedGLogs)) {
+          this.greetingLogs = parsedGLogs.slice(0, MAX_GREETING_LOGS);
+        }
+      }
+    } catch {
+      // Ignore corrupt greeting logs
+    }
+
+    try {
+      if (await fileExists(OFFLINE_BACKUP_CONFIG_PATH)) {
+        const rawBk = await fs.readFile(OFFLINE_BACKUP_CONFIG_PATH, 'utf8');
+        this.offlineBackupConfig = sanitizeOfflineBackupConfig(JSON.parse(rawBk));
+      }
+    } catch {
+      // Ignore corrupt offline backup config
+    }
+
+    try {
+      if (await fileExists(CONTACTS_CACHE_PATH)) {
+        const rawContacts = await fs.readFile(CONTACTS_CACHE_PATH, 'utf8');
+        const parsedContacts = JSON.parse(rawContacts) as {
+          contacts?: Array<[string, ContactDirectoryEntry]>;
+          lidToPn?: Array<[string, string]>;
+        };
+        if (Array.isArray(parsedContacts?.contacts)) {
+          for (const [jid, entry] of parsedContacts.contacts) {
+            if (typeof jid === 'string' && entry && typeof entry === 'object') {
+              this.contactDirectory.set(jid, entry);
+            }
+          }
+        }
+        if (Array.isArray(parsedContacts?.lidToPn)) {
+          for (const [lid, pn] of parsedContacts.lidToPn) {
+            if (typeof lid === 'string' && typeof pn === 'string') {
+              this.lidToPn.set(lid, pn);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt contacts cache
+    }
+  }
+
+  private async hasNewerCodeOnDisk(): Promise<boolean> {
+    const watchFiles = [
+      'server/baileysManager.ts',
+      'server/mediaConverter.ts',
+      'src/utils/vivParser.ts',
+      'src/utils/autoReact.ts',
+      'src/utils/tagAll.ts',
+      'src/utils/antiDelete.ts',
+      'src/utils/antiEdit.ts',
+      'src/utils/statusAutomation.ts',
+      'src/utils/autoReply.ts',
+      'src/utils/groupGreetings.ts',
+      'src/utils/offlineBackup.ts',
+      'src/utils/sendStatus.ts',
+      'src/utils/stickers.ts',
+    ];
+    for (const rel of watchFiles) {
+      try {
+        const stat = await fs.stat(path.resolve(process.cwd(), rel));
+        if (stat.mtimeMs > this.loadedAtMs + 2000) {
+          return true;
+        }
+      } catch {
+        // Ignore missing files
+      }
+    }
+    return false;
+  }
+
+  public async applyLiveUpdate(): Promise<{
+    state: WhatsAppStateSnapshot;
+    report: BotUpdateReport;
+  }> {
+    if (this.botUpdating) {
+      const now = new Date().toISOString();
+      return {
+        state: this.getSnapshot(),
+        report: {
+          updatedAt: now,
+          waVersion: this.currentWaVersion,
+          previousWaVersion: this.currentWaVersion,
+          waVersionChanged: false,
+          socketSoftReconnected: false,
+          groupsSynced: this.groups.length,
+          contactsCount: this.contactDirectory.size,
+          commandsActive: 6,
+          sessionKeptAlive: this.isSocketLive(),
+          diskCodeNewer: false,
+          summary: 'Update already in progress...',
+        },
+      };
+    }
+
+    this.botUpdating = true;
+    this.emitState();
+
+    const previousWaVersion = this.currentWaVersion;
+    let latestWaVersion: string | null = this.currentWaVersion;
+    let waVersionChanged = false;
+    let socketSoftReconnected = false;
+    let sessionKeptAlive = this.isSocketLive();
+
+    try {
+      // 1. Reload persisted configs & contact directory without dropping auth or socket
+      await this.reloadSavedConfigs();
+
+      // 2. Check latest WhatsApp Web protocol version
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        if (Array.isArray(latest?.version) && latest.version.length === 3) {
+          latestWaVersion = latest.version.join('.');
+          waVersionChanged = Boolean(
+            previousWaVersion && latestWaVersion !== previousWaVersion
+          );
+        }
+      } catch {
+        // Keep currentWaVersion if network lookup fails
+      }
+
+      // 3. Reconnect seamlessly with saved auth only if socket dropped or WA protocol changed
+      if (this.hasSavedSession && !this.removedFromPhone) {
+        const needsSoftReconnect = !this.isSocketLive() || waVersionChanged;
+        if (needsSoftReconnect) {
+          this.manualDisconnect = false;
+          this.lastError = null;
+          socketSoftReconnected = true;
+          await this.startSocket({ mode: 'qr' });
+          sessionKeptAlive = this.isSocketLive();
+        } else {
+          // Live in-place refresh: sync all groups, admin roles & participant PN/LID mappings
+          await this.refreshGroups();
+          sessionKeptAlive = this.isSocketLive();
+        }
+      }
+
+      const diskCodeNewer = await this.hasNewerCodeOnDisk();
+      const updatedAt = new Date().toISOString();
+
+      const parts: string[] = [
+        `Reloaded configs`,
+        `${this.groups.length} groups synced`,
+        `${this.contactDirectory.size} contacts cached`,
+        `6 commands live`,
+      ];
+      if (latestWaVersion) {
+        parts.push(
+          waVersionChanged
+            ? `WA updated ${previousWaVersion} → ${latestWaVersion}`
+            : `WA v${latestWaVersion} current`
+        );
+      }
+      if (socketSoftReconnected) {
+        parts.push('reconnected with saved session (no re-pair)');
+      } else if (sessionKeptAlive) {
+        parts.push('session stayed connected');
+      }
+      if (diskCodeNewer) {
+        parts.push('newer backend files detected on disk');
+      }
+
+      const summary = parts.join(' · ');
+      this.lastBotUpdateAt = updatedAt;
+      this.lastBotUpdateSummary = summary;
+
+      return {
+        state: this.getSnapshot(),
+        report: {
+          updatedAt,
+          waVersion: latestWaVersion,
+          previousWaVersion,
+          waVersionChanged,
+          socketSoftReconnected,
+          groupsSynced: this.groups.length,
+          contactsCount: this.contactDirectory.size,
+          commandsActive: 6,
+          sessionKeptAlive,
+          diskCodeNewer,
+          summary,
+        },
+      };
+    } finally {
+      this.botUpdating = false;
+      this.emitState();
+    }
+  }
+
+  private pushSendStatusLog(
+    entry: Omit<SendStatusLogEntry, 'id' | 'timestamp'>
+  ): void {
+    const record: SendStatusLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.sendStatusLogs = [record, ...this.sendStatusLogs.slice(0, MAX_SEND_STATUS_LOGS - 1)];
+    this.emitState();
+  }
+
+  private async handleSendStatusCommand(
+    sock: WASocket,
+    msg: WAMessage
+  ): Promise<void> {
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid;
+    if (!msgId || !chatJid || !msg.message) return;
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (
+      !isFromConnectedAccount({
+        fromMe: msg.key.fromMe,
+        participant: msg.key.participant,
+        ownerDmJid,
+        ownerLidJid,
+      })
+    ) {
+      return;
+    }
+
+    if (this.sendProcessedIds.has(msgId)) return;
+    this.sendProcessedIds.add(msgId);
+    if (this.sendProcessedIds.size > 500) {
+      const oldest = this.sendProcessedIds.values().next().value;
+      if (oldest) this.sendProcessedIds.delete(oldest);
+    }
+
+    // Delete the .send trigger immediately so it disappears cleanly
+    let triggerDeleted = false;
+    try {
+      this.trackBotDeletedId(msgId);
+      await sock.sendMessage(chatJid, { delete: msg.key });
+      triggerDeleted = true;
+    } catch {
+      triggerDeleted = false;
+    }
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    const quotedRemoteJid = extractQuotedRemoteJid(msg.message);
+    const targetChatJid = resolveSendTargetJid({
+      chatJid,
+      quotedParticipant: quotedCtx.participant,
+    });
+
+    const resolveTargetLabel = (jid: string): string => {
+      if (jid.endsWith('@g.us')) return this.groupNames.get(jid) || jid;
+      const contact = this.lookupContactForSender(jid, null);
+      return resolveSenderDisplay({ contact, senderJid: jid }).displayName;
+    };
+
+    if (!targetChatJid || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
+      this.pushSendStatusLog({
+        targetChatJid: targetChatJid || chatJid,
+        targetLabel: resolveTargetLabel(targetChatJid || chatJid),
+        contentType: 'other',
+        triggerDeleted,
+        status: 'error',
+        error: 'Reply directly to a status (photo, video, text, or audio) with .send.',
+      });
+      return;
+    }
+
+    const targetLabel = resolveTargetLabel(targetChatJid);
+
+    const storedStatus =
+      (quotedRemoteJid === 'status@broadcast'
+        ? this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
+        : null) || this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+
+    const bestMessage =
+      storedStatus?.message &&
+      (this.hasMessageMediaKey(storedStatus) || !quotedCtx.quotedMessage)
+        ? (storedStatus.message as Record<string, unknown>)
+        : mergeQuotedWithStoredMessage(
+            quotedCtx.quotedMessage,
+            (storedStatus?.message as Record<string, unknown> | undefined) ?? null
+          ) ?? (quotedCtx.quotedMessage as Record<string, unknown> | null);
+
+    const content = extractDeletedContent(bestMessage);
+    const sourceMsgForDownload: WAMessage =
+      storedStatus?.message
+        ? storedStatus
+        : {
+            key: {
+              remoteJid: quotedRemoteJid || chatJid,
+              id: quotedCtx.stanzaId || msgId,
+              fromMe: false,
+              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+            },
+            message: bestMessage as proto.IMessage,
+          };
+
+    const previewText = (content.text || content.caption || '').trim();
+    const preview =
+      previewText.length > 80
+        ? `${previewText.slice(0, 77)}...`
+        : previewText || undefined;
+
+    try {
+      let sent: WAMessage | undefined;
+      let sizeBytes: number | undefined;
+
+      if (content.messageType === 'text' && content.text) {
+        // Exact text untouched, zero extra bot description
+        sent = await sock.sendMessage(targetChatJid, { text: content.text });
+      } else if (content.downloadableType && content.mediaNodeKey && content.mediaNode) {
+        const buffer = await this.downloadAnyMediaBuffer(
+          sock,
+          sourceMsgForDownload,
+          content.downloadableType,
+          content.mediaNodeKey,
+          content.mediaNode
+        );
+        sizeBytes = buffer.byteLength;
+
+        if (content.downloadableType === 'image') {
+          sent = await sock.sendMessage(targetChatJid, {
+            image: buffer,
+            mimetype: content.mimetype || 'image/jpeg',
+            ...(content.caption ? { caption: content.caption } : {}),
+          });
+        } else if (content.downloadableType === 'video') {
+          sent = await sock.sendMessage(targetChatJid, {
+            video: buffer,
+            mimetype: content.mimetype || 'video/mp4',
+            ...(content.caption ? { caption: content.caption } : {}),
+          });
+        } else if (content.downloadableType === 'audio') {
+          sent = await sock.sendMessage(targetChatJid, {
+            audio: buffer,
+            mimetype: content.mimetype || 'audio/ogg; codecs=opus',
+            ptt: Boolean(content.ptt || content.mimetype?.toLowerCase().includes('ogg')),
+          });
+        } else if (content.downloadableType === 'sticker') {
+          sent = await sock.sendMessage(targetChatJid, { sticker: buffer });
+        } else if (content.downloadableType === 'document') {
+          sent = await sock.sendMessage(targetChatJid, {
+            document: buffer,
+            mimetype: content.mimetype || 'application/octet-stream',
+            fileName: content.filename || 'file',
+            ...(content.caption ? { caption: content.caption } : {}),
+          });
+        }
+      } else {
+        throw new Error('Could not read status content (unsupported or expired status).');
+      }
+
+      const sentId = sent?.key?.id;
+      if (sentId) {
+        this.sendSentIds.add(sentId);
+        if (this.sendSentIds.size > 500) {
+          const oldest = this.sendSentIds.values().next().value;
+          if (oldest) this.sendSentIds.delete(oldest);
+        }
+      }
+
+      this.pushSendStatusLog({
+        targetChatJid,
+        targetLabel,
+        contentType:
+          content.messageType === 'contact' || content.messageType === 'location'
+            ? 'other'
+            : content.messageType,
+        triggerDeleted,
+        status: 'sent',
+        ...(preview ? { preview } : {}),
+        ...(sizeBytes ? { sizeBytes } : {}),
+      });
+    } catch (err) {
+      this.pushSendStatusLog({
+        targetChatJid,
+        targetLabel,
+        contentType:
+          content.messageType === 'contact' || content.messageType === 'location'
+            ? 'other'
+            : content.messageType,
+        triggerDeleted,
+        status: 'error',
+        ...(preview ? { preview } : {}),
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to download or send status.',
+      });
+    }
+  }
+
+  private async persistAntiEditConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        ANTI_EDIT_CONFIG_PATH,
+        JSON.stringify(this.antiEditConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistAntiEditLogs(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        ANTI_EDIT_LOGS_PATH,
+        JSON.stringify(this.antiEditLogs),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistStatusAutomationConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        STATUS_AUTOMATION_CONFIG_PATH,
+        JSON.stringify(this.statusAutomationConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private pushAntiEditLog(entry: Omit<AntiEditLogEntry, 'id' | 'timestamp'>): void {
+    const record: AntiEditLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.antiEditLogs = [record, ...this.antiEditLogs.slice(0, MAX_ANTI_EDIT_LOGS - 1)];
+    void this.persistAntiEditLogs();
+    this.emitState();
+  }
+
+  private pushStatusAutomationLog(
+    entry: Omit<StatusAutomationLogEntry, 'id' | 'timestamp'>
+  ): void {
+    const record: StatusAutomationLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.statusAutomationLogs = [
+      record,
+      ...this.statusAutomationLogs.slice(0, MAX_STATUS_AUTOMATION_LOGS - 1),
+    ];
+    this.emitState();
+  }
+
+  private pushStickerLog(entry: Omit<StickerLogEntry, 'id' | 'timestamp'>): void {
+    const record: StickerLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.stickerLogs = [record, ...this.stickerLogs.slice(0, MAX_STICKER_LOGS - 1)];
+    this.emitState();
+  }
+
+  public async updateAntiEditDirect(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    this.antiEditConfig = {
+      ...this.antiEditConfig,
+      directChatsEnabled: Boolean(enabled),
+    };
+    await this.persistAntiEditConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateAntiEditGroup(
+    chatJid: string,
+    enabled: boolean
+  ): Promise<WhatsAppStateSnapshot> {
+    if (!chatJid.endsWith('@g.us')) {
+      throw new Error('Only group JIDs (@g.us) can be configured individually.');
+    }
+    this.antiEditConfig = {
+      ...this.antiEditConfig,
+      groups: {
+        ...this.antiEditConfig.groups,
+        [chatJid]: Boolean(enabled),
+      },
+    };
+    await this.persistAntiEditConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async bulkUpdateAntiEditGroups(params: {
+    jids: string[];
+    enabled: boolean;
+  }): Promise<WhatsAppStateSnapshot> {
+    const nextGroups = { ...this.antiEditConfig.groups };
+    for (const jid of params.jids) {
+      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+      nextGroups[jid] = Boolean(params.enabled);
+    }
+    this.antiEditConfig = {
+      ...this.antiEditConfig,
+      groups: nextGroups,
+    };
+    await this.persistAntiEditConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateStatusAutomation(
+    patch: Partial<StatusAutomationConfig>
+  ): Promise<WhatsAppStateSnapshot> {
+    this.statusAutomationConfig = sanitizeStatusAutomationConfig(
+      patch,
+      this.statusAutomationConfig
+    );
+    await this.persistStatusAutomationConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async persistAutoReplyConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        AUTO_REPLY_CONFIG_PATH,
+        JSON.stringify(this.autoReplyConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private pushAutoReplyLog(entry: Omit<AutoReplyLogEntry, 'id' | 'timestamp'>): void {
+    const record: AutoReplyLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.autoReplyLogs = [record, ...this.autoReplyLogs.slice(0, MAX_AUTO_REPLY_LOGS - 1)];
+    this.emitState();
+  }
+
+  public async updateAutoReplyEnabled(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    this.autoReplyConfig = {
+      ...this.autoReplyConfig,
+      enabled: Boolean(enabled),
+    };
+    await this.persistAutoReplyConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async addAutoReplyRule(
+    rawRule: Partial<AutoReplyRule>
+  ): Promise<WhatsAppStateSnapshot> {
+    if (this.autoReplyConfig.rules.length >= MAX_AUTO_REPLY_RULES) {
+      throw new Error(`Maximum ${MAX_AUTO_REPLY_RULES} auto-reply rules allowed.`);
+    }
+    const rule = sanitizeAutoReplyRule(rawRule);
+    if (!rule) {
+      throw new Error('Provide both a trigger keyword and a reply message.');
+    }
+    const conflict = findAutoReplyRuleConflict(rule, this.autoReplyConfig.rules);
+    if (conflict) {
+      const err = new Error(
+        `Clashes with "${conflict.existingRule.trigger}" (${conflict.reason}). Delete or edit the old rule first.`
+      ) as Error & { statusCode?: number; conflict?: unknown };
+      err.statusCode = 409;
+      err.conflict = {
+        existingRuleId: conflict.existingRule.id,
+        existingTrigger: conflict.existingRule.trigger,
+        existingReply: conflict.existingRule.reply,
+        reason: conflict.reason,
+        similarityPercent: conflict.similarityPercent,
+      };
+      throw err;
+    }
+    this.autoReplyConfig = {
+      ...this.autoReplyConfig,
+      rules: [rule, ...this.autoReplyConfig.rules],
+    };
+    await this.persistAutoReplyConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateAutoReplyRule(
+    ruleId: string,
+    patch: Partial<AutoReplyRule>
+  ): Promise<WhatsAppStateSnapshot> {
+    const index = this.autoReplyConfig.rules.findIndex((r) => r.id === ruleId);
+    if (index === -1) {
+      throw new Error('Auto-reply rule not found.');
+    }
+    const current = this.autoReplyConfig.rules[index];
+    const updated = sanitizeAutoReplyRule({ ...current, ...patch, id: current.id }, current.id);
+    if (!updated) {
+      throw new Error('Provide both a trigger keyword and a reply message.');
+    }
+    const isOnlyToggle =
+      Object.keys(patch).length === 1 && typeof patch.enabled === 'boolean';
+    if (!isOnlyToggle) {
+      const conflict = findAutoReplyRuleConflict(
+        updated,
+        this.autoReplyConfig.rules,
+        current.id
+      );
+      if (conflict) {
+        const err = new Error(
+          `Clashes with "${conflict.existingRule.trigger}" (${conflict.reason}). Delete or edit the old rule first.`
+        ) as Error & { statusCode?: number; conflict?: unknown };
+        err.statusCode = 409;
+        err.conflict = {
+          existingRuleId: conflict.existingRule.id,
+          existingTrigger: conflict.existingRule.trigger,
+          existingReply: conflict.existingRule.reply,
+          reason: conflict.reason,
+          similarityPercent: conflict.similarityPercent,
+        };
+        throw err;
+      }
+    }
+    const nextRules = [...this.autoReplyConfig.rules];
+    nextRules[index] = updated;
+    this.autoReplyConfig = { ...this.autoReplyConfig, rules: nextRules };
+    await this.persistAutoReplyConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async deleteAutoReplyRule(ruleId: string): Promise<WhatsAppStateSnapshot> {
+    const nextRules = this.autoReplyConfig.rules.filter((r) => r.id !== ruleId);
+    this.autoReplyConfig = { ...this.autoReplyConfig, rules: nextRules };
+    for (const key of Array.from(this.autoReplyCooldowns.keys())) {
+      if (key.endsWith(`::${ruleId}`)) {
+        this.autoReplyCooldowns.delete(key);
+      }
+    }
+    await this.persistAutoReplyConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  // ===== Group Greetings / Goodbyes (Admin-Only, Smart Single/Bulk Batching, Firebase-Ready Claims) =====
+
+  private async persistGroupGreetingsConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        GROUP_GREETINGS_CONFIG_PATH,
+        JSON.stringify(this.groupGreetingsConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistGroupParticipantsSnapshot(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        GROUP_PARTICIPANTS_SNAPSHOT_PATH,
+        JSON.stringify(this.groupParticipantsSnapshot),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistGreetingLedger(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      this.greetingLedger = pruneGreetingLedger(this.greetingLedger);
+      await fs.writeFile(
+        GREETING_LEDGER_PATH,
+        JSON.stringify(this.greetingLedger),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistGreetingLogs(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        GREETING_LOGS_PATH,
+        JSON.stringify(this.greetingLogs),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private pushGreetingLog(entry: Omit<GreetingLogEntry, 'id' | 'timestamp'>): void {
+    const record: GreetingLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.greetingLogs = [record, ...this.greetingLogs.slice(0, MAX_GREETING_LOGS - 1)];
+    void this.persistGreetingLogs();
+    this.emitState();
+  }
+
+  private getConnectedAdminIdentity(): { jid: string; name: string } {
+    const jid = normalizeOwnerDmJid(this.sock?.user?.id) ?? this.connectedUser?.jid ?? '';
+    const name = this.sock?.user?.name || this.connectedUser?.name || jid.split('@')[0] || 'Admin';
+    return { jid, name };
+  }
+
+  private isGreetingActiveForMyAdmin(groupJid: string): boolean {
+    if (!this.groupGreetingsConfig.masterEnabled) return false;
+    const settings = this.groupGreetingsConfig.groups[groupJid];
+    if (!settings?.enabled) return false;
+    const group = this.groups.find((g) => g.jid === groupJid);
+    if (!group?.isAdmin) return false;
+    const { jid: me } = this.getConnectedAdminIdentity();
+    const claim = this.groupGreetingsConfig.claims[groupJid];
+    if (claim && normalizeAdminJid(claim.adminJid) !== normalizeAdminJid(me)) {
+      return false;
+    }
+    return true;
+  }
+
+  private resolveGreetingDisplayName(participantJid: string): string {
+    const contact = this.lookupContactForSender(participantJid);
+    const info = resolveSenderDisplay({
+      contact,
+      senderJid: participantJid,
+    });
+    return info.displayName || participantJid.split('@')[0] || 'member';
+  }
+
+  private handleLiveGroupParticipantEvent(
+    _sock: WASocket,
+    groupJid: string,
+    action: GreetingAction,
+    participantJids: string[]
+  ): void {
+    if (!this.isGreetingActiveForMyAdmin(groupJid)) return;
+    const settings = this.groupGreetingsConfig.groups[groupJid];
+    if (!settings) return;
+    if (action === 'join' && !settings.welcomeEnabled) return;
+    if (action === 'leave' && !settings.goodbyeEnabled) return;
+
+    const nowMs = Date.now();
+    for (const jid of participantJids) {
+      if (!jid) continue;
+      this.queueGreetingEvent({
+        groupJid,
+        action,
+        participantJid: jid,
+        displayName: this.resolveGreetingDisplayName(jid),
+        timestampMs: nowMs,
+        source: 'live',
+      });
+    }
+  }
+
+  private queueGreetingEvent(event: PendingGreetingEvent): void {
+    const settings = this.groupGreetingsConfig.groups[event.groupJid];
+    if (!settings?.enabled) return;
+    if (event.action === 'join' && !settings.welcomeEnabled) return;
+    if (event.action === 'leave' && !settings.goodbyeEnabled) return;
+
+    if (
+      isParticipantRecentlyGreeted({
+        ledger: this.greetingLedger,
+        groupJid: event.groupJid,
+        action: event.action,
+        participantJid: event.participantJid,
+        nowMs: event.timestampMs,
+      })
+    ) {
+      return;
+    }
+
+    const alreadyQueued = this.pendingGreetingEvents.some(
+      (e) =>
+        e.groupJid === event.groupJid &&
+        e.action === event.action &&
+        normalizeAdminJid(e.participantJid) === normalizeAdminJid(event.participantJid)
+    );
+    if (alreadyQueued) return;
+
+    this.pendingGreetingEvents.push(event);
+
+    const batchKey = `${event.groupJid}::${event.action}`;
+    // If this group+action is currently sending, keep the new person queued;
+    // when the active send finishes it will automatically start a fresh full wait.
+    if (this.greetingFlushingKeys.has(batchKey)) {
+      return;
+    }
+
+    // Sliding full-window reset: every new join/leave restarts the full countdown
+    // (default 10s) so everyone arriving/leaving close together combines into ONE message.
+    const flushDelayMs =
+      event.source === 'catchup_24h'
+        ? 2000
+        : clampBatchWindowSeconds(settings.batchWindowSeconds) * 1000;
+    const prevTimer = this.greetingFlushTimers.get(batchKey);
+    if (prevTimer) clearTimeout(prevTimer);
+    this.greetingFlushTimers.set(
+      batchKey,
+      setTimeout(() => {
+        this.greetingFlushTimers.delete(batchKey);
+        void this.flushPendingGreetings(batchKey);
+      }, flushDelayMs)
+    );
+  }
+
+  private async flushPendingGreetings(targetBatchKey?: string): Promise<void> {
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) return;
+    if (this.pendingGreetingEvents.length === 0) return;
+
+    const batchKeySet = new Set<string>();
+    if (targetBatchKey) {
+      batchKeySet.add(targetBatchKey);
+    } else {
+      for (const evt of this.pendingGreetingEvents) {
+        batchKeySet.add(`${evt.groupJid}::${evt.action}`);
+      }
+    }
+
+    // Skip any key already mid-flight; it will reschedule itself when done
+    const activeKeys = Array.from(batchKeySet).filter((k) => !this.greetingFlushingKeys.has(k));
+    if (activeKeys.length === 0) return;
+    const activeKeySet = new Set(activeKeys);
+
+    const batch: PendingGreetingEvent[] = [];
+    const remaining: PendingGreetingEvent[] = [];
+    for (const evt of this.pendingGreetingEvents) {
+      const k = `${evt.groupJid}::${evt.action}`;
+      if (activeKeySet.has(k)) {
+        batch.push(evt);
+      } else {
+        remaining.push(evt);
+      }
+    }
+    this.pendingGreetingEvents = remaining;
+    if (batch.length === 0) return;
+
+    for (const k of activeKeys) {
+      this.greetingFlushingKeys.add(k);
+    }
+
+    const groupNamesMap: Record<string, string> = {};
+    for (const [jid, name] of this.groupNames.entries()) {
+      groupNamesMap[jid] = name;
+    }
+
+    try {
+      const plans = buildGreetingBatchPlans({
+        events: batch,
+        settingsByGroup: this.groupGreetingsConfig.groups,
+        groupNames: groupNamesMap,
+      });
+
+      for (const plan of plans) {
+      // Final admin + single-claim gate right before sending
+      if (!this.isGreetingActiveForMyAdmin(plan.groupJid)) {
+        this.pushGreetingLog({
+          groupJid: plan.groupJid,
+          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+          action: plan.action,
+          mode: plan.mode,
+          source: plan.source,
+          participants: plan.participants,
+          messagePreview: plan.text.slice(0, 120),
+          status: 'skipped',
+          detail: 'Skipped: not active admin or claimed by another admin.',
+        });
+        continue;
+      }
+
+      try {
+        const sent = await sock.sendMessage(plan.groupJid, {
+          text: plan.text,
+          mentions: plan.mentions,
+        });
+        const sentId = sent?.key?.id;
+        if (sentId) {
+          this.greetingSentIds.add(sentId);
+          if (this.greetingSentIds.size > 500) {
+            const oldest = this.greetingSentIds.values().next().value;
+            if (oldest) this.greetingSentIds.delete(oldest);
+          }
+        }
+        const nowMs = Date.now();
+        for (const key of plan.eventKeys) {
+          this.greetingLedger.push({ key, timestampMs: nowMs });
+        }
+        void this.persistGreetingLedger();
+
+        if (plan.source === 'catchup_24h') {
+          this.offlineBackupConfig.stats.missedGreetings += plan.participants.length;
+          this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
+            this.offlineBackupConfig.stats
+          );
+          void this.persistOfflineBackupConfig();
+        }
+
+        this.pushGreetingLog({
+          groupJid: plan.groupJid,
+          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+          action: plan.action,
+          mode: plan.mode,
+          source: plan.source,
+          participants: plan.participants,
+          messagePreview: plan.text.slice(0, 140),
+          status: 'sent',
+        });
+      } catch (err) {
+        this.pushGreetingLog({
+          groupJid: plan.groupJid,
+          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+          action: plan.action,
+          mode: plan.mode,
+          source: plan.source,
+          participants: plan.participants,
+          messagePreview: plan.text.slice(0, 120),
+          status: 'error',
+          detail: err instanceof Error ? err.message : 'Failed to send greeting',
+        });
+      }
+      }
+    } finally {
+      for (const k of activeKeys) {
+        this.greetingFlushingKeys.delete(k);
+        // If someone joined/left while we were sending, wait a fresh full window for them
+        const hasFollowUp = this.pendingGreetingEvents.some(
+          (evt) => `${evt.groupJid}::${evt.action}` === k
+        );
+        if (hasFollowUp && !this.greetingFlushTimers.has(k) && this.groupGreetingsConfig.masterEnabled) {
+          const [gJid] = k.split('::');
+          const waitMs =
+            clampBatchWindowSeconds(
+              this.groupGreetingsConfig.groups[gJid]?.batchWindowSeconds
+            ) * 1000;
+          this.greetingFlushTimers.set(
+            k,
+            setTimeout(() => {
+              this.greetingFlushTimers.delete(k);
+              void this.flushPendingGreetings(k);
+            }, waitMs)
+          );
+        }
+      }
+    }
+  }
+
+  public async updateGroupGreetingsMaster(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    const nextEnabled = Boolean(enabled);
+    this.groupGreetingsConfig = {
+      ...this.groupGreetingsConfig,
+      masterEnabled: nextEnabled,
+    };
+    if (!nextEnabled) {
+      // Clear pending timers & queue immediately when general switch turns OFF
+      for (const timer of this.greetingFlushTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.greetingFlushTimers.clear();
+      this.pendingGreetingEvents = [];
+    }
+    await this.persistGroupGreetingsConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateGroupGreetingSettings(
+    groupJid: string,
+    patch: Partial<GroupGreetingSettings>
+  ): Promise<WhatsAppStateSnapshot> {
+    if (!groupJid.endsWith('@g.us')) {
+      throw new Error('Valid group JID ending in @g.us is required.');
+    }
+    const group = this.groups.find((g) => g.jid === groupJid);
+    const isAdmin = Boolean(group?.isAdmin);
+    const { jid: adminJid, name: adminName } = this.getConnectedAdminIdentity();
+    const existingClaim = this.groupGreetingsConfig.claims[groupJid];
+
+    if (patch.enabled === true || (patch.enabled === undefined && !this.groupGreetingsConfig.groups[groupJid]?.enabled)) {
+      const access = evaluateGreetingAdminAccess({
+        groupJid,
+        isAdmin,
+        connectedAdminJid: adminJid,
+        existingClaim,
+      });
+      if (!access.allowed) {
+        const err = new Error(access.reason || 'Not allowed to enable greetings for this group.') as Error & {
+          statusCode?: number;
+          claimedBy?: unknown;
+        };
+        err.statusCode = access.claimedByOther ? 409 : 403;
+        if (access.claimedByOther) err.claimedBy = access.claimedByOther;
+        throw err;
+      }
+    } else if (!isAdmin) {
+      const err = new Error('Only group admins can manage Welcome/Goodbye messages.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const current =
+      this.groupGreetingsConfig.groups[groupJid] ?? createDefaultGroupGreetingSettings();
+    const updated = sanitizeGroupGreetingSettings(patch, current);
+    const nextGroups = { ...this.groupGreetingsConfig.groups, [groupJid]: updated };
+    const nextClaims = { ...this.groupGreetingsConfig.claims };
+
+    const nowIso = new Date().toISOString();
+    if (updated.enabled && adminJid) {
+      if (!nextClaims[groupJid] || normalizeAdminJid(nextClaims[groupJid].adminJid) === normalizeAdminJid(adminJid)) {
+        nextClaims[groupJid] = {
+          groupJid,
+          adminJid,
+          adminName,
+          claimedAt: nextClaims[groupJid]?.claimedAt || nowIso,
+          updatedAt: nowIso,
+        };
+      }
+    } else if (!updated.enabled && nextClaims[groupJid] && normalizeAdminJid(nextClaims[groupJid].adminJid) === normalizeAdminJid(adminJid)) {
+      delete nextClaims[groupJid];
+    }
+
+    this.groupGreetingsConfig = {
+      ...this.groupGreetingsConfig,
+      groups: nextGroups,
+      claims: nextClaims,
+    };
+    await this.persistGroupGreetingsConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async releaseGroupGreetingClaim(groupJid: string): Promise<WhatsAppStateSnapshot> {
+    if (!groupJid.endsWith('@g.us')) {
+      throw new Error('Valid group JID ending in @g.us is required.');
+    }
+    const { jid: adminJid } = this.getConnectedAdminIdentity();
+    const existingClaim = this.groupGreetingsConfig.claims[groupJid];
+    if (
+      existingClaim &&
+      adminJid &&
+      normalizeAdminJid(existingClaim.adminJid) !== normalizeAdminJid(adminJid)
+    ) {
+      const err = new Error(
+        `Only admin ${existingClaim.adminName} can turn off or release this group.`
+      ) as Error & { statusCode?: number };
+      err.statusCode = 403;
+      throw err;
+    }
+    const nextClaims = { ...this.groupGreetingsConfig.claims };
+    delete nextClaims[groupJid];
+    const nextGroups = { ...this.groupGreetingsConfig.groups };
+    if (nextGroups[groupJid]) {
+      nextGroups[groupJid] = { ...nextGroups[groupJid], enabled: false };
+    }
+    this.groupGreetingsConfig = {
+      ...this.groupGreetingsConfig,
+      groups: nextGroups,
+      claims: nextClaims,
+    };
+    await this.persistGroupGreetingsConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  // ===== 24-Hour Offline Backup & Catch-Up Engine =====
+
+  private async persistOfflineBackupConfig(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      this.offlineBackupConfig.deliveredViewOnceIds = pruneTimestampedIds(
+        this.offlineBackupConfig.deliveredViewOnceIds
+      );
+      this.offlineBackupConfig.replayedCommandIds = pruneTimestampedIds(
+        this.offlineBackupConfig.replayedCommandIds
+      );
+      await fs.writeFile(
+        OFFLINE_BACKUP_CONFIG_PATH,
+        JSON.stringify(this.offlineBackupConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private markDeliveredViewOnce(msgId: string): void {
+    if (!msgId) return;
+    if (!hasTimestampedId(this.offlineBackupConfig.deliveredViewOnceIds, msgId)) {
+      this.offlineBackupConfig.deliveredViewOnceIds.push({ id: msgId, ts: Date.now() });
+      void this.persistOfflineBackupConfig();
+    }
+  }
+
+  private markReplayedCommand(msgId: string): void {
+    if (!msgId) return;
+    if (!hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
+      this.offlineBackupConfig.replayedCommandIds.push({ id: msgId, ts: Date.now() });
+      this.offlineBackupConfig.stats.replayedCommands += 1;
+      this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
+        this.offlineBackupConfig.stats
+      );
+      void this.persistOfflineBackupConfig();
+    }
+  }
+
+  public async updateOfflineBackupEnabled(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    this.offlineBackupConfig = {
+      ...this.offlineBackupConfig,
+      enabled: Boolean(enabled),
+    };
+    await this.persistOfflineBackupConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async runOfflineBackupCatchUpNow(): Promise<WhatsAppStateSnapshot> {
+    const sock = this.sock;
+    if (sock && this.isSocketLive()) {
+      await this.refreshGroups();
+      await this.runOfflineBackupCatchUp(sock);
+    }
+    return this.getSnapshot();
+  }
+
+  private async runOfflineBackupCatchUp(sock: WASocket): Promise<void> {
+    if (this.backupCatchUpInProgress) return;
+    this.backupCatchUpInProgress = true;
+    this.emitState();
+
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    let recoveredVo = 0;
+
+    try {
+      // 1. Scan voVault + msgStore for ANY View-Once from the last 24 hours (seen or unseen)
+      //    that hasn't been delivered to Self DM yet.
+      const candidates = new Map<string, WAMessage>();
+      for (const [id, msg] of this.voVault.entries()) {
+        candidates.set(id, msg);
+      }
+      for (const msg of this.msgStore.values()) {
+        const id = msg?.key?.id;
+        if (!id || candidates.has(id) || !msg.message) continue;
+        if (isViewOnceMessagePayload(msg.message)) {
+          candidates.set(id, msg);
+        }
+      }
+
+      for (const [msgId, msg] of candidates.entries()) {
+        if (!msg.message) continue;
+        const tsRaw = Number(msg.messageTimestamp || 0);
+        const tsSec = tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : tsRaw;
+        if (tsSec > 0 && !isWithinBackupWindowSeconds(tsSec, nowSec, BACKUP_WINDOW_SECONDS)) {
+          continue;
+        }
+        if (hasTimestampedId(this.offlineBackupConfig.deliveredViewOnceIds, msgId)) {
+          continue;
+        }
+        if (this.autoCapturedSuccessIds.has(msgId)) continue;
+        const media = unwrapViewOnceMedia(msg.message as Record<string, unknown>);
+        if (!media || !media.wasViewOnceFlagged) continue;
+        if (hasDecryptableMediaKeys(media.mediaNode)) {
+          await this.handleIncomingViewOnceAutoCapture(sock, msg, false);
+          recoveredVo += 1;
+        } else if (msg.key) {
+          // Request phone resend so even already-seen View-Once without local keys gets recovered
+          void this.triggerPlaceholderResend(msg.key);
+        }
+      }
+
+      // 2. Refresh 24h counters from recent anti-delete / anti-edit logs & flush queued greetings
+      const recentDeletes = this.antiDeleteLogs.filter((l) =>
+        isWithinBackupWindowMs(Date.parse(l.timestamp) || 0, nowMs)
+      ).length;
+      const recentEdits = this.antiEditLogs.filter((l) =>
+        isWithinBackupWindowMs(Date.parse(l.timestamp) || 0, nowMs)
+      ).length;
+
+      if (recoveredVo > 0) {
+        this.offlineBackupConfig.stats.recoveredViewOnce += recoveredVo;
+      }
+      this.offlineBackupConfig.stats.recoveredDeletes = Math.max(
+        this.offlineBackupConfig.stats.recoveredDeletes,
+        recentDeletes
+      );
+      this.offlineBackupConfig.stats.recoveredEdits = Math.max(
+        this.offlineBackupConfig.stats.recoveredEdits,
+        recentEdits
+      );
+
+      if (this.pendingGreetingEvents.length > 0) {
+        await this.flushPendingGreetings();
+      }
+
+      this.offlineBackupConfig.lastCatchUpAt = new Date().toISOString();
+      this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
+        this.offlineBackupConfig.stats
+      );
+      await this.persistOfflineBackupConfig();
+    } finally {
+      this.backupCatchUpInProgress = false;
+      this.emitState();
+    }
+  }
+
+  private async handleAutoReply(
+    sock: WASocket,
+    msg: WAMessage,
+    text: string
+  ): Promise<void> {
+    const chatJid = msg.key?.remoteJid || '';
+    if (!chatJid) return;
+    const hit = matchAutoReplyRule({
+      config: this.autoReplyConfig,
+      text,
+      chatJid,
+      isFromMe: Boolean(msg.key?.fromMe),
+      cooldownMap: this.autoReplyCooldowns,
+    });
+    if (!hit) return;
+
+    this.autoReplyCooldowns.set(hit.cooldownKey, Date.now());
+    if (this.autoReplyCooldowns.size > 2000) {
+      const oldest = this.autoReplyCooldowns.keys().next().value;
+      if (oldest) this.autoReplyCooldowns.delete(oldest);
+    }
+
+    const isGroup = chatJid.endsWith('@g.us');
+    const chatLabel = isGroup
+      ? this.groups.find((g) => g.jid === chatJid)?.subject || chatJid
+      : msg.pushName || chatJid.split('@')[0];
+    const senderName = msg.pushName || (msg.key?.participant || chatJid).split('@')[0];
+
+    try {
+      const sent = await sock.sendMessage(
+        chatJid,
+        { text: hit.rule.reply },
+        { quoted: msg }
+      );
+      const sentId = sent?.key?.id;
+      if (sentId) {
+        this.autoReplySentIds.add(sentId);
+        if (this.autoReplySentIds.size > 500) {
+          const oldest = this.autoReplySentIds.values().next().value;
+          if (oldest) this.autoReplySentIds.delete(oldest);
+        }
+      }
+      this.pushAutoReplyLog({
+        ruleId: hit.rule.id,
+        trigger: hit.rule.trigger,
+        matchedKeyword: hit.matchedKeyword,
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName,
+        incomingPreview: text.slice(0, 80),
+        replyPreview: hit.rule.reply.slice(0, 120),
+        status: 'sent',
+      });
+    } catch (err) {
+      this.pushAutoReplyLog({
+        ruleId: hit.rule.id,
+        trigger: hit.rule.trigger,
+        matchedKeyword: hit.matchedKeyword,
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName,
+        incomingPreview: text.slice(0, 80),
+        replyPreview: hit.rule.reply.slice(0, 120),
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Failed to send reply',
+      });
+    }
+  }
+
+  private async handleIncomingStatus(sock: WASocket, msg: WAMessage): Promise<void> {
+    const msgId = msg.key?.id;
+    if (!msgId || !msg.message || msg.key.fromMe) return;
+    if (msg.message.protocolMessage) return;
+
+    if (!this.statusAutomationConfig.autoViewEnabled) return;
+
+    if (this.statusProcessedIds.has(msgId)) return;
+    this.statusProcessedIds.add(msgId);
+    if (this.statusProcessedIds.size > 1000) {
+      const oldest = this.statusProcessedIds.values().next().value;
+      if (oldest) this.statusProcessedIds.delete(oldest);
+    }
+
+    const posterJid = msg.key.participant || '';
+    const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
+    const contact = this.lookupContactForSender(
+      posterJid,
+      keyExtra.participantPn || keyExtra.senderPn
+    );
+    const posterInfo = resolveSenderDisplay({
+      contact,
+      pushName: msg.pushName,
+      participantPn: keyExtra.participantPn || keyExtra.senderPn,
+      senderJid: posterJid,
+    });
+    const content = extractDeletedContent(msg.message as Record<string, unknown>);
+    const statusType = content.messageType;
+
+    let viewed = false;
+    let liked = false;
+    let error: string | undefined;
+
+    try {
+      await sock.readMessages([msg.key]);
+      viewed = true;
+    } catch (err) {
+      error = err instanceof Error ? err.message : 'Failed to view status.';
+    }
+
+    // Auto-Like strictly runs ONLY when Auto-View is ON and Auto-View succeeded
+    const shouldLike =
+      viewed &&
+      this.statusAutomationConfig.autoViewEnabled &&
+      this.statusAutomationConfig.autoLikeEnabled &&
+      Boolean(posterJid);
+
+    const emoji = STATUS_LIKE_EMOJI;
+
+    if (shouldLike) {
+      try {
+        await sock.sendMessage(
+          'status@broadcast',
+          {
+            react: {
+              text: emoji,
+              key: {
+                ...msg.key,
+                remoteJid: 'status@broadcast',
+                participant: posterJid,
+              },
+            },
+          },
+          {
+            statusJidList: [posterJid],
+          }
+        );
+        liked = true;
+      } catch (err) {
+        error = err instanceof Error ? err.message : 'Viewed status, but failed to like.';
+      }
+    }
+
+    this.pushStatusAutomationLog({
+      posterJid,
+      posterName: posterInfo.displayName,
+      statusType,
+      viewed,
+      liked,
+      ...(liked ? { emoji } : {}),
+      ...(error ? { error } : {}),
+    });
+  }
+
+  private async handleMessageEdit(
+    sock: WASocket,
+    params: {
+      chatJid: string;
+      targetId: string;
+      editFromMe: boolean;
+      editParticipant?: string;
+      editParticipantPn?: string;
+      editPushName?: string;
+      newText: string;
+      newMessage: Record<string, unknown>;
+    }
+  ): Promise<void> {
+    const {
+      chatJid,
+      targetId,
+      editFromMe,
+      editParticipant,
+      editParticipantPn,
+      editPushName,
+      newText,
+      newMessage,
+    } = params;
+
+    // Never forward status edits to Self DM — only groups or 1v1 chats
+    if (!isAntiEditEnabledForChat(this.antiEditConfig, chatJid)) return;
+    if (editFromMe) return;
+
+    const dedupeKey = `${targetId}::${newText}`;
+    if (this.antiEditProcessedIds.has(dedupeKey)) return;
+    this.antiEditProcessedIds.add(dedupeKey);
+    if (this.antiEditProcessedIds.size > 1000) {
+      const oldest = this.antiEditProcessedIds.values().next().value;
+      if (oldest) this.antiEditProcessedIds.delete(oldest);
+    }
+
+    const stored = this.getStoredMessage(chatJid, targetId);
+    const beforeText = extractEditedMessageText(
+      (stored?.message as Record<string, unknown> | undefined) ?? null
+    );
+
+    // Update stored message so repeated edits catch the latest previous version
+    if (stored?.key) {
+      this.indexStoredMessage(
+        {
+          ...stored,
+          message: newMessage as proto.IMessage,
+        },
+        true,
+        false
+      );
+    }
+
+    if (beforeText === null || beforeText === newText) {
+      return;
+    }
+
+    const isGroup = chatJid.endsWith('@g.us');
+    const groupName = isGroup
+      ? this.groupNames.get(chatJid) ||
+        (await this.resolveGroupLabel(sock, chatJid)).replace(/\s*\([^)]+@g\.us\)$/, '')
+      : undefined;
+    const chatLabel = isGroup ? groupName || chatJid : '1v1 Private Chat';
+
+    const storedKeyExtra = (stored?.key ?? {}) as {
+      participantPn?: string;
+      senderPn?: string;
+      remoteJidAlt?: string;
+    };
+    const senderJid =
+      (isGroup ? stored?.key?.participant || editParticipant : chatJid) ||
+      editParticipant ||
+      chatJid;
+    const senderPn = isGroup
+      ? storedKeyExtra.participantPn || storedKeyExtra.senderPn || editParticipantPn
+      : storedKeyExtra.remoteJidAlt || storedKeyExtra.senderPn || editParticipantPn;
+
+    const contact = this.lookupContactForSender(senderJid, senderPn);
+    const senderInfo = resolveSenderDisplay({
+      contact,
+      pushName: stored?.pushName || editPushName,
+      participantPn: senderPn,
+      senderJid,
+    });
+
+    const editedAtLabel = this.formatTimestampShort(Date.now()) || new Date().toISOString();
+    const sentAtLabel = this.formatTimestampShort(stored?.messageTimestamp);
+
+    const reportText = buildAntiEditReport({
+      senderName: senderInfo.displayName,
+      senderPhone: senderInfo.phoneDisplay,
+      senderUsername: senderInfo.username,
+      isGroup,
+      groupName,
+      beforeText,
+      afterText: newText,
+      sentAtLabel,
+      editedAtLabel,
+    });
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+    const primaryDmJid = ownerDmJid ?? ownerLidJid;
+    const fallbackDmJid =
+      ownerLidJid && primaryDmJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
+
+    if (!primaryDmJid) {
+      this.pushAntiEditLog({
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        beforeText,
+        afterText: newText,
+        dmStatus: 'skipped',
+        dmError: 'Owner Self DM JID unavailable.',
+        status: 'recovered',
+      });
+      return;
+    }
+
+    try {
+      try {
+        await sock.sendMessage(primaryDmJid, { text: reportText });
+      } catch (primaryErr) {
+        if (fallbackDmJid) {
+          await sock.sendMessage(fallbackDmJid, { text: reportText });
+        } else {
+          throw primaryErr;
+        }
+      }
+      this.pushAntiEditLog({
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        beforeText,
+        afterText: newText,
+        dmStatus: 'sent',
+        status: 'recovered',
+      });
+    } catch (err) {
+      const dmError = err instanceof Error ? err.message : 'Failed to send edit report.';
+      this.pushAntiEditLog({
+        chatJid,
+        chatLabel,
+        isGroup,
+        senderName: senderInfo.displayName,
+        senderPhone: senderInfo.phoneDisplay,
+        senderJid,
+        beforeText,
+        afterText: newText,
+        dmStatus: 'failed',
+        dmError,
+        status: 'error',
+        error: dmError,
+      });
+    }
+  }
+
+  private async handleStickerCommand(
+    sock: WASocket,
+    msg: WAMessage,
+    command: '.sticker' | '.antisticker'
+  ): Promise<void> {
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid;
+    if (!msgId || !chatJid || !msg.message) return;
+
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    if (
+      !isFromConnectedAccount({
+        fromMe: msg.key.fromMe,
+        participant: msg.key.participant,
+        ownerDmJid,
+        ownerLidJid,
+      })
+    ) {
+      return;
+    }
+
+    if (this.stickerProcessedIds.has(msgId)) return;
+    this.stickerProcessedIds.add(msgId);
+    if (this.stickerProcessedIds.size > 500) {
+      const oldest = this.stickerProcessedIds.values().next().value;
+      if (oldest) this.stickerProcessedIds.delete(oldest);
+    }
+
+    const chatLabel = chatJid.endsWith('@g.us')
+      ? this.groupNames.get(chatJid) || chatJid
+      : resolveSenderDisplay({
+          contact: this.lookupContactForSender(chatJid, null),
+          senderJid: chatJid,
+        }).displayName;
+
+    // Delete trigger command immediately
+    let triggerDeleted = false;
+    try {
+      this.trackBotDeletedId(msgId);
+      await sock.sendMessage(chatJid, { delete: msg.key });
+      triggerDeleted = true;
+    } catch {
+      triggerDeleted = false;
+    }
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    const hasQuotedReply = Boolean(quotedCtx.stanzaId || quotedCtx.quotedMessage);
+
+    // WhatsApp strips audioMessage from quoted Sound Stickers (WAWebStickersGenerateStickerMessageProto),
+    // so prefer the full stored message whenever available.
+    const stored = hasQuotedReply
+      ? this.getStoredMessage(chatJid, quotedCtx.stanzaId) ||
+        (quotedCtx.stanzaId ? this.getStoredMessage('status@broadcast', quotedCtx.stanzaId) : null)
+      : null;
+
+    const storedExtracted = stored?.message
+      ? extractDeletedContent(stored.message as Record<string, unknown>)
+      : null;
+
+    const targetMessage = hasQuotedReply
+      ? stored?.message &&
+        (storedExtracted?.stickerAudioNode ||
+          this.hasMessageMediaKey(stored) ||
+          !quotedCtx.quotedMessage)
+        ? (stored.message as Record<string, unknown>)
+        : mergeQuotedWithStoredMessage(
+            quotedCtx.quotedMessage,
+            (stored?.message as Record<string, unknown> | undefined) ?? null
+          ) ?? (quotedCtx.quotedMessage as Record<string, unknown> | null)
+      : null;
+
+    const content = extractDeletedContent(targetMessage);
+    const sourceMsg: WAMessage = stored?.message
+      ? stored
+      : {
+          key: {
             remoteJid: chatJid,
             id: quotedCtx.stanzaId || msgId,
             fromMe: false,
             ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
           },
-          message: media.normalizedMessage as proto.IMessage,
+          message: (targetMessage || {}) as proto.IMessage,
         };
 
-        try {
-          // 1. Decrypt the View-Once voice note, picture, or video first
-          const buffer = await this.downloadDecryptedBuffer(
-            sock,
-            targetWaMsg,
-            media.mediaNode,
-            media.mediaType
-          );
-
-          const captionLines = [
-            `Decrypted via ${triggerWord}`,
-            `Chat: ${chatJid}`,
-            `Sender: ${quotedCtx.participant || senderJid}`,
-          ];
-          if (media.caption) {
-            captionLines.push(`Caption: ${media.caption}`);
-          }
-          const fullCaption = captionLines.join('\n');
-
-          // 2. Deliver decrypted media to the user's own DM before deleting the trigger
-          if (media.mediaType === 'image') {
-            await sock.sendMessage(ownerDmJid, {
-              image: buffer,
-              mimetype: media.mimetype,
-              caption: fullCaption,
-            });
-          } else if (media.mediaType === 'video') {
-            await sock.sendMessage(ownerDmJid, {
-              video: buffer,
-              mimetype: media.mimetype,
-              caption: fullCaption,
-            });
-          } else {
-            await sock.sendMessage(ownerDmJid, {
-              audio: buffer,
-              mimetype: media.mimetype,
-              ptt: media.ptt || media.mimetype.toLowerCase().includes('ogg'),
-            });
-            await sock.sendMessage(ownerDmJid, { text: fullCaption });
-          }
-
-          // 3. Only after DM delivery succeeds, delete the trigger message ("open", ".vv", ".viv")
-          let triggerDeleted = false;
-          try {
-            await sock.sendMessage(chatJid, { delete: msg.key });
-            triggerDeleted = true;
-          } catch {
-            triggerDeleted = false;
-          }
-
-          this.pushVivLog({
-            status: 'decrypted',
-            triggerWord,
-            triggerDeleted,
-            mediaType: media.mediaType,
-            sizeBytes: buffer.byteLength,
-            chatJid,
-            senderJid: quotedCtx.participant || senderJid,
-            deliveredTo: ownerDmJid,
-            detail: `Sent ${media.mediaType} (${(buffer.byteLength / 1024).toFixed(
-              1
-            )} KB) to DM ${ownerDmJid}${
-              triggerDeleted ? ` · then deleted ${triggerWord}` : ''
-            }.`,
-          });
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : 'Media decryption failed.';
-          this.pushVivLog({
-            status: 'error',
-            triggerWord,
-            triggerDeleted: false,
-            mediaType: media.mediaType,
-            chatJid,
-            senderJid,
-            detail: `Failed to decrypt ${media.mediaType} (trigger kept): ${reason}`,
-          });
+    const recordSent = (sent?: WAMessage) => {
+      const sentId = sent?.key?.id;
+      if (sentId) {
+        this.stickerSentIds.add(sentId);
+        if (this.stickerSentIds.size > 500) {
+          const oldest = this.stickerSentIds.values().next().value;
+          if (oldest) this.stickerSentIds.delete(oldest);
         }
       }
-    });
+    };
+
+    try {
+      const validation = validateStickerTarget({
+        command,
+        hasQuotedReply,
+        sourceType: content.downloadableType || 'other',
+      });
+      if (!validation.ok) {
+        throw new Error(validation.error);
+      }
+
+      if (command === '.sticker') {
+        if (!content.mediaNodeKey || !content.mediaNode || !content.downloadableType) {
+          throw new Error('Media data is missing or expired.');
+        }
+        const buffer = await this.downloadAnyMediaBuffer(
+          sock,
+          sourceMsg,
+          content.downloadableType,
+          content.mediaNodeKey,
+          content.mediaNode
+        );
+
+        if (content.downloadableType === 'image') {
+          const ext = content.mimetype?.includes('png') ? 'png' : 'jpg';
+          const origMime = content.mimetype || (ext === 'png' ? 'image/png' : 'image/jpeg');
+          const webp = await convertImageToFullSticker(buffer, ext);
+          const sent = await sock.sendMessage(chatJid, { sticker: webp });
+          recordSent(sent);
+          await this.saveStickerOriginal({
+            originalBuffer: buffer,
+            sourceType: 'image',
+            mimetype: origMime,
+            ext,
+            webpBuffer: webp,
+            sentMsg: sent,
+          });
+          this.pushStickerLog({
+            command,
+            chatJid,
+            chatLabel,
+            sourceType: 'image',
+            outputType: 'sticker',
+            triggerDeleted,
+            note: 'Square sticker sent; full original saved for .antisticker.',
+            status: 'sent',
+          });
+        } else {
+          const {
+            webp,
+            hadAudio,
+            soundOgg,
+            durationSec,
+            soundDurationSec,
+          } = await convertVideoToAnimatedSticker(buffer, 'mp4');
+          const supportsSound = Boolean(soundOgg && canChatCarryStickerSound(chatJid));
+
+          let sent: WAMessage | undefined;
+          let sentWithSound = false;
+          let note: string | undefined;
+
+          if (supportsSound && soundOgg) {
+            try {
+              sent = await sock.sendMessage(chatJid, {
+                sticker: webp,
+                sound: soundOgg,
+              } as Parameters<WASocket['sendMessage']>[1]);
+              sentWithSound = true;
+              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s video · ${soundDurationSec
+                .toFixed(1)
+                .replace(/\.0$/, '')}s sound · full original saved`;
+            } catch (soundErr) {
+              // Fallback to silent sticker only if WhatsApp rejects the sound payload
+              sent = await sock.sendMessage(chatJid, { sticker: webp });
+              note =
+                soundErr instanceof Error
+                  ? `Sound track rejected (${soundErr.message}); sent animated sticker.`
+                  : 'Sound track rejected; sent animated sticker.';
+            }
+          } else {
+            sent = await sock.sendMessage(chatJid, { sticker: webp });
+            if (hadAudio && !canChatCarryStickerSound(chatJid)) {
+              note = 'This chat type does not support WhatsApp Sound Stickers; sent silent sticker.';
+            } else if (hadAudio && !soundOgg) {
+              note = 'Could not extract audio track cleanly; sent animated sticker.';
+            } else {
+              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s animated sticker · full original saved`;
+            }
+          }
+
+          recordSent(sent);
+          await this.saveStickerOriginal({
+            originalBuffer: buffer,
+            sourceType: 'video',
+            mimetype: content.mimetype || 'video/mp4',
+            ext: 'mp4',
+            webpBuffer: webp,
+            sentMsg: sent,
+          });
+          this.pushStickerLog({
+            command,
+            chatJid,
+            chatLabel,
+            sourceType: 'video',
+            outputType: sentWithSound ? 'sound-sticker' : 'animated-sticker',
+            triggerDeleted,
+            ...(note ? { note } : {}),
+            status: 'sent',
+          });
+        }
+        return;
+      }
+
+      // .antisticker: check whether the hidden uncropped original photo/video still exists first!
+      const quotedFileShaHex = normalizeFileSha256Hex(content.mediaNode?.fileSha256);
+      const trySendOriginal = async (match: StickerOriginalRecord | null): Promise<boolean> => {
+        if (!match) return false;
+        const fullPath = path.resolve(STICKER_ORIGINALS_DIR, path.basename(match.filename));
+        if (!fullPath.startsWith(STICKER_ORIGINALS_DIR + path.sep)) return false;
+        if (!(await fileExists(fullPath))) return false;
+        const origBuf = await fs.readFile(fullPath);
+        const sent =
+          match.sourceType === 'video'
+            ? await sock.sendMessage(chatJid, {
+                video: origBuf,
+                mimetype: match.mimetype || 'video/mp4',
+              })
+            : await sock.sendMessage(chatJid, {
+                image: origBuf,
+                mimetype: match.mimetype || 'image/jpeg',
+              });
+        recordSent(sent);
+        this.pushStickerLog({
+          command,
+          chatJid,
+          chatLabel,
+          sourceType: 'sticker',
+          outputType: match.sourceType,
+          triggerDeleted,
+          note:
+            match.sourceType === 'video'
+              ? 'Restored FULL original uncropped video & sound.'
+              : 'Restored FULL original uncropped photo.',
+          status: 'sent',
+        });
+        return true;
+      };
+
+      const directOriginal = findStickerOriginal(this.stickerOriginals, {
+        msgId: quotedCtx.stanzaId,
+        fileSha256Hex: quotedFileShaHex,
+      });
+      if (await trySendOriginal(directOriginal)) {
+        return;
+      }
+
+      if (!content.mediaNodeKey || !content.mediaNode) {
+        throw new Error('Sticker data is missing or expired.');
+      }
+
+      const stickerBuf = await this.downloadAnyMediaBuffer(
+        sock,
+        sourceMsg,
+        'sticker',
+        content.mediaNodeKey,
+        content.mediaNode
+      );
+
+      // Second lookup by exact WebP SHA-256 (works even if saved to Favorites or forwarded to another chat!)
+      const webpSha256 = crypto.createHash('sha256').update(stickerBuf).digest('hex');
+      const shaOriginal = findStickerOriginal(this.stickerOriginals, {
+        msgId: quotedCtx.stanzaId,
+        webpSha256,
+        fileSha256Hex: quotedFileShaHex,
+      });
+      if (await trySendOriginal(shaOriginal)) {
+        return;
+      }
+
+      // Fallback for external/older stickers where no original is stored
+      let soundBuffer: Buffer | undefined;
+      let note: string | undefined;
+      const stickerAudioNode = content.stickerAudioNode || storedExtracted?.stickerAudioNode;
+      if (stickerAudioNode) {
+        try {
+          soundBuffer = await this.downloadAnyMediaBuffer(
+            sock,
+            sourceMsg,
+            'audio',
+            'audioMessage',
+            stickerAudioNode
+          );
+        } catch {
+          note = 'Sticker sound could not be downloaded; converted visual only.';
+        }
+      }
+
+      const isAnimated =
+        Boolean(content.mediaNode.isAnimated) ||
+        stickerBuf.includes(Buffer.from('ANIM'));
+
+      const converted = await convertStickerToMedia(stickerBuf, isAnimated, soundBuffer);
+      const sent =
+        converted.type === 'video'
+          ? await sock.sendMessage(chatJid, {
+              video: converted.buffer,
+              mimetype: converted.mimetype,
+            })
+          : await sock.sendMessage(chatJid, {
+              image: converted.buffer,
+              mimetype: converted.mimetype,
+            });
+      recordSent(sent);
+
+      this.pushStickerLog({
+        command,
+        chatJid,
+        chatLabel,
+        sourceType: 'sticker',
+        outputType: converted.type,
+        triggerDeleted,
+        ...(converted.hasSound
+          ? { note: 'Converted external sticker with original sound.' }
+          : note
+          ? { note }
+          : {}),
+        status: 'sent',
+      });
+    } catch (err) {
+      this.pushStickerLog({
+        command,
+        chatJid,
+        chatLabel,
+        sourceType:
+          content.downloadableType === 'image' ||
+          content.downloadableType === 'video' ||
+          content.downloadableType === 'sticker'
+            ? content.downloadableType
+            : 'other',
+        triggerDeleted,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Sticker conversion failed.',
+      });
+    }
+  }
+
+  private async loadStickerOriginals(): Promise<void> {
+    try {
+      if (!(await fileExists(STICKER_ORIGINALS_INDEX_PATH))) return;
+      const raw = await fs.readFile(STICKER_ORIGINALS_INDEX_PATH, 'utf8');
+      const parsed = JSON.parse(raw) as StickerOriginalRecord[];
+      if (!Array.isArray(parsed)) return;
+      const valid: StickerOriginalRecord[] = [];
+      for (const item of parsed.slice(0, MAX_STICKER_ORIGINALS)) {
+        if (!item?.id || !item?.filename || !/^[a-zA-Z0-9-]+$/.test(item.id)) continue;
+        const safeFile = path.resolve(STICKER_ORIGINALS_DIR, path.basename(item.filename));
+        if (
+          safeFile.startsWith(STICKER_ORIGINALS_DIR + path.sep) &&
+          (await fileExists(safeFile))
+        ) {
+          valid.push(item);
+        }
+      }
+      this.stickerOriginals = valid;
+    } catch {
+      // Ignore corrupt sticker originals index
+    }
+  }
+
+  private async persistStickerOriginals(): Promise<void> {
+    try {
+      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        STICKER_ORIGINALS_INDEX_PATH,
+        JSON.stringify(this.stickerOriginals, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore transient persist error
+    }
+  }
+
+  private async saveStickerOriginal(params: {
+    originalBuffer: Buffer;
+    sourceType: 'image' | 'video';
+    mimetype: string;
+    ext: string;
+    webpBuffer: Buffer;
+    sentMsg?: WAMessage;
+  }): Promise<void> {
+    try {
+      await fs.mkdir(STICKER_ORIGINALS_DIR, { recursive: true });
+      const safeExt = params.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || (params.sourceType === 'video' ? 'mp4' : 'jpg');
+      const id = crypto.randomUUID();
+      const filename = `${id}.${safeExt}`;
+      const filePath = path.resolve(STICKER_ORIGINALS_DIR, filename);
+
+      const webpSha256 = crypto.createHash('sha256').update(params.webpBuffer).digest('hex');
+      const sentNode = params.sentMsg?.message as Record<string, unknown> | undefined;
+      const sentExtracted = sentNode ? extractDeletedContent(sentNode) : null;
+      const fileSha256Hex = normalizeFileSha256Hex(sentExtracted?.mediaNode?.fileSha256);
+      const sentMsgId = params.sentMsg?.key?.id;
+
+      await fs.writeFile(filePath, params.originalBuffer);
+
+      const record: StickerOriginalRecord = {
+        id,
+        filename,
+        sourceType: params.sourceType,
+        mimetype: params.mimetype,
+        sentMsgIds: sentMsgId ? [sentMsgId] : [],
+        webpSha256,
+        ...(fileSha256Hex ? { fileSha256Hex } : {}),
+        sizeBytes: params.originalBuffer.byteLength,
+        createdAt: new Date().toISOString(),
+      };
+
+      this.stickerOriginals = [record, ...this.stickerOriginals];
+
+      // Enforce count & disk size caps (oldest-first eviction)
+      let totalBytes = this.stickerOriginals.reduce((sum, r) => sum + (r.sizeBytes || 0), 0);
+      while (
+        this.stickerOriginals.length > MAX_STICKER_ORIGINALS ||
+        (this.stickerOriginals.length > 1 && totalBytes > MAX_STICKER_ORIGINALS_TOTAL_BYTES)
+      ) {
+        const evicted = this.stickerOriginals.pop();
+        if (!evicted) break;
+        totalBytes -= evicted.sizeBytes || 0;
+        const oldPath = path.resolve(STICKER_ORIGINALS_DIR, path.basename(evicted.filename));
+        if (oldPath.startsWith(STICKER_ORIGINALS_DIR + path.sep)) {
+          await fs.unlink(oldPath).catch(() => {});
+        }
+      }
+
+      await this.persistStickerOriginals();
+    } catch {
+      // Never fail sticker delivery if vault persistence hits a disk hiccup
+    }
   }
 }

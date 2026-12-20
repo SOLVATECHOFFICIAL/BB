@@ -1,0 +1,412 @@
+import { unwrapContainer } from './vivParser';
+
+export interface AntiDeleteConfig {
+  directChatsEnabled: boolean;
+  groups: Record<string, boolean>;
+}
+
+export type AntiDeleteMediaType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'sticker'
+  | 'document'
+  | 'contact'
+  | 'location'
+  | 'other';
+
+export interface AntiDeleteLogEntry {
+  id: string;
+  timestamp: string;
+  originalTimestamp?: string;
+  chatJid: string;
+  chatLabel: string;
+  isGroup: boolean;
+  senderName: string;
+  senderPhone?: string;
+  senderJid: string;
+  messageType: AntiDeleteMediaType;
+  textPreview?: string;
+  caption?: string;
+  mediaUrl?: string;
+  mimetype?: string;
+  filename?: string;
+  sizeBytes?: number;
+  dmStatus: 'sent' | 'failed' | 'skipped';
+  dmError?: string;
+  status: 'recovered' | 'missing' | 'error';
+  error?: string;
+}
+
+export interface ContactDirectoryEntry {
+  name?: string;
+  notify?: string;
+  verifiedName?: string;
+  username?: string;
+  phoneNumber?: string;
+  lid?: string;
+}
+
+export interface ExtractedDeletedContent {
+  messageType: AntiDeleteMediaType;
+  text?: string;
+  caption?: string;
+  mimetype?: string;
+  filename?: string;
+  ptt?: boolean;
+  downloadableType?: 'image' | 'video' | 'audio' | 'sticker' | 'document';
+  mediaNodeKey?:
+    | 'imageMessage'
+    | 'videoMessage'
+    | 'audioMessage'
+    | 'stickerMessage'
+    | 'documentMessage';
+  mediaNode?: Record<string, unknown>;
+  stickerAudioNode?: Record<string, unknown>;
+}
+
+const MENU_COMMAND_RE = /^\.menu(?:\s|$)/i;
+
+export function parseMenuCommand(rawText: string): boolean {
+  return MENU_COMMAND_RE.test(rawText.trim());
+}
+
+export function isDirectChatJid(chatJid: string): boolean {
+  if (!chatJid) return false;
+  if (chatJid.endsWith('@g.us')) return false;
+  if (chatJid === 'status@broadcast') return false;
+  if (chatJid.endsWith('@broadcast')) return false;
+  if (chatJid.endsWith('@newsletter')) return false;
+  return true;
+}
+
+export function isAntiDeleteEnabledForChat(
+  config: AntiDeleteConfig,
+  chatJid: string
+): boolean {
+  if (!chatJid) return false;
+  if (chatJid === 'status@broadcast' || chatJid.endsWith('@broadcast') || chatJid.endsWith('@newsletter')) {
+    return false;
+  }
+  if (chatJid.endsWith('@g.us')) {
+    return Boolean(config.groups[chatJid]);
+  }
+  return Boolean(config.directChatsEnabled);
+}
+
+export function formatPhoneDisplay(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.endsWith('@lid') || trimmed.endsWith('@g.us')) return undefined;
+  const [left] = trimmed.split('@');
+  const [digitsPart] = left.split(':');
+  const digits = digitsPart.replace(/\D/g, '');
+  if (digits.length < 7 || digits.length > 16) return undefined;
+  return `+${digits}`;
+}
+
+export function resolveSenderDisplay(params: {
+  contact?: ContactDirectoryEntry | null;
+  pushName?: string | null;
+  participantPn?: string | null;
+  senderJid?: string | null;
+  fallbackPhone?: string | null;
+}): {
+  displayName: string;
+  phoneDisplay?: string;
+  username?: string;
+} {
+  const { contact, pushName, participantPn, senderJid, fallbackPhone } = params;
+  const phoneDisplay =
+    formatPhoneDisplay(contact?.phoneNumber) ||
+    formatPhoneDisplay(participantPn) ||
+    formatPhoneDisplay(fallbackPhone) ||
+    formatPhoneDisplay(senderJid);
+
+  const clean = (v?: string | null): string | undefined => {
+    if (!v || typeof v !== 'string') return undefined;
+    const t = v.trim();
+    return t.length > 0 ? t : undefined;
+  };
+
+  const username = clean(contact?.username)?.replace(/^@+/, '');
+  const displayName =
+    clean(contact?.name) ||
+    clean(contact?.verifiedName) ||
+    clean(contact?.notify) ||
+    clean(pushName) ||
+    (username ? `@${username}` : undefined) ||
+    phoneDisplay ||
+    'Unknown Contact';
+
+  return {
+    displayName,
+    ...(phoneDisplay ? { phoneDisplay } : {}),
+    ...(username ? { username } : {}),
+  };
+}
+
+export function extractDeletedContent(
+  rawMessage: Record<string, unknown> | null | undefined
+): ExtractedDeletedContent {
+  if (!rawMessage) {
+    return { messageType: 'other' };
+  }
+
+  let current: Record<string, unknown> | null = unwrapContainer(rawMessage);
+  if (!current) {
+    return { messageType: 'other' };
+  }
+
+  // Handle editedMessage wrapper if present
+  for (let depth = 0; depth < 3; depth++) {
+    const edited = current.editedMessage as { message?: Record<string, unknown> } | undefined;
+    if (edited?.message && typeof edited.message === 'object') {
+      current = unwrapContainer(edited.message) ?? edited.message;
+      continue;
+    }
+    break;
+  }
+
+  if (typeof current.conversation === 'string' && current.conversation.trim()) {
+    return { messageType: 'text', text: current.conversation };
+  }
+
+  const ext = current.extendedTextMessage as { text?: string } | undefined;
+  if (ext && typeof ext.text === 'string' && ext.text.trim()) {
+    return { messageType: 'text', text: ext.text };
+  }
+
+  const img = current.imageMessage as Record<string, unknown> | undefined;
+  if (img && typeof img === 'object') {
+    return {
+      messageType: 'image',
+      caption: typeof img.caption === 'string' && img.caption.trim() ? img.caption : undefined,
+      mimetype: typeof img.mimetype === 'string' ? img.mimetype : 'image/jpeg',
+      downloadableType: 'image',
+      mediaNodeKey: 'imageMessage',
+      mediaNode: img,
+    };
+  }
+
+  const vid = current.videoMessage as Record<string, unknown> | undefined;
+  if (vid && typeof vid === 'object') {
+    return {
+      messageType: 'video',
+      caption: typeof vid.caption === 'string' && vid.caption.trim() ? vid.caption : undefined,
+      mimetype: typeof vid.mimetype === 'string' ? vid.mimetype : 'video/mp4',
+      downloadableType: 'video',
+      mediaNodeKey: 'videoMessage',
+      mediaNode: vid,
+    };
+  }
+
+  const aud = current.audioMessage as Record<string, unknown> | undefined;
+  if (aud && typeof aud === 'object') {
+    return {
+      messageType: 'audio',
+      mimetype: typeof aud.mimetype === 'string' ? aud.mimetype : 'audio/ogg; codecs=opus',
+      ptt: Boolean(aud.ptt),
+      downloadableType: 'audio',
+      mediaNodeKey: 'audioMessage',
+      mediaNode: aud,
+    };
+  }
+
+  const sticker = current.stickerMessage as Record<string, unknown> | undefined;
+  if (sticker && typeof sticker === 'object') {
+    const stickerAudio =
+      sticker.audioMessage && typeof sticker.audioMessage === 'object'
+        ? (sticker.audioMessage as Record<string, unknown>)
+        : undefined;
+    return {
+      messageType: 'sticker',
+      mimetype: typeof sticker.mimetype === 'string' ? sticker.mimetype : 'image/webp',
+      downloadableType: 'sticker',
+      mediaNodeKey: 'stickerMessage',
+      mediaNode: sticker,
+      ...(stickerAudio ? { stickerAudioNode: stickerAudio } : {}),
+    };
+  }
+
+  const doc = current.documentMessage as Record<string, unknown> | undefined;
+  if (doc && typeof doc === 'object') {
+    return {
+      messageType: 'document',
+      caption: typeof doc.caption === 'string' && doc.caption.trim() ? doc.caption : undefined,
+      mimetype: typeof doc.mimetype === 'string' ? doc.mimetype : 'application/octet-stream',
+      filename: typeof doc.fileName === 'string' ? doc.fileName : undefined,
+      downloadableType: 'document',
+      mediaNodeKey: 'documentMessage',
+      mediaNode: doc,
+    };
+  }
+
+  const contactMsg = current.contactMessage as { displayName?: string } | undefined;
+  if (contactMsg && typeof contactMsg === 'object') {
+    return {
+      messageType: 'contact',
+      text: contactMsg.displayName ? `Contact Card: ${contactMsg.displayName}` : 'Contact Card',
+    };
+  }
+
+  const locationMsg = current.locationMessage as {
+    name?: string;
+    address?: string;
+    degreesLatitude?: number;
+    degreesLongitude?: number;
+  } | undefined;
+  if (locationMsg && typeof locationMsg === 'object') {
+    const parts = [
+      locationMsg.name,
+      locationMsg.address,
+      typeof locationMsg.degreesLatitude === 'number' &&
+      typeof locationMsg.degreesLongitude === 'number'
+        ? `${locationMsg.degreesLatitude.toFixed(5)}, ${locationMsg.degreesLongitude.toFixed(5)}`
+        : undefined,
+    ].filter(Boolean);
+    return {
+      messageType: 'location',
+      text: parts.length > 0 ? parts.join(' · ') : 'Shared Location',
+    };
+  }
+
+  return { messageType: 'other' };
+}
+
+function formatMessageTypeLabel(type: AntiDeleteMediaType, ptt?: boolean): string {
+  switch (type) {
+    case 'text':
+      return 'Text Message';
+    case 'image':
+      return 'Image';
+    case 'video':
+      return 'Video';
+    case 'audio':
+      return ptt ? 'Voice Note' : 'Audio';
+    case 'sticker':
+      return 'Sticker';
+    case 'document':
+      return 'Document';
+    case 'contact':
+      return 'Contact Card';
+    case 'location':
+      return 'Location';
+    default:
+      return 'Message';
+  }
+}
+
+export function buildAntiDeleteReport(params: {
+  senderName: string;
+  senderPhone?: string;
+  senderUsername?: string;
+  isGroup: boolean;
+  groupName?: string;
+  messageType: AntiDeleteMediaType;
+  ptt?: boolean;
+  text?: string;
+  caption?: string;
+  filename?: string;
+  sentAtLabel?: string;
+  deletedAtLabel: string;
+  mediaFailedNote?: string;
+}): string {
+  const lines: string[] = ['🗑️ *Deleted Message Recovered*'];
+
+  const senderDetails: string[] = [params.senderName];
+  if (params.senderUsername && !params.senderName.includes(params.senderUsername)) {
+    senderDetails.push(`@${params.senderUsername}`);
+  }
+  if (params.senderPhone && !params.senderName.includes(params.senderPhone)) {
+    senderDetails.push(params.senderPhone);
+  }
+  lines.push(`*From:* ${senderDetails.join(' · ')}`);
+
+  lines.push(
+    params.isGroup
+      ? `*Source:* Group — ${params.groupName || 'Unknown Group'}`
+      : '*Source:* 1v1 Private Chat'
+  );
+
+  lines.push(`*Type:* ${formatMessageTypeLabel(params.messageType, params.ptt)}`);
+
+  if (params.filename) {
+    lines.push(`*File:* ${params.filename}`);
+  }
+  if (params.sentAtLabel) {
+    lines.push(`*Sent:* ${params.sentAtLabel}`);
+  }
+  lines.push(`*Deleted:* ${params.deletedAtLabel}`);
+
+  if (params.text) {
+    lines.push('', `*Message:*\n${params.text}`);
+  } else if (params.caption) {
+    lines.push('', `*Caption:*\n${params.caption}`);
+  }
+
+  if (params.mediaFailedNote) {
+    lines.push('', `_${params.mediaFailedNote}_`);
+  }
+
+  return lines.join('\n');
+}
+
+export function buildBotMenuText(params: {
+  autoReactEmojiCount: number;
+  autoReactEnabledGroups: number;
+  totalGroups: number;
+  antiDeleteDirectEnabled: boolean;
+  antiDeleteEnabledGroups: number;
+  antiEditDirectEnabled?: boolean;
+  antiEditEnabledGroups?: number;
+  statusAutoViewEnabled?: boolean;
+  statusAutoLikeEnabled?: boolean;
+  statusLikeEmoji?: string;
+  autoReplyEnabled?: boolean;
+  autoReplyRuleCount?: number;
+  greetingEnabledGroups?: number;
+  backupEnabled?: boolean;
+  deviceProfileLabel?: string;
+}): string {
+  const autoEditText = `1v1 ${params.antiEditDirectEnabled ? 'ON' : 'OFF'} · ${
+    params.antiEditEnabledGroups ?? 0
+  }/${params.totalGroups} groups ON`;
+  const statusText = params.statusAutoViewEnabled
+    ? params.statusAutoLikeEnabled
+      ? 'Auto-View ON · Auto-Like ON (💚)'
+      : 'Auto-View ON · Auto-Like OFF'
+    : 'Auto-View OFF · Auto-Like OFF';
+  const autoReplyText = `${params.autoReplyEnabled ? 'ON' : 'OFF'} · ${
+    params.autoReplyRuleCount ?? 0
+  } rule${(params.autoReplyRuleCount ?? 0) === 1 ? '' : 's'}`;
+
+  const lines: string[] = [
+    '🤖 *CipherBot Command Menu*',
+    '_6 active commands · 6 live modules_',
+    '',
+    '*Commands (reply/type):*',
+    '1. *.menu* — Show this command list & live status',
+    '2. *.send* — Reply to any status (photo, video, text, or audio) to send it cleanly with no extra text; deletes .send instantly',
+    '3. *.sticker* — Reply to a photo or video to make a full square sticker (no side bars; up to 10s animation + 30s sound); keeps the full original saved privately & deletes .sticker instantly',
+    '4. *.antisticker* — Reply to any sticker to restore the FULL original photo/video & sound if saved (works on forwards/favorites), or convert cleanly to PNG/MP4; deletes .antisticker instantly',
+    '5. *.tagall [message]* — Silent hidden mention for all group members (groups only, auto-deletes trigger)',
+    '6. *open* / *.open* — Reply to a View-Once photo, video, or voice note to save & forward to Self DM',
+    '',
+    '*Live Modules (managed on dashboard):*',
+    `• *Auto-React:* ${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups ON`,
+    `• *Auto-Reply:* ${autoReplyText}`,
+    `• *Greetings:* ${params.greetingEnabledGroups ?? 0} admin group${(params.greetingEnabledGroups ?? 0) === 1 ? '' : 's'} ON`,
+    `• *24h Backup:* ${params.backupEnabled === false ? 'OFF' : 'ON'} (auto catch-up)`,
+    `• *Anti-Delete:* 1v1 Chats ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups ON`,
+    `• *Anti-Edit:* ${autoEditText}`,
+    `• *Status:* ${statusText}`,
+  ];
+
+  if (params.deviceProfileLabel) {
+    lines.push('', `_Link mode: ${params.deviceProfileLabel}_`);
+  }
+
+  return lines.join('\n');
+}

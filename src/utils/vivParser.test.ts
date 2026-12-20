@@ -4,6 +4,7 @@ import {
   extractMessageText,
   extractQuotedContext,
   extractQuotedMessage,
+  hasViewOnceWrapper,
   isVivCommand,
   mergeQuotedWithStoredMessage,
   normalizeOwnerDmJid,
@@ -11,24 +12,43 @@ import {
   unwrapViewOnceMedia,
 } from './vivParser';
 
-test('isVivCommand matches open, .vv, and .viv commands strictly', () => {
-  assert.equal(isVivCommand('.viv'), true);
-  assert.equal(isVivCommand('  .VIV  '), true);
-  assert.equal(isVivCommand('.vv'), true);
-  assert.equal(isVivCommand('  .VV '), true);
+test('isVivCommand matches open and .open commands strictly', () => {
   assert.equal(isVivCommand('open'), true);
-  assert.equal(isVivCommand('  OPEN  '), true);
+  assert.equal(isVivCommand('.open'), true);
+  assert.equal(isVivCommand('  .OPEN  '), true);
+  assert.equal(isVivCommand('open now'), true);
+  assert.equal(isVivCommand('.open now'), true);
+  assert.equal(isVivCommand('.viv'), false);
+  assert.equal(isVivCommand('.vv'), false);
   assert.equal(isVivCommand('.ping'), false);
   assert.equal(isVivCommand('hello open'), false);
   assert.equal(isVivCommand('opened'), false);
 });
 
-test('sanitizePhoneForPairing strips formatting and validates digit length', () => {
+test('sanitizePhoneForPairing strips formatting and normalizes with selected country code', () => {
   const valid = sanitizePhoneForPairing('+1 (555) 234-5678');
   assert.equal(valid.ok, true);
   if (valid.ok) {
     assert.equal(valid.digits, '15552345678');
   }
+
+  const ng11WithZero = sanitizePhoneForPairing('07083838373', '234');
+  assert.deepEqual(ng11WithZero, { ok: true, digits: '2347083838373' });
+
+  const ng10NoZero = sanitizePhoneForPairing('9063248637', '234');
+  assert.deepEqual(ng10NoZero, { ok: true, digits: '2349063248637' });
+
+  const ng11NoZero = sanitizePhoneForPairing('90632486373', '234');
+  assert.deepEqual(ng11NoZero, { ok: true, digits: '23490632486373' });
+
+  const ng12WithZero = sanitizePhoneForPairing('070838383737', '234');
+  assert.deepEqual(ng12WithZero, { ok: true, digits: '23470838383737' });
+
+  const alreadyHasCode = sanitizePhoneForPairing('+234 0708 383 8373', '234');
+  assert.deepEqual(alreadyHasCode, { ok: true, digits: '2347083838373' });
+
+  const ivoryCoast = sanitizePhoneForPairing('0701020304', '225');
+  assert.deepEqual(ivoryCoast, { ok: true, digits: '2250701020304' });
 
   const short = sanitizePhoneForPairing('12345');
   assert.equal(short.ok, false);
@@ -145,46 +165,42 @@ test('unwrapViewOnceMedia and mergeQuotedWithStoredMessage handle viewOnce voice
   assert.ok(unwrapped);
   assert.equal(unwrapped?.mediaType, 'audio');
   assert.equal(unwrapped?.ptt, true);
+  assert.equal(unwrapped?.mimetype, 'audio/ogg; codecs=opus');
   assert.equal(unwrapped?.mediaNode.directPath, '/v/t62.7117-24/ptt-vo');
   assert.equal(unwrapped?.mediaNode.url, 'https://mmg.whatsapp.net/v/t62.7117-24/ptt-vo');
 });
 
-
-test('unwrapViewOnceMedia and mergeQuotedWithStoredMessage handle viewOnce voice notes, deviceSentMessage, and empty keys', () => {
-  const voiceOriginal = {
-    deviceSentMessage: {
+test('hasViewOnceWrapper and unwrapViewOnceMedia handle group ephemeral wrappers and directPath without leading slash', () => {
+  const emptyQuotedStub = {
+    ephemeralMessage: {
       message: {
-        viewOnceMessageV2Extension: {
+        viewOnceMessageV2: {},
+      },
+    },
+  };
+  assert.equal(hasViewOnceWrapper(emptyQuotedStub), true);
+  assert.equal(unwrapViewOnceMedia(emptyQuotedStub), null);
+
+  const groupVideo = {
+    groupStatusMessageV2: {
+      message: {
+        viewOnceMessageV2: {
           message: {
-            audioMessage: {
-              mimetype: 'audio/ogg; codecs=opus',
-              ptt: true,
-              mediaKey: new Uint8Array([9, 8, 7]),
-              directPath: '/v/t62.7117-24/ptt-vo',
+            videoMessage: {
+              mediaKey: new Uint8Array([4, 5, 6]),
+              directPath: 'v/t62.7161-24/group-vid',
             },
           },
         },
       },
     },
   };
-
-  const strippedQuotedWithEmptyKeys = {
-    audioMessage: {
-      mimetype: '',
-      ptt: true,
-      viewOnce: true,
-      mediaKey: new Uint8Array(0),
-      directPath: '',
-      url: '',
-    },
-  };
-
-  const merged = mergeQuotedWithStoredMessage(strippedQuotedWithEmptyKeys, voiceOriginal);
-  const unwrapped = unwrapViewOnceMedia(merged);
+  const unwrapped = unwrapViewOnceMedia(groupVideo);
   assert.ok(unwrapped);
-  assert.equal(unwrapped?.mediaType, 'audio');
-  assert.equal(unwrapped?.ptt, true);
-  assert.equal(unwrapped?.mediaNode.directPath, '/v/t62.7117-24/ptt-vo');
-  assert.equal(unwrapped?.mediaNode.url, 'https://mmg.whatsapp.net/v/t62.7117-24/ptt-vo');
+  assert.equal(unwrapped?.mediaType, 'video');
+  assert.equal(unwrapped?.mediaNode.directPath, '/v/t62.7161-24/group-vid');
+  assert.equal(
+    unwrapped?.mediaNode.url,
+    'https://mmg.whatsapp.net/v/t62.7161-24/group-vid'
+  );
 });
-
