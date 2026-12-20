@@ -601,7 +601,9 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
     case '.signature':
       return { kind: 'signature' };
     case '.share':
+    case '.website':
       return { kind: 'share' };
+    case '.plan':
     case '.plans':
     case '.buy':
       return { kind: 'plans' };

@@ -21,6 +21,22 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
 import {
+  buildExpireCardText,
+  buildOwnerCardText,
+  buildPlansCardText,
+  buildShareCardText,
+  buildSignatureCardText,
+  resolvePhantomPublicUrl,
+  type LiveLicenseCardInput,
+} from '../src/utils/brandCards.ts';
+import { getAdminFirestore, isSuperAdminEmail } from './firebaseAdmin.ts';
+import { getBankPaymentDetails, getPlans } from './subscriptionService.ts';
+import {
+  LIFETIME_PLAN_ID,
+  LIFETIME_PLAN_NAME,
+  type SubscriptionStatus,
+} from '../src/utils/subscription.ts';
+import {
   appendSharedWarningHistory,
   claimRandomGroupAction,
   clearSharedGroupWarnings,
@@ -4734,22 +4750,45 @@ export class BaileysManager {
     });
 
     await this.reactAndDeleteCommand(sock, msg.key);
+    await this.sendBrandedCard(sock, chatJid, menuText, { imageKind: 'logo' });
+  }
 
-    try {
-      let sent: WAMessage | undefined;
+  private async loadBrandImageBuffer(kind: 'logo' | 'og'): Promise<Buffer | null> {
+    const candidates =
+      kind === 'og'
+        ? [
+            path.resolve(process.cwd(), 'public', 'og-image.png'),
+            path.resolve(process.cwd(), 'dist', 'og-image.png'),
+            path.resolve(process.cwd(), PHANTOM_BRAND.logoRepoPath),
+          ]
+        : [
+            path.resolve(process.cwd(), PHANTOM_BRAND.logoRepoPath),
+            path.resolve(process.cwd(), 'public', 'icons', 'phantom-512.png'),
+            path.resolve(process.cwd(), 'public', 'og-image.png'),
+          ];
+    for (const filePath of candidates) {
       try {
-        const logoPath = path.resolve(
-          process.cwd(),
-          PHANTOM_BRAND.logoRepoPath
-        );
-        const logoBuf = await fs.readFile(logoPath);
-        sent = await sock.sendMessage(chatJid, {
-          image: logoBuf,
-          caption: menuText,
-        });
+        const buf = await fs.readFile(filePath);
+        if (buf.length > 0) return buf;
       } catch {
-        sent = await sock.sendMessage(chatJid, { text: menuText });
+        // Try next candidate
       }
+    }
+    return null;
+  }
+
+  private async sendBrandedCard(
+    sock: WASocket,
+    chatJid: string,
+    caption: string,
+    options?: {
+      imageKind?: 'logo' | 'og';
+      externalAdReplyUrl?: string;
+      externalAdReplyTitle?: string;
+      externalAdReplyBody?: string;
+    }
+  ): Promise<void> {
+    const trackSent = (sent: WAMessage | undefined) => {
       const sentId = sent?.key?.id;
       if (sentId) {
         this.menuSentIds.add(sentId);
@@ -4758,8 +4797,160 @@ export class BaileysManager {
           if (oldest) this.menuSentIds.delete(oldest);
         }
       }
+    };
+
+    try {
+      const imageKind = options?.imageKind ?? 'logo';
+      const imageBuf = await this.loadBrandImageBuffer(imageKind);
+      let sent: WAMessage | undefined;
+
+      if (imageBuf && options?.externalAdReplyUrl) {
+        const thumbBuf = (await this.loadBrandImageBuffer('logo')) ?? imageBuf;
+        try {
+          sent = await sock.sendMessage(chatJid, {
+            image: imageBuf,
+            caption,
+            contextInfo: {
+              externalAdReply: {
+                title: options.externalAdReplyTitle || PHANTOM_BRAND.fullBrand,
+                body: options.externalAdReplyBody || PHANTOM_BRAND.tagline,
+                mediaType: 1,
+                renderLargerThumbnail: true,
+                showAdAttribution: false,
+                thumbnail: thumbBuf,
+                sourceUrl: options.externalAdReplyUrl,
+                mediaUrl: options.externalAdReplyUrl,
+              },
+            },
+          });
+        } catch {
+          sent = await sock.sendMessage(chatJid, { image: imageBuf, caption });
+        }
+      } else if (imageBuf) {
+        try {
+          sent = await sock.sendMessage(chatJid, { image: imageBuf, caption });
+        } catch {
+          sent = await sock.sendMessage(chatJid, { text: caption });
+        }
+      } else {
+        sent = await sock.sendMessage(chatJid, { text: caption });
+      }
+
+      trackSent(sent);
     } catch {
-      // Ignore send errors on menu reply
+      // Ignore send errors on branded card reply
+    }
+  }
+
+  private async getLiveUserLicenseSnapshot(): Promise<LiveLicenseCardInput> {
+    const toIsoDate = (raw: unknown): string | null => {
+      if (!raw) return null;
+      if (typeof raw === 'string' && raw.trim()) return raw.trim();
+      if (
+        typeof raw === 'object' &&
+        raw !== null &&
+        'toDate' in raw &&
+        typeof (raw as { toDate?: unknown }).toDate === 'function'
+      ) {
+        return (raw as { toDate: () => Date }).toDate().toISOString();
+      }
+      return null;
+    };
+
+    const siteUrl = resolvePhantomPublicUrl();
+    const db = getAdminFirestore();
+    if (!db || !this.ownerUid || this.ownerUid === 'default') {
+      return {
+        planName: this.licenseConfig.planName || 'None',
+        status: this.licenseConfig.active ? 'active' : 'none',
+        isAdmin: false,
+        isLifetime: false,
+        expiresAt: this.licenseConfig.expiresAt,
+        trialExpiresAt: null,
+        accountSuspended: false,
+        suspensionReason: null,
+        source: 'local',
+        siteUrl,
+      };
+    }
+
+    try {
+      const [userSnap, subSnap, adminSnap] = await Promise.all([
+        db.collection('users').doc(this.ownerUid).get(),
+        db.collection('subscriptions').doc(this.ownerUid).get(),
+        db.collection('admins').doc(this.ownerUid).get(),
+      ]);
+
+      const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+      const subData = subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined;
+      const email = typeof userData?.email === 'string' ? userData.email : null;
+      const isAdminFlag = Boolean(adminSnap.exists || isSuperAdminEmail(email));
+      const accountSuspended = !isAdminFlag && userData?.accountStatus === 'suspended';
+      const suspensionReason =
+        accountSuspended && typeof userData?.suspensionReason === 'string'
+          ? userData.suspensionReason
+          : null;
+
+      if (isAdminFlag) {
+        return {
+          planName: 'Admin Unlimited',
+          status: 'active',
+          isAdmin: true,
+          isLifetime: true,
+          expiresAt: null,
+          trialExpiresAt: null,
+          accountSuspended: false,
+          suspensionReason: null,
+          source: 'firestore',
+          siteUrl,
+        };
+      }
+
+      const rawStatus = typeof subData?.status === 'string' ? subData.status : 'none';
+      const status: SubscriptionStatus =
+        rawStatus === 'active' ||
+        rawStatus === 'trial_active' ||
+        rawStatus === 'trial_expired' ||
+        rawStatus === 'expired'
+          ? rawStatus
+          : 'none';
+      const isLifetime = Boolean(subData?.isLifetime || subData?.planId === LIFETIME_PLAN_ID);
+      const planName =
+        typeof subData?.planName === 'string' && subData.planName.trim()
+          ? subData.planName.trim()
+          : isLifetime
+          ? LIFETIME_PLAN_NAME
+          : status === 'trial_active' || status === 'trial_expired'
+          ? '30-Minute Free Trial'
+          : 'No active plan';
+      const expiresAt = toIsoDate(subData?.expiresAt);
+      const trialExpiresAt = toIsoDate(subData?.trialExpiresAt);
+
+      return {
+        planName,
+        status,
+        isAdmin: false,
+        isLifetime,
+        expiresAt,
+        trialExpiresAt,
+        accountSuspended,
+        suspensionReason,
+        source: 'firestore',
+        siteUrl,
+      };
+    } catch {
+      return {
+        planName: this.licenseConfig.planName || 'None',
+        status: this.licenseConfig.active ? 'active' : 'none',
+        isAdmin: false,
+        isLifetime: false,
+        expiresAt: this.licenseConfig.expiresAt,
+        trialExpiresAt: null,
+        accountSuspended: false,
+        suspensionReason: null,
+        source: 'local',
+        siteUrl,
+      };
     }
   }
 
@@ -8792,65 +8983,78 @@ export class BaileysManager {
         }
 
         case 'owner': {
-          const lc = this.licenseConfig;
-          const lines = [
-            `👤 *${lc.ownerName}*`,
-            lc.ownerContact ? `• Contact: ${lc.ownerContact}` : null,
-            lc.ownerWebsite ? `• Web: ${lc.ownerWebsite}` : null,
-            `• Plan: *${lc.planName}* (${lc.source === 'firebase' ? 'Firebase Cloud' : 'Local Preview'})`,
-          ].filter(Boolean);
-          await sock.sendMessage(chatJid, { text: lines.join('\n') });
+          const siteUrl = resolvePhantomPublicUrl();
+          const [liveLicense, bankInfo] = await Promise.all([
+            this.getLiveUserLicenseSnapshot(),
+            getBankPaymentDetails().catch(() => null),
+          ]);
+          const cardText = buildOwnerCardText({
+            ownerName: this.licenseConfig.ownerName,
+            ownerContact:
+              bankInfo?.details.whatsappSupportNumber || this.licenseConfig.ownerContact,
+            ownerWebsite: this.licenseConfig.ownerWebsite || siteUrl,
+            planName: liveLicense.isAdmin ? 'Admin Unlimited' : liveLicense.planName,
+            isCloudBacked: liveLicense.source === 'firestore',
+            siteUrl,
+          });
+          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
           break;
         }
 
         case 'signature': {
-          await sock.sendMessage(chatJid, {
-            text: `✅ *${PHANTOM_BRAND.fullBrand} Official Signature*\nOwner: *${this.licenseConfig.ownerName}*\nEdition: *${this.licenseConfig.planName}*\nEngine: *Baileys + Gemini API*`,
+          const siteUrl = resolvePhantomPublicUrl();
+          const liveLicense = await this.getLiveUserLicenseSnapshot();
+          const cardText = buildSignatureCardText({
+            ownerName: this.licenseConfig.ownerName,
+            planName: liveLicense.planName,
+            isAdmin: liveLicense.isAdmin,
+            siteUrl,
           });
+          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
           break;
         }
 
         case 'share': {
-          await sock.sendMessage(chatJid, {
-            text: [
-              `⚡ *${PHANTOM_BRAND.fullBrand} — WhatsApp Automation*`,
-              '• Anti-Delete & Anti-Edit (DM recovery)',
-              '• View-Once Vault & Auto-Capture',
-              '• Status Auto-View, Auto-Like & *Scheduled Status*',
-              '• Full-quality `.sticker` / `.antisticker`',
-              '• Group Security (Anti-Link, Anti-Bot, Anti-Status, Warns)',
-              '• `.ai` & `.read` OCR powered by Gemini',
-              '• 24h Offline Backup + Find & Reconnect',
-            ].join('\n'),
+          const siteUrl = resolvePhantomPublicUrl();
+          const shareText = buildShareCardText(siteUrl);
+          await this.sendBrandedCard(sock, chatJid, shareText, {
+            imageKind: 'og',
+            externalAdReplyUrl: siteUrl,
+            externalAdReplyTitle: `${PHANTOM_BRAND.fullBrand} — WhatsApp Automation`,
+            externalAdReplyBody: PHANTOM_BRAND.description,
           });
           break;
         }
 
         case 'plans': {
-          const lc = this.licenseConfig;
-          const lines = [
-            `💳 *${PHANTOM_BRAND.productName} Licence Plans*`,
-            ...lc.plans.map(
-              (p) => `• *${p.name}* — ${p.priceLabel} (${p.durationDays}d)\n  _${p.features}_`
-            ),
-            '',
-            lc.paymentNote,
-            lc.ownerContact ? `Contact: ${lc.ownerContact}` : '',
-          ].filter(Boolean);
-          await sock.sendMessage(chatJid, { text: lines.join('\n') });
+          const siteUrl = resolvePhantomPublicUrl();
+          const [plansResult, bankInfo] = await Promise.all([
+            getPlans(false).catch(() => ({
+              plans: [],
+              source: 'base_templates' as const,
+              adminConfigured: false,
+            })),
+            getBankPaymentDetails().catch(() => null),
+          ]);
+          const cardText = buildPlansCardText({
+            plans: plansResult.plans,
+            source: plansResult.source,
+            supportContact:
+              bankInfo?.details.whatsappSupportNumber || this.licenseConfig.ownerContact,
+            instructions: bankInfo?.details.instructions || this.licenseConfig.paymentNote,
+            siteUrl,
+          });
+          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
           break;
         }
 
         case 'expire': {
-          const lc = this.licenseConfig;
-          const expiryText = lc.expiresAt
-            ? Date.parse(lc.expiresAt) > Date.now()
-              ? `${formatCountdown(lc.expiresAt)} remaining`
-              : 'Expired'
-            : 'No expiration set (Preview mode)';
-          await sock.sendMessage(chatJid, {
-            text: `🔐 *License Status*\n• Plan: *${lc.planName}*\n• Status: *${lc.active ? 'Active' : 'Inactive'}*\n• Source: *${lc.source === 'firebase' ? 'Firebase Cloud' : 'Local (Firebase-ready)'}*\n• Validity: *${expiryText}*`,
+          const liveLicense = await this.getLiveUserLicenseSnapshot();
+          const cardText = buildExpireCardText({
+            ...liveLicense,
+            nowMs: Date.now(),
           });
+          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
           break;
         }
 
