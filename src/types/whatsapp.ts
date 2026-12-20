@@ -81,6 +81,29 @@ export interface VivLogEntry {
   detail: string;
 }
 
+export type SavedSessionStatus =
+  | 'active'
+  | 'reconnectable'
+  | 'expired'
+  | 'unverified';
+
+export interface SavedSessionSummary {
+  id: string;
+  jid: string;
+  name: string;
+  phone: string;
+  deviceProfile: DeviceProfile;
+  lastConnectedAt: string | null;
+  lastBackedUpAt: string;
+  source: 'active' | 'archive';
+  hasValidCreds: boolean;
+  keyFileCount: number;
+  status: SavedSessionStatus;
+  statusDetail: string;
+  canReconnectWithoutCode: boolean;
+  pendingCommandsCount: number;
+}
+
 export interface WhatsAppStateSnapshot {
   status: WhatsAppConnectionStatus;
   socketLive: boolean;
@@ -90,6 +113,11 @@ export interface WhatsAppStateSnapshot {
   pairingConfirmedByServer: boolean;
   connectedUser: { jid: string; name: string } | null;
   hasSavedSession: boolean;
+  hasEverConnected: boolean;
+  savedSessions: SavedSessionSummary[];
+  sessionsDiscovering: boolean;
+  lastSessionDiscoveryAt: string | null;
+  lastSessionDiscoveryError: string | null;
   removedFromPhone: boolean;
   lastConnectedAt: string | null;
   deviceProfile: DeviceProfile;

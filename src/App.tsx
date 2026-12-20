@@ -40,6 +40,11 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   pairingConfirmedByServer: false,
   connectedUser: null,
   hasSavedSession: false,
+  hasEverConnected: false,
+  savedSessions: [],
+  sessionsDiscovering: false,
+  lastSessionDiscoveryAt: null,
+  lastSessionDiscoveryError: null,
   removedFromPhone: false,
   lastConnectedAt: null,
   deviceProfile: 'ubuntu',
@@ -373,6 +378,51 @@ export default function App() {
     } catch {
       setServerOnline(false);
       setWhatsappActionError('Network error while reconnecting WhatsApp.');
+    } finally {
+      setWhatsappBusy(false);
+    }
+  }, []);
+
+  const handleDiscoverSessions = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/sessions/discover', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(
+          data.error || 'Failed to scan saved WhatsApp connections.'
+        );
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while scanning saved connections.');
+    }
+  }, []);
+
+  const handleRestoreSession = useCallback(async (sessionId: string) => {
+    setWhatsappBusy(true);
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/sessions/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(
+          data.error || 'Failed to reconnect selected WhatsApp connection.'
+        );
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while reconnecting saved connection.');
     } finally {
       setWhatsappBusy(false);
     }
@@ -927,6 +977,8 @@ export default function App() {
             onConnectQr={handleConnectQr}
             onConnectPairing={handleConnectPairing}
             onReconnect={handleReconnectWhatsApp}
+            onDiscoverSessions={handleDiscoverSessions}
+            onRestoreSession={handleRestoreSession}
             onRefreshStatus={handleRefreshStatus}
             onUpdateBot={handleUpdateBot}
             onNavigateTab={setActiveTab}

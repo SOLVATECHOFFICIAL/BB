@@ -7,6 +7,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCw,
+  Search,
   ShieldCheck,
   WifiOff,
   Wrench,
@@ -16,6 +17,7 @@ import { ALL_COUNTRIES, detectDefaultCountryIso } from '../utils/countries';
 import {
   type AppTabId,
   type DeviceProfile,
+  type SavedSessionSummary,
   type WhatsAppStateSnapshot,
   formatReadablePhone,
   formatShortTime,
@@ -36,9 +38,44 @@ interface PairTabViewProps {
     countryCode?: string
   ) => void;
   onReconnect: () => void;
+  onDiscoverSessions: () => void;
+  onRestoreSession: (sessionId: string) => void;
   onRefreshStatus: () => void;
   onUpdateBot: () => void;
   onNavigateTab: (tab: AppTabId) => void;
+}
+
+function getSessionStatusStyle(status: SavedSessionSummary['status']): {
+  label: string;
+  textClass: string;
+  dotClass: string;
+} {
+  if (status === 'active') {
+    return {
+      label: 'Live Now',
+      textClass: 'text-emerald-400',
+      dotClass: 'bg-emerald-400',
+    };
+  }
+  if (status === 'reconnectable') {
+    return {
+      label: 'No Code Needed',
+      textClass: 'text-emerald-400',
+      dotClass: 'bg-emerald-400',
+    };
+  }
+  if (status === 'unverified') {
+    return {
+      label: 'Saved Backup',
+      textClass: 'text-amber-300',
+      dotClass: 'bg-amber-400',
+    };
+  }
+  return {
+    label: 'Code Needed',
+    textClass: 'text-rose-400',
+    dotClass: 'bg-rose-400',
+  };
 }
 
 export function PairTabView({
@@ -51,6 +88,8 @@ export function PairTabView({
   onConnectQr,
   onConnectPairing,
   onReconnect,
+  onDiscoverSessions,
+  onRestoreSession,
   onRefreshStatus,
   onUpdateBot,
 }: PairTabViewProps) {
@@ -59,6 +98,7 @@ export function PairTabView({
   const [phoneInput, setPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [manualPairView, setManualPairView] = useState(false);
+  const [showDiscoveryPanel, setShowDiscoveryPanel] = useState(false);
 
   const selectedCountry = useMemo(
     () => ALL_COUNTRIES.find((c) => c.iso === countryIso) ?? ALL_COUNTRIES[0],
@@ -76,6 +116,16 @@ export function PairTabView({
   const displayError = actionError || state.lastError;
   const isUpdating = updatingBot || state.botUpdating;
 
+  // Only show Reconnect / Find & Reconnect if this user has connected before.
+  const canShowSavedRecovery =
+    Boolean(state.hasEverConnected) ||
+    Boolean(state.hasSavedSession) ||
+    state.savedSessions.length > 0;
+
+  const hasReconnectableFallback =
+    Boolean(state.hasSavedSession) ||
+    state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired');
+
   const showRepairPanel =
     (!isReallyConnected &&
       (!state.hasSavedSession ||
@@ -88,6 +138,11 @@ export function PairTabView({
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
     onConnectPairing(phoneInput, 'ubuntu', selectedCountry.dialCode);
+  };
+
+  const handleFindAndReconnect = () => {
+    setShowDiscoveryPanel(true);
+    onDiscoverSessions();
   };
 
   const handleCopyCode = async () => {
@@ -198,6 +253,22 @@ export function PairTabView({
                 Repair Link
               </button>
             </div>
+
+            {canShowSavedRecovery && (
+              <button
+                type="button"
+                data-testid="find-reconnect-button"
+                disabled={state.sessionsDiscovering || !serverOnline}
+                onClick={handleFindAndReconnect}
+                className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-xl bg-[#0A0E14] hover:bg-[#17212E] disabled:opacity-50 text-emerald-300 border border-emerald-500/25"
+              >
+                <Search
+                  className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
+                  aria-hidden="true"
+                />
+                {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
+              </button>
+            )}
           </div>
         )}
 
@@ -230,6 +301,22 @@ export function PairTabView({
                 Repair Link
               </button>
             </div>
+
+            {canShowSavedRecovery && (
+              <button
+                type="button"
+                data-testid="find-reconnect-button"
+                disabled={state.sessionsDiscovering || !serverOnline}
+                onClick={handleFindAndReconnect}
+                className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium rounded-xl bg-[#0A0E14] hover:bg-[#17212E] disabled:opacity-50 text-emerald-300 border border-emerald-500/25"
+              >
+                <Search
+                  className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
+                  aria-hidden="true"
+                />
+                {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
+              </button>
+            )}
           </div>
         )}
 
@@ -239,20 +326,58 @@ export function PairTabView({
             {state.removedFromPhone && (
               <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 px-3 py-2.5 flex items-center gap-2 text-xs text-rose-200">
                 <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                Removed on phone — pair again.
+                Removed on phone — pair again or check saved links.
               </div>
             )}
 
-            {(state.hasSavedSession || isReallyConnected) && !state.removedFromPhone && (
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400">Repair device link</span>
-                <button
-                  type="button"
-                  onClick={() => setManualPairView(false)}
-                  className="text-emerald-400 font-medium"
-                >
-                  Cancel
-                </button>
+            {/* Quick Escape Hatch for Returning Users (if Repair Link was tapped by mistake) */}
+            {canShowSavedRecovery && (
+              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-slate-300 font-medium">
+                    Tapped Repair by mistake?
+                  </span>
+                  {(state.hasSavedSession || isReallyConnected) && !state.removedFromPhone && (
+                    <button
+                      type="button"
+                      onClick={() => setManualPairView(false)}
+                      className="text-slate-400 hover:text-slate-200 font-medium"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {hasReconnectableFallback && (
+                    <button
+                      type="button"
+                      disabled={busyAction || !serverOnline}
+                      onClick={() => {
+                        setManualPairView(false);
+                        onReconnect();
+                      }}
+                      className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] disabled:opacity-50 text-emerald-300 border border-emerald-500/30"
+                    >
+                      <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      Reconnect
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="find-reconnect-button"
+                    disabled={state.sessionsDiscovering || !serverOnline}
+                    onClick={handleFindAndReconnect}
+                    className={`min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-50 text-emerald-300 border border-emerald-500/30 ${
+                      !hasReconnectableFallback ? 'sm:col-span-2' : ''
+                    }`}
+                  >
+                    <Search
+                      className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
+                      aria-hidden="true"
+                    />
+                    {state.sessionsDiscovering ? 'Scanning...' : 'Find & Reconnect'}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -412,6 +537,112 @@ export function PairTabView({
         )}
       </section>
 
+      {/* Discovered Saved Connections Panel (only for returning users after tapping Find & Reconnect) */}
+      {canShowSavedRecovery && (showDiscoveryPanel || state.sessionsDiscovering) && (
+        <section
+          data-testid="saved-sessions-panel"
+          className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">Saved Connections</h2>
+              <p className="text-[11px] font-mono text-slate-400">
+                {state.sessionsDiscovering
+                  ? 'Checking WhatsApp for links that work without a code...'
+                  : state.lastSessionDiscoveryAt
+                  ? `Checked ${formatShortTime(state.lastSessionDiscoveryAt)} · checks 24h backup on connect`
+                  : 'Checks which links can reconnect without a code'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowDiscoveryPanel(false)}
+              className="text-xs text-slate-400 hover:text-slate-200 px-2 py-1"
+            >
+              Hide
+            </button>
+          </div>
+
+          {state.lastSessionDiscoveryError && (
+            <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-xl px-3 py-2">
+              {state.lastSessionDiscoveryError}
+            </p>
+          )}
+
+          {state.sessionsDiscovering && state.savedSessions.length === 0 && (
+            <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-4 text-xs text-slate-400 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" aria-hidden="true" />
+              Checking saved WhatsApp links...
+            </div>
+          )}
+
+          {!state.sessionsDiscovering && state.savedSessions.length === 0 && (
+            <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3.5 text-xs text-slate-400">
+              No saved WhatsApp links found on this server yet.
+            </div>
+          )}
+
+          {state.savedSessions.length > 0 && (
+            <div className="space-y-2">
+              {state.savedSessions.map((session) => {
+                const badge = getSessionStatusStyle(session.status);
+                const canConnect =
+                  session.canReconnectWithoutCode && session.status !== 'expired';
+                return (
+                  <div
+                    key={session.id}
+                    className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${badge.dotClass}`}
+                          aria-hidden="true"
+                        />
+                        <span className="text-sm font-semibold text-slate-100 truncate">
+                          {session.name}
+                        </span>
+                        <span className={`text-[11px] font-mono ${badge.textClass}`}>
+                          {badge.label}
+                        </span>
+                        {session.pendingCommandsCount > 0 && (
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/25">
+                            {session.pendingCommandsCount} pending cmd
+                            {session.pendingCommandsCount === 1 ? '' : 's'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs font-mono text-slate-400 tabular-nums">
+                        {session.phone} ·{' '}
+                        {session.deviceProfile === 'android'
+                          ? 'Android · CipherBot'
+                          : 'Chrome · CipherBot'}
+                      </p>
+                      <p className="text-[11px] text-slate-500">{session.statusDetail}</p>
+                    </div>
+
+                    {canConnect && (
+                      <button
+                        type="button"
+                        disabled={busyAction || state.sessionsDiscovering || !serverOnline}
+                        onClick={() => {
+                          setManualPairView(false);
+                          onRestoreSession(session.id);
+                        }}
+                        className="min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] whitespace-nowrap shrink-0"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {session.status === 'active' ? 'Check Backup' : 'Connect'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Compact Live Update Bar */}
       <section className="rounded-2xl bg-[#111822] border border-slate-800/90 px-4 py-3 space-y-2">
         <div className="flex items-center justify-between gap-3">
@@ -450,3 +681,4 @@ export function PairTabView({
     </div>
   );
 }
+

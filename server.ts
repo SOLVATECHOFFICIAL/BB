@@ -60,6 +60,39 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/whatsapp/sessions/discover', async (_req, res) => {
+    try {
+      const state = await baileys.discoverSavedSessions();
+      res.json(state);
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to scan saved WhatsApp connections.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/sessions/restore', async (req, res) => {
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+    if (!sessionId) {
+      res.status(400).json({ error: 'Provide a valid saved sessionId to reconnect.' });
+      return;
+    }
+    try {
+      const state = await baileys.restoreAndReconnectSession(sessionId);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to reconnect selected WhatsApp session.',
+      });
+    }
+  });
+
   app.post('/api/whatsapp/disconnect', async (req, res) => {
     const resetAuth = Boolean(req.body?.resetAuth);
     try {
@@ -445,7 +478,7 @@ async function bootstrap() {
   if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else {

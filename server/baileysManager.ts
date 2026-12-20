@@ -192,6 +192,34 @@ export interface VivLogEntry {
 
 export type DeviceProfile = 'android' | 'ubuntu';
 
+export type SavedSessionStatus =
+  | 'active'
+  | 'reconnectable'
+  | 'expired'
+  | 'unverified';
+
+export interface SavedSessionSummary {
+  id: string;
+  jid: string;
+  name: string;
+  phone: string;
+  deviceProfile: DeviceProfile;
+  lastConnectedAt: string | null;
+  lastBackedUpAt: string;
+  source: 'active' | 'archive';
+  hasValidCreds: boolean;
+  keyFileCount: number;
+  status: SavedSessionStatus;
+  statusDetail: string;
+  canReconnectWithoutCode: boolean;
+  pendingCommandsCount: number;
+}
+
+interface SessionsIndexData {
+  hasEverConnected: boolean;
+  sessions: SavedSessionSummary[];
+}
+
 export interface WhatsAppStateSnapshot {
   status: WhatsAppConnectionStatus;
   socketLive: boolean;
@@ -201,6 +229,11 @@ export interface WhatsAppStateSnapshot {
   pairingConfirmedByServer: boolean;
   connectedUser: { jid: string; name: string } | null;
   hasSavedSession: boolean;
+  hasEverConnected: boolean;
+  savedSessions: SavedSessionSummary[];
+  sessionsDiscovering: boolean;
+  lastSessionDiscoveryAt: string | null;
+  lastSessionDiscoveryError: string | null;
   removedFromPhone: boolean;
   lastConnectedAt: string | null;
   deviceProfile: DeviceProfile;
@@ -252,6 +285,10 @@ export interface BotUpdateReport {
 type StateListener = (snapshot: WhatsAppStateSnapshot) => void;
 
 const AUTH_DIR = path.resolve(process.cwd(), '.baileys_auth');
+const SESSIONS_ARCHIVE_DIR = path.resolve(process.cwd(), '.baileys_sessions');
+const SESSIONS_INDEX_PATH = path.resolve(SESSIONS_ARCHIVE_DIR, 'index.json');
+const MAX_ARCHIVED_SESSIONS = 10;
+const SESSION_PROBE_TIMEOUT_MS = 8500;
 const MSG_STORE_PATH = path.resolve(AUTH_DIR, 'msg-store.json');
 const VO_VAULT_PATH = path.resolve(AUTH_DIR, 'vo-vault.json');
 const VIV_LOGS_PATH = path.resolve(AUTH_DIR, 'viv-logs.json');
@@ -324,6 +361,38 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
+function normalizeSessionIdFromJid(jid: string): string {
+  const clean = jid.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!clean) return 'session_unknown';
+  return clean.slice(0, 72);
+}
+
+function formatPhoneLabelFromJid(jid: string): string {
+  const raw = jid.split('@')[0]?.split(':')[0] ?? '';
+  if (!raw) return jid || 'Unknown';
+  return /^\d+$/.test(raw) ? `+${raw}` : raw;
+}
+
+function isSafeWorkspaceSubdir(targetDir: string): boolean {
+  const root = path.resolve(process.cwd()) + path.sep;
+  return path.resolve(targetDir).startsWith(root);
+}
+
+function isSessionMediaDir(entryName: string): boolean {
+  return entryName === 'decrypted_media' || entryName === 'sticker_originals';
+}
+
+function isBotCommandText(text: string): boolean {
+  if (!text || !text.trim()) return false;
+  return Boolean(
+    parseMenuCommand(text) ||
+      parseSendCommand(text) ||
+      parseStickerCommand(text) ||
+      parseTagAllCommand(text) ||
+      isVivCommand(text)
+  );
+}
+
 export class BaileysManager {
   private sock: WASocket | null = null;
   private status: WhatsAppConnectionStatus = 'disconnected';
@@ -333,6 +402,11 @@ export class BaileysManager {
   private pairingConfirmedByServer = false;
   private connectedUser: { jid: string; name: string } | null = null;
   private hasSavedSession = false;
+  private hasEverConnected = false;
+  private savedSessions: SavedSessionSummary[] = [];
+  private sessionsDiscovering = false;
+  private lastSessionDiscoveryAt: string | null = null;
+  private lastSessionDiscoveryError: string | null = null;
   private removedFromPhone = false;
   private lastConnectedAt: string | null = null;
   private deviceProfile: DeviceProfile = 'ubuntu';
@@ -884,8 +958,652 @@ export class BaileysManager {
     return null;
   }
 
+  private async loadSessionsIndex(): Promise<void> {
+    const byId = new Map<string, SavedSessionSummary>();
+    let hasEver = false;
+
+    try {
+      if (await fileExists(SESSIONS_INDEX_PATH)) {
+        const raw = await fs.readFile(SESSIONS_INDEX_PATH, 'utf8');
+        const parsed = JSON.parse(raw) as Partial<SessionsIndexData>;
+        hasEver = Boolean(parsed.hasEverConnected);
+        if (Array.isArray(parsed.sessions)) {
+          for (const item of parsed.sessions) {
+            if (item && typeof item.id === 'string' && item.id.trim()) {
+              byId.set(item.id.trim(), item);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt index file and rebuild from folders
+    }
+
+    try {
+      if (await fileExists(SESSIONS_ARCHIVE_DIR)) {
+        const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
+          const folder = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          const inspected = await this.inspectSessionDir(folder, 'archive', entry.name);
+          if (!inspected) continue;
+          const prev = byId.get(inspected.id);
+          byId.set(inspected.id, {
+            ...inspected,
+            lastConnectedAt: prev?.lastConnectedAt ?? inspected.lastConnectedAt,
+            status: prev?.status === 'expired' ? 'expired' : inspected.status,
+            statusDetail:
+              prev?.status === 'expired'
+                ? prev.statusDetail
+                : inspected.statusDetail,
+            canReconnectWithoutCode:
+              prev?.status === 'expired' ? false : inspected.canReconnectWithoutCode,
+          });
+          hasEver = true;
+        }
+      }
+    } catch {
+      // Ignore unreadable archive dir
+    }
+
+    this.savedSessions = Array.from(byId.values()).sort((a, b) => {
+      const aTs = Date.parse(a.lastConnectedAt || a.lastBackedUpAt || '') || 0;
+      const bTs = Date.parse(b.lastConnectedAt || b.lastBackedUpAt || '') || 0;
+      return bTs - aTs;
+    });
+    this.hasEverConnected = hasEver || this.savedSessions.length > 0;
+  }
+
+  private async persistSessionsIndex(): Promise<void> {
+    try {
+      await fs.mkdir(SESSIONS_ARCHIVE_DIR, { recursive: true });
+      const data: SessionsIndexData = {
+        hasEverConnected: this.hasEverConnected || this.savedSessions.length > 0,
+        sessions: this.savedSessions.slice(0, MAX_ARCHIVED_SESSIONS),
+      };
+      await fs.writeFile(SESSIONS_INDEX_PATH, JSON.stringify(data, null, 2), 'utf8');
+    } catch {
+      // Ignore disk persistence errors
+    }
+  }
+
+  private async copyDirFiles(
+    srcDir: string,
+    dstDir: string,
+    options?: { authKeysOnly?: boolean }
+  ): Promise<void> {
+    await fs.mkdir(dstDir, { recursive: true });
+    const entries = await fs.readdir(srcDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (options?.authKeysOnly && entry.isDirectory()) continue;
+      if (options?.authKeysOnly && entry.name.endsWith('.json')) {
+        const isAppFile =
+          entry.name === 'msg-store.json' ||
+          entry.name === 'vo-vault.json' ||
+          entry.name === 'viv-logs.json' ||
+          entry.name === 'contacts.json' ||
+          entry.name === 'decrypted-media.json' ||
+          entry.name === 'sticker-originals.json' ||
+          entry.name === 'auto-react.json' ||
+          entry.name === 'anti-delete.json' ||
+          entry.name === 'anti-delete-logs.json' ||
+          entry.name === 'anti-edit.json' ||
+          entry.name === 'anti-edit-logs.json' ||
+          entry.name === 'status-automation.json' ||
+          entry.name === 'auto-reply.json' ||
+          entry.name === 'group-greetings.json' ||
+          entry.name === 'group-participants-snapshot.json' ||
+          entry.name === 'greeting-ledger.json' ||
+          entry.name === 'greeting-logs.json' ||
+          entry.name === 'offline-backup.json';
+        if (isAppFile) continue;
+      }
+      const srcPath = path.join(srcDir, entry.name);
+      const dstPath = path.join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        if (isSessionMediaDir(entry.name)) {
+          await fs.cp(srcPath, dstPath, { recursive: true, force: true });
+        } else {
+          await this.copyDirFiles(srcPath, dstPath, options);
+        }
+      } else if (entry.isFile()) {
+        await fs.copyFile(srcPath, dstPath);
+      }
+    }
+  }
+
+  private async countPendingCommandsInDir(
+    dirPath: string,
+    ownerRawJid: string,
+    ownerLidJid?: string
+  ): Promise<number> {
+    try {
+      const storePath = path.join(dirPath, 'msg-store.json');
+      if (!(await fileExists(storePath))) return 0;
+
+      let replayedIds = new Set<string>();
+      let lastOfflineMs = 0;
+      const backupPath = path.join(dirPath, 'offline-backup.json');
+      if (await fileExists(backupPath)) {
+        try {
+          const parsedBackup = sanitizeOfflineBackupConfig(
+            JSON.parse(await fs.readFile(backupPath, 'utf8')) as Partial<OfflineBackupConfig>
+          );
+          if (!parsedBackup.enabled) return 0;
+          replayedIds = new Set(parsedBackup.replayedCommandIds.map((e) => e.id));
+          if (parsedBackup.lastOfflineAt) {
+            const parsedTs = Date.parse(parsedBackup.lastOfflineAt);
+            if (Number.isFinite(parsedTs)) lastOfflineMs = parsedTs;
+          }
+        } catch {
+          // Ignore malformed backup file
+        }
+      }
+
+      const rawStore = await fs.readFile(storePath, 'utf8');
+      const parsedStore = JSON.parse(rawStore, BufferJSON.reviver) as
+        | Array<[string, WAMessage]>
+        | WAMessage[];
+      const items: WAMessage[] = Array.isArray(parsedStore)
+        ? parsedStore.map((entry) => (Array.isArray(entry) ? entry[1] : entry)).filter(Boolean)
+        : [];
+      const ownerDm = normalizeOwnerDmJid(ownerRawJid);
+      const ownerLid = normalizeOwnerDmJid(ownerLidJid);
+      const nowSec = Math.floor(Date.now() / 1000);
+      let count = 0;
+
+      for (const msg of items) {
+        const msgId = msg?.key?.id;
+        if (!msgId || replayedIds.has(msgId) || !msg.message) continue;
+        const tsRaw = Number(msg.messageTimestamp || 0);
+        const tsSec = tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : tsRaw;
+        if (tsSec > 0 && !isWithinBackupWindowSeconds(tsSec, nowSec, BACKUP_WINDOW_SECONDS)) {
+          continue;
+        }
+        if (lastOfflineMs > 0 && tsSec > 0 && tsSec * 1000 < lastOfflineMs - 5000) {
+          continue;
+        }
+        const fromOwner = isFromConnectedAccount({
+          fromMe: msg.key?.fromMe,
+          participant: msg.key?.participant || msg.key?.remoteJid,
+          ownerDmJid: ownerDm,
+          ownerLidJid: ownerLid,
+        });
+        if (!fromOwner) continue;
+        const text = extractMessageText(msg.message);
+        if (isBotCommandText(text)) {
+          count += 1;
+        }
+      }
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
+  private async inspectSessionDir(
+    dirPath: string,
+    source: 'active' | 'archive',
+    fallbackId: string
+  ): Promise<SavedSessionSummary | null> {
+    const credsPath = path.join(dirPath, 'creds.json');
+    if (!(await fileExists(credsPath))) return null;
+    try {
+      const raw = await fs.readFile(credsPath, 'utf8');
+      const parsed = JSON.parse(raw) as {
+        registered?: boolean;
+        me?: { id?: string; name?: string; lid?: string };
+        noiseKey?: unknown;
+        signedIdentityKey?: unknown;
+      };
+      const stat = await fs.stat(credsPath);
+      const entries = await fs.readdir(dirPath);
+      const keyFileCount = entries.filter(
+        (name) =>
+          name.endsWith('.json') &&
+          (name.startsWith('pre-key-') ||
+            name.startsWith('session-') ||
+            name.startsWith('sender-key-') ||
+            name.startsWith('app-state-sync-key-'))
+      ).length;
+
+      let deviceProfile: DeviceProfile = 'ubuntu';
+      const profilePath = path.join(dirPath, 'profile.json');
+      if (await fileExists(profilePath)) {
+        try {
+          const p = JSON.parse(await fs.readFile(profilePath, 'utf8')) as {
+            deviceProfile?: string;
+          };
+          if (p.deviceProfile === 'android' || p.deviceProfile === 'ubuntu') {
+            deviceProfile = p.deviceProfile;
+          }
+        } catch {
+          // Ignore malformed profile file
+        }
+      }
+
+      const rawJid = parsed.me?.id || '';
+      const normalizedJid = normalizeOwnerDmJid(rawJid) || rawJid || fallbackId;
+      const id = rawJid ? normalizeSessionIdFromJid(rawJid) : fallbackId;
+      const hasValidCreds = Boolean(
+        parsed.registered &&
+          parsed.me?.id &&
+          parsed.noiseKey &&
+          parsed.signedIdentityKey
+      );
+      const pendingCommandsCount =
+        hasValidCreds && parsed.me?.id
+          ? await this.countPendingCommandsInDir(dirPath, parsed.me.id, parsed.me?.lid)
+          : 0;
+
+      const isCurrentlyLive =
+        source === 'active' &&
+        this.isSocketLive() &&
+        Boolean(this.connectedUser?.jid) &&
+        normalizeOwnerDmJid(rawJid) === normalizeOwnerDmJid(this.connectedUser?.jid);
+
+      const status: SavedSessionStatus = isCurrentlyLive
+        ? 'active'
+        : hasValidCreds
+        ? 'unverified'
+        : 'expired';
+
+      return {
+        id,
+        jid: normalizedJid,
+        name: parsed.me?.name || formatPhoneLabelFromJid(normalizedJid),
+        phone: formatPhoneLabelFromJid(normalizedJid),
+        deviceProfile,
+        lastConnectedAt:
+          isCurrentlyLive && this.lastConnectedAt
+            ? this.lastConnectedAt
+            : stat.mtime.toISOString(),
+        lastBackedUpAt: stat.mtime.toISOString(),
+        source,
+        hasValidCreds,
+        keyFileCount,
+        status,
+        statusDetail: isCurrentlyLive
+          ? 'Live right now — no code needed'
+          : hasValidCreds
+          ? 'Saved credentials ready — tap Find & Reconnect to check'
+          : 'Incomplete link — pairing code needed',
+        canReconnectWithoutCode: isCurrentlyLive || hasValidCreds,
+        pendingCommandsCount,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async backupCurrentSession(options?: {
+    markExpired?: boolean;
+    reason?: string;
+  }): Promise<void> {
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (!(await fileExists(credsPath))) return;
+    const inspected = await this.inspectSessionDir(AUTH_DIR, 'archive', 'current');
+    if (!inspected || !inspected.hasValidCreds) return;
+
+    const targetDir = path.resolve(SESSIONS_ARCHIVE_DIR, inspected.id);
+    if (!isSafeWorkspaceSubdir(targetDir)) return;
+
+    try {
+      await fs.mkdir(SESSIONS_ARCHIVE_DIR, { recursive: true });
+      await fs.rm(targetDir, { recursive: true, force: true });
+      await this.copyDirFiles(AUTH_DIR, targetDir);
+
+      const nowIso = new Date().toISOString();
+      const updatedEntry: SavedSessionSummary = {
+        ...inspected,
+        source: 'archive',
+        lastConnectedAt: this.lastConnectedAt ?? inspected.lastConnectedAt ?? nowIso,
+        lastBackedUpAt: nowIso,
+        status: options?.markExpired
+          ? 'expired'
+          : this.isSocketLive()
+          ? 'active'
+          : 'unverified',
+        statusDetail: options?.markExpired
+          ? options?.reason || 'Removed from WhatsApp on phone — code needed'
+          : this.isSocketLive()
+          ? 'Live right now — no code needed'
+          : 'Saved backup ready — no code needed',
+        canReconnectWithoutCode: !options?.markExpired,
+      };
+
+      this.hasEverConnected = true;
+      const others = this.savedSessions.filter((s) => s.id !== updatedEntry.id);
+      this.savedSessions = [updatedEntry, ...others].slice(0, MAX_ARCHIVED_SESSIONS);
+
+      // Remove pruned archive folders
+      const keepIds = new Set(this.savedSessions.map((s) => s.id));
+      const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
+        if (!keepIds.has(entry.name)) {
+          const oldDir = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          if (isSafeWorkspaceSubdir(oldDir)) {
+            await fs.rm(oldDir, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
+      }
+
+      await this.persistSessionsIndex();
+    } catch {
+      // Never break active session flow due to backup error
+    }
+  }
+
+  private async probeSessionDir(
+    sessionDir: string,
+    deviceProfile: DeviceProfile
+  ): Promise<{
+    status: SavedSessionStatus;
+    statusDetail: string;
+    canReconnectWithoutCode: boolean;
+  }> {
+    const probeDir = path.resolve(
+      SESSIONS_ARCHIVE_DIR,
+      `.probe-${crypto.randomUUID().slice(0, 8)}`
+    );
+    let probeSock: WASocket | null = null;
+    try {
+      await this.copyDirFiles(sessionDir, probeDir, { authKeysOnly: true });
+      const { state } = await useMultiFileAuthState(probeDir);
+      if (!state.creds?.registered || !state.creds?.me?.id) {
+        return {
+          status: 'expired',
+          statusDetail: 'Link is incomplete — pairing code needed',
+          canReconnectWithoutCode: false,
+        };
+      }
+
+      let version: [number, number, number] | undefined;
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        version = latest.version;
+      } catch {
+        version = undefined;
+      }
+
+      const result = await new Promise<{
+        status: SavedSessionStatus;
+        statusDetail: string;
+        canReconnectWithoutCode: boolean;
+      }>((resolve) => {
+        let settled = false;
+        const finish = (res: {
+          status: SavedSessionStatus;
+          statusDetail: string;
+          canReconnectWithoutCode: boolean;
+        }) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        };
+
+        const timer = setTimeout(() => {
+          finish({
+            status: 'unverified',
+            statusDetail: 'Check timed out — saved keys ready, tap Connect to try',
+            canReconnectWithoutCode: true,
+          });
+        }, SESSION_PROBE_TIMEOUT_MS);
+
+        const sock = makeWASocket({
+          ...(version ? { version } : {}),
+          auth: state,
+          logger,
+          browser:
+            deviceProfile === 'android'
+              ? Browsers.android('CipherBot')
+              : Browsers.ubuntu('Chrome'),
+          printQRInTerminal: false,
+          markOnlineOnConnect: false,
+          syncFullHistory: false,
+          emitOwnEvents: false,
+          connectTimeoutMs: SESSION_PROBE_TIMEOUT_MS,
+          defaultQueryTimeoutMs: SESSION_PROBE_TIMEOUT_MS,
+        });
+        probeSock = sock;
+
+        // Read-only probe: never persist mutated pre-keys back to archive
+        sock.ev.on('connection.update', (update) => {
+          const { connection, lastDisconnect, qr } = update;
+          if (connection === 'open') {
+            finish({
+              status: 'reconnectable',
+              statusDetail: 'Accepted by WhatsApp — reconnect without code',
+              canReconnectWithoutCode: true,
+            });
+          } else if (qr) {
+            finish({
+              status: 'expired',
+              statusDetail: 'WhatsApp requested a new QR/code for this session',
+              canReconnectWithoutCode: false,
+            });
+          } else if (connection === 'close') {
+            const statusCode = (
+              lastDisconnect?.error as { output?: { statusCode?: number } } | undefined
+            )?.output?.statusCode;
+            if (
+              statusCode === DisconnectReason.loggedOut ||
+              statusCode === DisconnectReason.badSession ||
+              statusCode === DisconnectReason.multideviceMismatch ||
+              statusCode === DisconnectReason.forbidden
+            ) {
+              finish({
+                status: 'expired',
+                statusDetail: 'Removed from WhatsApp on phone — code needed',
+                canReconnectWithoutCode: false,
+              });
+            } else if (
+              statusCode === DisconnectReason.restartRequired ||
+              statusCode === DisconnectReason.connectionReplaced
+            ) {
+              finish({
+                status: 'reconnectable',
+                statusDetail: 'Session recognized by WhatsApp — tap Connect',
+                canReconnectWithoutCode: true,
+              });
+            } else {
+              finish({
+                status: 'unverified',
+                statusDetail: 'Could not reach WhatsApp — saved keys ready to try',
+                canReconnectWithoutCode: true,
+              });
+            }
+          }
+        });
+      });
+      return result;
+    } catch {
+      return {
+        status: 'unverified',
+        statusDetail: 'Probe failed — saved keys ready to try',
+        canReconnectWithoutCode: true,
+      };
+    } finally {
+      if (probeSock) {
+        try {
+          (probeSock as WASocket).ev.removeAllListeners('connection.update');
+          await (probeSock as WASocket).end(undefined);
+        } catch {
+          // Ignore probe teardown errors
+        }
+      }
+      if (isSafeWorkspaceSubdir(probeDir)) {
+        await fs.rm(probeDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  public async discoverSavedSessions(): Promise<WhatsAppStateSnapshot> {
+    if (this.sessionsDiscovering) {
+      return this.getSnapshot();
+    }
+    this.sessionsDiscovering = true;
+    this.lastSessionDiscoveryError = null;
+    this.emitState();
+
+    try {
+      await this.loadSessionsIndex();
+
+      const candidateMap = new Map<string, { summary: SavedSessionSummary; dir: string }>();
+
+      // 1. Inspect active .baileys_auth directory first
+      const activeInspected = await this.inspectSessionDir(AUTH_DIR, 'active', 'active_session');
+      if (activeInspected) {
+        candidateMap.set(activeInspected.id, { summary: activeInspected, dir: AUTH_DIR });
+        this.hasEverConnected = true;
+      }
+
+      // 2. Inspect every archived directory inside .baileys_sessions/
+      if (await fileExists(SESSIONS_ARCHIVE_DIR)) {
+        const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
+          const folder = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          const inspected = await this.inspectSessionDir(folder, 'archive', entry.name);
+          if (!inspected) continue;
+          this.hasEverConnected = true;
+          const existing = candidateMap.get(inspected.id);
+          if (!existing) {
+            candidateMap.set(inspected.id, { summary: inspected, dir: folder });
+          } else if (existing.summary.source !== 'active') {
+            const existingTs = Date.parse(existing.summary.lastBackedUpAt) || 0;
+            const currentTs = Date.parse(inspected.lastBackedUpAt) || 0;
+            if (currentTs > existingTs) {
+              candidateMap.set(inspected.id, { summary: inspected, dir: folder });
+            }
+          }
+        }
+      }
+
+      // 3. Probe each saved connection against WhatsApp safely (skipping already-live socket)
+      const results: SavedSessionSummary[] = [];
+      for (const { summary, dir } of candidateMap.values()) {
+        if (summary.status === 'active') {
+          results.push({
+            ...summary,
+            statusDetail: 'Live right now — no code needed',
+            canReconnectWithoutCode: true,
+          });
+          continue;
+        }
+        if (!summary.hasValidCreds) {
+          results.push({
+            ...summary,
+            status: 'expired',
+            statusDetail: 'Link is incomplete — pairing code needed',
+            canReconnectWithoutCode: false,
+          });
+          continue;
+        }
+        const probe = await this.probeSessionDir(dir, summary.deviceProfile);
+        results.push({
+          ...summary,
+          status: probe.status,
+          statusDetail: probe.statusDetail,
+          canReconnectWithoutCode: probe.canReconnectWithoutCode,
+        });
+      }
+
+      // Keep any expired index entries whose folders were already removed? No, show real disk sessions only
+      const rank: Record<SavedSessionStatus, number> = {
+        active: 0,
+        reconnectable: 1,
+        unverified: 2,
+        expired: 3,
+      };
+      results.sort((a, b) => {
+        if (rank[a.status] !== rank[b.status]) return rank[a.status] - rank[b.status];
+        const aTs = Date.parse(a.lastConnectedAt || a.lastBackedUpAt) || 0;
+        const bTs = Date.parse(b.lastConnectedAt || b.lastBackedUpAt) || 0;
+        return bTs - aTs;
+      });
+
+      this.savedSessions = results;
+      this.lastSessionDiscoveryAt = new Date().toISOString();
+      await this.persistSessionsIndex();
+      return this.getSnapshot();
+    } catch (err) {
+      this.lastSessionDiscoveryError =
+        err instanceof Error ? err.message : 'Failed to scan saved connections.';
+      throw err;
+    } finally {
+      this.sessionsDiscovering = false;
+      this.emitState();
+    }
+  }
+
+  public async restoreAndReconnectSession(
+    sessionId: string
+  ): Promise<WhatsAppStateSnapshot> {
+    const cleanId = sessionId.trim();
+    const archiveDir = path.resolve(SESSIONS_ARCHIVE_DIR, cleanId);
+    const activeInspected = await this.inspectSessionDir(AUTH_DIR, 'active', 'active_session');
+    const isActiveMatch = activeInspected?.id === cleanId;
+
+    if (isActiveMatch && this.isSocketLive() && this.sock) {
+      await this.runOfflineBackupCatchUp(this.sock);
+      return this.getSnapshot();
+    }
+
+    if (!isActiveMatch && !(await fileExists(path.join(archiveDir, 'creds.json')))) {
+      throw new Error('Saved WhatsApp connection not found on disk.');
+    }
+
+    // Preserve whatever valid session is currently in AUTH_DIR before swapping
+    if (activeInspected?.hasValidCreds && !isActiveMatch) {
+      await this.backupCurrentSession();
+    }
+
+    this.manualDisconnect = false;
+    this.removedFromPhone = false;
+    this.pendingPairingPhone = null;
+    this.pairingCode = null;
+    this.pairingTargetPhone = null;
+    this.pairingConfirmedByServer = false;
+    this.qrDataUrl = null;
+    this.lastError = null;
+
+    await this.teardownSocket();
+
+    if (!isActiveMatch) {
+      // Replace AUTH_DIR contents with the chosen archived session backup
+      if (isSafeWorkspaceSubdir(AUTH_DIR)) {
+        await fs.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => undefined);
+      }
+      await this.copyDirFiles(archiveDir, AUTH_DIR);
+      await this.loadMessageStore();
+    }
+
+    const restoredProfilePath = path.join(AUTH_DIR, 'profile.json');
+    if (await fileExists(restoredProfilePath)) {
+      try {
+        const parsedProfile = JSON.parse(await fs.readFile(restoredProfilePath, 'utf8')) as {
+          deviceProfile?: string;
+        };
+        if (parsedProfile.deviceProfile === 'android' || parsedProfile.deviceProfile === 'ubuntu') {
+          this.deviceProfile = parsedProfile.deviceProfile;
+        }
+      } catch {
+        // Keep current profile
+      }
+    }
+
+    this.hasSavedSession = true;
+    this.hasEverConnected = true;
+    await this.startSocket({ mode: 'qr' });
+    return this.getSnapshot();
+  }
+
   private async initExistingSession(): Promise<void> {
     await this.loadMessageStore();
+    await this.loadSessionsIndex();
     const credsPath = path.resolve(AUTH_DIR, 'creds.json');
     if (await fileExists(PROFILE_PATH)) {
       try {
@@ -907,6 +1625,10 @@ export class BaileysManager {
         const raw = await fs.readFile(credsPath, 'utf8');
         const parsed = JSON.parse(raw) as { registered?: boolean };
         this.hasSavedSession = Boolean(parsed.registered);
+        if (parsed.registered) {
+          this.hasEverConnected = true;
+          await this.backupCurrentSession();
+        }
         this.emitState();
         if (parsed.registered) {
           await this.startSocket({ mode: 'qr' });
@@ -915,6 +1637,8 @@ export class BaileysManager {
         this.hasSavedSession = false;
         this.emitState();
       }
+    } else if (this.savedSessions.length > 0) {
+      this.emitState();
     }
   }
 
@@ -947,6 +1671,14 @@ export class BaileysManager {
       pairingConfirmedByServer: this.pairingConfirmedByServer,
       connectedUser: effectiveStatus === 'connected' ? this.connectedUser : null,
       hasSavedSession: this.hasSavedSession,
+      hasEverConnected:
+        this.hasEverConnected ||
+        this.hasSavedSession ||
+        this.savedSessions.length > 0,
+      savedSessions: this.savedSessions,
+      sessionsDiscovering: this.sessionsDiscovering,
+      lastSessionDiscoveryAt: this.lastSessionDiscoveryAt,
+      lastSessionDiscoveryError: this.lastSessionDiscoveryError,
       removedFromPhone: this.removedFromPhone,
       lastConnectedAt: this.lastConnectedAt,
       deviceProfile: this.deviceProfile,
@@ -1246,6 +1978,7 @@ export class BaileysManager {
           // Continue teardown if logout times out
         }
       }
+      await this.backupCurrentSession();
       await this.teardownSocket();
       await this.wipeAuthDir();
       this.connectedUser = null;
@@ -1273,6 +2006,7 @@ export class BaileysManager {
     // Personal WhatsApp, Switch Account, and WhatsApp Business.
     this.manualDisconnect = false;
     this.removedFromPhone = false;
+    await this.backupCurrentSession();
     await this.teardownSocket();
     await this.wipeAuthDir();
     await this.saveDeviceProfile('ubuntu');
@@ -1469,6 +2203,15 @@ export class BaileysManager {
       }
     }
     if (!registered) {
+      // Fallback: if user mistakenly tapped Repair Link and wiped active creds,
+      // automatically recover the most recent archived session without a code!
+      await this.loadSessionsIndex();
+      const candidate = this.savedSessions.find(
+        (s) => s.hasValidCreds && s.status !== 'expired'
+      );
+      if (candidate) {
+        return this.restoreAndReconnectSession(candidate.id);
+      }
       this.hasSavedSession = false;
       this.removedFromPhone = true;
       this.lastError = 'No active WhatsApp link saved. Tap Pair Phone or QR Code to link again.';
@@ -1488,6 +2231,9 @@ export class BaileysManager {
   public async disconnect(resetAuth = false): Promise<WhatsAppStateSnapshot> {
     this.manualDisconnect = true;
     this.pendingPairingPhone = null;
+    if (resetAuth) {
+      await this.backupCurrentSession();
+    }
     if (resetAuth && this.sock && this.status === 'connected') {
       try {
         await this.sock.logout('Disconnected from CipherBot');
@@ -1904,6 +2650,7 @@ export class BaileysManager {
         this.pairingConfirmedByServer = false;
         this.lastError = null;
         this.hasSavedSession = true;
+        this.hasEverConnected = true;
         this.removedFromPhone = false;
         this.lastConnectedAt = new Date().toISOString();
         this.connectedUser = {
@@ -1911,6 +2658,7 @@ export class BaileysManager {
           name: sock.user?.name || ownerJid.split('@')[0] || 'WhatsApp User',
         };
         this.emitState();
+        void this.backupCurrentSession();
 
         // Automatically load all groups (both Admin and Member) on connect & diff missed joins/leaves
         void this.refreshGroups().then(() => {
@@ -1951,6 +2699,10 @@ export class BaileysManager {
         void this.persistOfflineBackupConfig();
 
         if (unlinkedFromPhone) {
+          await this.backupCurrentSession({
+            markExpired: true,
+            reason: 'Removed from WhatsApp on phone — code needed',
+          });
           await this.wipeAuthDir();
           this.status = 'disconnected';
           this.removedFromPhone = true;
@@ -2099,6 +2851,7 @@ export class BaileysManager {
         // 0a. .menu command — connected account only
         if ((type === 'notify' || allowOfflineCommandReplay) && !this.menuSentIds.has(msgId) && parseMenuCommand(text)) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
           void this.handleMenuCommand(sock, msg);
           continue;
         }
@@ -2106,6 +2859,7 @@ export class BaileysManager {
         // 0b. .send command — clean lossless status repost into chat, deletes .send instantly
         if ((type === 'notify' || allowOfflineCommandReplay) && !this.sendSentIds.has(msgId) && parseSendCommand(text)) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
           void this.handleSendStatusCommand(sock, msg);
           continue;
         }
@@ -2114,6 +2868,7 @@ export class BaileysManager {
         const stickerCmd = parseStickerCommand(text);
         if ((type === 'notify' || allowOfflineCommandReplay) && !this.stickerSentIds.has(msgId) && stickerCmd) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
           void this.handleStickerCommand(sock, msg, stickerCmd);
           continue;
         }
@@ -2121,6 +2876,7 @@ export class BaileysManager {
         // 0d. Silent .tagall (hidetag) command — groups only, connected account only
         if ((type === 'notify' || allowOfflineCommandReplay) && !this.tagAllSentIds.has(msgId) && parseTagAllCommand(text)) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
           void this.handleTagAllCommand(sock, msg, text);
           continue;
         }
@@ -2140,6 +2896,8 @@ export class BaileysManager {
             continue;
           }
           this.markReplayedCommand(msgId);
+        } else {
+          this.markHandledCommand(msgId);
         }
 
         const triggerWord = text.trim().split(/\s+/)[0].toLowerCase();
@@ -5083,6 +5841,14 @@ export class BaileysManager {
     }
   }
 
+  private markHandledCommand(msgId: string): void {
+    if (!msgId) return;
+    if (!hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
+      this.offlineBackupConfig.replayedCommandIds.push({ id: msgId, ts: Date.now() });
+      void this.persistOfflineBackupConfig();
+    }
+  }
+
   private markReplayedCommand(msgId: string): void {
     if (!msgId) return;
     if (!hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
@@ -5184,11 +5950,62 @@ export class BaileysManager {
         await this.flushPendingGreetings();
       }
 
+      // 3. Scan msgStore for pending bot commands sent by the connected account while offline (last 24h)
+      const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+      const ownerLidJid = normalizeOwnerDmJid(
+        (sock.user as { lid?: string } | undefined)?.lid
+      );
+      const lastOfflineMs = this.offlineBackupConfig.lastOfflineAt
+        ? Date.parse(this.offlineBackupConfig.lastOfflineAt) || 0
+        : 0;
+      for (const msg of this.msgStore.values()) {
+        const msgId = msg?.key?.id;
+        if (!msgId || !msg.message) continue;
+        if (hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
+          continue;
+        }
+        const tsRaw = Number(msg.messageTimestamp || 0);
+        const tsSec = tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : tsRaw;
+        if (tsSec > 0 && !isWithinBackupWindowSeconds(tsSec, nowSec, BACKUP_WINDOW_SECONDS)) {
+          continue;
+        }
+        if (lastOfflineMs > 0 && tsSec > 0 && tsSec * 1000 < lastOfflineMs - 5000) {
+          continue;
+        }
+        const fromOwner = isFromConnectedAccount({
+          fromMe: msg.key?.fromMe,
+          participant: msg.key?.participant || msg.key?.remoteJid,
+          ownerDmJid,
+          ownerLidJid,
+        });
+        if (!fromOwner) continue;
+        const text = extractMessageText(msg.message);
+        if (!isBotCommandText(text)) continue;
+
+        if (parseMenuCommand(text) && !this.menuSentIds.has(msgId)) {
+          this.markReplayedCommand(msgId);
+          void this.handleMenuCommand(sock, msg);
+        } else if (parseSendCommand(text) && !this.sendSentIds.has(msgId)) {
+          this.markReplayedCommand(msgId);
+          void this.handleSendStatusCommand(sock, msg);
+        } else {
+          const stickerCmd = parseStickerCommand(text);
+          if (stickerCmd && !this.stickerSentIds.has(msgId)) {
+            this.markReplayedCommand(msgId);
+            void this.handleStickerCommand(sock, msg, stickerCmd);
+          } else if (parseTagAllCommand(text) && !this.tagAllSentIds.has(msgId)) {
+            this.markReplayedCommand(msgId);
+            void this.handleTagAllCommand(sock, msg, text);
+          }
+        }
+      }
+
       this.offlineBackupConfig.lastCatchUpAt = new Date().toISOString();
       this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
         this.offlineBackupConfig.stats
       );
       await this.persistOfflineBackupConfig();
+      void this.backupCurrentSession();
     } finally {
       this.backupCatchUpInProgress = false;
       this.emitState();
