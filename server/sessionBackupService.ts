@@ -485,7 +485,10 @@ export class SessionBackupService {
 
   // Per-(uid:sessionId) async mutex chains to prevent concurrent overlapping backups
   private readonly locks = new Map<string, Promise<unknown>>();
-  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly debounceTimers = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout>; uid: string; sessionId: string; authDir: string }
+  >();
 
   private readonly metrics: SessionUsageMetrics = {
     backupCount: 0,
@@ -688,7 +691,7 @@ export class SessionBackupService {
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
     const timerKey = `${safeUid}:${safeSession}`;
     const existing = this.debounceTimers.get(timerKey);
-    if (existing) clearTimeout(existing);
+    if (existing) clearTimeout(existing.timer);
 
     const timer = setTimeout(() => {
       this.debounceTimers.delete(timerKey);
@@ -702,7 +705,58 @@ export class SessionBackupService {
       });
     }, this.debounceMs);
     if (typeof timer.unref === 'function') timer.unref();
-    this.debounceTimers.set(timerKey, timer);
+    this.debounceTimers.set(timerKey, {
+      timer,
+      uid: safeUid,
+      sessionId: safeSession,
+      authDir: params.authDir,
+    });
+  }
+
+  /**
+   * Flushes any pending debounced session backups immediately (called on SIGTERM/SIGINT
+   * before Railway restarts the container so recent WhatsApp prekeys/creds are preserved).
+   */
+  public async flushPendingBackups(timeoutMs = 3500): Promise<{ flushed: number; failed: number }> {
+    const pending = Array.from(this.debounceTimers.entries());
+    if (pending.length === 0) return { flushed: 0, failed: 0 };
+
+    for (const [key, entry] of pending) {
+      clearTimeout(entry.timer);
+      this.debounceTimers.delete(key);
+    }
+
+    let flushed = 0;
+    let failed = 0;
+    const work = Promise.all(
+      pending.map(([, entry]) =>
+        this.backupSessionFromDir({
+          uid: entry.uid,
+          sessionId: entry.sessionId,
+          authDir: entry.authDir,
+        })
+          .then(() => {
+            flushed += 1;
+          })
+          .catch(() => {
+            failed += 1;
+          })
+      )
+    );
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        work,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.max(250, timeoutMs));
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return { flushed, failed };
   }
 
   public async backupSessionFromDir(params: {

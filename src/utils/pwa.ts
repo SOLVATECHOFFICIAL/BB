@@ -281,8 +281,14 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
     return null;
   }
   try {
-    await navigator.serviceWorker.register('/sw.js', { scope: '/' });
-    return await navigator.serviceWorker.ready;
+    const registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    const readyWithTimeout = Promise.race<ServiceWorkerRegistration>([
+      navigator.serviceWorker.ready,
+      new Promise<ServiceWorkerRegistration>((resolve) => {
+        window.setTimeout(() => resolve(registration), 10_000);
+      }),
+    ]);
+    return await readyWithTimeout;
   } catch {
     return null;
   }

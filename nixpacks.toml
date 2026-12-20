@@ -6,7 +6,7 @@
 nixPkgs = ["nodejs_22", "ffmpeg", "imagemagick"]
 
 [phases.install]
-cmds = ["npm ci"]
+cmds = ["sh -c 'if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi'"]
 
 [phases.build]
 cmds = ["npm run build"]

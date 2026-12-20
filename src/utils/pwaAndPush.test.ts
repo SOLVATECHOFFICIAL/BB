@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { DEFAULT_PUBLIC_SITE_URL, PHANTOM_BRAND } from './branding.ts';
@@ -25,8 +27,13 @@ import {
 } from './pwa.ts';
 import {
   FirestoreSessionMetadataStore,
+  MemorySessionMetadataStore,
+  SessionBackupService,
   SessionStorageHttpError,
 } from '../../server/sessionBackupService.ts';
+import { MockR2StorageProvider } from '../../server/r2StorageProvider.ts';
+import { loadEncryptionKeyRing } from '../../server/sessionEncryption.ts';
+import { MultiCustomerSessionManager } from '../../server/sessionManager.ts';
 
 const ROOT = process.cwd();
 const EXPECTED_URL = 'https://phantom-bot.up.railway.app';
@@ -380,3 +387,99 @@ describe('FCM push token handling, delivery, invalid-token cleanup, and authoriz
     }
   });
 });
+
+describe('Railway production reliability safeguards', () => {
+  it('explains malformed FIREBASE_SERVICE_ACCOUNT_JSON safely without exposing secrets', () => {
+    assert.throws(
+      () => parseServiceAccountEnv('{"project_id":"phantom-platform-2026","client_email":"x@y.com"'),
+      /truncated|closing/i
+    );
+    assert.throws(
+      () => parseServiceAccountEnv('{"project_id":"p","client_email":"a@b.c",}'),
+      /trailing comma/i
+    );
+    assert.throws(
+      () =>
+        parseServiceAccountEnv(
+          JSON.stringify({
+            type: 'authorized_user',
+            project_id: 'phantom-platform-2026',
+            client_email: 'secret@example.com',
+            private_key: 'SUPER_SECRET_KEY_VALUE',
+          })
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /authorized_user/.test(msg) && !msg.includes('SUPER_SECRET_KEY_VALUE');
+      }
+    );
+    assert.throws(
+      () =>
+        parseServiceAccountEnv(
+          JSON.stringify({
+            type: 'service_account',
+            project_id: 'phantom-platform-2026',
+            client_email: 'bot@example.com',
+            private_key: 'NOT_A_PEM_SECRET_12345',
+          })
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /PEM/i.test(msg) && !msg.includes('NOT_A_PEM_SECRET_12345');
+      }
+    );
+  });
+
+  it('flushes pending debounced backups immediately during graceful shutdown', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phantom-flush-'));
+    try {
+      const authDir = path.join(tmpDir, 'auth');
+      fs.mkdirSync(authDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(authDir, 'creds.json'),
+        JSON.stringify({ registered: true, noiseKey: { public: 'abc' } }),
+        'utf8'
+      );
+      const keyHex = crypto.randomBytes(32).toString('hex');
+      const backupService = new SessionBackupService({
+        provider: new MockR2StorageProvider(),
+        metadataStore: new MemorySessionMetadataStore(),
+        keyRingLoader: () => loadEncryptionKeyRing({ SESSION_ENCRYPTION_KEY: keyHex }),
+        debounceMs: 60_000,
+      });
+
+      backupService.scheduleBackup({ uid: 'userFlush01', sessionId: 'primary', authDir });
+      const res = await backupService.flushPendingBackups(3000);
+      assert.equal(res.flushed, 1);
+      assert.equal(res.failed, 0);
+
+      const meta = await backupService.getSessionMetadata('userFlush01');
+      assert.equal(meta?.backupStatus, 'verified');
+      assert.equal(meta?.backupVersion, 1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults MAX_CONCURRENT_WORKERS to 12 for 1 GB RAM safety and guards nixpacks install', () => {
+    const prev = process.env.MAX_CONCURRENT_WORKERS;
+    delete process.env.MAX_CONCURRENT_WORKERS;
+    const manager = new MultiCustomerSessionManager({
+      baseRootDir: os.tmpdir(),
+    });
+    try {
+      assert.equal(manager.getAdminWorkersOverview().maxConcurrentWorkers, 12);
+    } finally {
+      if (prev === undefined) delete process.env.MAX_CONCURRENT_WORKERS;
+      else process.env.MAX_CONCURRENT_WORKERS = prev;
+      void manager.shutdownAll();
+    }
+
+    const nixpacks = fs.readFileSync(path.join(ROOT, 'nixpacks.toml'), 'utf8');
+    assert.match(nixpacks, /package-lock\.json/);
+    assert.match(nixpacks, /npm install/);
+    assert.match(nixpacks, /ffmpeg/);
+    assert.match(nixpacks, /imagemagick/);
+  });
+});
+

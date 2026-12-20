@@ -114,22 +114,56 @@ export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
   }
 
   let parsed: unknown;
+  let firstParseError = '';
   try {
     parsed = JSON.parse(candidate);
-  } catch {
+  } catch (err) {
+    firstParseError = err instanceof Error ? err.message : 'Invalid JSON syntax';
     // Handle raw unescaped newlines pasted inside private_key in some env editors
-    const repaired = candidate.replace(/\r?\n/g, '\\n');
-    parsed = JSON.parse(repaired);
+    try {
+      const repaired = candidate.replace(/\r?\n/g, '\\n');
+      parsed = JSON.parse(repaired);
+    } catch {
+      const hints: string[] = [];
+      if (!candidate.startsWith('{')) {
+        hints.push('value must start with "{" (or be valid base64-encoded JSON)');
+      } else if (!candidate.endsWith('}')) {
+        hints.push('JSON appears truncated (missing closing "}")');
+      }
+      if (/,\s*[}\]]/.test(candidate)) {
+        hints.push('contains a trailing comma before "}" or "]"');
+      }
+      if (/\\u(?![0-9a-fA-F]{4})/.test(candidate)) {
+        hints.push('contains an invalid unicode escape sequence');
+      }
+      const posMatch = firstParseError.match(/position\s+(\d+)/i);
+      if (posMatch) {
+        hints.push(`syntax error near character offset ${posMatch[1]}`);
+      }
+      const detail =
+        hints.length > 0
+          ? hints.join('; ')
+          : 'invalid JSON syntax — copy the exact single-line JSON file downloaded from Firebase Console';
+      throw new Error(`Malformed JSON (${detail}).`);
+    }
   }
 
   if (typeof parsed === 'string') {
-    parsed = JSON.parse(parsed);
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      throw new Error('Malformed double-encoded JSON string — paste the raw service account object without extra escaping.');
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Service account value must be a JSON object.');
   }
 
-  const record = parsed as ParsedServiceAccount;
+  const record = parsed as ParsedServiceAccount & { type?: string };
+  if (typeof record.type === 'string' && record.type !== 'service_account') {
+    throw new Error(`Unexpected credential type "${record.type}" — expected "service_account".`);
+  }
+
   if (typeof record.private_key === 'string') {
     record.private_key = record.private_key
       .replace(/\\+n/g, '\n')
@@ -137,11 +171,23 @@ export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
       .trim();
   }
 
-  const hasProject = Boolean(record.project_id || record.projectId);
-  const hasEmail = Boolean(record.client_email || record.clientEmail);
-  const hasKey = Boolean(record.private_key || record.privateKey);
-  if (!hasProject || !hasEmail || !hasKey) {
-    throw new Error('Service account JSON is missing project_id, client_email, or private_key.');
+  const missingFields: string[] = [];
+  if (!(record.project_id || record.projectId)) missingFields.push('project_id');
+  if (!(record.client_email || record.clientEmail)) missingFields.push('client_email');
+  if (!(record.private_key || record.privateKey)) missingFields.push('private_key');
+  if (missingFields.length > 0) {
+    throw new Error(`Service account JSON is missing required field(s): ${missingFields.join(', ')}.`);
+  }
+
+  const effectiveKey = record.private_key || record.privateKey || '';
+  if (
+    typeof effectiveKey !== 'string' ||
+    !effectiveKey.includes('BEGIN PRIVATE KEY') ||
+    !effectiveKey.includes('END PRIVATE KEY')
+  ) {
+    throw new Error(
+      'Service account private_key is missing standard BEGIN/END PRIVATE KEY PEM boundaries.'
+    );
   }
 
   return record;

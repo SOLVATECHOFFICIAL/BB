@@ -99,7 +99,7 @@ export class MultiCustomerSessionManager {
     const envLimit = Number(process.env.MAX_CONCURRENT_WORKERS);
     this.maxConcurrentWorkers = Math.max(
       1,
-      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 50)
+      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 12)
     );
     this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
     this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 20_000);
@@ -199,6 +199,7 @@ export class MultiCustomerSessionManager {
 
     if (await this.hasLocalCreds(authDir)) return { outcome: 'skipped' };
     if (!isEncryptionConfigured() && this.sessionBackups.getProviderKind() !== 'mock') {
+      console.warn('[session-manager] skipping cloud session restore because SESSION_ENCRYPTION_KEY is not configured.');
       return { outcome: 'skipped' };
     }
     try {
@@ -759,6 +760,9 @@ export class MultiCustomerSessionManager {
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
+    }
+    if (this.sessionBackups) {
+      await this.sessionBackups.flushPendingBackups(3500).catch(() => undefined);
     }
     const uids = Array.from(this.workers.keys());
     await Promise.all(uids.map((uid) => this.stopWorker(uid)));

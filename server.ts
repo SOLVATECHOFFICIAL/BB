@@ -105,8 +105,8 @@ function injectPublicSeoOrigin(html: string, origin: string): string {
     .replace(/<meta property="og:image" content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${ogImageUrl}" />`)
     .replace(/<meta property="og:image:secure_url" content="[^"]*"\s*\/?>/i, `<meta property="og:image:secure_url" content="${ogImageUrl}" />`)
     .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${ogImageUrl}" />`)
-    .replace(/"url":\s*"\/"/, `"url": "${safeOrigin}/"`)
-    .replace(/"image":\s*"\/og-image\.png"/, `"image": "${ogImageUrl}"`);
+    .replace(/"url":\s*"(?:\/|https?:\/\/[^"]+)"/, `"url": "${safeOrigin}/"`)
+    .replace(/"image":\s*"(?:\/og-image\.png|https?:\/\/[^"]+\/og-image\.png)"/, `"image": "${ogImageUrl}"`);
 }
 
 // Lightweight in-memory sliding-window rate limiter factory
@@ -219,16 +219,30 @@ async function bootstrap() {
       encryptionConfigured,
       vapidKeyConfigured: pushConfig.vapidKeyConfigured,
     });
+    const mem = process.memoryUsage();
+    const workersOverview = sessionManager.getAdminWorkersOverview();
     res.json({
       ok: true,
       nodeEnv: process.env.NODE_ENV || 'development',
       port: PORT,
+      uptimeSeconds: Math.round(process.uptime()),
       publicSiteUrl: resolvePublicSiteUrl(),
+      memory: {
+        rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+        heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+        heapTotalMb: Number((mem.heapTotal / (1024 * 1024)).toFixed(1)),
+      },
+      workers: {
+        active: workersOverview.activeWorkers,
+        connected: workersOverview.connectedWorkers,
+        maxConcurrent: workersOverview.maxConcurrentWorkers,
+      },
       firebaseAdminConfigured: authHealth.adminConfigured,
       firebaseProjectId: authHealth.projectId,
       firebaseProjectMatches: authHealth.projectMatches,
       firebaseCredentialsSource: authHealth.credentialsSource,
       firebaseErrorStage: authHealth.errorStage,
+      firebaseStatusMessage: authHealth.adminStatusMessage,
       storageProvider: storageStatus.provider,
       storageConfigured: storageStatus.configured,
       b2Configured: storageStatus.b2Configured,
@@ -2148,6 +2162,9 @@ async function bootstrap() {
   });
 
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
+    if (isProd && !getAuthHealth().adminConfigured) {
+      return false;
+    }
     try {
       const access = await checkPaidBotAccess(
         { uid, email: '', name: '', emailVerified: true },
@@ -2178,6 +2195,16 @@ async function bootstrap() {
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
+    try {
+      for (const client of wss.clients) {
+        if (client.readyState === WebSocket.OPEN) {
+          client.close(1012, 'Server restarting');
+        }
+      }
+      wss.close();
+    } catch {
+      // Non-fatal during shutdown
+    }
     void sessionManager
       .shutdownAll()
       .catch(() => undefined)
@@ -2185,22 +2212,34 @@ async function bootstrap() {
         server.close(() => {
           process.exit(0);
         });
-        setTimeout(() => process.exit(0), 5000).unref();
+        setTimeout(() => process.exit(0), 6000).unref();
       });
   };
   process.on('SIGINT', () => handleShutdown('SIGINT'));
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
   server.listen(PORT, '0.0.0.0', () => {
+    const authHealth = getAuthHealth();
     const storageStatus = getStorageConfigStatus();
+    const encryptionReady = isEncryptionConfigured();
     console.log(
       `PHANTOM server listening on http://0.0.0.0:${PORT} (storage=${storageStatus.provider}, storageConfigured=${storageStatus.configured}, encryption=${
-        isEncryptionConfigured() ? 'configured' : 'unset'
-      })`
+        encryptionReady ? 'configured' : 'unset'
+      }, firebaseAdmin=${authHealth.adminConfigured ? 'ready' : authHealth.errorStage})`
     );
+    if (isProd && authHealth.errorStage !== 'none') {
+      console.warn(
+        `[PHANTOM] WARNING (Firebase Admin): ${authHealth.adminStatusMessage || authHealth.errorStage}`
+      );
+    }
     if (isProd && !storageStatus.configured) {
       console.warn(
-        `[PHANTOM] WARNING: ${storageStatus.productionError || 'Permanent session backup storage is not configured.'}`
+        `[PHANTOM] WARNING (Storage): ${storageStatus.productionError || 'Permanent session backup storage is not configured.'}`
+      );
+    }
+    if (isProd && !encryptionReady) {
+      console.warn(
+        '[PHANTOM] WARNING (Encryption): SESSION_ENCRYPTION_KEY is missing or invalid; encrypted session backups are paused.'
       );
     }
     // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy)

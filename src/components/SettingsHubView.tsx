@@ -301,7 +301,7 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
                   : canInstallPrompt
                   ? 'Ready to install on this device'
                   : isIOS
-                  ? 'Tap Share → Add to Home Screen in Safari'
+                  ? 'Tap Share → Add to Home Screen (Safari recommended)'
                   : isAndroid
                   ? 'Install for faster launch and alerts'
                   : 'Install as desktop or mobile app'}

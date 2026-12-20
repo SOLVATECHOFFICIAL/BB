@@ -130,7 +130,7 @@ test('parseServiceAccountEnv tolerates outer quotes, double encoding, and escape
   const fakePayload = {
     project_id: 'phantom-platform-2026',
     client_email: 'test@phantom-platform-2026.iam.gserviceaccount.com',
-    private_key: 'LINE1\\nLINE2\\r\\nLINE3',
+    private_key: '-----BEGIN PRIVATE KEY-----\\nLINE1\\nLINE2\\r\\nLINE3\\n-----END PRIVATE KEY-----',
   };
   const parsedDirect = parseServiceAccountEnv(JSON.stringify(fakePayload));
   assert.equal(parsedDirect.project_id, 'phantom-platform-2026');
