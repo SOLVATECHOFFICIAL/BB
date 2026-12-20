@@ -28,6 +28,16 @@ import {
   type GroupGreetingsConfig,
 } from '../utils/groupGreetings';
 import { type OfflineBackupSummary } from '../utils/offlineBackup';
+import {
+  type GroupSecurityConfig,
+  type GroupSecurityLogEntry,
+} from '../utils/groupSecurity';
+import { type ScheduledStatusItem } from '../utils/statusScheduler';
+import {
+  type LicenseConfig,
+  type SpamSettings,
+  type SpamStatusSnapshot,
+} from '../utils/licenseConfig';
 
 export type AppTabId = 'pair' | 'groups' | 'automation' | 'vault';
 
@@ -143,6 +153,12 @@ export interface WhatsAppStateSnapshot {
   autoReplyLogs: AutoReplyLogEntry[];
   groupGreetingsConfig: GroupGreetingsConfig;
   greetingLogs: GreetingLogEntry[];
+  groupSecurityConfig: GroupSecurityConfig;
+  groupSecurityLogs: GroupSecurityLogEntry[];
+  scheduledStatuses: ScheduledStatusItem[];
+  spamSettings: SpamSettings;
+  spamStatus: SpamStatusSnapshot;
+  licenseConfig: LicenseConfig;
   offlineBackup: OfflineBackupSummary;
   sendStatusLogs: SendStatusLogEntry[];
   stickerLogs: StickerLogEntry[];

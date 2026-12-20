@@ -1,19 +1,25 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   BellOff,
+  CalendarClock,
   Eye,
   Heart,
   History,
   Info,
+  KeyRound,
   MessageSquareReply,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
+  Shield,
   ShieldAlert,
+  Square,
   Sticker,
   Trash2,
   UserPlus,
+  Zap,
 } from 'lucide-react';
 import {
   type AntiDeleteConfig,
@@ -47,6 +53,22 @@ import {
   type GroupGreetingsConfig,
 } from '../utils/groupGreetings';
 import { type OfflineBackupSummary } from '../utils/offlineBackup';
+import { type GroupSecurityLogEntry } from '../utils/groupSecurity';
+import {
+  MAX_SCHEDULE_WINDOW_MS,
+  type ScheduledStatusItem,
+  formatCountdown,
+  isScheduleLocked,
+  validateScheduleTimestamp,
+} from '../utils/statusScheduler';
+import {
+  MAX_SPAM_DELAY_MS,
+  MIN_SPAM_DELAY_MS,
+  type LicenseConfig,
+  type SpamSettings,
+  type SpamStatusSnapshot,
+  clampSpamDelayMs,
+} from '../utils/licenseConfig';
 import { formatShortTime } from '../types/whatsapp';
 
 type AutomationSubTab = 'controls' | 'autoreply' | 'logs';
@@ -67,6 +89,11 @@ interface AutomationTabViewProps {
   autoReplyLogs: AutoReplyLogEntry[];
   groupGreetingsConfig: GroupGreetingsConfig;
   greetingLogs: GreetingLogEntry[];
+  groupSecurityLogs: GroupSecurityLogEntry[];
+  scheduledStatuses: ScheduledStatusItem[];
+  spamSettings: SpamSettings;
+  spamStatus: SpamStatusSnapshot;
+  licenseConfig: LicenseConfig;
   offlineBackup: OfflineBackupSummary;
   sendStatusLogs: SendStatusLogEntry[];
   stickerLogs: StickerLogEntry[];
@@ -81,15 +108,38 @@ interface AutomationTabViewProps {
   onUpdateGreetingsMaster: (enabled: boolean) => void;
   onUpdateOfflineBackupEnabled: (enabled: boolean) => void;
   onRunOfflineBackupCatchUp: () => Promise<void>;
+  onUpdateSpamDelay: (delayMs: number) => Promise<void>;
+  onStopSpam: () => Promise<void>;
+  onUpdateLicenseConfig: (patch: Partial<LicenseConfig>) => Promise<boolean>;
+  onSetScheduledStatusTime: (id: string, scheduledFor: string) => Promise<boolean>;
+  onTriggerScheduledStatusNow: (id: string) => Promise<void>;
+  onCancelScheduledStatus: (id: string) => Promise<void>;
+  onDeleteScheduledStatus: (id: string) => Promise<void>;
 }
 
 const COMMANDS = [
-  { cmd: '.menu', desc: 'Commands & live status' },
+  { cmd: '.menu / .help', desc: 'Full command directory' },
+  { cmd: '.ping / .uptime', desc: 'Latency & linked uptime' },
+  { cmd: '.ai [prompt]', desc: 'Gemini AI text & image Q&A' },
+  { cmd: '.read', desc: 'Extract text (OCR) via Gemini' },
+  { cmd: 'schedule / .schedule', desc: 'Queue post → set time on site' },
+  { cmd: '.schedules', desc: 'List queued & timed status' },
+  { cmd: '.cancelstatus <id>', desc: 'Cancel queued (>10s left)' },
   { cmd: '.send', desc: 'Reply to status → clean repost' },
-  { cmd: '.sticker', desc: 'Photo/video → 512×512 + sound' },
-  { cmd: '.antisticker', desc: 'Sticker → full original/MP4' },
+  { cmd: '.open / .vv', desc: 'Reveal View-Once to Vault & DM' },
+  { cmd: '.sticker / .antisticker', desc: 'Convert media ↔ stickers' },
+  { cmd: '.spam [msg] [count]', desc: 'Fast burst (1–100 ms)' },
+  { cmd: '.stop', desc: 'Stop active burst immediately' },
+  { cmd: '.antilink / .antibot', desc: 'Group link & bot shields' },
+  { cmd: '.antistatus', desc: 'Block status group mentions' },
+  { cmd: '.warn / .warns', desc: 'Issue & inspect warnings' },
+  { cmd: '.kick / .add / .lock', desc: 'Group admin actions' },
+  { cmd: '.promote / .demote', desc: 'Admin role controls' },
+  { cmd: '.pin / .del / .admins', desc: 'Pin, bulk delete & tag admins' },
+  { cmd: '.link / .groupinfo', desc: 'Invite link & group audit' },
+  { cmd: '.plans / .expire', desc: 'License plans & validity' },
+  { cmd: '.owner / .share', desc: 'Owner info & bot share card' },
   { cmd: '.tagall [msg]', desc: 'Silent group hidetag' },
-  { cmd: 'open / .open', desc: 'Save View-Once to Vault & DM' },
 ];
 
 const MODE_LABELS: Record<AutoReplyMatchMode, string> = {
@@ -115,6 +165,11 @@ export function AutomationTabView({
   autoReplyLogs,
   groupGreetingsConfig,
   greetingLogs,
+  groupSecurityLogs,
+  scheduledStatuses,
+  spamSettings,
+  spamStatus,
+  licenseConfig,
   offlineBackup,
   sendStatusLogs,
   stickerLogs,
@@ -129,6 +184,13 @@ export function AutomationTabView({
   onUpdateGreetingsMaster,
   onUpdateOfflineBackupEnabled,
   onRunOfflineBackupCatchUp,
+  onUpdateSpamDelay,
+  onStopSpam,
+  onUpdateLicenseConfig,
+  onSetScheduledStatusTime,
+  onTriggerScheduledStatusNow,
+  onCancelScheduledStatus,
+  onDeleteScheduledStatus,
 }: AutomationTabViewProps) {
   const [subTab, setSubTab] = useState<AutomationSubTab>('controls');
   const [showForm, setShowForm] = useState(false);
@@ -144,17 +206,83 @@ export function AutomationTabView({
   const [formBusy, setFormBusy] = useState(false);
   const [testSample, setTestSample] = useState('');
   const [testScope, setTestScope] = useState<'direct' | 'groups'>('direct');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [spamDelayDraft, setSpamDelayDraft] = useState(() =>
+    clampSpamDelayMs(spamSettings.delayMs)
+  );
+  const [spamSaving, setSpamSaving] = useState(false);
+  const [licenseOpen, setLicenseOpen] = useState(false);
+  const [licenseDraft, setLicenseDraft] = useState<LicenseConfig>(licenseConfig);
+  const [licenseSaving, setLicenseSaving] = useState(false);
+  const [licenseSavedNotice, setLicenseSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setSpamDelayDraft(clampSpamDelayMs(spamSettings.delayMs));
+  }, [spamSettings.delayMs]);
+
+  useEffect(() => {
+    setLicenseDraft(licenseConfig);
+  }, [licenseConfig]);
+
+  useEffect(() => {
+    const hasActive = scheduledStatuses.some(
+      (s) => s.status === 'pending' || s.status === 'awaiting_time'
+    );
+    if (!hasActive) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [scheduledStatuses]);
 
   const activeRuleCount = autoReplyConfig.rules.filter((r) => r.enabled).length;
+  const pendingSchedulesCount = scheduledStatuses.filter(
+    (s) => s.status === 'awaiting_time' || s.status === 'pending'
+  ).length;
   const totalLogsCount =
     autoReplyLogs.length +
     greetingLogs.length +
+    groupSecurityLogs.length +
     antiDeleteLogs.length +
     antiEditLogs.length +
     statusAutomationLogs.length +
     stickerLogs.length +
     sendStatusLogs.length +
     tagAllLogs.length;
+
+  const toDateTimeLocal = (iso: string | null) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+      d.getHours()
+    )}:${pad(d.getMinutes())}`;
+  };
+
+  const handleSaveSpamDelay = async (nextVal: number) => {
+    const clamped = clampSpamDelayMs(nextVal);
+    setSpamDelayDraft(clamped);
+    setSpamSaving(true);
+    try {
+      await onUpdateSpamDelay(clamped);
+    } finally {
+      setSpamSaving(false);
+    }
+  };
+
+  const handleSaveLicense = async (e: FormEvent) => {
+    e.preventDefault();
+    setLicenseSaving(true);
+    setLicenseSavedNotice(false);
+    try {
+      const ok = await onUpdateLicenseConfig(licenseDraft);
+      if (ok) {
+        setLicenseSavedNotice(true);
+        window.setTimeout(() => setLicenseSavedNotice(false), 2000);
+      }
+    } finally {
+      setLicenseSaving(false);
+    }
+  };
 
   const resetForm = () => {
     setEditingRuleId(null);
@@ -506,13 +634,292 @@ export function AutomationTabView({
             </section>
           </div>
 
+          {/* Scheduled Statuses (Queue-first — time set exclusively on website, max 7 days, locked ≤10s) */}
+          <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <CalendarClock
+                  className="w-4 h-4 text-emerald-400 shrink-0"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Scheduled Statuses
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Reply <span className="font-mono text-emerald-400">schedule</span> in WhatsApp to queue any video/photo/text (zero media saved on site). Set or edit exact date, year &amp; time here (max 7 days · locked at 10s left).
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                {pendingSchedulesCount} active
+              </span>
+            </div>
+
+            {scheduledStatuses.length === 0 ? (
+              <div className="rounded-lg bg-[#0A0E14] border border-slate-800/80 px-3.5 py-4 text-xs text-slate-500">
+                Queue is empty. In any WhatsApp chat, send a video, photo, audio, or text (with caption), reply{' '}
+                <span className="font-mono text-slate-300">schedule</span>, and it will appear here ready for you to roll &amp; set the exact time.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-800/80 rounded-lg bg-[#0A0E14] border border-slate-800/80 overflow-hidden">
+                {[...scheduledStatuses]
+                  .sort((a, b) => {
+                    const rank = (s: ScheduledStatusItem['status']) =>
+                      s === 'awaiting_time'
+                        ? 0
+                        : s === 'pending' || s === 'posting'
+                        ? 1
+                        : s === 'failed'
+                        ? 2
+                        : 3;
+                    return rank(a.status) - rank(b.status);
+                  })
+                  .map((item) => (
+                    <ScheduledStatusRow
+                      key={item.id}
+                      item={item}
+                      nowMs={nowMs}
+                      connected={connected}
+                      onSetTime={onSetScheduledStatusTime}
+                      onPostNow={onTriggerScheduledStatusNow}
+                      onCancel={onCancelScheduledStatus}
+                      onDelete={onDeleteScheduledStatus}
+                    />
+                  ))}
+              </div>
+            )}
+          </section>
+
+          {/* Burst Spam Speed + License Controls */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Fast Burst Spam Control (1ms - 100ms) */}
+            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Zap className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-slate-100">
+                    Burst Spam Speed
+                  </h2>
+                </div>
+                <span className="text-[11px] font-mono text-amber-300 tabular-nums">
+                  {MIN_SPAM_DELAY_MS}–{MAX_SPAM_DELAY_MS} ms
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center gap-2.5">
+                  <input
+                    type="range"
+                    min={MIN_SPAM_DELAY_MS}
+                    max={MAX_SPAM_DELAY_MS}
+                    value={spamDelayDraft}
+                    onChange={(e) => setSpamDelayDraft(clampSpamDelayMs(Number(e.target.value)))}
+                    onMouseUp={() => void handleSaveSpamDelay(spamDelayDraft)}
+                    onTouchEnd={() => void handleSaveSpamDelay(spamDelayDraft)}
+                    aria-label="Burst spam delay in milliseconds"
+                    className="flex-1 accent-amber-400"
+                  />
+                  <div className="relative flex items-center w-20 shrink-0">
+                    <input
+                      type="number"
+                      min={MIN_SPAM_DELAY_MS}
+                      max={MAX_SPAM_DELAY_MS}
+                      value={spamDelayDraft}
+                      onChange={(e) =>
+                        setSpamDelayDraft(clampSpamDelayMs(Number(e.target.value)))
+                      }
+                      aria-label="Delay in milliseconds"
+                      className="w-full min-h-[34px] pl-2.5 pr-7 py-1 text-xs font-mono rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums focus:outline-none focus:border-amber-400"
+                    />
+                    <span className="pointer-events-none absolute right-2 text-[10px] font-mono text-slate-500">
+                      ms
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={spamSaving}
+                    onClick={() => void handleSaveSpamDelay(spamDelayDraft)}
+                    className="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] shrink-0"
+                  >
+                    {spamSaving ? '...' : 'Save'}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <span className="text-slate-400 tabular-nums">
+                    {spamStatus.running
+                      ? `Running: ${spamStatus.sent}/${spamStatus.total} sent (${spamStatus.delayMs} ms)`
+                      : `Idle · .spam [msg] [count] · ${spamSettings.delayMs} ms`}
+                  </span>
+                  {spamStatus.running && (
+                    <button
+                      type="button"
+                      onClick={() => void onStopSpam()}
+                      className="min-h-[28px] inline-flex items-center gap-1 px-2.5 py-0.5 text-[11px] font-semibold rounded-md bg-rose-500 hover:bg-rose-400 text-white"
+                    >
+                      <Square className="w-2.5 h-2.5 fill-current" aria-hidden="true" />
+                      Stop
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* License & Plans (Firebase-ready) */}
+            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <KeyRound className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                  <h2 className="text-sm font-semibold text-slate-100 truncate">
+                    License &amp; Plans
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLicenseOpen((v) => !v)}
+                  className="min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] text-emerald-400 border border-slate-700/80 shrink-0"
+                >
+                  {licenseOpen ? 'Close' : 'Configure'}
+                </button>
+              </div>
+
+              <div className="text-[11px] space-y-1">
+                <p className="font-mono text-slate-300">
+                  {licenseConfig.active ? 'ACTIVE' : 'PAUSED'} · {licenseConfig.planName} ·{' '}
+                  <span className="text-slate-400">
+                    {licenseConfig.source === 'firebase' ? 'Firebase Cloud' : 'Local (Firebase-ready)'}
+                  </span>
+                </p>
+                <p className="text-slate-400">
+                  {licenseConfig.expiresAt
+                    ? `Expires ${new Date(licenseConfig.expiresAt).toLocaleString()}`
+                    : 'No expiry set'}
+                  {licenseConfig.ownerName ? ` · Owner: ${licenseConfig.ownerName}` : ''}
+                </p>
+                {licenseConfig.plans.length > 0 && (
+                  <div className="pt-1.5 flex flex-wrap gap-1.5">
+                    {licenseConfig.plans.map((plan) => (
+                      <span
+                        key={plan.id}
+                        className="px-2 py-0.5 rounded-md bg-[#0A0E14] border border-slate-800 text-[10px] font-mono text-slate-300"
+                      >
+                        {plan.name}: {plan.priceLabel}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {licenseOpen && (
+                <form
+                  onSubmit={handleSaveLicense}
+                  className="pt-2 border-t border-slate-800/80 space-y-2.5 text-xs"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={licenseDraft.planName}
+                      onChange={(e) =>
+                        setLicenseDraft((p) => ({ ...p, planName: e.target.value }))
+                      }
+                      placeholder="Plan name"
+                      aria-label="License plan name"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    />
+                    <input
+                      type="datetime-local"
+                      value={toDateTimeLocal(licenseDraft.expiresAt)}
+                      onChange={(e) =>
+                        setLicenseDraft((p) => ({
+                          ...p,
+                          expiresAt: e.target.value
+                            ? new Date(e.target.value).toISOString()
+                            : null,
+                        }))
+                      }
+                      aria-label="License expiry date"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={licenseDraft.ownerName}
+                      onChange={(e) =>
+                        setLicenseDraft((p) => ({ ...p, ownerName: e.target.value }))
+                      }
+                      placeholder="Owner name"
+                      aria-label="Owner name"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={licenseDraft.ownerContact}
+                      onChange={(e) =>
+                        setLicenseDraft((p) => ({ ...p, ownerContact: e.target.value }))
+                      }
+                      placeholder="Owner contact / WhatsApp"
+                      aria-label="Owner contact"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={licenseDraft.ownerWebsite}
+                    onChange={(e) =>
+                      setLicenseDraft((p) => ({ ...p, ownerWebsite: e.target.value }))
+                    }
+                    placeholder="Website URL (shown in .owner & .share)"
+                    aria-label="Owner website"
+                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={licenseDraft.paymentNote}
+                    onChange={(e) =>
+                      setLicenseDraft((p) => ({ ...p, paymentNote: e.target.value }))
+                    }
+                    placeholder="Payment instructions (shown in .plans)"
+                    aria-label="Payment note"
+                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={licenseDraft.active}
+                        onChange={(e) =>
+                          setLicenseDraft((p) => ({ ...p, active: e.target.checked }))
+                        }
+                        className="accent-emerald-500"
+                      />
+                      <span>License Active</span>
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={licenseSaving}
+                      className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16]"
+                    >
+                      {licenseSaving
+                        ? 'Saving...'
+                        : licenseSavedNotice
+                        ? 'Saved'
+                        : 'Save License'}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
+          </div>
+
           {/* Compact Commands Grid */}
           <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-100">
                 Commands (<span className="font-mono text-emerald-400">.menu</span>)
               </h2>
-              <span className="text-[11px] font-mono text-slate-500">6 active</span>
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                {COMMANDS.length} groups
+              </span>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
               {COMMANDS.map((item) => (
@@ -989,6 +1396,30 @@ export function AutomationTabView({
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
+              {groupSecurityLogs.length > 0 && (
+                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
+                    <Shield className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                    <h3 className="text-xs font-semibold text-slate-100">Group Security</h3>
+                  </div>
+                  <div className="terminal-scroll max-h-48 overflow-y-auto divide-y divide-slate-800/70">
+                    {groupSecurityLogs.slice(0, 20).map((entry) => (
+                      <div key={entry.id} className="px-4 py-2 text-[11px] font-mono space-y-0.5">
+                        <div className="flex justify-between gap-2">
+                          <span className="text-rose-300 truncate">
+                            {entry.action.toUpperCase()} · {entry.groupName}
+                          </span>
+                          <span className="text-slate-500 tabular-nums shrink-0">
+                            {formatShortTime(entry.timestamp)}
+                          </span>
+                        </div>
+                        <p className="text-slate-400 truncate">{entry.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {greetingLogs.length > 0 && (
                 <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
@@ -1177,6 +1608,260 @@ export function AutomationTabView({
               )}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const QUICK_SCHEDULE_PRESETS: { label: string; offsetMs: number }[] = [
+  { label: '+30s', offsetMs: 30_000 },
+  { label: '+1m', offsetMs: 60_000 },
+  { label: '+5m', offsetMs: 5 * 60_000 },
+  { label: '+15m', offsetMs: 15 * 60_000 },
+  { label: '+1h', offsetMs: 60 * 60_000 },
+  { label: '+1d', offsetMs: 24 * 60 * 60_000 },
+  { label: '+7d', offsetMs: MAX_SCHEDULE_WINDOW_MS },
+];
+
+function toDateTimeLocalWithSeconds(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function ScheduledStatusRow({
+  item,
+  nowMs,
+  connected,
+  onSetTime,
+  onPostNow,
+  onCancel,
+  onDelete,
+}: {
+  item: ScheduledStatusItem;
+  nowMs: number;
+  connected: boolean;
+  onSetTime: (id: string, scheduledFor: string) => Promise<boolean>;
+  onPostNow: (id: string) => Promise<void>;
+  onCancel: (id: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+}) {
+  const locked = isScheduleLocked(item, nowMs);
+  const canEditTime =
+    item.status === 'awaiting_time' ||
+    item.status === 'pending' ||
+    item.status === 'failed' ||
+    item.status === 'cancelled';
+
+  const [editing, setEditing] = useState(item.status === 'awaiting_time');
+  const [draftValue, setDraftValue] = useState(() =>
+    item.scheduledFor
+      ? toDateTimeLocalWithSeconds(Date.parse(item.scheduledFor))
+      : toDateTimeLocalWithSeconds(Date.now() + 60_000)
+  );
+  const [saving, setSaving] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (item.scheduledFor && !editing) {
+      setDraftValue(toDateTimeLocalWithSeconds(Date.parse(item.scheduledFor)));
+    }
+  }, [item.scheduledFor, editing]);
+
+  useEffect(() => {
+    if (locked && editing) {
+      setEditing(false);
+    }
+  }, [locked, editing]);
+
+  const statusTone =
+    item.status === 'posted'
+      ? 'text-emerald-400'
+      : item.status === 'failed'
+      ? 'text-rose-400'
+      : item.status === 'cancelled'
+      ? 'text-slate-500'
+      : item.status === 'posting'
+      ? 'text-amber-300'
+      : item.status === 'awaiting_time'
+      ? 'text-amber-300'
+      : 'text-sky-300';
+
+  const statusLabel =
+    item.status === 'awaiting_time'
+      ? 'NEEDS TIME'
+      : item.status.toUpperCase();
+
+  const applyTime = async (targetMs: number) => {
+    setLocalError(null);
+    const check = validateScheduleTimestamp(targetMs);
+    if (!check.ok) {
+      setLocalError(check.error);
+      return;
+    }
+    setSaving(true);
+    try {
+      const ok = await onSetTime(item.id, new Date(targetMs).toISOString());
+      if (ok) {
+        setEditing(false);
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const minAttr = toDateTimeLocalWithSeconds(nowMs + 1000);
+  const maxAttr = toDateTimeLocalWithSeconds(nowMs + MAX_SCHEDULE_WINDOW_MS);
+
+  return (
+    <div className="px-3.5 py-3 space-y-2.5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="min-w-0 space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            <span className="uppercase font-semibold text-emerald-400">
+              {item.mediaType}
+            </span>
+            <span className={`uppercase font-semibold ${statusTone}`}>
+              {statusLabel}
+            </span>
+            <span className="text-slate-500">#{item.id}</span>
+            {item.scheduledFor && (
+              <span className="text-slate-400 tabular-nums">
+                {new Date(item.scheduledFor).toLocaleString()}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-200 truncate">
+            {item.captionPreview || '(no caption)'}
+          </p>
+          {item.error && (
+            <p className="text-[11px] font-mono text-rose-400 truncate">
+              {item.error}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {item.status === 'pending' && item.scheduledFor && (
+            <span
+              className={`px-2 py-1 rounded-md border font-mono text-xs font-semibold tabular-nums ${
+                locked
+                  ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                  : 'bg-[#111822] border-emerald-500/30 text-emerald-300'
+              }`}
+            >
+              {locked ? `Locked · ${formatCountdown(item.scheduledFor, nowMs)}` : formatCountdown(item.scheduledFor, nowMs)}
+            </span>
+          )}
+          {canEditTime && !locked && (
+            <button
+              type="button"
+              onClick={() => {
+                setLocalError(null);
+                setDraftValue(
+                  item.scheduledFor
+                    ? toDateTimeLocalWithSeconds(Date.parse(item.scheduledFor))
+                    : toDateTimeLocalWithSeconds(Date.now() + 60_000)
+                );
+                setEditing((v) => !v);
+              }}
+              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] text-amber-300 border border-slate-700/80"
+            >
+              <Pencil className="w-3 h-3" aria-hidden="true" />
+              {item.status === 'awaiting_time' ? 'Set Time' : editing ? 'Close' : 'Edit Time'}
+            </button>
+          )}
+          {(item.status === 'awaiting_time' ||
+            item.status === 'pending' ||
+            item.status === 'failed') && (
+            <button
+              type="button"
+              disabled={!connected}
+              onClick={() => void onPostNow(item.id)}
+              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-[#052E16]"
+            >
+              <Play className="w-3 h-3" aria-hidden="true" />
+              Post Now
+            </button>
+          )}
+          {(item.status === 'pending' || item.status === 'awaiting_time') && (
+            <button
+              type="button"
+              disabled={locked}
+              title={locked ? 'Disabled when 10 seconds or less remain' : 'Cancel schedule'}
+              onClick={() => void onCancel(item.id)}
+              className="min-h-[30px] px-2 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 border border-slate-700/80"
+            >
+              Cancel
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={locked}
+            aria-label="Delete scheduled status"
+            title={locked ? 'Disabled when 10 seconds or less remain' : 'Remove schedule'}
+            onClick={() => void onDelete(item.id)}
+            className="min-h-[30px] w-7 inline-flex items-center justify-center rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-35 disabled:cursor-not-allowed"
+          >
+            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Rolling Exact Date, Time (with seconds) & Year Editor */}
+      {editing && !locked && (
+        <div className="rounded-lg bg-[#111822] border border-amber-500/25 p-2.5 space-y-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {QUICK_SCHEDULE_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  const target = Date.now() + preset.offsetMs;
+                  setDraftValue(toDateTimeLocalWithSeconds(target));
+                  setLocalError(null);
+                }}
+                className="px-2 py-1 text-[11px] font-mono rounded-md bg-[#0A0E14] hover:bg-emerald-500/15 text-emerald-300 border border-slate-800 hover:border-emerald-500/40"
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <input
+              type="datetime-local"
+              step={1}
+              min={minAttr}
+              max={maxAttr}
+              value={draftValue}
+              onChange={(e) => {
+                setDraftValue(e.target.value);
+                setLocalError(null);
+              }}
+              aria-label="Exact schedule date, time, and year"
+              className="flex-1 min-h-[36px] px-2.5 py-1 text-xs font-mono rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void applyTime(new Date(draftValue).getTime())}
+              className="min-h-[36px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] shrink-0"
+            >
+              {saving ? 'Saving...' : 'Save Schedule'}
+            </button>
+          </div>
+
+          {localError && (
+            <p className="text-[11px] font-mono text-rose-400">{localError}</p>
+          )}
+          <p className="text-[10px] font-mono text-slate-500">
+            Roll exact year, date, hour, minute &amp; second · Max 7 days · Locks at 10s left
+          </p>
         </div>
       )}
     </div>

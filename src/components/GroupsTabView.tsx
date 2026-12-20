@@ -31,6 +31,11 @@ import {
   createDefaultGroupGreetingSettings,
   normalizeAdminJid,
 } from '../utils/groupGreetings';
+import {
+  DEFAULT_GROUP_SECURITY_SETTINGS,
+  type GroupSecurityConfig,
+  type GroupSecuritySettings,
+} from '../utils/groupSecurity';
 import { formatShortTime } from '../types/whatsapp';
 
 const STARTER_EMOJIS = [
@@ -54,6 +59,7 @@ interface GroupsTabViewProps {
   antiDeleteConfig: AntiDeleteConfig;
   antiEditConfig: AntiEditConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
+  groupSecurityConfig: GroupSecurityConfig;
   actionError: string | null;
   onRefreshGroups: () => void;
   onUpdateEmojis: (emojis: string[]) => void;
@@ -68,6 +74,8 @@ interface GroupsTabViewProps {
   onUpdateAntiEditGroup: (jid: string, enabled: boolean) => void;
   onBulkUpdateAntiEditGroups: (params: { jids: string[]; enabled: boolean }) => void;
   onUpdateGroupGreeting: (jid: string, patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
+  onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<void>;
+  onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
   onGoToPair: () => void;
 }
 
@@ -81,6 +89,7 @@ export function GroupsTabView({
   antiDeleteConfig,
   antiEditConfig,
   groupGreetingsConfig,
+  groupSecurityConfig,
   actionError,
   onRefreshGroups,
   onUpdateEmojis,
@@ -91,6 +100,8 @@ export function GroupsTabView({
   onUpdateAntiEditGroup,
   onBulkUpdateAntiEditGroups,
   onUpdateGroupGreeting,
+  onUpdateGroupSecurity,
+  onClearGroupWarnings,
   onGoToPair,
 }: GroupsTabViewProps) {
   const [poolOpen, setPoolOpen] = useState(false);
@@ -722,6 +733,102 @@ export function GroupsTabView({
                           onSave={(patch) => onUpdateGroupGreeting(group.jid, patch)}
                         />
                       )}
+
+                      {(() => {
+                        const sec =
+                          groupSecurityConfig.groups[group.jid] ??
+                          DEFAULT_GROUP_SECURITY_SETTINGS;
+                        const warnMap = groupSecurityConfig.warnings[group.jid] ?? {};
+                        const warnEntries = Object.entries(warnMap);
+                        return (
+                          <div className="rounded-lg bg-[#111822] border border-slate-800/90 p-2.5 space-y-2 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-200">
+                                Group Security
+                              </span>
+                              <label className="inline-flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                                <span>Warn Limit</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={20}
+                                  value={sec.warnLimit}
+                                  onChange={(e) => {
+                                    const n = Math.max(
+                                      1,
+                                      Math.min(20, Math.floor(Number(e.target.value) || 3))
+                                    );
+                                    void onUpdateGroupSecurity(group.jid, { warnLimit: n });
+                                  }}
+                                  aria-label={`Warn limit for ${group.subject}`}
+                                  className="w-12 px-1.5 py-0.5 rounded bg-[#0A0E14] border border-slate-800 text-slate-200 tabular-nums"
+                                />
+                              </label>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdateGroupSecurity(group.jid, {
+                                    antiLinkEnabled: !sec.antiLinkEnabled,
+                                  })
+                                }
+                                aria-pressed={sec.antiLinkEnabled}
+                                className={`px-2 py-1 rounded-md font-medium border ${
+                                  sec.antiLinkEnabled
+                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
+                                }`}
+                              >
+                                Anti-Link {sec.antiLinkEnabled ? 'ON' : 'OFF'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdateGroupSecurity(group.jid, {
+                                    antiBotEnabled: !sec.antiBotEnabled,
+                                  })
+                                }
+                                aria-pressed={sec.antiBotEnabled}
+                                className={`px-2 py-1 rounded-md font-medium border ${
+                                  sec.antiBotEnabled
+                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
+                                }`}
+                              >
+                                Anti-Bot {sec.antiBotEnabled ? 'ON' : 'OFF'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void onUpdateGroupSecurity(group.jid, {
+                                    antiStatusEnabled: !sec.antiStatusEnabled,
+                                  })
+                                }
+                                aria-pressed={sec.antiStatusEnabled}
+                                className={`px-2 py-1 rounded-md font-medium border ${
+                                  sec.antiStatusEnabled
+                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
+                                }`}
+                              >
+                                Anti-Status {sec.antiStatusEnabled ? 'ON' : 'OFF'}
+                              </button>
+
+                              {warnEntries.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onClearGroupWarnings(group.jid)}
+                                  className="ml-auto px-2 py-1 rounded-md font-mono text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25"
+                                >
+                                  Reset Warns ({warnEntries.length})
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
                 </div>

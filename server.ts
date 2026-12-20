@@ -475,6 +475,166 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/whatsapp/group-security', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    const patch: {
+      antiLinkEnabled?: boolean;
+      antiBotEnabled?: boolean;
+      antiStatusEnabled?: boolean;
+      warnLimit?: number;
+      allowedDomains?: string[];
+    } = {};
+    if (typeof req.body?.antiLinkEnabled === 'boolean') {
+      patch.antiLinkEnabled = req.body.antiLinkEnabled;
+    }
+    if (typeof req.body?.antiBotEnabled === 'boolean') {
+      patch.antiBotEnabled = req.body.antiBotEnabled;
+    }
+    if (typeof req.body?.antiStatusEnabled === 'boolean') {
+      patch.antiStatusEnabled = req.body.antiStatusEnabled;
+    }
+    if (req.body?.warnLimit !== undefined) {
+      patch.warnLimit = Number(req.body.warnLimit);
+    }
+    if (Array.isArray(req.body?.allowedDomains)) {
+      patch.allowedDomains = req.body.allowedDomains.filter(
+        (v: unknown): v is string => typeof v === 'string'
+      );
+    }
+    try {
+      const state = await baileys.updateGroupSecurity(jid, patch);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update group security settings.',
+      });
+    }
+  });
+
+  app.delete('/api/whatsapp/group-security/warnings/:jid', async (req, res) => {
+    const jid = decodeURIComponent(req.params.jid);
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    const member =
+      typeof req.query?.member === 'string' && req.query.member.trim()
+        ? req.query.member.trim()
+        : undefined;
+    try {
+      const state = await baileys.clearGroupWarnings(jid, member);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to clear group warnings.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/spam/settings', async (req, res) => {
+    const delayMs = Number(req.body?.delayMs);
+    if (!Number.isFinite(delayMs)) {
+      res.status(400).json({ error: 'Provide a numeric delayMs between 1 and 100.' });
+      return;
+    }
+    try {
+      const state = await baileys.updateSpamSettings({ delayMs });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update burst spam speed.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/spam/stop', (_req, res) => {
+    const state = baileys.stopActiveSpam();
+    res.json(state);
+  });
+
+  app.put('/api/whatsapp/license', async (req, res) => {
+    try {
+      const state = await baileys.updateLicenseConfig(req.body ?? {});
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update license settings.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/schedules/:id/time', async (req, res) => {
+    const scheduledFor =
+      typeof req.body?.scheduledFor === 'string' ? req.body.scheduledFor.trim() : '';
+    if (!scheduledFor) {
+      res.status(400).json({ error: 'Provide a valid scheduledFor date/time.' });
+      return;
+    }
+    try {
+      const state = await baileys.setScheduledStatusTime(req.params.id, scheduledFor);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update scheduled status time.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/schedules/:id/post-now', async (req, res) => {
+    try {
+      const state = await baileys.triggerScheduledStatusNow(req.params.id);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to trigger scheduled status.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/schedules/:id/cancel', async (req, res) => {
+    try {
+      const state = await baileys.cancelScheduledStatus(req.params.id);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to cancel scheduled status.',
+      });
+    }
+  });
+
+  app.delete('/api/whatsapp/schedules/:id', async (req, res) => {
+    try {
+      const state = await baileys.deleteScheduledStatus(req.params.id);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to delete scheduled status.',
+      });
+    }
+  });
+
   if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));

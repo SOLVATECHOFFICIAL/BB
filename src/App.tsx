@@ -22,6 +22,15 @@ import {
 } from './utils/groupGreetings';
 import { createDefaultOfflineBackupSummary } from './utils/offlineBackup';
 import {
+  createDefaultGroupSecurityConfig,
+  type GroupSecuritySettings,
+} from './utils/groupSecurity';
+import {
+  DEFAULT_LICENSE_CONFIG,
+  DEFAULT_SPAM_SETTINGS,
+  type LicenseConfig,
+} from './utils/licenseConfig';
+import {
   DEFAULT_MATRIX_CONFIG,
   type MatrixConfig,
   clampMatrixConfig,
@@ -73,6 +82,18 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   offlineBackup: createDefaultOfflineBackupSummary(),
   sendStatusLogs: [],
   stickerLogs: [],
+  groupSecurityConfig: createDefaultGroupSecurityConfig(),
+  groupSecurityLogs: [],
+  scheduledStatuses: [],
+  spamSettings: { ...DEFAULT_SPAM_SETTINGS },
+  spamStatus: {
+    running: false,
+    sent: 0,
+    total: 0,
+    chatJid: null,
+    delayMs: DEFAULT_SPAM_SETTINGS.delayMs,
+  },
+  licenseConfig: { ...DEFAULT_LICENSE_CONFIG },
   waVersion: null,
   botUpdating: false,
   lastBotUpdateAt: null,
@@ -873,6 +894,209 @@ export default function App() {
     }
   }, []);
 
+  const handleUpdateGroupSecurity = useCallback(
+    async (jid: string, patch: Partial<GroupSecuritySettings>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/group-security', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, ...patch }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(
+            data.error || 'Failed to update group security settings.'
+          );
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating group security.');
+      }
+    },
+    []
+  );
+
+  const handleClearGroupWarnings = useCallback(
+    async (jid: string, member?: string) => {
+      setWhatsappActionError(null);
+      try {
+        const qs = member ? `?member=${encodeURIComponent(member)}` : '';
+        const res = await fetch(
+          `/api/whatsapp/group-security/warnings/${encodeURIComponent(jid)}${qs}`,
+          { method: 'DELETE' }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to clear group warnings.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while clearing group warnings.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateSpamDelay = useCallback(async (delayMs: number) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/spam/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delayMs }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update burst spam speed.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating burst spam speed.');
+    }
+  }, []);
+
+  const handleStopSpam = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/spam/stop', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while stopping burst spam.');
+    }
+  }, []);
+
+  const handleUpdateLicenseConfig = useCallback(
+    async (patch: Partial<LicenseConfig>): Promise<boolean> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/license', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update license settings.');
+          return false;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating license settings.');
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleSetScheduledStatusTime = useCallback(
+    async (id: string, scheduledFor: string): Promise<boolean> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch(
+          `/api/whatsapp/schedules/${encodeURIComponent(id)}/time`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scheduledFor }),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(
+            data.error || 'Failed to save scheduled status time.'
+          );
+          return false;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while setting scheduled status time.');
+        return false;
+      }
+    },
+    []
+  );
+
+  const handleTriggerScheduledStatusNow = useCallback(async (id: string) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch(
+        `/api/whatsapp/schedules/${encodeURIComponent(id)}/post-now`,
+        { method: 'POST' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to post scheduled status.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while posting scheduled status.');
+    }
+  }, []);
+
+  const handleCancelScheduledStatus = useCallback(async (id: string) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch(
+        `/api/whatsapp/schedules/${encodeURIComponent(id)}/cancel`,
+        { method: 'POST' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to cancel scheduled status.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while cancelling scheduled status.');
+    }
+  }, []);
+
+  const handleDeleteScheduledStatus = useCallback(async (id: string) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch(
+        `/api/whatsapp/schedules/${encodeURIComponent(id)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to delete scheduled status.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while deleting scheduled status.');
+    }
+  }, []);
+
   const handleUpdateBot = useCallback(async () => {
     setUpdatingBot(true);
     setWhatsappActionError(null);
@@ -997,6 +1221,7 @@ export default function App() {
             antiDeleteConfig={whatsappState.antiDeleteConfig}
             antiEditConfig={whatsappState.antiEditConfig}
             groupGreetingsConfig={whatsappState.groupGreetingsConfig}
+            groupSecurityConfig={whatsappState.groupSecurityConfig}
             actionError={whatsappActionError}
             onRefreshGroups={handleRefreshGroups}
             onUpdateEmojis={handleUpdateEmojis}
@@ -1007,6 +1232,8 @@ export default function App() {
             onUpdateAntiEditGroup={handleUpdateAntiEditGroup}
             onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
             onUpdateGroupGreeting={handleUpdateGroupGreeting}
+            onUpdateGroupSecurity={handleUpdateGroupSecurity}
+            onClearGroupWarnings={handleClearGroupWarnings}
             onGoToPair={() => setActiveTab('pair')}
           />
         )}
@@ -1034,6 +1261,11 @@ export default function App() {
             autoReplyLogs={whatsappState.autoReplyLogs}
             groupGreetingsConfig={whatsappState.groupGreetingsConfig}
             greetingLogs={whatsappState.greetingLogs}
+            groupSecurityLogs={whatsappState.groupSecurityLogs}
+            scheduledStatuses={whatsappState.scheduledStatuses}
+            spamSettings={whatsappState.spamSettings}
+            spamStatus={whatsappState.spamStatus}
+            licenseConfig={whatsappState.licenseConfig}
             offlineBackup={whatsappState.offlineBackup}
             sendStatusLogs={whatsappState.sendStatusLogs}
             stickerLogs={whatsappState.stickerLogs}
@@ -1048,6 +1280,13 @@ export default function App() {
             onUpdateGreetingsMaster={handleUpdateGreetingsMaster}
             onUpdateOfflineBackupEnabled={handleUpdateOfflineBackupEnabled}
             onRunOfflineBackupCatchUp={handleRunOfflineBackupCatchUp}
+            onUpdateSpamDelay={handleUpdateSpamDelay}
+            onStopSpam={handleStopSpam}
+            onUpdateLicenseConfig={handleUpdateLicenseConfig}
+            onSetScheduledStatusTime={handleSetScheduledStatusTime}
+            onTriggerScheduledStatusNow={handleTriggerScheduledStatusNow}
+            onCancelScheduledStatus={handleCancelScheduledStatus}
+            onDeleteScheduledStatus={handleDeleteScheduledStatus}
           />
         )}
 

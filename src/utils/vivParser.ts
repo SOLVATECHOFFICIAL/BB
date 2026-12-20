@@ -22,7 +22,11 @@ export function isVivCommand(text: string): boolean {
     trimmed === 'open' ||
     trimmed.startsWith('open ') ||
     trimmed === '.open' ||
-    trimmed.startsWith('.open ')
+    trimmed.startsWith('.open ') ||
+    trimmed === 'vv' ||
+    trimmed.startsWith('vv ') ||
+    trimmed === '.vv' ||
+    trimmed.startsWith('.vv ')
   );
 }
 

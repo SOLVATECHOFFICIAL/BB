@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Bot,
   ChevronDown,
   RefreshCw,
   Shield,
@@ -93,9 +92,11 @@ export function AppHeader({
         {/* Left: Brand Wordmark + Active Section */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2.5 shrink-0">
-            <span className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-              <Bot className="w-[18px] h-[18px]" aria-hidden="true" />
-            </span>
+            <img
+              src="/src/assets/images/cipherbot_logo_1797759963306.jpg"
+              alt="CipherBot"
+              className="w-8 h-8 rounded-lg object-cover border border-emerald-500/35 shadow-sm shadow-emerald-500/15"
+            />
             <span className="text-base font-bold tracking-tight text-slate-100">
               CipherBot
             </span>
