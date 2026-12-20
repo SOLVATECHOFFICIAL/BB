@@ -6,10 +6,12 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   assertKeyOwnedByUid,
+  buildB2Endpoint,
   buildLatestObjectKey,
   buildR2Endpoint,
   buildVersionedObjectKey,
   estimateR2MonthlyCost,
+  extractB2Region,
   isBaileysAuthFilename,
   validateSessionBundlePayload,
   type SessionBundlePayload,
@@ -21,7 +23,10 @@ import {
 } from '../../server/sessionEncryption.ts';
 import {
   MockR2StorageProvider,
+  UnconfiguredProductionStorageProvider,
+  createConfiguredStorageProvider,
   getR2ConfigStatus,
+  getStorageConfigStatus,
 } from '../../server/r2StorageProvider.ts';
 import {
   MemorySessionMetadataStore,
@@ -368,4 +373,96 @@ test('firestore.rules locks whatsappSessions metadata to owner/admin reads and b
   assert.match(rules, /match \/whatsappSessions\/\{uid\}/);
   assert.match(rules, /allow get: if isValidId\(uid\) && isEmailVerified\(\) && \(isOwner\(uid\) \|\| isAdmin\(\)\);/);
   assert.match(rules, /allow list, write: if false;/);
+});
+
+test('Backblaze B2 config resolution, R2 backward compatibility, and fail-closed production guards', async () => {
+  assert.equal(buildB2Endpoint('us-west-004'), 'https://s3.us-west-004.backblazeb2.com');
+  assert.equal(
+    buildB2Endpoint('', 's3.eu-central-003.backblazeb2.com/'),
+    'https://s3.eu-central-003.backblazeb2.com'
+  );
+  assert.equal(extractB2Region('https://s3.us-east-005.backblazeb2.com'), 'us-east-005');
+
+  // Auto-selects Backblaze B2 when B2_* vars are present
+  const b2Env = {
+    NODE_ENV: 'production',
+    B2_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+    B2_BUCKET_NAME: 'phantom-sessions-prod',
+    B2_KEY_ID: '004testkeyid',
+    B2_APPLICATION_KEY: 'test-app-key-secret',
+  };
+  const b2Status = getStorageConfigStatus(b2Env);
+  assert.equal(b2Status.provider, 'b2');
+  assert.equal(b2Status.configured, true);
+  assert.equal(b2Status.b2Configured, true);
+  assert.equal(b2Status.region, 'us-west-004');
+  assert.equal(b2Status.productionError, null);
+  const b2Provider = createConfiguredStorageProvider(b2Env);
+  assert.equal(b2Provider.kind, 'b2');
+  assert.equal(b2Provider.configured, true);
+
+  // Preserves backward compatibility with R2_* when B2_* is absent
+  const r2Env = {
+    NODE_ENV: 'production',
+    R2_ACCOUNT_ID: 'acc-123',
+    R2_BUCKET_NAME: 'phantom-r2-legacy',
+    R2_ACCESS_KEY_ID: 'r2-key',
+    R2_SECRET_ACCESS_KEY: 'r2-secret',
+  };
+  const r2Status = getStorageConfigStatus(r2Env);
+  assert.equal(r2Status.provider, 'r2');
+  assert.equal(r2Status.configured, true);
+  assert.equal(r2Status.r2Configured, true);
+  const r2Provider = createConfiguredStorageProvider(r2Env);
+  assert.equal(r2Provider.kind, 'r2');
+
+  // Production with missing credentials fails closed (never falls back to mock)
+  const prodMissing = getStorageConfigStatus({ NODE_ENV: 'production' });
+  assert.equal(prodMissing.configured, false);
+  assert.ok(prodMissing.productionError);
+  const missingProvider = createConfiguredStorageProvider({ NODE_ENV: 'production' });
+  assert.ok(missingProvider instanceof UnconfiguredProductionStorageProvider);
+  assert.equal(missingProvider.configured, false);
+  await assert.rejects(() =>
+    missingProvider.putObject({ key: 'sessions/a/primary/latest.enc.json', body: Buffer.from('x') })
+  );
+
+  // Production with STORAGE_PROVIDER=mock is explicitly rejected
+  const prodMock = getStorageConfigStatus({
+    NODE_ENV: 'production',
+    STORAGE_PROVIDER: 'mock',
+  });
+  assert.equal(prodMock.configured, false);
+  assert.match(prodMock.productionError || '', /mock/i);
+
+  // SessionBackupService refuses to write or restore when provider is unconfigured in production
+  const metadataStore = new MemorySessionMetadataStore();
+  const keyRing = loadEncryptionKeyRing({
+    SESSION_ENCRYPTION_KEY: generateTestKeyHex(),
+    SESSION_ENCRYPTION_KEY_ID: 'v1',
+  });
+  const unconfiguredService = new SessionBackupService({
+    provider: missingProvider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+  });
+  await assert.rejects(
+    () =>
+      unconfiguredService.backupSessionBundle({
+        uid: 'cust_prod',
+        sessionId: 'primary',
+        bundle: makeTestBundle('cust_prod', 'primary', 'prod-fail-safe'),
+      }),
+    /not configured/i
+  );
+  await assert.rejects(
+    () =>
+      unconfiguredService.restoreSessionToDir({
+        actorUid: 'cust_prod',
+        targetUid: 'cust_prod',
+        sessionId: 'primary',
+        targetDir: os.tmpdir(),
+      }),
+    /not configured/i
+  );
 });

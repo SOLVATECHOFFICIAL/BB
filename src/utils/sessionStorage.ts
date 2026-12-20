@@ -1,4 +1,4 @@
-export type StorageProviderKind = 'mock' | 'r2';
+export type StorageProviderKind = 'mock' | 'r2' | 'b2';
 
 export type SessionBackupStatus =
   | 'never'
@@ -225,6 +225,23 @@ export function buildR2Endpoint(accountId: string, explicitEndpoint?: string): s
   const cleanAccount = String(accountId ?? '').trim();
   if (!cleanAccount) return '';
   return `https://${cleanAccount}.r2.cloudflarestorage.com`;
+}
+
+export function extractB2Region(endpoint?: string): string {
+  const raw = String(endpoint ?? '').trim();
+  if (!raw) return '';
+  const match = raw.match(/s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
+  return match?.[1]?.toLowerCase() || '';
+}
+
+export function buildB2Endpoint(region?: string, explicitEndpoint?: string): string {
+  const custom = String(explicitEndpoint ?? '').trim().replace(/\/+$/, '');
+  if (custom) {
+    return /^https?:\/\//i.test(custom) ? custom : `https://${custom}`;
+  }
+  const cleanRegion = String(region ?? '').trim().toLowerCase();
+  if (!cleanRegion) return '';
+  return `https://s3.${cleanRegion}.backblazeb2.com`;
 }
 
 /**

@@ -21,10 +21,18 @@ temp/
 # Environment & secrets
 .env*
 !.env.example
+service-account*.json
+*-firebase-adminsdk-*.json
+firebase-adminsdk*.json
+credentials.json
+*.pem
+*.key
+*.p12
 
 # Local WhatsApp session, runtime JSON stores & media caches
 .baileys_auth/
 .baileys_sessions/
+.baileys_customers/
 data/
 cache/
 exports/
@@ -39,3 +47,4 @@ sticker-originals.json
 group-participants-snapshot.json
 greeting-ledger.json
 pending-statuses.json
+

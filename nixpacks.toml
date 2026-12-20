@@ -1,0 +1,15 @@
+# Railway / Nixpacks configuration for PHANTOM
+# Provides Node.js 22 (native TypeScript execution for `node server.ts`),
+# ffmpeg/ffprobe, and ImageMagick (convert/identify) for media & sticker processing.
+
+[phases.setup]
+nixPkgs = ["nodejs_22", "ffmpeg", "imagemagick"]
+
+[phases.install]
+cmds = ["npm ci"]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "npm start"

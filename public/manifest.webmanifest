@@ -9,6 +9,7 @@
   "orientation": "portrait-primary",
   "background_color": "#0A0A0F",
   "theme_color": "#8B5CF6",
+  "categories": ["productivity", "utilities"],
   "icons": [
     {
       "src": "/icons/phantom-192.png",
@@ -21,6 +22,12 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
+    },
+    {
+      "src": "/icons/phantom-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

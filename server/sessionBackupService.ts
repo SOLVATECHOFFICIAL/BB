@@ -5,7 +5,7 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getAdminFirestore } from './firebaseAdmin.ts';
 import {
   createConfiguredStorageProvider,
-  getR2ConfigStatus,
+  getStorageConfigStatus,
   type SessionStorageProvider,
 } from './r2StorageProvider.ts';
 import {
@@ -196,7 +196,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     return {
       uid,
       sessionId: typeof data.sessionId === 'string' ? data.sessionId : 'primary',
-      provider: data.provider === 'r2' ? 'r2' : 'mock',
+      provider: data.provider === 'b2' ? 'b2' : data.provider === 'r2' ? 'r2' : 'mock',
       objectKey: typeof data.objectKey === 'string' ? data.objectKey : null,
       latestObjectKey: typeof data.latestObjectKey === 'string' ? data.latestObjectKey : null,
       backupVersion: typeof data.backupVersion === 'number' ? data.backupVersion : 0,
@@ -523,8 +523,29 @@ export class SessionBackupService {
     }
   }
 
+  private assertStorageReadyForProduction(): void {
+    if (!this.provider.configured) {
+      throw new SessionStorageHttpError(
+        503,
+        'STORAGE_NOT_CONFIGURED',
+        'Permanent encrypted session backup storage is not configured. Configure Backblaze B2 (B2_*) or R2 (R2_*) environment variables.'
+      );
+    }
+    if (process.env.NODE_ENV === 'production' && this.provider.kind === 'mock') {
+      throw new SessionStorageHttpError(
+        503,
+        'STORAGE_MOCK_FORBIDDEN',
+        'Mock session storage cannot be used in production. Configure Backblaze B2 (B2_*) or R2 (R2_*) environment variables.'
+      );
+    }
+  }
+
   public getProviderKind(): StorageProviderKind {
     return this.provider.kind;
+  }
+
+  public isProviderConfigured(): boolean {
+    return Boolean(this.provider.configured);
   }
 
   public getMetrics(): SessionUsageMetrics {
@@ -612,7 +633,7 @@ export class SessionBackupService {
   public async getCustomerBackupStatus(uid: string) {
     const safeUid = assertValidUid(uid);
     const metadata = await this.metadataStore.get(safeUid);
-    const r2Status = getR2ConfigStatus();
+    const storageStatus = getStorageConfigStatus();
     const encryptionConfigured = (() => {
       try {
         this.keyRingLoader();
@@ -629,8 +650,11 @@ export class SessionBackupService {
 
     return {
       provider: this.provider.kind,
-      r2Configured: r2Status.r2Configured,
-      missingEnvVars: r2Status.missingEnvVars,
+      configured: this.provider.configured && storageStatus.configured,
+      b2Configured: storageStatus.b2Configured,
+      r2Configured: storageStatus.r2Configured,
+      missingEnvVars: storageStatus.missingEnvVars,
+      storageError: storageStatus.productionError,
       encryptionConfigured,
       metadata:
         metadata ?? createEmptyMetadata(safeUid, 'primary', this.provider.kind, new Date().toISOString()),
@@ -714,6 +738,7 @@ export class SessionBackupService {
         throw new SessionStorageHttpError(400, 'INCOMPLETE_SESSION', check.error);
       }
 
+      this.assertStorageReadyForProduction();
       const keyRing = this.loadKeyRingOrThrow();
       const { sorted, digest } = canonicalizeBundle(check.payload.files);
 
@@ -1028,6 +1053,7 @@ export class SessionBackupService {
       );
     }
 
+    this.assertStorageReadyForProduction();
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
     const preMeta = await this.metadataStore.get(safeTarget);
     if (preMeta?.sessionRevoked) {
@@ -1106,7 +1132,7 @@ export class SessionBackupService {
   }
 
   public async getAdminStorageOverview() {
-    const r2Status = getR2ConfigStatus();
+    const storageStatus = getStorageConfigStatus();
     const allMeta = this.metadataStore.listAll ? await this.metadataStore.listAll() : [];
     const totalStoredEncryptedBytes = allMeta.reduce((acc, m) => acc + (m.encryptedBytes || 0), 0);
     const customersWithBackup = allMeta.filter((m) => m.backupVersion > 0).length;
@@ -1117,8 +1143,11 @@ export class SessionBackupService {
 
     return {
       provider: this.provider.kind,
-      r2Configured: r2Status.r2Configured,
-      missingEnvVars: r2Status.missingEnvVars,
+      configured: this.provider.configured && storageStatus.configured,
+      b2Configured: storageStatus.b2Configured,
+      r2Configured: storageStatus.r2Configured,
+      missingEnvVars: storageStatus.missingEnvVars,
+      storageError: storageStatus.productionError,
       encryptionConfigured: isEncryptionConfigured(),
       sessionsTracked: allMeta.length,
       customersWithVerifiedBackup: allMeta.filter((m) => m.backupStatus === 'verified').length,

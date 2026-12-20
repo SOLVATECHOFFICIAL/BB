@@ -312,7 +312,7 @@ test('Primary navigation has exactly 4 compulsory tabs and removes Home', () => 
   assert.ok(match, 'PHANTOM_PRIMARY_TABS must be exported');
   const block = match[0];
   const ids = [...block.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['groups', 'pair', 'notifications', 'settings']);
+  assert.deepEqual(ids, ['pair', 'groups', 'notifications', 'settings']);
   assert.equal(ids.includes('dashboard'), false);
   assert.equal(block.includes("'Home'"), false);
   assert.ok(bottomBar.includes('grid-cols-4'));

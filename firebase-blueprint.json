@@ -178,12 +178,12 @@
     },
     "WhatsAppSessionMetadata": {
       "title": "WhatsAppSessionMetadata",
-      "description": "Non-secret metadata pointer and worker lease lock for encrypted Cloudflare R2 Baileys session backups. Never stores unencrypted credentials.",
+      "description": "Non-secret metadata pointer and worker lease lock for encrypted Backblaze B2 (or R2) Baileys session backups. Never stores unencrypted credentials.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "provider": { "type": "string", "enum": ["mock", "r2"] },
+        "provider": { "type": "string", "enum": ["mock", "r2", "b2"] },
         "objectKey": { "type": "string" },
         "latestObjectKey": { "type": "string" },
         "backupVersion": { "type": "integer" },
@@ -358,7 +358,7 @@
     "/paymentReferences/{referenceHash}": { "schema": { "$ref": "#/entities/PaymentReferenceLock" }, "description": "Server-only duplicate transaction reference locks." },
     "/paymentAuditLogs/{auditId}": { "schema": { "$ref": "#/entities/PaymentAuditLog" }, "description": "Server-only immutable payment/subscription audit trail." },
     "/licenseCodes/{codeHash}": { "schema": { "$ref": "#/entities/LicenseCode" }, "description": "Server-only hashed single-use licence codes." },
-    "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
+    "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted Backblaze B2 / R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
     "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." },
     "/suspensionHistory/{entryId}": { "schema": { "$ref": "#/entities/SuspensionHistoryEntry" }, "description": "Immutable suspension and reinstatement history readable by owner/admin; writable only by trusted backend." },
     "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." },

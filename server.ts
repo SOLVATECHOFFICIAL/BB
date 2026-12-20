@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
@@ -66,10 +67,44 @@ import {
   SessionStorageHttpError,
   getSessionBackupService,
 } from './server/sessionBackupService.ts';
+import { getStorageConfigStatus } from './server/r2StorageProvider.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+
+function resolvePublicSiteUrl(req: express.Request): string {
+  const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  const host = req.get('host');
+  if (host) {
+    const proto = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : req.protocol || 'http';
+    return `${proto}://${host}`;
+  }
+  return `http://localhost:${PORT}`;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function injectPublicSeoOrigin(html: string, origin: string): string {
+  const safeOrigin = escapeHtmlAttr(origin.replace(/\/+$/, ''));
+  const ogImageUrl = `${safeOrigin}/og-image.png`;
+  return html
+    .replace(/<!--\s*PHANTOM_CANONICAL_LINK\s*-->/i, `<link rel="canonical" href="${safeOrigin}/" />`)
+    .replace(/<link rel="canonical" href="[^"]*"\s*\/?>/i, `<link rel="canonical" href="${safeOrigin}/" />`)
+    .replace(/<meta property="og:url" content="[^"]*"\s*\/?>/i, `<meta property="og:url" content="${safeOrigin}/" />`)
+    .replace(/<meta property="og:image" content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${ogImageUrl}" />`)
+    .replace(/<meta property="og:image:secure_url" content="[^"]*"\s*\/?>/i, `<meta property="og:image:secure_url" content="${ogImageUrl}" />`)
+    .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${ogImageUrl}" />`)
+    .replace(/"url":\s*"\/"/, `"url": "${safeOrigin}/"`)
+    .replace(/"image":\s*"\/og-image\.png"/, `"image": "${ogImageUrl}"`);
+}
 
 // Lightweight in-memory sliding-window rate limiter factory
 function createRateLimiter(maxAttempts: number, windowMs: number) {
@@ -118,6 +153,7 @@ function sendKnownError(res: express.Response, err: unknown, fallback: string, c
 async function bootstrap() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -140,9 +176,56 @@ async function bootstrap() {
       sessionManager.reconnectCustomerIfLoaded(uid),
   };
 
-  // --- Public Auth Health & Backend-Controlled Customer Registration ---
+  // --- Public Readiness, Auth Health & SEO Crawlers ---
+  app.get('/api/health', (_req, res) => {
+    const authHealth = getAuthHealth();
+    const storageStatus = getStorageConfigStatus();
+    const encryptionConfigured = isEncryptionConfigured();
+    res.json({
+      ok: true,
+      nodeEnv: process.env.NODE_ENV || 'development',
+      port: PORT,
+      firebaseAdminConfigured: authHealth.adminConfigured,
+      storageProvider: storageStatus.provider,
+      storageConfigured: storageStatus.configured,
+      b2Configured: storageStatus.b2Configured,
+      r2Configured: storageStatus.r2Configured,
+      storageError: storageStatus.productionError,
+      encryptionConfigured,
+    });
+  });
+
   app.get('/api/auth/health', (_req, res) => {
     res.json(getAuthHealth());
+  });
+
+  app.get('/robots.txt', (req, res) => {
+    const origin = resolvePublicSiteUrl(req);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /ws/\n\nSitemap: ${origin}/sitemap.xml\n`);
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const origin = escapeHtmlAttr(resolvePublicSiteUrl(req));
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${origin}/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`
+    );
+  });
+
+  app.get('/og-image.png', (_req, res) => {
+    const filePath = isProd
+      ? path.resolve(process.cwd(), 'dist', 'og-image.png')
+      : path.resolve(process.cwd(), 'public', 'og-image.png');
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(filePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).end();
+      }
+    });
   });
 
   app.post('/api/auth/register', async (req, res) => {
@@ -1670,11 +1753,32 @@ async function bootstrap() {
     }
   });
 
+  // Return structured JSON 404 for unknown API endpoints instead of SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({
+      error: 'API endpoint not found.',
+      code: 'NOT_FOUND',
+    });
+  });
+
   if (isProd) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
+    const cachedIndexHtml = fs.existsSync(indexHtmlPath)
+      ? fs.readFileSync(indexHtmlPath, 'utf8')
+      : '';
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', (req, res) => {
+      const rawHtml =
+        cachedIndexHtml ||
+        (fs.existsSync(indexHtmlPath) ? fs.readFileSync(indexHtmlPath, 'utf8') : '');
+      if (!rawHtml) {
+        res.status(503).send('PHANTOM production build not found. Run npm run build.');
+        return;
+      }
+      const origin = resolvePublicSiteUrl(req);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(injectPublicSeoOrigin(rawHtml, origin));
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
@@ -1872,11 +1976,17 @@ async function bootstrap() {
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
   server.listen(PORT, '0.0.0.0', () => {
+    const storageStatus = getStorageConfigStatus();
     console.log(
-      `PHANTOM server listening on http://0.0.0.0:${PORT} (encryption=${
+      `PHANTOM server listening on http://0.0.0.0:${PORT} (storage=${storageStatus.provider}, storageConfigured=${storageStatus.configured}, encryption=${
         isEncryptionConfigured() ? 'configured' : 'unset'
       })`
     );
+    if (isProd && !storageStatus.configured) {
+      console.warn(
+        `[PHANTOM] WARNING: ${storageStatus.productionError || 'Permanent session backup storage is not configured.'}`
+      );
+    }
     // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy)
     startupReconnectTimer = setTimeout(() => {
       if (!shuttingDown) {

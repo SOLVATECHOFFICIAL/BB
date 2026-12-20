@@ -8,7 +8,9 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import {
+  buildB2Endpoint,
   buildR2Endpoint,
+  extractB2Region,
   type StorageProviderKind,
 } from '../src/utils/sessionStorage.ts';
 
@@ -44,44 +46,222 @@ export interface SessionStorageProvider {
   deletePrefix(prefix: string): Promise<number>;
 }
 
-export interface R2ConfigStatus {
+export interface StorageConfigStatus {
   provider: StorageProviderKind;
+  configured: boolean;
+  b2Configured: boolean;
   r2Configured: boolean;
   missingEnvVars: string[];
   bucketName: string | null;
   endpoint: string | null;
+  region: string | null;
+  isProduction: boolean;
+  productionError: string | null;
 }
 
-export function getR2ConfigStatus(env: NodeJS.ProcessEnv = process.env): R2ConfigStatus {
+export type R2ConfigStatus = StorageConfigStatus;
+
+function resolveB2Credentials(env: NodeJS.ProcessEnv) {
+  const explicitEndpoint = env.B2_ENDPOINT?.trim() || '';
+  const explicitRegion = env.B2_REGION?.trim() || '';
+  const region = explicitRegion || extractB2Region(explicitEndpoint);
+  const endpoint = buildB2Endpoint(region, explicitEndpoint);
+  const accessKeyId = (env.B2_KEY_ID || env.B2_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = (env.B2_APPLICATION_KEY || env.B2_SECRET_ACCESS_KEY || '').trim();
+  const bucketName = env.B2_BUCKET_NAME?.trim() || '';
+
+  const missing: string[] = [];
+  if (!endpoint) missing.push('B2_ENDPOINT (or B2_REGION)');
+  if (!accessKeyId) missing.push('B2_KEY_ID');
+  if (!secretAccessKey) missing.push('B2_APPLICATION_KEY');
+  if (!bucketName) missing.push('B2_BUCKET_NAME');
+
+  return {
+    endpoint,
+    region: region || 'us-west-004',
+    accessKeyId,
+    secretAccessKey,
+    bucketName,
+    hasAll: Boolean(endpoint && accessKeyId && secretAccessKey && bucketName),
+    missing,
+  };
+}
+
+function resolveR2Credentials(env: NodeJS.ProcessEnv) {
   const accountId = env.R2_ACCOUNT_ID?.trim() || '';
+  const endpoint = buildR2Endpoint(accountId, env.R2_ENDPOINT);
   const accessKeyId = env.R2_ACCESS_KEY_ID?.trim() || '';
   const secretAccessKey = env.R2_SECRET_ACCESS_KEY?.trim() || '';
   const bucketName = env.R2_BUCKET_NAME?.trim() || '';
-  const endpoint = buildR2Endpoint(accountId, env.R2_ENDPOINT);
-  const forcedProvider = env.R2_STORAGE_PROVIDER?.trim().toLowerCase();
 
-  const missingEnvVars: string[] = [];
-  if (!accountId && !env.R2_ENDPOINT?.trim()) missingEnvVars.push('R2_ACCOUNT_ID');
-  if (!accessKeyId) missingEnvVars.push('R2_ACCESS_KEY_ID');
-  if (!secretAccessKey) missingEnvVars.push('R2_SECRET_ACCESS_KEY');
-  if (!bucketName) missingEnvVars.push('R2_BUCKET_NAME');
-
-  const hasAllR2 = Boolean(endpoint && accessKeyId && secretAccessKey && bucketName);
-  const provider: StorageProviderKind =
-    forcedProvider === 'mock' ? 'mock' : hasAllR2 ? 'r2' : 'mock';
+  const missing: string[] = [];
+  if (!accountId && !env.R2_ENDPOINT?.trim()) missing.push('R2_ACCOUNT_ID');
+  if (!accessKeyId) missing.push('R2_ACCESS_KEY_ID');
+  if (!secretAccessKey) missing.push('R2_SECRET_ACCESS_KEY');
+  if (!bucketName) missing.push('R2_BUCKET_NAME');
 
   return {
-    provider,
-    r2Configured: hasAllR2,
-    missingEnvVars,
-    bucketName: bucketName || null,
-    endpoint: endpoint || null,
+    endpoint,
+    region: 'auto',
+    accessKeyId,
+    secretAccessKey,
+    bucketName,
+    hasAll: Boolean(endpoint && accessKeyId && secretAccessKey && bucketName),
+    missing,
   };
 }
 
 /**
- * In-memory S3-compatible mock storage provider for safe local development & automated testing
- * before a real Cloudflare R2 bucket is provisioned. Never makes network calls.
+ * Resolves the active session backup storage configuration.
+ * Priority: Backblaze B2 (`B2_*`) -> Cloudflare R2 (`R2_*`) -> mock (non-production only).
+ * In production (`NODE_ENV === 'production'`), mock storage is strictly disallowed and
+ * missing/misconfigured permanent storage fails closed.
+ */
+export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): StorageConfigStatus {
+  const isProduction = env.NODE_ENV === 'production';
+  const forcedRaw = (env.STORAGE_PROVIDER || env.R2_STORAGE_PROVIDER || '').trim().toLowerCase();
+  const forcedProvider: StorageProviderKind | null =
+    forcedRaw === 'b2' || forcedRaw === 'r2' || forcedRaw === 'mock' ? forcedRaw : null;
+
+  const b2 = resolveB2Credentials(env);
+  const r2 = resolveR2Credentials(env);
+
+  if (forcedProvider === 'b2') {
+    const productionError = !b2.hasAll
+      ? `Backblaze B2 storage is required but missing environment variables: ${b2.missing.join(', ')}.`
+      : null;
+    return {
+      provider: 'b2',
+      configured: b2.hasAll,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: b2.missing,
+      bucketName: b2.bucketName || null,
+      endpoint: b2.endpoint || null,
+      region: b2.endpoint ? b2.region : null,
+      isProduction,
+      productionError,
+    };
+  }
+
+  if (forcedProvider === 'r2') {
+    const productionError = !r2.hasAll
+      ? `Cloudflare R2 storage is required but missing environment variables: ${r2.missing.join(', ')}.`
+      : null;
+    return {
+      provider: 'r2',
+      configured: r2.hasAll,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: r2.missing,
+      bucketName: r2.bucketName || null,
+      endpoint: r2.endpoint || null,
+      region: r2.endpoint ? 'auto' : null,
+      isProduction,
+      productionError,
+    };
+  }
+
+  if (forcedProvider === 'mock') {
+    if (isProduction) {
+      return {
+        provider: 'b2',
+        configured: false,
+        b2Configured: b2.hasAll,
+        r2Configured: r2.hasAll,
+        missingEnvVars: b2.missing,
+        bucketName: null,
+        endpoint: null,
+        region: null,
+        isProduction,
+        productionError:
+          'Mock session storage is forbidden in production. Configure Backblaze B2 (B2_*) or Cloudflare R2 (R2_*) credentials.',
+      };
+    }
+    return {
+      provider: 'mock',
+      configured: true,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: b2.missing,
+      bucketName: 'phantom-sessions-mock',
+      endpoint: null,
+      region: null,
+      isProduction,
+      productionError: null,
+    };
+  }
+
+  // Auto-detect: prefer Backblaze B2, keep R2 for backward compatibility
+  if (b2.hasAll) {
+    return {
+      provider: 'b2',
+      configured: true,
+      b2Configured: true,
+      r2Configured: r2.hasAll,
+      missingEnvVars: [],
+      bucketName: b2.bucketName,
+      endpoint: b2.endpoint,
+      region: b2.region,
+      isProduction,
+      productionError: null,
+    };
+  }
+
+  if (r2.hasAll) {
+    return {
+      provider: 'r2',
+      configured: true,
+      b2Configured: false,
+      r2Configured: true,
+      missingEnvVars: [],
+      bucketName: r2.bucketName,
+      endpoint: r2.endpoint,
+      region: 'auto',
+      isProduction,
+      productionError: null,
+    };
+  }
+
+  // Neither B2 nor R2 is configured
+  const missingEnvVars = b2.missing;
+  if (isProduction) {
+    return {
+      provider: 'b2',
+      configured: false,
+      b2Configured: false,
+      r2Configured: false,
+      missingEnvVars,
+      bucketName: null,
+      endpoint: null,
+      region: null,
+      isProduction,
+      productionError: `Permanent session storage is not configured in production. Set Backblaze B2 variables (${missingEnvVars.join(', ')}) or backward-compatible R2 variables.`,
+    };
+  }
+
+  return {
+    provider: 'mock',
+    configured: false,
+    b2Configured: false,
+    r2Configured: false,
+    missingEnvVars,
+    bucketName: null,
+    endpoint: null,
+    region: null,
+    isProduction,
+    productionError: null,
+  };
+}
+
+/** Backward-compatible alias for existing callers and tests. */
+export function getR2ConfigStatus(env: NodeJS.ProcessEnv = process.env): R2ConfigStatus {
+  return getStorageConfigStatus(env);
+}
+
+/**
+ * In-memory S3-compatible mock storage provider for safe local development & automated testing.
+ * Never used in production and never makes network calls.
  */
 export class MockR2StorageProvider implements SessionStorageProvider {
   public readonly kind: StorageProviderKind = 'mock';
@@ -94,7 +274,7 @@ export class MockR2StorageProvider implements SessionStorageProvider {
     this.bucketName = bucketName;
   }
 
-  /** Test helper to simulate R2 outages or interrupted uploads without touching real buckets. */
+  /** Test helper to simulate storage outages or interrupted uploads without touching real buckets. */
   public injectFailure(operation: 'put' | 'get' | 'head' | 'list' | 'delete', times = 1): void {
     this.injectedFailures.set(operation, Math.max(0, times));
   }
@@ -103,7 +283,7 @@ export class MockR2StorageProvider implements SessionStorageProvider {
     const remaining = this.injectedFailures.get(operation) ?? 0;
     if (remaining > 0) {
       this.injectedFailures.set(operation, remaining - 1);
-      throw new Error(`Simulated R2 ${operation} outage`);
+      throw new Error(`Simulated storage ${operation} outage`);
     }
   }
 
@@ -172,26 +352,83 @@ export class MockR2StorageProvider implements SessionStorageProvider {
 }
 
 /**
- * Production S3-compatible Cloudflare R2 provider.
- * Strictly requires real R2 credentials from backend environment variables; never invents keys.
+ * Fail-closed provider returned in production when neither Backblaze B2 nor R2
+ * is properly configured. Prevents silent fallback to ephemeral disk or mock memory.
  */
-export class CloudflareR2StorageProvider implements SessionStorageProvider {
-  public readonly kind: StorageProviderKind = 'r2';
+export class UnconfiguredProductionStorageProvider implements SessionStorageProvider {
+  public readonly kind: StorageProviderKind;
+  public readonly configured = false;
+  public readonly bucketName = '';
+  public readonly reason: string;
+
+  constructor(kind: StorageProviderKind, reason: string) {
+    this.kind = kind;
+    this.reason = reason;
+  }
+
+  private fail(): never {
+    throw new Error(this.reason);
+  }
+
+  public async putObject(_params: {
+    key: string;
+    body: Buffer;
+    contentType?: string;
+    metadata?: Record<string, string>;
+  }): Promise<StoredObjectInfo> {
+    return this.fail();
+  }
+
+  public async getObject(_key: string): Promise<StoredObjectData | null> {
+    return this.fail();
+  }
+
+  public async headObject(_key: string): Promise<StoredObjectInfo | null> {
+    return this.fail();
+  }
+
+  public async listObjects(_prefix: string): Promise<StoredObjectInfo[]> {
+    return this.fail();
+  }
+
+  public async deleteObject(_key: string): Promise<boolean> {
+    return this.fail();
+  }
+
+  public async deletePrefix(_prefix: string): Promise<number> {
+    return this.fail();
+  }
+}
+
+/**
+ * Production S3-compatible object storage provider supporting both Backblaze B2
+ * and Cloudflare R2. Disables AWS SDK v3 optional CRC32 checksum headers by default
+ * for maximum compatibility with Backblaze B2 S3-compatible endpoints.
+ */
+export class S3SessionStorageProvider implements SessionStorageProvider {
+  public readonly kind: StorageProviderKind;
   public readonly configured = true;
   public readonly bucketName: string;
+  public readonly region: string;
   private readonly client: S3Client;
 
   constructor(params: {
+    kind?: 'b2' | 'r2';
+    region?: string;
     endpoint: string;
     accessKeyId: string;
     secretAccessKey: string;
     bucketName: string;
   }) {
+    this.kind = params.kind ?? 'r2';
+    this.region = params.region || (this.kind === 'b2' ? extractB2Region(params.endpoint) || 'us-west-004' : 'auto');
     this.bucketName = params.bucketName;
     this.client = new S3Client({
-      region: 'auto',
+      region: this.region,
       endpoint: params.endpoint,
       forcePathStyle: true,
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       credentials: {
         accessKeyId: params.accessKeyId,
         secretAccessKey: params.secretAccessKey,
@@ -317,17 +554,45 @@ export class CloudflareR2StorageProvider implements SessionStorageProvider {
   }
 }
 
+/** Backward-compatible export alias for Cloudflare R2 callers. */
+export { S3SessionStorageProvider as CloudflareR2StorageProvider };
+
 export function createConfiguredStorageProvider(
   env: NodeJS.ProcessEnv = process.env
 ): SessionStorageProvider {
-  const status = getR2ConfigStatus(env);
-  if (status.provider === 'r2' && status.r2Configured && status.endpoint && status.bucketName) {
-    return new CloudflareR2StorageProvider({
-      endpoint: status.endpoint,
-      accessKeyId: env.R2_ACCESS_KEY_ID!.trim(),
-      secretAccessKey: env.R2_SECRET_ACCESS_KEY!.trim(),
-      bucketName: status.bucketName,
+  const status = getStorageConfigStatus(env);
+
+  if (status.provider === 'b2' && status.b2Configured && status.endpoint && status.bucketName) {
+    const b2 = resolveB2Credentials(env);
+    return new S3SessionStorageProvider({
+      kind: 'b2',
+      region: b2.region,
+      endpoint: b2.endpoint,
+      accessKeyId: b2.accessKeyId,
+      secretAccessKey: b2.secretAccessKey,
+      bucketName: b2.bucketName,
     });
   }
+
+  if (status.provider === 'r2' && status.r2Configured && status.endpoint && status.bucketName) {
+    const r2 = resolveR2Credentials(env);
+    return new S3SessionStorageProvider({
+      kind: 'r2',
+      region: 'auto',
+      endpoint: r2.endpoint,
+      accessKeyId: r2.accessKeyId,
+      secretAccessKey: r2.secretAccessKey,
+      bucketName: r2.bucketName,
+    });
+  }
+
+  if (status.isProduction) {
+    return new UnconfiguredProductionStorageProvider(
+      status.provider,
+      status.productionError ||
+        'Permanent session storage is not configured in production. Set Backblaze B2 (B2_*) or R2 (R2_*) environment variables.'
+    );
+  }
+
   return new MockR2StorageProvider();
 }
