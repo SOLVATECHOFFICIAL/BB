@@ -3,18 +3,24 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_UNIFIED_MODERATION_POLICY,
   SpamIncidentTracker,
+  WARN_LIMIT_REMOVAL_DELAY_MS,
   buildModerationNotice,
+  buildWarnLimitChangeNotice,
   createDefaultGroupSecurityConfig,
   detectDisallowedLink,
+  findOverLimitMembers,
   formatGroupAge,
   parseExtendedCommand,
   sanitizeGroupSecurityConfig,
   sanitizeUnifiedModerationPolicy,
 } from './groupSecurity';
 
-test('unified moderation policy defaults to 3 warnings and sanitizes bounds', () => {
+test('unified moderation policy defaults to 3 warnings and locks Anti-Spam rules', () => {
   const cfg = createDefaultGroupSecurityConfig();
   assert.equal(cfg.policy.maxWarnings, 3);
+  assert.equal(cfg.policy.spamWindowSeconds, 10);
+  assert.equal(cfg.policy.spamRepeatThreshold, 3);
+  assert.equal(cfg.policy.spamBurstThreshold, 5);
   assert.equal(cfg.policy.cleanupSpamMessages, true);
   assert.equal(cfg.policy.escalationAction, 'remove');
 
@@ -27,24 +33,32 @@ test('unified moderation policy defaults to 3 warnings and sanitizes bounds', ()
     cleanupSpamMessages: false,
   });
   assert.equal(sanitized.maxWarnings, 20);
-  assert.equal(sanitized.spamWindowSeconds, 3);
-  assert.equal(sanitized.spamRepeatThreshold, 2);
-  assert.equal(sanitized.spamBurstThreshold, 50);
-  assert.equal(sanitized.escalationAction, 'warn_only');
-  assert.equal(sanitized.cleanupSpamMessages, false);
+  assert.equal(sanitized.spamWindowSeconds, 10);
+  assert.equal(sanitized.spamRepeatThreshold, 3);
+  assert.equal(sanitized.spamBurstThreshold, 5);
+  assert.equal(sanitized.escalationAction, 'remove');
+  assert.equal(sanitized.cleanupSpamMessages, true);
 });
 
-test('sanitizeGroupSecurityConfig keeps per-group warnLimit synced to unified policy', () => {
+test('sanitizeGroupSecurityConfig preserves independent per-group warnLimit values', () => {
   const cfg = sanitizeGroupSecurityConfig({
-    policy: { ...DEFAULT_UNIFIED_MODERATION_POLICY, maxWarnings: 4 },
+    policy: { ...DEFAULT_UNIFIED_MODERATION_POLICY, maxWarnings: 3 },
     groups: {
       '123@g.us': {
         antiLinkEnabled: true,
         antiSpamEnabled: true,
         antiBotEnabled: false,
         antiStatusEnabled: false,
-        warnLimit: 9,
+        warnLimit: 5,
         allowedDomains: ['https://www.Example.com/path'],
+      },
+      '456@g.us': {
+        antiLinkEnabled: false,
+        antiSpamEnabled: true,
+        antiBotEnabled: false,
+        antiStatusEnabled: false,
+        warnLimit: 2,
+        allowedDomains: [],
       },
     },
     warnings: {
@@ -52,8 +66,8 @@ test('sanitizeGroupSecurityConfig keeps per-group warnLimit synced to unified po
     },
     warningHistory: [],
   });
-  assert.equal(cfg.policy.maxWarnings, 4);
-  assert.equal(cfg.groups['123@g.us'].warnLimit, 4);
+  assert.equal(cfg.groups['123@g.us'].warnLimit, 5);
+  assert.equal(cfg.groups['456@g.us'].warnLimit, 2);
   assert.equal(cfg.groups['123@g.us'].antiSpamEnabled, true);
   assert.deepEqual(cfg.groups['123@g.us'].allowedDomains, ['example.com']);
   assert.equal(cfg.warnings['123@g.us']['111@s.whatsapp.net'], 2);
@@ -86,37 +100,70 @@ test('buildModerationNotice never leaks deleted content or links', () => {
   });
   assert.match(spamRemoved, /removed/i);
   assert.match(spamRemoved, /Spam is not allowed/);
+  const continuedRemoved = buildModerationNotice({
+    source: 'antispam',
+    memberTag: '@234801',
+    count: 1,
+    maxWarnings: 3,
+    outcome: 'removed',
+    removedForContinuedSpam: true,
+  });
+  assert.match(continuedRemoved, /removed/i);
+  assert.match(continuedRemoved, /continuing to spam/i);
 });
 
-test('SpamIncidentTracker warns once per repeat incident and continues cleaning up', () => {
+test('SpamIncidentTracker warns once on first trigger and removes immediately if spam continues during cleanup', () => {
   const tracker = new SpamIncidentTracker();
-  const policy = { ...DEFAULT_UNIFIED_MODERATION_POLICY, spamRepeatThreshold: 3, spamBurstThreshold: 10, spamWindowSeconds: 10 };
 
-  const r1 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm1', messageKey: { id: 'm1' }, text: 'buy now', nowMs: 1000, policy });
+  const r1 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm1', messageKey: { id: 'm1' }, text: 'buy now', nowMs: 1000 });
   assert.equal(r1.isSpam, false);
-  const r2 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm2', messageKey: { id: 'm2' }, text: 'buy now', nowMs: 2000, policy });
+  const r2 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm2', messageKey: { id: 'm2' }, text: 'buy now', nowMs: 2000 });
   assert.equal(r2.isSpam, false);
-  const r3 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm3', messageKey: { id: 'm3' }, text: 'buy now', nowMs: 3000, policy });
+  const r3 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm3', messageKey: { id: 'm3' }, text: 'buy now', nowMs: 3000 });
   assert.equal(r3.isSpam, true);
   assert.equal(r3.shouldWarn, true);
+  assert.equal(r3.shouldRemoveImmediately, false);
   assert.equal(r3.reason, 'repeat');
   assert.equal(r3.messagesToDelete.length, 3);
 
-  // Follow-up spam message in the same incident should be deleted WITHOUT adding another warning
-  const r4 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm4', messageKey: { id: 'm4' }, text: 'buy now', nowMs: 4000, policy });
+  // Follow-up spam message while bot is cleaning up removes immediately WITHOUT duplicate warning
+  const r4 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm4', messageKey: { id: 'm4' }, text: 'buy now', nowMs: 4000 });
   assert.equal(r4.isSpam, true);
   assert.equal(r4.shouldWarn, false);
+  assert.equal(r4.shouldRemoveImmediately, true);
   assert.equal(r4.reason, 'ongoing_incident');
   assert.equal(r4.messagesToDelete.length, 1);
 
-  // After window expires, a new burst triggers a fresh incident warning
-  const r5 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm5', messageKey: { id: 'm5' }, text: 'hey', nowMs: 25000, policy: { ...policy, spamBurstThreshold: 3 } });
-  assert.equal(r5.isSpam, false);
-  tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm6', messageKey: { id: 'm6' }, text: 'yo', nowMs: 26000, policy: { ...policy, spamBurstThreshold: 3 } });
-  const r7 = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm7', messageKey: { id: 'm7' }, text: 'hi', nowMs: 27000, policy: { ...policy, spamBurstThreshold: 3 } });
-  assert.equal(r7.isSpam, true);
-  assert.equal(r7.shouldWarn, true);
-  assert.equal(r7.reason, 'burst');
+  // Additional concurrent message during the same removal still deletes silently without double-removal
+  const r4b = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'm4b', messageKey: { id: 'm4b' }, text: 'buy now', nowMs: 4200 });
+  assert.equal(r4b.isSpam, true);
+  assert.equal(r4b.shouldWarn, false);
+  assert.equal(r4b.shouldRemoveImmediately, false);
+  assert.equal(r4b.messagesToDelete.length, 1);
+
+  // After the fixed 10s window expires, a 5-message rapid burst triggers a fresh incident warning
+  const base = 25000;
+  for (let i = 0; i < 4; i++) {
+    const res = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: `b${i}`, messageKey: { id: `b${i}` }, text: `msg ${i}`, nowMs: base + i * 1000 });
+    assert.equal(res.isSpam, false);
+  }
+  const rBurst = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'b4', messageKey: { id: 'b4' }, text: 'msg 4', nowMs: base + 4000 });
+  assert.equal(rBurst.isSpam, true);
+  assert.equal(rBurst.shouldWarn, true);
+  assert.equal(rBurst.shouldRemoveImmediately, false);
+  assert.equal(rBurst.reason, 'burst');
+  assert.equal(rBurst.messagesToDelete.length, 5);
+
+  // Single non-matching message after cleanup finishes does not unfairly remove
+  const apology = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'b5', messageKey: { id: 'b5' }, text: 'sorry', nowMs: base + 5500 });
+  assert.equal(apology.isSpam, false);
+
+  // Sending while bot is actively deleting triggers immediate removal
+  tracker.setCleanupInProgress('g@g.us', 'u@s.whatsapp.net', true);
+  const midDelete = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u@s.whatsapp.net', messageId: 'b6', messageKey: { id: 'b6' }, text: 'still going', nowMs: base + 6000 });
+  tracker.setCleanupInProgress('g@g.us', 'u@s.whatsapp.net', false);
+  assert.equal(midDelete.isSpam, true);
+  assert.equal(midDelete.shouldRemoveImmediately, true);
 });
 
 test('parseExtendedCommand supports antispam, antidelete, antiedit, and warnlimit', () => {
@@ -131,3 +178,28 @@ test('formatGroupAge formats elapsed time cleanly', () => {
   const fiveDaysAgo = Math.floor((Date.now() - 5 * 86_400_000) / 1000);
   assert.equal(formatGroupAge(fiveDaysAgo), '5d');
 });
+
+test('findOverLimitMembers and buildWarnLimitChangeNotice tag everyone over the new lowered limit', () => {
+  assert.equal(WARN_LIMIT_REMOVAL_DELAY_MS, 5000);
+  const affected = findOverLimitMembers(
+    {
+      '234801@s.whatsapp.net': 4,
+      '234802@s.whatsapp.net': 2,
+      '234803@s.whatsapp.net': 1,
+    },
+    2
+  );
+  assert.deepEqual(affected, [
+    { memberJid: '234801@s.whatsapp.net', count: 4 },
+    { memberJid: '234802@s.whatsapp.net', count: 2 },
+  ]);
+
+  const notice = buildWarnLimitChangeNotice({ newLimit: 2, affected });
+  assert.deepEqual(notice.mentions, ['234801@s.whatsapp.net', '234802@s.whatsapp.net']);
+  assert.match(notice.text, /@234801/);
+  assert.match(notice.text, /@234802/);
+  assert.match(notice.text, /4\/2/);
+  assert.match(notice.text, /2\/2/);
+  assert.match(notice.text, /5 seconds/i);
+});
+

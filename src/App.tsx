@@ -1020,7 +1020,7 @@ export default function App() {
   }, []);
 
   const handleUpdateGroupSecurity = useCallback(
-    async (jid: string, patch: Partial<GroupSecuritySettings>) => {
+    async (jid: string, patch: Partial<GroupSecuritySettings>): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
         const res = await fetch('/api/whatsapp/group-security', {
@@ -1033,13 +1033,15 @@ export default function App() {
           setWhatsappActionError(
             data.error || 'Failed to update group security settings.'
           );
-        } else {
-          setServerOnline(true);
-          setWhatsappState(data as WhatsAppStateSnapshot);
+          return false;
         }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
       } catch {
         setServerOnline(false);
         setWhatsappActionError('Network error while updating group security.');
+        return false;
       }
     },
     []

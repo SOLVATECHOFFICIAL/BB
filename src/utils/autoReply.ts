@@ -9,6 +9,10 @@ export interface AutoReplyRule {
   similarityPercent: number;
   reply: string;
   scope: AutoReplyScope;
+  /** Group filter: only reply in groups when the owner is @tagged (can combine with groupOnlyWhenReplied) */
+  groupOnlyWhenTagged?: boolean;
+  /** Group filter: only reply in groups when someone replies to the owner's message */
+  groupOnlyWhenReplied?: boolean;
   cooldownSeconds: number;
   caseSensitive: boolean;
 }
@@ -284,6 +288,8 @@ export function sanitizeAutoReplyRule(
       ? raw.id.trim().slice(0, 64)
       : fallbackId || `ar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
+  const applyGroupFilters = scope !== 'direct';
+
   return {
     id,
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
@@ -292,6 +298,8 @@ export function sanitizeAutoReplyRule(
     similarityPercent: clampSimilarityPercent(raw.similarityPercent),
     reply,
     scope,
+    groupOnlyWhenTagged: applyGroupFilters ? Boolean(raw.groupOnlyWhenTagged) : false,
+    groupOnlyWhenReplied: applyGroupFilters ? Boolean(raw.groupOnlyWhenReplied) : false,
     cooldownSeconds: clampCooldownSeconds(raw.cooldownSeconds),
     caseSensitive: Boolean(raw.caseSensitive),
   };
@@ -497,6 +505,8 @@ export function matchAutoReplyRule(params: {
   text: string;
   chatJid: string;
   isFromMe: boolean;
+  isOwnerTagged?: boolean;
+  isReplyToOwner?: boolean;
   nowMs?: number;
   cooldownMap?: Map<string, number>;
 }): AutoReplyMatchResult | null {
@@ -523,6 +533,13 @@ export function matchAutoReplyRule(params: {
     if (!rule.enabled) continue;
     if (rule.scope === 'direct' && isGroup) continue;
     if (rule.scope === 'groups' && !isGroup) continue;
+
+    // Optional group-only filter: only reply when tagged and/or replying to owner's message
+    if (isGroup && (rule.groupOnlyWhenTagged || rule.groupOnlyWhenReplied)) {
+      const taggedMatch = Boolean(rule.groupOnlyWhenTagged && params.isOwnerTagged);
+      const replyMatch = Boolean(rule.groupOnlyWhenReplied && params.isReplyToOwner);
+      if (!taggedMatch && !replyMatch) continue;
+    }
 
     const cooldownKey = `${chatJid}::${rule.id}`;
     if (params.cooldownMap && rule.cooldownSeconds > 0) {
@@ -552,7 +569,8 @@ export function matchAutoReplyRule(params: {
 export function previewAutoReplyMatch(
   rules: AutoReplyRule[],
   sampleText: string,
-  sampleScope: 'direct' | 'groups' = 'direct'
+  sampleScope: 'direct' | 'groups' = 'direct',
+  opts?: { isOwnerTagged?: boolean; isReplyToOwner?: boolean }
 ): AutoReplyMatchResult | null {
   const chatJid =
     sampleScope === 'groups' ? '120363000000000000@g.us' : '2348000000000@s.whatsapp.net';
@@ -561,5 +579,7 @@ export function previewAutoReplyMatch(
     text: sampleText,
     chatJid,
     isFromMe: false,
+    isOwnerTagged: opts?.isOwnerTagged,
+    isReplyToOwner: opts?.isReplyToOwner,
   });
 }

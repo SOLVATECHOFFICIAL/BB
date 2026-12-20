@@ -85,13 +85,19 @@ export interface GroupSecurityLogEntry {
   detail: string;
 }
 
+export const FIXED_SPAM_WINDOW_SECONDS = 10;
+export const FIXED_SPAM_REPEAT_THRESHOLD = 3;
+export const FIXED_SPAM_BURST_THRESHOLD = 5;
+export const FIXED_SPAM_CLEANUP_ENABLED = true;
+export const FIXED_ESCALATION_ACTION: ModerationEscalationAction = 'remove';
+
 export const DEFAULT_UNIFIED_MODERATION_POLICY: UnifiedModerationPolicy = {
   maxWarnings: 3,
-  spamWindowSeconds: 10,
-  spamRepeatThreshold: 3,
-  spamBurstThreshold: 5,
-  escalationAction: 'remove',
-  cleanupSpamMessages: true,
+  spamWindowSeconds: FIXED_SPAM_WINDOW_SECONDS,
+  spamRepeatThreshold: FIXED_SPAM_REPEAT_THRESHOLD,
+  spamBurstThreshold: FIXED_SPAM_BURST_THRESHOLD,
+  escalationAction: FIXED_ESCALATION_ACTION,
+  cleanupSpamMessages: FIXED_SPAM_CLEANUP_ENABLED,
 };
 
 export const DEFAULT_GROUP_SECURITY_SETTINGS: GroupSecuritySettings = {
@@ -126,29 +132,24 @@ export function sanitizeUnifiedModerationPolicy(
 
   return {
     maxWarnings: clampInt(raw?.maxWarnings, fallback.maxWarnings, 1, 20),
-    spamWindowSeconds: clampInt(raw?.spamWindowSeconds, fallback.spamWindowSeconds, 3, 120),
-    spamRepeatThreshold: clampInt(raw?.spamRepeatThreshold, fallback.spamRepeatThreshold, 2, 20),
-    spamBurstThreshold: clampInt(raw?.spamBurstThreshold, fallback.spamBurstThreshold, 3, 50),
-    escalationAction:
-      raw?.escalationAction === 'warn_only' || raw?.escalationAction === 'remove'
-        ? raw.escalationAction
-        : fallback.escalationAction,
-    cleanupSpamMessages:
-      typeof raw?.cleanupSpamMessages === 'boolean'
-        ? raw.cleanupSpamMessages
-        : fallback.cleanupSpamMessages,
+    // Anti-Spam rules are fixed for everyone and cannot be edited.
+    spamWindowSeconds: FIXED_SPAM_WINDOW_SECONDS,
+    spamRepeatThreshold: FIXED_SPAM_REPEAT_THRESHOLD,
+    spamBurstThreshold: FIXED_SPAM_BURST_THRESHOLD,
+    escalationAction: FIXED_ESCALATION_ACTION,
+    cleanupSpamMessages: FIXED_SPAM_CLEANUP_ENABLED,
   };
 }
 
 export function sanitizeGroupSecuritySettings(
   raw: Partial<GroupSecuritySettings> | null | undefined,
-  unifiedMaxWarnings?: number
+  defaultWarnLimit: number = DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit
 ): GroupSecuritySettings {
-  const warnRaw = Number(unifiedMaxWarnings ?? raw?.warnLimit);
+  const warnRaw = Number(raw?.warnLimit ?? defaultWarnLimit);
   const warnLimit =
     Number.isFinite(warnRaw) && warnRaw >= 1 && warnRaw <= 20
       ? Math.floor(warnRaw)
-      : DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
+      : defaultWarnLimit;
   const allowedDomains = Array.isArray(raw?.allowedDomains)
     ? Array.from(
         new Set(
@@ -274,6 +275,7 @@ export function buildModerationNotice(params: {
   count: number;
   maxWarnings: number;
   outcome: WarningHistoryEntry['outcome'];
+  removedForContinuedSpam?: boolean;
 }): string {
   const ruleLine: Record<WarningSource, string> = {
     antilink: 'Links are not allowed in this group.',
@@ -284,6 +286,9 @@ export function buildModerationNotice(params: {
   };
   const label = ruleLine[params.source];
 
+  if (params.removedForContinuedSpam) {
+    return `🚫 ${params.memberTag} was removed for continuing to spam while messages were being deleted. ${label}`;
+  }
   if (params.outcome === 'removed') {
     return `🚫 ${params.memberTag} was removed after reaching ${params.count}/${params.maxWarnings} warnings. ${label}`;
   }
@@ -296,6 +301,44 @@ export function buildModerationNotice(params: {
   return `⚠️ ${params.memberTag} warning ${params.count}/${params.maxWarnings}. ${label}`;
 }
 
+export const WARN_LIMIT_REMOVAL_DELAY_MS = 5000;
+
+export function findOverLimitMembers(
+  groupWarnings: Record<string, number> | undefined,
+  newLimit: number
+): Array<{ memberJid: string; count: number }> {
+  if (!groupWarnings || typeof groupWarnings !== 'object') return [];
+  const limit = Math.max(1, Math.floor(newLimit));
+  return Object.entries(groupWarnings)
+    .filter(([jid, count]) => Boolean(jid) && Number.isFinite(count) && count >= limit)
+    .map(([memberJid, count]) => ({ memberJid, count: Math.floor(count) }))
+    .sort((a, b) => b.count - a.count);
+}
+
+export function buildWarnLimitChangeNotice(params: {
+  newLimit: number;
+  affected: Array<{ memberJid: string; count: number }>;
+  delaySeconds?: number;
+}): { text: string; mentions: string[] } {
+  const seconds = Math.max(1, Math.round(params.delaySeconds ?? WARN_LIMIT_REMOVAL_DELAY_MS / 1000));
+  const lines = params.affected.map(
+    (entry) =>
+      `• @${entry.memberJid.split('@')[0]} — *${entry.count}/${params.newLimit}* warnings`
+  );
+  const text = [
+    `⚠️ *New Group Rule — Max Warnings Set to ${params.newLimit}*`,
+    '',
+    'The following member(s) have already reached or passed the new warning limit:',
+    ...lines,
+    '',
+    `You will be removed in *${seconds} seconds*.`,
+  ].join('\n');
+  return {
+    text,
+    mentions: params.affected.map((entry) => entry.memberJid),
+  };
+}
+
 export interface TrackedSpamMessage {
   key: unknown;
   id: string;
@@ -306,6 +349,8 @@ export interface TrackedSpamMessage {
 export interface SpamEvaluationResult {
   isSpam: boolean;
   shouldWarn: boolean;
+  /** True when the user kept spamming while the bot was deleting/cleaning up their spam */
+  shouldRemoveImmediately: boolean;
   reason: 'repeat' | 'burst' | 'ongoing_incident' | null;
   messagesToDelete: TrackedSpamMessage[];
 }
@@ -313,13 +358,19 @@ export interface SpamEvaluationResult {
 interface ActiveSpamIncident {
   startedAtMs: number;
   lastSeenMs: number;
+  spamFingerprint: string | null;
+  followUpCount: number;
+  cleanupInProgress: boolean;
   warned: boolean;
+  removed: boolean;
 }
 
 /**
- * Tracks per-(groupJid, memberJid) message bursts and repeated content within
- * the unified Anti-Spam window. Ensures ONE warning is added per incident while
- * continuing to delete subsequent spam messages during cleanup.
+ * Tracks per-(groupJid, memberJid) repeated messages and rapid bursts within
+ * the fixed 10-second Anti-Spam window.
+ * - First trigger: deletes spam messages and adds 1 shared warning (removed if max reached).
+ * - Continued spam while the bot is deleting their spam (or repeating/flooding during the active 10s incident):
+ *   deletes the new message and removes the user immediately.
  */
 export class SpamIncidentTracker {
   private readonly history = new Map<string, TrackedSpamMessage[]>();
@@ -329,6 +380,17 @@ export class SpamIncidentTracker {
     return `${groupJid}::${memberJid}`;
   }
 
+  public setCleanupInProgress(
+    groupJid: string,
+    memberJid: string,
+    inProgress: boolean
+  ): void {
+    const incident = this.incidents.get(this.keyOf(groupJid, memberJid));
+    if (incident) {
+      incident.cleanupInProgress = inProgress;
+    }
+  }
+
   public recordAndEvaluate(params: {
     groupJid: string;
     memberJid: string;
@@ -336,10 +398,10 @@ export class SpamIncidentTracker {
     messageKey: unknown;
     text: string;
     nowMs?: number;
-    policy: UnifiedModerationPolicy;
+    policy?: UnifiedModerationPolicy;
   }): SpamEvaluationResult {
     const nowMs = params.nowMs ?? Date.now();
-    const windowMs = Math.max(3, params.policy.spamWindowSeconds) * 1000;
+    const windowMs = FIXED_SPAM_WINDOW_SECONDS * 1000;
     const mapKey = this.keyOf(params.groupJid, params.memberJid);
 
     const normalizedContent = params.text
@@ -362,15 +424,40 @@ export class SpamIncidentTracker {
     const next = [...prev, currentEntry].slice(-60);
     this.history.set(mapKey, next);
 
-    // Check active ongoing incident
+    // Check active spam incident
     const activeIncident = this.incidents.get(mapKey);
     if (activeIncident && nowMs - activeIncident.lastSeenMs <= windowMs) {
-      activeIncident.lastSeenMs = nowMs;
+      activeIncident.followUpCount += 1;
+      const isRepeatedSpam =
+        activeIncident.spamFingerprint !== null &&
+        fingerprint === activeIncident.spamFingerprint;
+      const continuedSpam =
+        activeIncident.cleanupInProgress ||
+        isRepeatedSpam ||
+        activeIncident.followUpCount >= 2;
+
+      if (continuedSpam) {
+        activeIncident.lastSeenMs = nowMs;
+        const shouldRemoveImmediately = !activeIncident.removed;
+        if (shouldRemoveImmediately) {
+          activeIncident.removed = true;
+        }
+        return {
+          isSpam: true,
+          shouldWarn: false,
+          shouldRemoveImmediately,
+          reason: 'ongoing_incident',
+          messagesToDelete: [currentEntry],
+        };
+      }
+
+      // Single non-matching message after cleanup finished (e.g. "sorry") does not trigger removal
       return {
-        isSpam: true,
+        isSpam: false,
         shouldWarn: false,
-        reason: 'ongoing_incident',
-        messagesToDelete: params.policy.cleanupSpamMessages ? [currentEntry] : [],
+        shouldRemoveImmediately: false,
+        reason: null,
+        messagesToDelete: [],
       };
     }
 
@@ -384,13 +471,14 @@ export class SpamIncidentTracker {
       fingerprint !== '__non_text__'
         ? next.filter((m) => m.fingerprint === fingerprint)
         : [];
-    const isRepeat = identical.length >= params.policy.spamRepeatThreshold;
-    const isBurst = next.length >= params.policy.spamBurstThreshold;
+    const isRepeat = identical.length >= FIXED_SPAM_REPEAT_THRESHOLD;
+    const isBurst = next.length >= FIXED_SPAM_BURST_THRESHOLD;
 
     if (!isRepeat && !isBurst) {
       return {
         isSpam: false,
         shouldWarn: false,
+        shouldRemoveImmediately: false,
         reason: null,
         messagesToDelete: [],
       };
@@ -399,18 +487,19 @@ export class SpamIncidentTracker {
     this.incidents.set(mapKey, {
       startedAtMs: nowMs,
       lastSeenMs: nowMs,
+      spamFingerprint: isRepeat ? fingerprint : null,
+      followUpCount: 0,
+      cleanupInProgress: false,
       warned: true,
+      removed: false,
     });
 
-    const toDelete = params.policy.cleanupSpamMessages
-      ? isRepeat
-        ? identical
-        : next
-      : [];
+    const toDelete = isRepeat ? identical : next;
 
     return {
       isSpam: true,
       shouldWarn: true,
+      shouldRemoveImmediately: false,
       reason: isRepeat ? 'repeat' : 'burst',
       messagesToDelete: toDelete,
     };

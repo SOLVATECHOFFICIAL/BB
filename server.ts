@@ -567,7 +567,11 @@ async function bootstrap() {
       const state = await baileys.updateGroupSecurity(jid, patch);
       res.json(state);
     } catch (err) {
-      res.status(400).json({
+      const status =
+        typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 400;
+      res.status(status).json({
         error:
           err instanceof Error
             ? err.message

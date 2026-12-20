@@ -325,3 +325,65 @@ test('default auto-reply cooldown is 30s and scope all matches old and new conta
     })
   );
 });
+
+test('auto-reply group filters support All, Only Tagged, Only Reply to Me, and Both while keeping 1v1 normal', () => {
+  const groupJid = '120363999999999999@g.us';
+  const dmJid = '2348011111111@s.whatsapp.net';
+
+  const taggedOnly = sanitizeAutoReplyRule({
+    id: 'g-tag',
+    trigger: 'whatsapp',
+    reply: "I'm fine",
+    scope: 'all',
+    groupOnlyWhenTagged: true,
+    groupOnlyWhenReplied: false,
+  })!;
+  const cfgTag: AutoReplyConfig = { enabled: true, rules: [taggedOnly] };
+
+  // Group without tag or reply is ignored
+  assert.equal(matchAutoReplyRule({ config: cfgTag, text: 'whatsapp', chatJid: groupJid, isFromMe: false }), null);
+  // Group reply only (not tagged) is ignored
+  assert.equal(matchAutoReplyRule({ config: cfgTag, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isReplyToOwner: true }), null);
+  // Group when tagged matches
+  assert.ok(matchAutoReplyRule({ config: cfgTag, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isOwnerTagged: true }));
+  // 1v1 chat still replies normally without needing tags
+  assert.ok(matchAutoReplyRule({ config: cfgTag, text: 'whatsapp', chatJid: dmJid, isFromMe: false }));
+
+  const replyOnly = sanitizeAutoReplyRule({
+    id: 'g-reply',
+    trigger: 'whatsapp',
+    reply: "I'm fine",
+    scope: 'groups',
+    groupOnlyWhenTagged: false,
+    groupOnlyWhenReplied: true,
+  })!;
+  const cfgReply: AutoReplyConfig = { enabled: true, rules: [replyOnly] };
+  assert.equal(matchAutoReplyRule({ config: cfgReply, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isOwnerTagged: true }), null);
+  assert.ok(matchAutoReplyRule({ config: cfgReply, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isReplyToOwner: true }));
+
+  const both = sanitizeAutoReplyRule({
+    id: 'g-both',
+    trigger: 'whatsapp',
+    reply: "I'm fine",
+    scope: 'groups',
+    groupOnlyWhenTagged: true,
+    groupOnlyWhenReplied: true,
+  })!;
+  const cfgBoth: AutoReplyConfig = { enabled: true, rules: [both] };
+  assert.equal(matchAutoReplyRule({ config: cfgBoth, text: 'whatsapp', chatJid: groupJid, isFromMe: false }), null);
+  assert.ok(matchAutoReplyRule({ config: cfgBoth, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isOwnerTagged: true }));
+  assert.ok(matchAutoReplyRule({ config: cfgBoth, text: 'whatsapp', chatJid: groupJid, isFromMe: false, isReplyToOwner: true }));
+
+  // Direct scope strips group filter flags
+  const directRule = sanitizeAutoReplyRule({
+    id: 'dm-clean',
+    trigger: 'hi',
+    reply: 'Hey',
+    scope: 'direct',
+    groupOnlyWhenTagged: true,
+    groupOnlyWhenReplied: true,
+  })!;
+  assert.equal(directRule.groupOnlyWhenTagged, false);
+  assert.equal(directRule.groupOnlyWhenReplied, false);
+});
+

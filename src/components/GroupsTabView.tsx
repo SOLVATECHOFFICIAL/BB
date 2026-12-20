@@ -90,7 +90,7 @@ interface GroupsTabViewProps {
   onUpdateAntiEditGroup: (jid: string, enabled: boolean) => void;
   onBulkUpdateAntiEditGroups: (params: { jids: string[]; enabled: boolean }) => void;
   onUpdateGroupGreeting: (jid: string, patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
-  onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<void>;
+  onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
   onGoToPair: () => void;
@@ -352,6 +352,7 @@ export function GroupsTabView({
         antiEditOn={Boolean(antiEditConfig.groups[group.jid])}
         groupGreetingsConfig={groupGreetingsConfig}
         groupSecurityConfig={groupSecurityConfig}
+        actionError={actionError}
         onBack={() => setSelectedJid(null)}
         onRefreshDetails={async () => {
           setDetailsLoading(true);
@@ -756,13 +757,14 @@ interface GroupDetailsPageProps {
   antiEditOn: boolean;
   groupGreetingsConfig: GroupGreetingsConfig;
   groupSecurityConfig: GroupSecurityConfig;
+  actionError: string | null;
   onBack: () => void;
   onRefreshDetails: () => Promise<void>;
   onUpdateAutoReact: (patch: { enabled?: boolean; mode?: AutoReactMode }) => void;
   onUpdateAntiDelete: (enabled: boolean) => void;
   onUpdateAntiEdit: (enabled: boolean) => void;
   onUpdateGreeting: (patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
-  onUpdateSecurity: (patch: Partial<GroupSecuritySettings>) => Promise<void>;
+  onUpdateSecurity: (patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearWarnings: (member?: string) => Promise<void>;
 }
@@ -777,6 +779,7 @@ function GroupDetailsPage({
   antiEditOn,
   groupGreetingsConfig,
   groupSecurityConfig,
+  actionError,
   onBack,
   onRefreshDetails,
   onUpdateAutoReact,
@@ -804,6 +807,9 @@ function GroupDetailsPage({
   );
 
   const [domainsInput, setDomainsInput] = useState(sec.allowedDomains.join(', '));
+  const [warnLimitDraft, setWarnLimitDraft] = useState(sec.warnLimit ?? 3);
+  const [savingWarnLimit, setSavingWarnLimit] = useState(false);
+  const [warnLimitSaved, setWarnLimitSaved] = useState(false);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
   const [welcomeOnDraft, setWelcomeOnDraft] = useState(greetingSettings.welcomeEnabled);
@@ -814,6 +820,10 @@ function GroupDetailsPage({
   useEffect(() => {
     setDomainsInput(sec.allowedDomains.join(', '));
   }, [sec.allowedDomains]);
+
+  useEffect(() => {
+    setWarnLimitDraft(sec.warnLimit ?? 3);
+  }, [group.jid, sec.warnLimit]);
 
   useEffect(() => {
     setWelcomeDraft(greetingSettings.welcomeTemplate);
@@ -864,6 +874,12 @@ function GroupDetailsPage({
           Refresh Live
         </button>
       </div>
+
+      {actionError && (
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-2.5 text-xs text-rose-200">
+          {actionError}
+        </div>
+      )}
 
       {/* Hero Group Information Card */}
       <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-5 space-y-4">
@@ -1160,7 +1176,7 @@ function GroupDetailsPage({
             <h2 className="text-sm font-semibold text-slate-100">Anti Protections</h2>
           </div>
           <span className="text-[10px] font-mono text-slate-400">
-            Shared limit: {policy.maxWarnings} warns
+            Group max: {sec.warnLimit} warns
           </span>
         </div>
 
@@ -1177,7 +1193,7 @@ function GroupDetailsPage({
               {
                 key: 'antiSpamEnabled' as const,
                 title: 'Anti-Spam',
-                desc: `Uses unified policy (${policy.spamRepeatThreshold} repeats / ${policy.spamBurstThreshold} bursts in ${policy.spamWindowSeconds}s).`,
+                desc: 'Fixed 10s rule: deletes repeated or rapid spam and adds 1 shared warning (removed if spam continues during cleanup).',
                 on: sec.antiSpamEnabled,
                 adminOnly: true,
               },
@@ -1320,21 +1336,52 @@ function GroupDetailsPage({
             </div>
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs font-mono text-slate-300">
-            <span>Max Warns</span>
-            <input
-              type="number"
-              min={1}
-              max={20}
-              value={policy.maxWarnings}
-              onChange={(e) => {
-                const n = Math.max(1, Math.min(20, Math.floor(Number(e.target.value) || 3)));
-                void onUpdateModerationPolicy({ maxWarnings: n });
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-2 text-xs font-mono text-slate-300">
+              <span>Max Warns</span>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                disabled={!group.isAdmin || savingWarnLimit}
+                value={warnLimitDraft}
+                onChange={(e) => {
+                  const n = Math.max(1, Math.min(20, Math.floor(Number(e.target.value) || 3)));
+                  setWarnLimitDraft(n);
+                  setWarnLimitSaved(false);
+                }}
+                className="w-16 px-2 py-1.5 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums disabled:opacity-40 disabled:cursor-not-allowed"
+              />
+            </label>
+            <button
+              type="button"
+              disabled={!group.isAdmin || savingWarnLimit}
+              onClick={async () => {
+                setSavingWarnLimit(true);
+                setWarnLimitSaved(false);
+                try {
+                  const ok = await onUpdateSecurity({ warnLimit: warnLimitDraft });
+                  if (ok) {
+                    setWarnLimitSaved(true);
+                    window.setTimeout(() => setWarnLimitSaved(false), 2000);
+                  }
+                } finally {
+                  setSavingWarnLimit(false);
+                }
               }}
-              className="w-14 px-2 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums"
-            />
-          </label>
+              className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#052E16] disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {savingWarnLimit ? 'Saving...' : warnLimitSaved ? 'Saved' : 'Save'}
+            </button>
+          </div>
         </div>
+
+        {!group.isAdmin && (
+          <p className="text-[11px] text-amber-300/90 flex items-center gap-1.5">
+            <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+            Admin permission is required to set max warnings for this group.
+          </p>
+        )}
 
         <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-slate-300">
@@ -1343,8 +1390,9 @@ function GroupDetailsPage({
           {warnEntries.length > 0 && (
             <button
               type="button"
+              disabled={!group.isAdmin}
               onClick={() => void onClearWarnings()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/35 hover:bg-amber-500/25"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/35 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-3 h-3" aria-hidden="true" />
               Reset All Group Warnings
@@ -1364,7 +1412,7 @@ function GroupDetailsPage({
                     {formatReadablePhone(memberJid)}
                   </p>
                   <p className="text-[11px] font-mono text-amber-300 tabular-nums">
-                    {count} / {policy.maxWarnings} warnings
+                    {count} / {sec.warnLimit} warnings
                   </p>
                 </div>
                 <button

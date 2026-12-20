@@ -41,6 +41,7 @@ import {
   MAX_AUTO_REACT_EMOJIS,
   type WhatsAppGroupSummary,
   evaluateAutoReactTrigger,
+  extractMentionedJids,
   isOwnerAdminInParticipants,
   parseEmojiPool,
   pickRandomEmoji,
@@ -164,6 +165,9 @@ import {
   buildModerationNotice,
   createDefaultGroupSecurityConfig,
   detectDisallowedLink,
+  WARN_LIMIT_REMOVAL_DELAY_MS,
+  buildWarnLimitChangeNotice,
+  findOverLimitMembers,
   formatDurationMs,
   formatGroupAge,
   hasGroupStatusMention,
@@ -513,6 +517,7 @@ export class BaileysManager {
     ...DEFAULT_PENDING_STATUS_PROGRESS,
   };
   private spamIncidentTracker = new SpamIncidentTracker();
+  private pendingWarnLimitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private groupPictureCache = new Map<string, { url: string | null; fetchedAtMs: number }>();
   private groupDetailsCache = new Map<string, { data: WhatsAppGroupSummary; fetchedAtMs: number }>();
   private groupActivityMap = new Map<string, { score: number; lastAt: string }>();
@@ -6252,11 +6257,64 @@ export class BaileysManager {
   ): Promise<void> {
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
+    const isGroupChat = chatJid.endsWith('@g.us');
+    let isOwnerTagged = false;
+    let isReplyToOwner = false;
+
+    if (isGroupChat && !msg.key?.fromMe) {
+      const ownerJids = new Set<string>();
+      const ownerUsers = new Set<string>();
+      for (const raw of [
+        sock.user?.id,
+        (sock.user as { lid?: string } | undefined)?.lid,
+      ]) {
+        const norm = normalizeOwnerDmJid(raw);
+        if (norm) {
+          ownerJids.add(norm);
+          const user = norm.split('@')[0];
+          if (user) ownerUsers.add(user);
+        }
+      }
+
+      const quotedCtx = extractQuotedContext(msg.message);
+      const storedOriginal = quotedCtx.stanzaId
+        ? this.getStoredMessage(chatJid, quotedCtx.stanzaId)
+        : null;
+      if (storedOriginal?.key?.fromMe) {
+        isReplyToOwner = true;
+      } else {
+        const quotedParticipant = normalizeOwnerDmJid(quotedCtx.participant ?? undefined);
+        if (quotedParticipant && ownerJids.has(quotedParticipant)) {
+          isReplyToOwner = true;
+        }
+      }
+
+      const mentionedJids = extractMentionedJids(msg.message);
+      for (const rawMention of mentionedJids) {
+        const norm = normalizeOwnerDmJid(rawMention);
+        if (norm && ownerJids.has(norm)) {
+          isOwnerTagged = true;
+          break;
+        }
+      }
+      if (!isOwnerTagged && text && ownerUsers.size > 0) {
+        for (const user of ownerUsers) {
+          const escaped = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          if (new RegExp(`@${escaped}(?!\\d)`).test(text)) {
+            isOwnerTagged = true;
+            break;
+          }
+        }
+      }
+    }
+
     const hit = matchAutoReplyRule({
       config: this.autoReplyConfig,
       text,
       chatJid,
       isFromMe: Boolean(msg.key?.fromMe),
+      isOwnerTagged,
+      isReplyToOwner,
       cooldownMap: this.autoReplyCooldowns,
     });
     if (!hit) return;
@@ -7394,7 +7452,11 @@ export class BaileysManager {
   public async updateUnifiedModerationPolicy(
     patch: Partial<UnifiedModerationPolicy>
   ): Promise<WhatsAppStateSnapshot> {
-    const policy = sanitizeUnifiedModerationPolicy(patch, this.groupSecurityConfig.policy);
+    // Only maxWarnings is configurable; Anti-Spam rules are locked to fixed constants.
+    const policy = sanitizeUnifiedModerationPolicy(
+      { maxWarnings: patch?.maxWarnings },
+      this.groupSecurityConfig.policy
+    );
     const syncedGroups: Record<string, GroupSecuritySettings> = {};
     for (const [jid, settings] of Object.entries(this.groupSecurityConfig.groups)) {
       syncedGroups[jid] = sanitizeGroupSecuritySettings(settings, policy.maxWarnings);
@@ -7416,35 +7478,187 @@ export class BaileysManager {
     if (!jid.endsWith('@g.us')) {
       throw new Error('Valid group JID ending in @g.us is required.');
     }
+    const group = this.groups.find((g) => g.jid === jid);
+    if (group && !group.isAdmin) {
+      const err = new Error(
+        'Only group admins can change max warnings or moderation settings for this group.'
+      ) as Error & { statusCode?: number };
+      err.statusCode = 403;
+      throw err;
+    }
     const existing = this.groupSecurityConfig.groups[jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-    // Keep unified policy maxWarnings synchronized when updated
-    const policy =
-      patch.warnLimit !== undefined
-        ? sanitizeUnifiedModerationPolicy(
-            { maxWarnings: patch.warnLimit },
-            this.groupSecurityConfig.policy
-          )
-        : this.groupSecurityConfig.policy;
+    const previousLimit = existing.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
     const next = sanitizeGroupSecuritySettings(
       { ...existing, ...patch },
-      policy.maxWarnings
+      previousLimit
     );
-    const groups = { ...this.groupSecurityConfig.groups };
-    groups[jid] = next;
-    // Sync warnLimit across all configured groups so there is one source of truth
-    if (patch.warnLimit !== undefined) {
-      for (const [gJid, gSettings] of Object.entries(groups)) {
-        groups[gJid] = { ...gSettings, warnLimit: policy.maxWarnings };
-      }
-    }
+    const groups = {
+      ...this.groupSecurityConfig.groups,
+      [jid]: next,
+    };
     this.groupSecurityConfig = {
       ...this.groupSecurityConfig,
-      policy,
       groups,
     };
     await this.persistGroupSecurityConfig();
     this.emitState();
+
+    // If the group's max warning limit was lowered, notify & remove any already over-limit members after 5s.
+    if (patch.warnLimit !== undefined && next.warnLimit !== previousLimit) {
+      if (next.warnLimit < previousLimit) {
+        void this.scheduleOverLimitEnforcement(jid, next.warnLimit);
+      } else {
+        const existingTimer = this.pendingWarnLimitTimers.get(jid);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          this.pendingWarnLimitTimers.delete(jid);
+        }
+      }
+    }
+
     return this.getSnapshot();
+  }
+
+  private async scheduleOverLimitEnforcement(
+    groupJid: string,
+    newLimit: number
+  ): Promise<void> {
+    const existingTimer = this.pendingWarnLimitTimers.get(groupJid);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.pendingWarnLimitTimers.delete(groupJid);
+    }
+
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) return;
+
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const botIsAdmin = await this.isMemberAdminInGroup(
+      sock,
+      groupJid,
+      ownerDm || ownerLid || ''
+    );
+    if (!botIsAdmin) return;
+
+    const candidates = findOverLimitMembers(
+      this.groupSecurityConfig.warnings[groupJid],
+      newLimit
+    );
+    if (candidates.length === 0) return;
+
+    // Never target current admins or the group owner
+    const affected: Array<{ memberJid: string; count: number }> = [];
+    for (const c of candidates) {
+      const isAdmin = await this.isMemberAdminInGroup(sock, groupJid, c.memberJid);
+      if (!isAdmin) affected.push(c);
+    }
+    if (affected.length === 0) return;
+
+    const notice = buildWarnLimitChangeNotice({
+      newLimit,
+      affected,
+      delaySeconds: WARN_LIMIT_REMOVAL_DELAY_MS / 1000,
+    });
+    await sock.sendMessage(groupJid, {
+      text: notice.text,
+      mentions: notice.mentions,
+    });
+
+    const groupName = this.groupNames.get(groupJid) || groupJid;
+    this.pushGroupSecurityLog({
+      groupJid,
+      groupName,
+      actorJid: ownerDm || 'system',
+      action: 'warn',
+      detail: `Max warnings lowered to ${newLimit}; notified ${affected.length} member(s) for removal in 5s`,
+    });
+
+    const timer = setTimeout(() => {
+      this.pendingWarnLimitTimers.delete(groupJid);
+      void this.executeOverLimitRemoval(groupJid, affected);
+    }, WARN_LIMIT_REMOVAL_DELAY_MS);
+    this.pendingWarnLimitTimers.set(groupJid, timer);
+  }
+
+  private async executeOverLimitRemoval(
+    groupJid: string,
+    notified: Array<{ memberJid: string; count: number }>
+  ): Promise<void> {
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) return;
+
+    const currentLimit =
+      this.groupSecurityConfig.groups[groupJid]?.warnLimit ??
+      DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const botIsAdmin = await this.isMemberAdminInGroup(
+      sock,
+      groupJid,
+      ownerDm || ownerLid || ''
+    );
+    if (!botIsAdmin) return;
+
+    const currentWarns = this.groupSecurityConfig.warnings[groupJid] || {};
+    const groupName = this.groupNames.get(groupJid) || groupJid;
+    const removedMembers: string[] = [];
+
+    for (const entry of notified) {
+      const normalized = normalizeOwnerDmJid(entry.memberJid) || entry.memberJid;
+      const latestCount = currentWarns[normalized] ?? currentWarns[entry.memberJid] ?? 0;
+      // If admin raised the limit or cleared this member's warnings during the 5s window, skip them
+      if (latestCount < currentLimit) continue;
+
+      const isAdmin = await this.isMemberAdminInGroup(sock, groupJid, entry.memberJid);
+      if (isAdmin) continue;
+
+      try {
+        await sock.groupParticipantsUpdate(groupJid, [entry.memberJid], 'remove');
+        removedMembers.push(entry.memberJid);
+        await this.clearGroupWarnings(groupJid, entry.memberJid);
+        this.groupSecurityConfig = {
+          ...this.groupSecurityConfig,
+          warningHistory: [
+            {
+              id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+              timestamp: new Date().toISOString(),
+              groupJid,
+              groupName,
+              memberJid: normalized,
+              memberName: this.resolveGreetingDisplayName(normalized),
+              source: 'manual' as const,
+              reason: `Exceeded new max warnings limit (${latestCount}/${currentLimit})`,
+              actorJid: ownerDm || 'system',
+              actorLabel: 'RULE UPDATE',
+              totalWarnings: latestCount,
+              maxWarnings: currentLimit,
+              outcome: 'removed' as const,
+            },
+            ...(this.groupSecurityConfig.warningHistory || []),
+          ].slice(0, MAX_WARNING_HISTORY_ENTRIES),
+        };
+      } catch {
+        // Ignore individual removal failures so other over-limit members are still processed
+      }
+    }
+
+    if (removedMembers.length > 0) {
+      await this.persistGroupSecurityConfig();
+      this.emitState();
+      const tags = removedMembers.map((jid) => `@${jid.split('@')[0]}`).join(' ');
+      await sock.sendMessage(groupJid, {
+        text: `🚫 Removed ${tags} after exceeding the new warning limit of *${currentLimit}*.`,
+        mentions: removedMembers,
+      });
+      this.pushGroupSecurityLog({
+        groupJid,
+        groupName,
+        actorJid: ownerDm || 'system',
+        action: 'kick',
+        detail: `Removed ${removedMembers.length} member(s) over new warning limit (${currentLimit})`,
+      });
+    }
   }
 
   public async clearGroupWarnings(
@@ -7833,8 +8047,8 @@ export class BaileysManager {
   ): Promise<{ count: number; limit: number }> {
     const normalized = normalizeOwnerDmJid(memberJid) || memberJid;
     const limit =
-      this.groupSecurityConfig.policy?.maxWarnings ??
-      DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
+      this.groupSecurityConfig.groups[groupJid]?.warnLimit ??
+      DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
     const groupWarns = { ...(this.groupSecurityConfig.warnings[groupJid] || {}) };
     const count = (groupWarns[normalized] || 0) + 1;
     groupWarns[normalized] = count;
@@ -7968,6 +8182,7 @@ export class BaileysManager {
 
     let violation: 'antilink' | 'antispam' | 'antibot' | 'antistatus' | null = null;
     let shouldWarn = true;
+    let shouldRemoveForContinuedSpam = false;
     let reason = '';
     let spamKeysToDelete: WAMessage['key'][] = [];
 
@@ -8003,12 +8218,13 @@ export class BaileysManager {
       if (evalSpam.isSpam) {
         violation = 'antispam';
         shouldWarn = evalSpam.shouldWarn;
+        shouldRemoveForContinuedSpam = evalSpam.shouldRemoveImmediately;
         reason =
           evalSpam.reason === 'repeat'
             ? 'Repeated spam messages removed'
             : evalSpam.reason === 'burst'
             ? 'Rapid message burst removed'
-            : 'Follow-up spam message removed';
+            : 'Continued spamming while messages were being deleted';
         spamKeysToDelete = evalSpam.messagesToDelete.map((m) => m.key as WAMessage['key']);
       }
     }
@@ -8024,15 +8240,54 @@ export class BaileysManager {
 
     // Delete offending message (and associated spam messages when Anti-Spam triggers)
     if (violation === 'antispam' && spamKeysToDelete.length > 0) {
-      for (const k of spamKeysToDelete) {
-        await this.safeDeleteMessage(sock, k);
+      this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, true);
+      try {
+        for (const k of spamKeysToDelete) {
+          await this.safeDeleteMessage(sock, k);
+        }
+      } finally {
+        this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, false);
       }
     } else {
       await this.safeDeleteMessage(sock, msg.key);
     }
 
-    // Ongoing spam cleanup deletes messages WITHOUT adding duplicate warnings
+    const tag = `@${senderJid.split('@')[0]}`;
+
+    // Way #3 removal: if the member keeps spamming while the bot is deleting their spam, remove immediately
     if (!shouldWarn) {
+      if (!shouldRemoveForContinuedSpam) {
+        return;
+      }
+      const existingWarns =
+        this.groupSecurityConfig.warnings[groupJid]?.[normalizedSender] || 0;
+      let removeOutcome: WarningHistoryEntry['outcome'] = 'removed';
+      try {
+        await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
+        await this.clearGroupWarnings(groupJid, senderJid);
+      } catch {
+        removeOutcome = 'limit_reached_no_perm';
+      }
+      await sock.sendMessage(groupJid, {
+        text: buildModerationNotice({
+          source: 'antispam',
+          memberTag: tag,
+          count: existingWarns,
+          maxWarnings: settings.warnLimit,
+          outcome: removeOutcome,
+          removedForContinuedSpam: removeOutcome === 'removed',
+        }),
+        mentions: [senderJid],
+      });
+      this.pushGroupSecurityLog({
+        groupJid,
+        groupName,
+        actorJid: senderJid,
+        action: 'antispam',
+        detail: `${reason} · ${
+          removeOutcome === 'removed' ? 'removed immediately' : 'removal failed (no perm)'
+        }`,
+      });
       return;
     }
 
@@ -8042,20 +8297,16 @@ export class BaileysManager {
       actorJid: ownerDm || 'system',
       actorLabel: violation.toUpperCase(),
     });
-    const tag = `@${senderJid.split('@')[0]}`;
 
+    // Way #1 & #2 removal: shared warning count reached the group's max warning limit
     let outcome: WarningHistoryEntry['outcome'] = 'warned';
     if (count >= limit) {
-      if (policy.escalationAction === 'warn_only') {
-        outcome = 'limit_reached_warn_only';
-      } else {
-        try {
-          await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
-          outcome = 'removed';
-          await this.clearGroupWarnings(groupJid, senderJid);
-        } catch {
-          outcome = 'limit_reached_no_perm';
-        }
+      try {
+        await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
+        outcome = 'removed';
+        await this.clearGroupWarnings(groupJid, senderJid);
+      } catch {
+        outcome = 'limit_reached_no_perm';
       }
     }
 
@@ -8392,9 +8643,7 @@ export class BaileysManager {
           const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
           const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
           const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
-          const warnLimit =
-            this.groupSecurityConfig.policy?.maxWarnings ??
-            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
+          const warnLimit = sec.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
           const warnTotal = Object.values(
             this.groupSecurityConfig.warnings[chatJid] || {}
           ).reduce((sum, n) => sum + n, 0);
@@ -8421,7 +8670,7 @@ export class BaileysManager {
             `• Join Approval: *${joinApproval ? 'ON' : 'OFF'}* · Disappearing: *${ephemeralSec}*`,
             `• Protections: Link *${sec.antiLinkEnabled ? 'ON' : 'OFF'}* · Spam *${sec.antiSpamEnabled ? 'ON' : 'OFF'}* · Bot *${sec.antiBotEnabled ? 'ON' : 'OFF'}* · Status *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
             `• Recovery: Anti-Delete *${delOn ? 'ON' : 'OFF'}* · Anti-Edit *${editOn ? 'ON' : 'OFF'}*`,
-            `• Unified Warnings: *${warnTotal}* active (limit *${warnLimit}*)`,
+            `• Group Warnings: *${warnTotal}* active (max *${warnLimit}*)`,
             adminTags.length > 0 ? `• Admins: ${adminTags.join(' ')}` : null,
             meta.desc ? `\n_${meta.desc.slice(0, 260)}_` : null,
           ]
@@ -8487,8 +8736,8 @@ export class BaileysManager {
             ? this.groupSecurityConfig.warnings[chatJid]?.[normTarget] || 0
             : 0;
           const warnLimit =
-            this.groupSecurityConfig.policy?.maxWarnings ??
-            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
+            (isGroup ? this.groupSecurityConfig.groups[chatJid]?.warnLimit : undefined) ??
+            DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
           let bio = 'Unavailable';
           let bioSetAt: string | null = null;
           try {
@@ -8692,6 +8941,20 @@ export class BaileysManager {
 
         case 'toggle_security': {
           if (!isGroup) return;
+          if (
+            cmd.feature === 'antilink' ||
+            cmd.feature === 'antispam' ||
+            cmd.feature === 'antibot' ||
+            cmd.feature === 'antistatus'
+          ) {
+            const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
+            if (!isOwnerAdmin) {
+              await sock.sendMessage(chatJid, {
+                text: `⚠️ Only group admins can change *${cmd.feature}* for this group.`,
+              });
+              return;
+            }
+          }
           if (cmd.feature === 'antilink') {
             await this.updateGroupSecurity(chatJid, { antiLinkEnabled: cmd.enabled });
           } else if (cmd.feature === 'antispam') {
@@ -8745,9 +9008,22 @@ export class BaileysManager {
         }
 
         case 'warnlimit': {
-          await this.updateUnifiedModerationPolicy({ maxWarnings: cmd.limit });
+          if (!isGroup) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Use *.warnlimit <1-20>* inside a group chat.',
+            });
+            return;
+          }
+          const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
+          if (!isOwnerAdmin) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Only group admins can set max warnings for this group.',
+            });
+            return;
+          }
+          await this.updateGroupSecurity(chatJid, { warnLimit: cmd.limit });
           await sock.sendMessage(chatJid, {
-            text: `⚙️ Unified max warning limit updated to *${cmd.limit}*.`,
+            text: `⚙️ Max warnings for this group updated to *${cmd.limit}*.`,
           });
           break;
         }
@@ -8758,9 +9034,7 @@ export class BaileysManager {
           const gr = this.groupGreetingsConfig.groups[chatJid];
           const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
           const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
-          const maxWarnings =
-            this.groupSecurityConfig.policy?.maxWarnings ??
-            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
+          const maxWarnings = sec.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
           await sock.sendMessage(chatJid, {
             text: [
               '🛡️ *Group Protections & Recovery*',
@@ -8771,7 +9045,7 @@ export class BaileysManager {
               `• Anti-Delete (Private): *${delOn ? 'ON' : 'OFF'}*`,
               `• Anti-Edit (Private): *${editOn ? 'ON' : 'OFF'}*`,
               `• Welcome: *${gr?.welcomeEnabled ? 'ON' : 'OFF'}* · Goodbye: *${gr?.goodbyeEnabled ? 'ON' : 'OFF'}*`,
-              `• Unified Warn Limit: *${maxWarnings}*`,
+              `• Group Max Warnings: *${maxWarnings}*`,
             ].join('\n'),
           });
           break;
@@ -8779,6 +9053,13 @@ export class BaileysManager {
 
         case 'warn': {
           if (!isGroup) return;
+          const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
+          if (!isOwnerAdmin) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Only group admins can warn members in this group.',
+            });
+            return;
+          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await sock.sendMessage(chatJid, {

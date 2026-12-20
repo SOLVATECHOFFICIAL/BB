@@ -230,6 +230,8 @@ export function AutomationTabView({
   const [matchMode, setMatchMode] = useState<AutoReplyMatchMode>('contains');
   const [similarityPercent, setSimilarityPercent] = useState(DEFAULT_SIMILARITY_PERCENT);
   const [scope, setScope] = useState<AutoReplyScope>('all');
+  const [groupOnlyWhenTagged, setGroupOnlyWhenTagged] = useState(false);
+  const [groupOnlyWhenReplied, setGroupOnlyWhenReplied] = useState(false);
   const [cooldownSeconds, setCooldownSeconds] = useState(30);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
@@ -247,14 +249,7 @@ export function AutomationTabView({
 
   useEffect(() => {
     setPolicyDraft(policy);
-  }, [
-    policy.maxWarnings,
-    policy.spamWindowSeconds,
-    policy.spamRepeatThreshold,
-    policy.spamBurstThreshold,
-    policy.escalationAction,
-    policy.cleanupSpamMessages,
-  ]);
+  }, [policy.maxWarnings]);
 
   useEffect(() => {
     setSpamDelayDraft(clampSpamDelayMs(spamSettings.delayMs));
@@ -331,6 +326,8 @@ export function AutomationTabView({
     setMatchMode('contains');
     setSimilarityPercent(DEFAULT_SIMILARITY_PERCENT);
     setScope('all');
+    setGroupOnlyWhenTagged(false);
+    setGroupOnlyWhenReplied(false);
     setCooldownSeconds(30);
     setCaseSensitive(false);
     setShowForm(false);
@@ -347,6 +344,8 @@ export function AutomationTabView({
     setMatchMode('contains');
     setSimilarityPercent(DEFAULT_SIMILARITY_PERCENT);
     setScope('all');
+    setGroupOnlyWhenTagged(false);
+    setGroupOnlyWhenReplied(false);
     setCooldownSeconds(30);
     setCaseSensitive(false);
     setShowForm(true);
@@ -359,6 +358,8 @@ export function AutomationTabView({
     setMatchMode(rule.matchMode);
     setSimilarityPercent(clampSimilarityPercent(rule.similarityPercent));
     setScope(rule.scope);
+    setGroupOnlyWhenTagged(Boolean(rule.groupOnlyWhenTagged));
+    setGroupOnlyWhenReplied(Boolean(rule.groupOnlyWhenReplied));
     setCooldownSeconds(rule.cooldownSeconds);
     setCaseSensitive(rule.caseSensitive);
     setShowForm(true);
@@ -413,6 +414,8 @@ export function AutomationTabView({
         matchMode,
         similarityPercent: clampSimilarityPercent(similarityPercent),
         scope,
+        groupOnlyWhenTagged: scope === 'direct' ? false : groupOnlyWhenTagged,
+        groupOnlyWhenReplied: scope === 'direct' ? false : groupOnlyWhenReplied,
         cooldownSeconds,
         caseSensitive,
       };
@@ -629,144 +632,22 @@ export function AutomationTabView({
       {/* Sub-Tab: Anti Protection & Unified Moderation */}
       {subTab === 'protections' && (
         <div className="space-y-4">
-          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
             <div className="flex items-center gap-2">
               <Shield className="w-4 h-4 text-rose-400" aria-hidden="true" />
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">
-                  Unified Anti-Spam &amp; Warning Policy
+                  Per-Group Max Warnings &amp; Fixed Anti-Spam
                 </h2>
                 <p className="text-[11px] text-slate-400">
-                  One shared rule set for Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, and manual <span className="font-mono text-emerald-400">.warn</span>. Default max warnings: 3.
+                  Each group has its own Max Warnings limit (default 3) shared across Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, and manual <span className="font-mono text-emerald-400">.warn</span>. Set it inside <strong className="text-slate-200">Groups → Group Details</strong> and tap <strong className="text-slate-200">Save</strong> (or send <span className="font-mono text-emerald-400">.warnlimit &lt;1-20&gt;</span> inside that group). Only group admins can change it.
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
-                <span className="text-[10px] font-mono uppercase text-slate-500">Max Warnings</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={policyDraft.maxWarnings}
-                  onChange={(e) =>
-                    setPolicyDraft((p) => ({
-                      ...p,
-                      maxWarnings: Math.max(1, Math.min(20, Number(e.target.value) || 3)),
-                    }))
-                  }
-                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
-                />
-              </label>
-
-              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
-                <span className="text-[10px] font-mono uppercase text-slate-500">Spam Window (s)</span>
-                <input
-                  type="number"
-                  min={3}
-                  max={120}
-                  value={policyDraft.spamWindowSeconds}
-                  onChange={(e) =>
-                    setPolicyDraft((p) => ({
-                      ...p,
-                      spamWindowSeconds: Math.max(3, Math.min(120, Number(e.target.value) || 10)),
-                    }))
-                  }
-                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
-                />
-              </label>
-
-              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
-                <span className="text-[10px] font-mono uppercase text-slate-500">Repeat Limit</span>
-                <input
-                  type="number"
-                  min={2}
-                  max={20}
-                  value={policyDraft.spamRepeatThreshold}
-                  onChange={(e) =>
-                    setPolicyDraft((p) => ({
-                      ...p,
-                      spamRepeatThreshold: Math.max(2, Math.min(20, Number(e.target.value) || 3)),
-                    }))
-                  }
-                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
-                />
-              </label>
-
-              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
-                <span className="text-[10px] font-mono uppercase text-slate-500">Burst Limit</span>
-                <input
-                  type="number"
-                  min={3}
-                  max={50}
-                  value={policyDraft.spamBurstThreshold}
-                  onChange={(e) =>
-                    setPolicyDraft((p) => ({
-                      ...p,
-                      spamBurstThreshold: Math.max(3, Math.min(50, Number(e.target.value) || 5)),
-                    }))
-                  }
-                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
-                />
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <label className="inline-flex items-center gap-2 text-slate-300">
-                  <span>At max warnings:</span>
-                  <select
-                    value={policyDraft.escalationAction}
-                    onChange={(e) =>
-                      setPolicyDraft((p) => ({
-                        ...p,
-                        escalationAction:
-                          e.target.value === 'warn_only' ? 'warn_only' : 'remove',
-                      }))
-                    }
-                    className="min-h-[32px] px-2 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
-                  >
-                    <option value="remove">Remove member</option>
-                    <option value="warn_only">Warn only</option>
-                  </select>
-                </label>
-
-                <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={policyDraft.cleanupSpamMessages}
-                    onChange={(e) =>
-                      setPolicyDraft((p) => ({
-                        ...p,
-                        cleanupSpamMessages: e.target.checked,
-                      }))
-                    }
-                    className="accent-emerald-500"
-                  />
-                  <span>Clean up spam messages</span>
-                </label>
-              </div>
-
-              <button
-                type="button"
-                disabled={policySaving}
-                onClick={async () => {
-                  setPolicySaving(true);
-                  setPolicySavedNotice(false);
-                  try {
-                    await onUpdateModerationPolicy(policyDraft);
-                    setPolicySavedNotice(true);
-                    window.setTimeout(() => setPolicySavedNotice(false), 2000);
-                  } finally {
-                    setPolicySaving(false);
-                  }
-                }}
-                className="min-h-[36px] px-4 py-1.5 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16]"
-              >
-                {policySaving ? 'Saving...' : policySavedNotice ? 'Saved' : 'Save Unified Policy'}
-              </button>
-            </div>
+            <p className="text-[11px] text-slate-400 rounded-xl bg-[#0A0E14] border border-slate-800/80 px-3 py-2.5">
+              Anti-Spam is locked with fixed rules for everyone: detects repeated messages (3x) or rapid bursts (5x) within 10 seconds, deletes spam, and adds 1 warning to that user&apos;s counter in that group. Members are removed when their warnings reach that group&apos;s max limit or if they keep spamming while the bot is deleting their spam.
+            </p>
           </section>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -779,7 +660,7 @@ export function AutomationTabView({
               },
               {
                 name: 'Anti-Spam',
-                desc: 'Detects rapid bursts and repeated messages using the shared policy above. Warns once per incident and keeps cleaning up.',
+                desc: 'Fixed 10s rule (ON/OFF only). Deletes repeated or rapid spam and adds 1 shared warning. Removes immediately if spam continues during cleanup.',
                 count: Object.values(groupSecurityConfig.groups).filter((g) => g.antiSpamEnabled).length,
                 kind: 'Moderation (Admin)',
               },
@@ -1613,6 +1494,68 @@ export function AutomationTabView({
                 </div>
               </div>
 
+              {/* Group Reply Trigger Options (shown for Everyone or Groups scope) */}
+              {(scope === 'all' || scope === 'groups') && (
+                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 px-3 py-2.5 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-slate-300">
+                      In groups, reply when:
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-pressed={!groupOnlyWhenTagged && !groupOnlyWhenReplied}
+                        onClick={() => {
+                          setGroupOnlyWhenTagged(false);
+                          setGroupOnlyWhenReplied(false);
+                        }}
+                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                          !groupOnlyWhenTagged && !groupOnlyWhenReplied
+                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
+                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={groupOnlyWhenTagged}
+                        onClick={() => setGroupOnlyWhenTagged((v) => !v)}
+                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                          groupOnlyWhenTagged
+                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
+                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        Only Tagged
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={groupOnlyWhenReplied}
+                        onClick={() => setGroupOnlyWhenReplied((v) => !v)}
+                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                          groupOnlyWhenReplied
+                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
+                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        Only Reply to Me
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    {!groupOnlyWhenTagged && !groupOnlyWhenReplied
+                      ? 'Replies to anyone in the group who sends this trigger.'
+                      : groupOnlyWhenTagged && groupOnlyWhenReplied
+                      ? 'Replies in groups only when someone @tags you or replies to your message.'
+                      : groupOnlyWhenTagged
+                      ? 'Replies in groups only when someone @tags you.'
+                      : 'Replies in groups only when someone replies to your message.'}
+                    {scope === 'all' ? ' Private 1v1 chats still reply normally.' : ''}
+                  </p>
+                </div>
+              )}
+
               {/* Similarity Percent Control (shown only for Similar mode) */}
               {matchMode === 'similar' && (
                 <div className="rounded-lg bg-[#0A0E14] border border-slate-800 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
@@ -1778,7 +1721,18 @@ export function AutomationTabView({
                             ? '1v1'
                             : rule.scope === 'groups'
                             ? 'groups'
-                            : 'everyone'}{' '}
+                            : 'everyone'}
+                          {rule.scope !== 'direct' &&
+                            (rule.groupOnlyWhenTagged || rule.groupOnlyWhenReplied) && (
+                              <>
+                                {' '}
+                                ({rule.groupOnlyWhenTagged && rule.groupOnlyWhenReplied
+                                  ? 'tagged/reply'
+                                  : rule.groupOnlyWhenTagged
+                                  ? 'tagged only'
+                                  : 'reply only'})
+                              </>
+                            )}{' '}
                           · {rule.cooldownSeconds}s
                         </span>
                       </div>
