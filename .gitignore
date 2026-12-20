@@ -1,9 +1,41 @@
+# Dependencies & build output
 node_modules/
 build/
 dist/
 coverage/
+
+# OS & editor files
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Logs & temp files
 *.log
+npm-debug.log*
+tmp/
+temp/
+
+# Environment & secrets
 .env*
 !.env.example
+
+# Local WhatsApp session, runtime JSON stores & media caches
 .baileys_auth/
+.baileys_sessions/
+data/
+cache/
+exports/
+*.local.json
+*.cache.json
+*.backup.json
+msg-store.json
+vo-vault.json
+contacts.json
+decrypted-media.json
+sticker-originals.json
+group-participants-snapshot.json
+greeting-ledger.json
+pending-statuses.json

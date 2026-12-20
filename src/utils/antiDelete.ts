@@ -373,11 +373,9 @@ export function buildBotMenuText(params: {
   const autoEditText = `1v1 ${params.antiEditDirectEnabled ? 'ON' : 'OFF'} · ${
     params.antiEditEnabledGroups ?? 0
   }/${params.totalGroups} groups ON`;
-  const statusText = params.statusAutoViewEnabled
-    ? params.statusAutoLikeEnabled
-      ? 'Auto-View ON · Auto-Like ON (💚)'
-      : 'Auto-View ON · Auto-Like OFF'
-    : 'Auto-View OFF · Auto-Like OFF';
+  const statusText = `Auto-View ${params.statusAutoViewEnabled ? 'ON' : 'OFF'} · Auto-Like ${
+    params.statusAutoLikeEnabled ? 'ON (💚)' : 'OFF'
+  }`;
   const autoReplyText = `${params.autoReplyEnabled ? 'ON' : 'OFF'} · ${
     params.autoReplyRuleCount ?? 0
   } rule${(params.autoReplyRuleCount ?? 0) === 1 ? '' : 's'}`;
@@ -490,6 +488,18 @@ export function buildBotMenuText(params: {
     '',
     '• *.antistatus on/off*',
     '  _Auto-remove group status mentions_',
+    '',
+    '• *.antispam on/off*',
+    '  _Unified repeat & burst spam shield_',
+    '',
+    '• *.antidelete on/off*',
+    '  _Toggle silent deleted-message recovery_',
+    '',
+    '• *.antiedit on/off*',
+    '  _Toggle silent edited-message recovery_',
+    '',
+    '• *.warnlimit <1-20>*',
+    '  _Set shared max warning limit (default 3)_',
     '',
     '• *.autowelcome on/off*',
     '  _Toggle welcome messages (needs master ON)_',

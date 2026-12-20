@@ -1,15 +1,61 @@
+export type ModerationEscalationAction = 'remove' | 'warn_only';
+
+export type WarningSource =
+  | 'antilink'
+  | 'antispam'
+  | 'antibot'
+  | 'antistatus'
+  | 'manual';
+
+export interface UnifiedModerationPolicy {
+  /** Shared maximum warnings across Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, and .warn */
+  maxWarnings: number;
+  /** Detection window in seconds for repeated messages and rapid bursts */
+  spamWindowSeconds: number;
+  /** Number of identical messages within the window that triggers Anti-Spam */
+  spamRepeatThreshold: number;
+  /** Number of rapid messages within the window that triggers Anti-Spam */
+  spamBurstThreshold: number;
+  /** Action applied when a member reaches maxWarnings */
+  escalationAction: ModerationEscalationAction;
+  /** Whether to delete offending & associated spam messages during a cleanup incident */
+  cleanupSpamMessages: boolean;
+}
+
 export interface GroupSecuritySettings {
   antiLinkEnabled: boolean;
+  antiSpamEnabled: boolean;
   antiBotEnabled: boolean;
   antiStatusEnabled: boolean;
+  /** Kept in sync with unified policy maxWarnings for backwards compatibility */
   warnLimit: number;
   allowedDomains: string[];
 }
 
+export interface WarningHistoryEntry {
+  id: string;
+  timestamp: string;
+  groupJid: string;
+  groupName: string;
+  memberJid: string;
+  memberName?: string;
+  source: WarningSource;
+  reason: string;
+  actorJid: string;
+  actorLabel: string;
+  totalWarnings: number;
+  maxWarnings: number;
+  outcome: 'warned' | 'removed' | 'limit_reached_no_perm' | 'limit_reached_warn_only';
+}
+
 export interface GroupSecurityConfig {
+  /** Single unified moderation policy shared across the entire CipherBot system */
+  policy: UnifiedModerationPolicy;
   groups: Record<string, GroupSecuritySettings>;
-  /** groupJid -> memberNormalizedJid -> count */
+  /** Shared warning count: groupJid -> memberNormalizedJid -> count */
   warnings: Record<string, Record<string, number>>;
+  /** Shared moderation warning history (newest first, capped) */
+  warningHistory: WarningHistoryEntry[];
 }
 
 export interface GroupSecurityLogEntry {
@@ -20,6 +66,7 @@ export interface GroupSecurityLogEntry {
   actorJid: string;
   action:
     | 'antilink'
+    | 'antispam'
     | 'antibot'
     | 'antistatus'
     | 'warn'
@@ -38,41 +85,90 @@ export interface GroupSecurityLogEntry {
   detail: string;
 }
 
+export const DEFAULT_UNIFIED_MODERATION_POLICY: UnifiedModerationPolicy = {
+  maxWarnings: 3,
+  spamWindowSeconds: 10,
+  spamRepeatThreshold: 3,
+  spamBurstThreshold: 5,
+  escalationAction: 'remove',
+  cleanupSpamMessages: true,
+};
+
 export const DEFAULT_GROUP_SECURITY_SETTINGS: GroupSecuritySettings = {
   antiLinkEnabled: false,
+  antiSpamEnabled: false,
   antiBotEnabled: false,
   antiStatusEnabled: false,
   warnLimit: 3,
   allowedDomains: [],
 };
 
+export const MAX_WARNING_HISTORY_ENTRIES = 200;
+
 export function createDefaultGroupSecurityConfig(): GroupSecurityConfig {
   return {
+    policy: { ...DEFAULT_UNIFIED_MODERATION_POLICY },
     groups: {},
     warnings: {},
+    warningHistory: [],
+  };
+}
+
+export function sanitizeUnifiedModerationPolicy(
+  raw: Partial<UnifiedModerationPolicy> | null | undefined,
+  fallback: UnifiedModerationPolicy = DEFAULT_UNIFIED_MODERATION_POLICY
+): UnifiedModerationPolicy {
+  const clampInt = (val: unknown, fb: number, min: number, max: number): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fb;
+    return Math.max(min, Math.min(max, Math.floor(n)));
+  };
+
+  return {
+    maxWarnings: clampInt(raw?.maxWarnings, fallback.maxWarnings, 1, 20),
+    spamWindowSeconds: clampInt(raw?.spamWindowSeconds, fallback.spamWindowSeconds, 3, 120),
+    spamRepeatThreshold: clampInt(raw?.spamRepeatThreshold, fallback.spamRepeatThreshold, 2, 20),
+    spamBurstThreshold: clampInt(raw?.spamBurstThreshold, fallback.spamBurstThreshold, 3, 50),
+    escalationAction:
+      raw?.escalationAction === 'warn_only' || raw?.escalationAction === 'remove'
+        ? raw.escalationAction
+        : fallback.escalationAction,
+    cleanupSpamMessages:
+      typeof raw?.cleanupSpamMessages === 'boolean'
+        ? raw.cleanupSpamMessages
+        : fallback.cleanupSpamMessages,
   };
 }
 
 export function sanitizeGroupSecuritySettings(
-  raw: Partial<GroupSecuritySettings> | null | undefined
+  raw: Partial<GroupSecuritySettings> | null | undefined,
+  unifiedMaxWarnings?: number
 ): GroupSecuritySettings {
-  const warnRaw = Number(raw?.warnLimit);
+  const warnRaw = Number(unifiedMaxWarnings ?? raw?.warnLimit);
   const warnLimit =
     Number.isFinite(warnRaw) && warnRaw >= 1 && warnRaw <= 20
       ? Math.floor(warnRaw)
-      : 3;
+      : DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
   const allowedDomains = Array.isArray(raw?.allowedDomains)
     ? Array.from(
         new Set(
           raw.allowedDomains
             .filter((v): v is string => typeof v === 'string')
-            .map((v) => v.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0])
+            .map((v) =>
+              v
+                .trim()
+                .toLowerCase()
+                .replace(/^https?:\/\//, '')
+                .replace(/^www\./, '')
+                .split('/')[0]
+            )
             .filter(Boolean)
         )
       ).slice(0, 30)
     : [];
   return {
     antiLinkEnabled: Boolean(raw?.antiLinkEnabled),
+    antiSpamEnabled: Boolean(raw?.antiSpamEnabled),
     antiBotEnabled: Boolean(raw?.antiBotEnabled),
     antiStatusEnabled: Boolean(raw?.antiStatusEnabled),
     warnLimit,
@@ -83,11 +179,12 @@ export function sanitizeGroupSecuritySettings(
 export function sanitizeGroupSecurityConfig(
   raw: Partial<GroupSecurityConfig> | null | undefined
 ): GroupSecurityConfig {
+  const policy = sanitizeUnifiedModerationPolicy(raw?.policy);
   const groups: Record<string, GroupSecuritySettings> = {};
   if (raw?.groups && typeof raw.groups === 'object') {
     for (const [jid, settings] of Object.entries(raw.groups)) {
       if (jid.endsWith('@g.us')) {
-        groups[jid] = sanitizeGroupSecuritySettings(settings);
+        groups[jid] = sanitizeGroupSecuritySettings(settings, policy.maxWarnings);
       }
     }
   }
@@ -107,7 +204,12 @@ export function sanitizeGroupSecurityConfig(
       }
     }
   }
-  return { groups, warnings };
+  const warningHistory: WarningHistoryEntry[] = Array.isArray(raw?.warningHistory)
+    ? raw.warningHistory
+        .filter((e): e is WarningHistoryEntry => Boolean(e && typeof e === 'object' && e.id && e.groupJid))
+        .slice(0, MAX_WARNING_HISTORY_ENTRIES)
+    : [];
+  return { policy, groups, warnings, warningHistory };
 }
 
 const URL_MATCH_RE =
@@ -161,6 +263,191 @@ export function hasGroupStatusMention(message: unknown): boolean {
   return false;
 }
 
+/**
+ * Safe group moderation notification builder.
+ * CRITICAL PRIVACY RULE (Part 9):
+ * Never include deleted links, text, media, captions, or status content in any group notification.
+ */
+export function buildModerationNotice(params: {
+  source: WarningSource;
+  memberTag: string;
+  count: number;
+  maxWarnings: number;
+  outcome: WarningHistoryEntry['outcome'];
+}): string {
+  const ruleLine: Record<WarningSource, string> = {
+    antilink: 'Links are not allowed in this group.',
+    antispam: 'Spam is not allowed in this group.',
+    antibot: 'Automated bot messages are not allowed in this group.',
+    antistatus: 'Group status mentions are not allowed in this group.',
+    manual: 'Your message was removed because it violated group rules.',
+  };
+  const label = ruleLine[params.source];
+
+  if (params.outcome === 'removed') {
+    return `🚫 ${params.memberTag} was removed after reaching ${params.count}/${params.maxWarnings} warnings. ${label}`;
+  }
+  if (params.outcome === 'limit_reached_no_perm') {
+    return `⚠️ ${params.memberTag} reached ${params.count}/${params.maxWarnings} warnings. ${label} Admin permission is required to remove members.`;
+  }
+  if (params.outcome === 'limit_reached_warn_only') {
+    return `⚠️ ${params.memberTag} reached ${params.count}/${params.maxWarnings} warnings. ${label}`;
+  }
+  return `⚠️ ${params.memberTag} warning ${params.count}/${params.maxWarnings}. ${label}`;
+}
+
+export interface TrackedSpamMessage {
+  key: unknown;
+  id: string;
+  fingerprint: string;
+  timestampMs: number;
+}
+
+export interface SpamEvaluationResult {
+  isSpam: boolean;
+  shouldWarn: boolean;
+  reason: 'repeat' | 'burst' | 'ongoing_incident' | null;
+  messagesToDelete: TrackedSpamMessage[];
+}
+
+interface ActiveSpamIncident {
+  startedAtMs: number;
+  lastSeenMs: number;
+  warned: boolean;
+}
+
+/**
+ * Tracks per-(groupJid, memberJid) message bursts and repeated content within
+ * the unified Anti-Spam window. Ensures ONE warning is added per incident while
+ * continuing to delete subsequent spam messages during cleanup.
+ */
+export class SpamIncidentTracker {
+  private readonly history = new Map<string, TrackedSpamMessage[]>();
+  private readonly incidents = new Map<string, ActiveSpamIncident>();
+
+  private keyOf(groupJid: string, memberJid: string): string {
+    return `${groupJid}::${memberJid}`;
+  }
+
+  public recordAndEvaluate(params: {
+    groupJid: string;
+    memberJid: string;
+    messageId: string;
+    messageKey: unknown;
+    text: string;
+    nowMs?: number;
+    policy: UnifiedModerationPolicy;
+  }): SpamEvaluationResult {
+    const nowMs = params.nowMs ?? Date.now();
+    const windowMs = Math.max(3, params.policy.spamWindowSeconds) * 1000;
+    const mapKey = this.keyOf(params.groupJid, params.memberJid);
+
+    const normalizedContent = params.text
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .slice(0, 200);
+    const fingerprint = normalizedContent || '__non_text__';
+
+    const prev = (this.history.get(mapKey) ?? []).filter(
+      (m) => nowMs - m.timestampMs <= windowMs
+    );
+
+    const currentEntry: TrackedSpamMessage = {
+      key: params.messageKey,
+      id: params.messageId,
+      fingerprint,
+      timestampMs: nowMs,
+    };
+    const next = [...prev, currentEntry].slice(-60);
+    this.history.set(mapKey, next);
+
+    // Check active ongoing incident
+    const activeIncident = this.incidents.get(mapKey);
+    if (activeIncident && nowMs - activeIncident.lastSeenMs <= windowMs) {
+      activeIncident.lastSeenMs = nowMs;
+      return {
+        isSpam: true,
+        shouldWarn: false,
+        reason: 'ongoing_incident',
+        messagesToDelete: params.policy.cleanupSpamMessages ? [currentEntry] : [],
+      };
+    }
+
+    // Expired incident cleanup
+    if (activeIncident) {
+      this.incidents.delete(mapKey);
+    }
+
+    // Repeat identical text detection (skip generic non-text bucket for repeats)
+    const identical =
+      fingerprint !== '__non_text__'
+        ? next.filter((m) => m.fingerprint === fingerprint)
+        : [];
+    const isRepeat = identical.length >= params.policy.spamRepeatThreshold;
+    const isBurst = next.length >= params.policy.spamBurstThreshold;
+
+    if (!isRepeat && !isBurst) {
+      return {
+        isSpam: false,
+        shouldWarn: false,
+        reason: null,
+        messagesToDelete: [],
+      };
+    }
+
+    this.incidents.set(mapKey, {
+      startedAtMs: nowMs,
+      lastSeenMs: nowMs,
+      warned: true,
+    });
+
+    const toDelete = params.policy.cleanupSpamMessages
+      ? isRepeat
+        ? identical
+        : next
+      : [];
+
+    return {
+      isSpam: true,
+      shouldWarn: true,
+      reason: isRepeat ? 'repeat' : 'burst',
+      messagesToDelete: toDelete,
+    };
+  }
+
+  public clear(groupJid: string, memberJid?: string): void {
+    if (memberJid) {
+      const k = this.keyOf(groupJid, memberJid);
+      this.history.delete(k);
+      this.incidents.delete(k);
+      return;
+    }
+    const prefix = `${groupJid}::`;
+    for (const key of this.history.keys()) {
+      if (key.startsWith(prefix)) this.history.delete(key);
+    }
+    for (const key of this.incidents.keys()) {
+      if (key.startsWith(prefix)) this.incidents.delete(key);
+    }
+  }
+}
+
+export function formatGroupAge(creationUnixSeconds?: number | null): string {
+  if (!creationUnixSeconds || !Number.isFinite(creationUnixSeconds) || creationUnixSeconds <= 0) {
+    return 'Unknown';
+  }
+  const diffMs = Math.max(0, Date.now() - creationUnixSeconds * 1000);
+  const days = Math.floor(diffMs / 86_400_000);
+  if (days < 1) return 'Today';
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo ${days % 30}d`;
+  const years = Math.floor(days / 365);
+  const remMonths = Math.floor((days % 365) / 30);
+  return remMonths > 0 ? `${years}y ${remMonths}mo` : `${years}y`;
+}
+
 export type ParsedUtilityCommand =
   | { kind: 'ping' }
   | { kind: 'uptime' }
@@ -183,7 +470,21 @@ export type ParsedUtilityCommand =
   | { kind: 'demote' }
   | { kind: 'lock' }
   | { kind: 'unlock' }
-  | { kind: 'toggle_security'; feature: 'antilink' | 'antibot' | 'antistatus' | 'autowelcome' | 'autogoodbye' | 'autoon'; enabled: boolean }
+  | {
+      kind: 'toggle_security';
+      feature:
+        | 'antilink'
+        | 'antispam'
+        | 'antibot'
+        | 'antistatus'
+        | 'antidelete'
+        | 'antiedit'
+        | 'autowelcome'
+        | 'autogoodbye'
+        | 'autoon';
+      enabled: boolean;
+    }
+  | { kind: 'warnlimit'; limit: number }
   | { kind: 'anti_status' }
   | { kind: 'warn'; reason: string }
   | { kind: 'warns' }
@@ -269,6 +570,13 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       }
       return { kind: 'anti_status' };
     }
+    case '.antispam': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_security', feature: 'antispam', enabled: arg === 'on' };
+      }
+      return { kind: 'anti_status' };
+    }
     case '.antibot': {
       const arg = rest.toLowerCase();
       if (arg === 'on' || arg === 'off') {
@@ -280,6 +588,27 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       const arg = rest.toLowerCase();
       if (arg === 'on' || arg === 'off') {
         return { kind: 'toggle_security', feature: 'antistatus', enabled: arg === 'on' };
+      }
+      return { kind: 'anti_status' };
+    }
+    case '.antidelete': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_security', feature: 'antidelete', enabled: arg === 'on' };
+      }
+      return { kind: 'anti_status' };
+    }
+    case '.antiedit': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_security', feature: 'antiedit', enabled: arg === 'on' };
+      }
+      return { kind: 'anti_status' };
+    }
+    case '.warnlimit': {
+      const n = Number.parseInt(parts[1] || '', 10);
+      if (Number.isFinite(n) && n >= 1 && n <= 20) {
+        return { kind: 'warnlimit', limit: n };
       }
       return { kind: 'anti_status' };
     }

@@ -142,6 +142,60 @@ async function bootstrap() {
     }
   });
 
+  app.get('/api/whatsapp/groups/:jid/details', async (req, res) => {
+    const jid = decodeURIComponent(req.params.jid);
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    const force = req.query?.refresh === 'true';
+    try {
+      const details = await baileys.getGroupDetails(jid, force);
+      if (!details) {
+        res.status(404).json({ error: 'Group details unavailable.' });
+        return;
+      }
+      res.json(details);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch group details.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/pending-statuses/process', async (req, res) => {
+    try {
+      const autoLike = Boolean(req.body?.autoLike);
+      const state = await baileys.processPendingStatuses({ autoLike });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to start pending status processing.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/pending-statuses/stop', (_req, res) => {
+    res.json(baileys.stopPendingStatusProcessing());
+  });
+
+  app.post('/api/whatsapp/pending-statuses/clear', (_req, res) => {
+    res.json(baileys.clearPendingStatuses());
+  });
+
+  app.put('/api/whatsapp/moderation/policy', async (req, res) => {
+    try {
+      const state = await baileys.updateUnifiedModerationPolicy(req.body ?? {});
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update unified moderation policy.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/auto-react/emojis', async (req, res) => {
     const raw = req.body?.emojis;
     if (typeof raw !== 'string' && !Array.isArray(raw)) {
@@ -483,6 +537,7 @@ async function bootstrap() {
     }
     const patch: {
       antiLinkEnabled?: boolean;
+      antiSpamEnabled?: boolean;
       antiBotEnabled?: boolean;
       antiStatusEnabled?: boolean;
       warnLimit?: number;
@@ -490,6 +545,9 @@ async function bootstrap() {
     } = {};
     if (typeof req.body?.antiLinkEnabled === 'boolean') {
       patch.antiLinkEnabled = req.body.antiLinkEnabled;
+    }
+    if (typeof req.body?.antiSpamEnabled === 'boolean') {
+      patch.antiSpamEnabled = req.body.antiSpamEnabled;
     }
     if (typeof req.body?.antiBotEnabled === 'boolean') {
       patch.antiBotEnabled = req.body.antiBotEnabled;

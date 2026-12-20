@@ -14,12 +14,34 @@ export interface AutoReactConfig {
   groups: Record<string, AutoReactGroupConfig>;
 }
 
+export interface WhatsAppGroupAdminSummary {
+  jid: string;
+  name: string;
+  role: 'owner' | 'admin';
+}
+
 export interface WhatsAppGroupSummary {
   jid: string;
   subject: string;
   participantCount: number;
   isAdmin: boolean;
   isSuperAdmin: boolean;
+  pictureUrl?: string | null;
+  description?: string | null;
+  owner?: string | null;
+  ownerName?: string | null;
+  creation?: number | null;
+  adminCount?: number;
+  admins?: WhatsAppGroupAdminSummary[];
+  /** True when only admins can send messages */
+  announce?: boolean;
+  /** True when only admins can edit group info */
+  restrict?: boolean;
+  joinApprovalMode?: boolean;
+  ephemeralDuration?: number | null;
+  activityScore?: number;
+  lastActivityAt?: string | null;
+  profileFetchedAt?: string | null;
 }
 
 export interface AutoReactLogEntry {

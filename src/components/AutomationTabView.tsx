@@ -30,6 +30,8 @@ import {
   type AntiEditLogEntry,
 } from '../utils/antiEdit';
 import {
+  type PendingStatusItem,
+  type PendingStatusProgress,
   type StatusAutomationConfig,
   type StatusAutomationLogEntry,
 } from '../utils/statusAutomation';
@@ -53,7 +55,12 @@ import {
   type GroupGreetingsConfig,
 } from '../utils/groupGreetings';
 import { type OfflineBackupSummary } from '../utils/offlineBackup';
-import { type GroupSecurityLogEntry } from '../utils/groupSecurity';
+import {
+  DEFAULT_UNIFIED_MODERATION_POLICY,
+  type GroupSecurityConfig,
+  type GroupSecurityLogEntry,
+  type UnifiedModerationPolicy,
+} from '../utils/groupSecurity';
 import {
   MAX_SCHEDULE_WINDOW_MS,
   type ScheduledStatusItem,
@@ -71,7 +78,7 @@ import {
 } from '../utils/licenseConfig';
 import { formatShortTime } from '../types/whatsapp';
 
-type AutomationSubTab = 'controls' | 'autoreply' | 'logs';
+type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
 
 interface AutomationTabViewProps {
   connected: boolean;
@@ -85,10 +92,13 @@ interface AutomationTabViewProps {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
+  pendingStatuses: PendingStatusItem[];
+  pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
   autoReplyLogs: AutoReplyLogEntry[];
   groupGreetingsConfig: GroupGreetingsConfig;
   greetingLogs: GreetingLogEntry[];
+  groupSecurityConfig: GroupSecurityConfig;
   groupSecurityLogs: GroupSecurityLogEntry[];
   scheduledStatuses: ScheduledStatusItem[];
   spamSettings: SpamSettings;
@@ -101,6 +111,10 @@ interface AutomationTabViewProps {
   onUpdateAntiDeleteDirect: (enabled: boolean) => void;
   onUpdateAntiEditDirect: (enabled: boolean) => void;
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
+  onProcessPendingStatuses: (autoLike: boolean) => Promise<void>;
+  onStopPendingStatuses: () => Promise<void>;
+  onClearPendingStatuses: () => Promise<void>;
+  onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onUpdateAutoReplyEnabled: (enabled: boolean) => void;
   onAddAutoReplyRule: (rule: Partial<AutoReplyRule>) => Promise<boolean>;
   onUpdateAutoReplyRule: (ruleId: string, patch: Partial<AutoReplyRule>) => Promise<boolean>;
@@ -130,13 +144,15 @@ const COMMANDS = [
   { cmd: '.sticker / .antisticker', desc: 'Convert media ↔ stickers' },
   { cmd: '.spam [msg] [count]', desc: 'Fast burst (1–100 ms)' },
   { cmd: '.stop', desc: 'Stop active burst immediately' },
-  { cmd: '.antilink / .antibot', desc: 'Group link & bot shields' },
-  { cmd: '.antistatus', desc: 'Block status group mentions' },
-  { cmd: '.warn / .warns', desc: 'Issue & inspect warnings' },
+  { cmd: '.antilink / .antispam', desc: 'Group link & spam shields' },
+  { cmd: '.antibot / .antistatus', desc: 'Bot & status mention shields' },
+  { cmd: '.antidelete / .antiedit', desc: 'Private silent recovery toggles' },
+  { cmd: '.warn / .warns / .warnlimit', desc: 'Shared warning counter & limit' },
+  { cmd: '.profile', desc: 'Own or member profile card' },
   { cmd: '.kick / .add / .lock', desc: 'Group admin actions' },
   { cmd: '.promote / .demote', desc: 'Admin role controls' },
   { cmd: '.pin / .del / .admins', desc: 'Pin, bulk delete & tag admins' },
-  { cmd: '.link / .groupinfo', desc: 'Invite link & group audit' },
+  { cmd: '.link / .groupinfo', desc: 'Admin invite link & group audit' },
   { cmd: '.plans / .expire', desc: 'License plans & validity' },
   { cmd: '.owner / .share', desc: 'Owner info & bot share card' },
   { cmd: '.tagall [msg]', desc: 'Silent group hidetag' },
@@ -161,10 +177,13 @@ export function AutomationTabView({
   antiEditLogs,
   statusAutomationConfig,
   statusAutomationLogs,
+  pendingStatuses,
+  pendingStatusProcessing,
   autoReplyConfig,
   autoReplyLogs,
   groupGreetingsConfig,
   greetingLogs,
+  groupSecurityConfig,
   groupSecurityLogs,
   scheduledStatuses,
   spamSettings,
@@ -177,6 +196,10 @@ export function AutomationTabView({
   onUpdateAntiDeleteDirect,
   onUpdateAntiEditDirect,
   onUpdateStatusAutomation,
+  onProcessPendingStatuses,
+  onStopPendingStatuses,
+  onClearPendingStatuses,
+  onUpdateModerationPolicy,
   onUpdateAutoReplyEnabled,
   onAddAutoReplyRule,
   onUpdateAutoReplyRule,
@@ -193,6 +216,12 @@ export function AutomationTabView({
   onDeleteScheduledStatus,
 }: AutomationTabViewProps) {
   const [subTab, setSubTab] = useState<AutomationSubTab>('controls');
+  const [pendingModalOpen, setPendingModalOpen] = useState(false);
+  const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
+  const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+  const [policyDraft, setPolicyDraft] = useState<UnifiedModerationPolicy>(policy);
+  const [policySaving, setPolicySaving] = useState(false);
+  const [policySavedNotice, setPolicySavedNotice] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [showInfo, setShowInfo] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
@@ -215,6 +244,17 @@ export function AutomationTabView({
   const [licenseDraft, setLicenseDraft] = useState<LicenseConfig>(licenseConfig);
   const [licenseSaving, setLicenseSaving] = useState(false);
   const [licenseSavedNotice, setLicenseSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setPolicyDraft(policy);
+  }, [
+    policy.maxWarnings,
+    policy.spamWindowSeconds,
+    policy.spamRepeatThreshold,
+    policy.spamBurstThreshold,
+    policy.escalationAction,
+    policy.cleanupSpamMessages,
+  ]);
 
   useEffect(() => {
     setSpamDelayDraft(clampSpamDelayMs(spamSettings.delayMs));
@@ -393,10 +433,11 @@ export function AutomationTabView({
           Automation
         </h1>
 
-        <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111822] border border-slate-800 sm:w-auto">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#111822] border border-slate-800 sm:w-auto">
           {(
             [
               { id: 'controls', label: 'Controls' },
+              { id: 'protections', label: 'Anti Protection' },
               {
                 id: 'autoreply',
                 label: `Auto-Reply${activeRuleCount > 0 ? ` (${activeRuleCount})` : ''}`,
@@ -423,6 +464,403 @@ export function AutomationTabView({
           ))}
         </div>
       </div>
+
+      {/* Pending Status Modal */}
+      {pendingModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pending Status Queue"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-[#111822] border border-slate-700 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">Pending Statuses</h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Previously received statuses saved while Auto View was OFF.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingModalOpen(false)}
+                className="px-2.5 py-1 text-xs rounded-lg bg-[#17212E] text-slate-300 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+                <p className="text-[10px] font-mono text-slate-500 uppercase">Queued</p>
+                <p className="text-lg font-semibold text-slate-100 tabular-nums">
+                  {pendingStatuses.length}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+                <p className="text-[10px] font-mono text-slate-500 uppercase">Viewed</p>
+                <p className="text-lg font-semibold text-emerald-400 tabular-nums">
+                  {pendingStatusProcessing.viewed}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+                <p className="text-[10px] font-mono text-slate-500 uppercase">Remaining</p>
+                <p className="text-lg font-semibold text-amber-300 tabular-nums">
+                  {pendingStatusProcessing.running
+                    ? pendingStatusProcessing.remaining
+                    : pendingStatuses.length}
+                </p>
+              </div>
+            </div>
+
+            {(statusAutomationConfig.autoViewEnabled ||
+              statusAutomationConfig.autoLikeEnabled) && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-200 space-y-2">
+                <p>
+                  Switch OFF both <strong>Auto View</strong> and <strong>Auto Like</strong> before processing Pending Statuses.
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateStatusAutomation({
+                      autoViewEnabled: false,
+                      autoLikeEnabled: false,
+                    })
+                  }
+                  className="px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-amber-400 text-[#1F1402]"
+                >
+                  Turn Both OFF
+                </button>
+              </div>
+            )}
+
+            <label className="rounded-xl bg-[#0A0E14] border border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer">
+              <div>
+                <p className="text-xs font-medium text-slate-200">
+                  Auto Like for this session (💚)
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Applies only while processing these pending statuses.
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={pendingSessionAutoLike}
+                onChange={(e) => setPendingSessionAutoLike(e.target.checked)}
+                disabled={pendingStatusProcessing.running}
+                className="accent-emerald-500 w-4 h-4"
+              />
+            </label>
+
+            {pendingStatusProcessing.total > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 tabular-nums">
+                  <span>
+                    {pendingStatusProcessing.running
+                      ? `Viewing ${pendingStatusProcessing.currentPosterName || '...'}`
+                      : 'Last session'}
+                  </span>
+                  <span>
+                    {pendingStatusProcessing.processed}/{pendingStatusProcessing.total}
+                  </span>
+                </div>
+                <div className="h-2 rounded-full bg-[#0A0E14] overflow-hidden border border-slate-800">
+                  <div
+                    className="h-full bg-emerald-500 transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          (pendingStatusProcessing.processed /
+                            Math.max(1, pendingStatusProcessing.total)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+                <p className="text-[10px] font-mono text-slate-500 tabular-nums">
+                  Liked: {pendingStatusProcessing.liked} · Expired: {pendingStatusProcessing.expired} · Failed: {pendingStatusProcessing.failed}
+                </p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {pendingStatusProcessing.running ? (
+                <button
+                  type="button"
+                  onClick={() => void onStopPendingStatuses()}
+                  className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-rose-500 hover:bg-rose-400 text-white"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  Stop Processing
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    !connected ||
+                    pendingStatuses.length === 0 ||
+                    statusAutomationConfig.autoViewEnabled ||
+                    statusAutomationConfig.autoLikeEnabled
+                  }
+                  onClick={() => void onProcessPendingStatuses(pendingSessionAutoLike)}
+                  className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-[#052E16]"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                  Start Auto View ({pendingStatuses.length})
+                </button>
+              )}
+
+              {pendingStatuses.length > 0 && !pendingStatusProcessing.running && (
+                <button
+                  type="button"
+                  onClick={() => void onClearPendingStatuses()}
+                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl bg-[#17212E] hover:bg-[#1E2B3B] text-slate-300 border border-slate-700"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-Tab: Anti Protection & Unified Moderation */}
+      {subTab === 'protections' && (
+        <div className="space-y-4">
+          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+            <div className="flex items-center gap-2">
+              <Shield className="w-4 h-4 text-rose-400" aria-hidden="true" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Unified Anti-Spam &amp; Warning Policy
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  One shared rule set for Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, and manual <span className="font-mono text-emerald-400">.warn</span>. Default max warnings: 3.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-slate-500">Max Warnings</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={policyDraft.maxWarnings}
+                  onChange={(e) =>
+                    setPolicyDraft((p) => ({
+                      ...p,
+                      maxWarnings: Math.max(1, Math.min(20, Number(e.target.value) || 3)),
+                    }))
+                  }
+                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
+                />
+              </label>
+
+              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-slate-500">Spam Window (s)</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={120}
+                  value={policyDraft.spamWindowSeconds}
+                  onChange={(e) =>
+                    setPolicyDraft((p) => ({
+                      ...p,
+                      spamWindowSeconds: Math.max(3, Math.min(120, Number(e.target.value) || 10)),
+                    }))
+                  }
+                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
+                />
+              </label>
+
+              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-slate-500">Repeat Limit</span>
+                <input
+                  type="number"
+                  min={2}
+                  max={20}
+                  value={policyDraft.spamRepeatThreshold}
+                  onChange={(e) =>
+                    setPolicyDraft((p) => ({
+                      ...p,
+                      spamRepeatThreshold: Math.max(2, Math.min(20, Number(e.target.value) || 3)),
+                    }))
+                  }
+                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
+                />
+              </label>
+
+              <label className="rounded-xl bg-[#0A0E14] border border-slate-800 p-3 space-y-1">
+                <span className="text-[10px] font-mono uppercase text-slate-500">Burst Limit</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={50}
+                  value={policyDraft.spamBurstThreshold}
+                  onChange={(e) =>
+                    setPolicyDraft((p) => ({
+                      ...p,
+                      spamBurstThreshold: Math.max(3, Math.min(50, Number(e.target.value) || 5)),
+                    }))
+                  }
+                  className="w-full min-h-[34px] px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-100 tabular-nums"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="inline-flex items-center gap-2 text-slate-300">
+                  <span>At max warnings:</span>
+                  <select
+                    value={policyDraft.escalationAction}
+                    onChange={(e) =>
+                      setPolicyDraft((p) => ({
+                        ...p,
+                        escalationAction:
+                          e.target.value === 'warn_only' ? 'warn_only' : 'remove',
+                      }))
+                    }
+                    className="min-h-[32px] px-2 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                  >
+                    <option value="remove">Remove member</option>
+                    <option value="warn_only">Warn only</option>
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={policyDraft.cleanupSpamMessages}
+                    onChange={(e) =>
+                      setPolicyDraft((p) => ({
+                        ...p,
+                        cleanupSpamMessages: e.target.checked,
+                      }))
+                    }
+                    className="accent-emerald-500"
+                  />
+                  <span>Clean up spam messages</span>
+                </label>
+              </div>
+
+              <button
+                type="button"
+                disabled={policySaving}
+                onClick={async () => {
+                  setPolicySaving(true);
+                  setPolicySavedNotice(false);
+                  try {
+                    await onUpdateModerationPolicy(policyDraft);
+                    setPolicySavedNotice(true);
+                    window.setTimeout(() => setPolicySavedNotice(false), 2000);
+                  } finally {
+                    setPolicySaving(false);
+                  }
+                }}
+                className="min-h-[36px] px-4 py-1.5 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16]"
+              >
+                {policySaving ? 'Saving...' : policySavedNotice ? 'Saved' : 'Save Unified Policy'}
+              </button>
+            </div>
+          </section>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {[
+              {
+                name: 'Anti-Link',
+                desc: 'Deletes prohibited links without reposting them and adds 1 shared warning. Honors allowed domains.',
+                count: Object.values(groupSecurityConfig.groups).filter((g) => g.antiLinkEnabled).length,
+                kind: 'Moderation (Admin)',
+              },
+              {
+                name: 'Anti-Spam',
+                desc: 'Detects rapid bursts and repeated messages using the shared policy above. Warns once per incident and keeps cleaning up.',
+                count: Object.values(groupSecurityConfig.groups).filter((g) => g.antiSpamEnabled).length,
+                kind: 'Moderation (Admin)',
+              },
+              {
+                name: 'Anti-Bot',
+                desc: 'Removes suspected automated bot messages in groups and adds 1 shared warning.',
+                count: Object.values(groupSecurityConfig.groups).filter((g) => g.antiBotEnabled).length,
+                kind: 'Moderation (Admin)',
+              },
+              {
+                name: 'Anti-Status',
+                desc: 'Detects members mentioning the group in WhatsApp statuses without reproducing the status.',
+                count: Object.values(groupSecurityConfig.groups).filter((g) => g.antiStatusEnabled).length,
+                kind: 'Moderation (Admin)',
+              },
+              {
+                name: 'Anti-Delete',
+                desc: 'Silently saves deleted messages privately for the owner. Never warns or reposts publicly.',
+                count: antiDeleteGroupCount,
+                kind: 'Silent Recovery',
+              },
+              {
+                name: 'Anti-Edit',
+                desc: 'Silently keeps original message text before edits for owner inspection. Never warns or reposts.',
+                count: antiEditGroupCount,
+                kind: 'Silent Recovery',
+              },
+            ].map((card) => (
+              <div
+                key={card.name}
+                className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-100">{card.name}</h3>
+                  <span className="text-[10px] font-mono text-emerald-400 tabular-nums">
+                    {card.count}/{totalGroups} groups
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-snug">{card.desc}</p>
+                <p className="text-[10px] font-mono text-slate-500 pt-1">{card.kind}</p>
+              </div>
+            ))}
+          </div>
+
+          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+            <h2 className="text-sm font-semibold text-slate-100">
+              Shared Warning History ({(groupSecurityConfig.warningHistory ?? []).length})
+            </h2>
+            {(groupSecurityConfig.warningHistory ?? []).length === 0 ? (
+              <p className="text-xs text-slate-500">
+                No moderation warnings recorded yet. Configure per-group toggles inside Groups → Group Details.
+              </p>
+            ) : (
+              <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80">
+                {(groupSecurityConfig.warningHistory ?? []).slice(0, 40).map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-slate-200 truncate">
+                        <span className="font-mono text-[10px] text-amber-300 uppercase mr-1.5">
+                          {entry.source}
+                        </span>
+                        <strong>{entry.memberName || entry.memberJid.split('@')[0]}</strong>{' '}
+                        <span className="text-slate-400">in {entry.groupName}</span>
+                      </p>
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {entry.totalWarnings}/{entry.maxWarnings} · {entry.reason} · by {entry.actorLabel}
+                      </p>
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      {formatShortTime(entry.timestamp)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
 
       {/* Sub-Tab 1: Controls */}
       {subTab === 'controls' && (
@@ -453,17 +891,10 @@ export function AutomationTabView({
                 </button>
               </div>
 
-              <div
-                className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 ${
-                  statusAutomationConfig.autoViewEnabled
-                    ? 'bg-[#0A0E14] border border-emerald-500/20'
-                    : 'bg-[#0A0E14]/50 border border-slate-800/70 opacity-55'
-                }`}
-              >
+              <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0A0E14] border border-slate-800/80">
                 <div className="flex items-center gap-2 min-w-0">
                   <Heart
                     className={`w-3.5 h-3.5 shrink-0 ${
-                      statusAutomationConfig.autoViewEnabled &&
                       statusAutomationConfig.autoLikeEnabled
                         ? 'text-emerald-400 fill-emerald-400'
                         : 'text-slate-500'
@@ -471,31 +902,46 @@ export function AutomationTabView({
                     aria-hidden="true"
                   />
                   <span className="text-xs text-slate-200 truncate">
-                    Auto-Like (💚 Like Only)
+                    Auto-Like (💚 independent)
                   </span>
                 </div>
                 <button
                   type="button"
-                  disabled={!statusAutomationConfig.autoViewEnabled}
                   onClick={() =>
                     onUpdateStatusAutomation({
                       autoLikeEnabled: !statusAutomationConfig.autoLikeEnabled,
                     })
                   }
                   aria-pressed={statusAutomationConfig.autoLikeEnabled}
-                  className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border disabled:cursor-not-allowed ${
-                    statusAutomationConfig.autoViewEnabled &&
+                  className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border ${
                     statusAutomationConfig.autoLikeEnabled
                       ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
                       : 'bg-[#17212E] text-slate-400 border-slate-700'
                   }`}
                 >
-                  {statusAutomationConfig.autoViewEnabled &&
-                  statusAutomationConfig.autoLikeEnabled
-                    ? 'ON'
-                    : 'OFF'}
+                  {statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'}
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setPendingModalOpen(true)}
+                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0A0E14] hover:bg-[#17212E] border border-slate-800/80 transition-colors text-left"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-200">
+                    Pending Statuses
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    {pendingStatusProcessing.running
+                      ? `Processing ${pendingStatusProcessing.processed}/${pendingStatusProcessing.total}`
+                      : 'Tap to process unviewed statuses sequentially'}
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 tabular-nums shrink-0">
+                  {pendingStatuses.length}
+                </span>
+              </button>
             </section>
 
             {/* 1v1 Protection */}

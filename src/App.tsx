@@ -9,6 +9,7 @@ import { VaultTabView } from './components/VaultTabView';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
 import { type AutoReactMode } from './utils/autoReact';
 import {
+  DEFAULT_PENDING_STATUS_PROGRESS,
   DEFAULT_STATUS_AUTOMATION_CONFIG,
   type StatusAutomationConfig,
 } from './utils/statusAutomation';
@@ -24,7 +25,9 @@ import { createDefaultOfflineBackupSummary } from './utils/offlineBackup';
 import {
   createDefaultGroupSecurityConfig,
   type GroupSecuritySettings,
+  type UnifiedModerationPolicy,
 } from './utils/groupSecurity';
+import { LOCAL_CACHE_KEYS, idbGet, idbSet } from './utils/localDb';
 import {
   DEFAULT_LICENSE_CONFIG,
   DEFAULT_SPAM_SETTINGS,
@@ -75,6 +78,8 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   antiEditLogs: [],
   statusAutomationConfig: DEFAULT_STATUS_AUTOMATION_CONFIG,
   statusAutomationLogs: [],
+  pendingStatuses: [],
+  pendingStatusProcessing: { ...DEFAULT_PENDING_STATUS_PROGRESS },
   autoReplyConfig: { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] },
   autoReplyLogs: [],
   groupGreetingsConfig: { ...DEFAULT_GROUP_GREETINGS_CONFIG, groups: {}, claims: {} },
@@ -174,6 +179,40 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [matrixConfig]);
+
+  // Hydrate lightweight local-first caches from browser IndexedDB on boot
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const [cachedGroups, cachedPending] = await Promise.all([
+        idbGet<WhatsAppStateSnapshot['groups']>(LOCAL_CACHE_KEYS.GROUPS_CACHE),
+        idbGet<WhatsAppStateSnapshot['pendingStatuses']>(LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE),
+      ]);
+      if (!active) return;
+      setWhatsappState((prev) => ({
+        ...prev,
+        groups: prev.groups.length === 0 && Array.isArray(cachedGroups) ? cachedGroups : prev.groups,
+        pendingStatuses:
+          prev.pendingStatuses.length === 0 && Array.isArray(cachedPending)
+            ? cachedPending
+            : prev.pendingStatuses,
+      }));
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist user-specific caches locally in browser IndexedDB (never JSON files in GitHub)
+  useEffect(() => {
+    if (whatsappState.groups.length > 0) {
+      void idbSet(LOCAL_CACHE_KEYS.GROUPS_CACHE, whatsappState.groups);
+    }
+  }, [whatsappState.groups]);
+
+  useEffect(() => {
+    void idbSet(LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE, whatsappState.pendingStatuses);
+  }, [whatsappState.pendingStatuses]);
 
   // Real-time Baileys state sync via WebSocket + REST status verification + wake heartbeat
   useEffect(() => {
@@ -484,6 +523,92 @@ export default function App() {
       setWhatsappActionError('Network error while loading WhatsApp groups.');
     }
   }, []);
+
+  const handleFetchGroupDetails = useCallback(
+    async (jid: string, forceRefresh = false) => {
+      try {
+        const qs = forceRefresh ? '?refresh=true' : '';
+        const res = await fetch(
+          `/api/whatsapp/groups/${encodeURIComponent(jid)}/details${qs}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) return null;
+        return (await res.json()) as WhatsAppStateSnapshot['groups'][number];
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const handleProcessPendingStatuses = useCallback(async (autoLike: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await fetch('/api/whatsapp/pending-statuses/process', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoLike }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to process pending statuses.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while processing pending statuses.');
+    }
+  }, []);
+
+  const handleStopPendingStatuses = useCallback(async () => {
+    try {
+      const res = await fetch('/api/whatsapp/pending-statuses/stop', { method: 'POST' });
+      if (res.ok) {
+        setServerOnline(true);
+        setWhatsappState((await res.json()) as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+    }
+  }, []);
+
+  const handleClearPendingStatuses = useCallback(async () => {
+    try {
+      const res = await fetch('/api/whatsapp/pending-statuses/clear', { method: 'POST' });
+      if (res.ok) {
+        setServerOnline(true);
+        setWhatsappState((await res.json()) as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+    }
+  }, []);
+
+  const handleUpdateModerationPolicy = useCallback(
+    async (patch: Partial<UnifiedModerationPolicy>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await fetch('/api/whatsapp/moderation/policy', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update moderation policy.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating moderation policy.');
+      }
+    },
+    []
+  );
 
   const handleUpdateEmojis = useCallback(async (emojis: string[]) => {
     setWhatsappActionError(null);
@@ -1224,6 +1349,7 @@ export default function App() {
             groupSecurityConfig={whatsappState.groupSecurityConfig}
             actionError={whatsappActionError}
             onRefreshGroups={handleRefreshGroups}
+            onFetchGroupDetails={handleFetchGroupDetails}
             onUpdateEmojis={handleUpdateEmojis}
             onUpdateGroup={handleUpdateGroup}
             onBulkUpdateGroups={handleBulkUpdateGroups}
@@ -1233,6 +1359,7 @@ export default function App() {
             onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
             onUpdateGroupGreeting={handleUpdateGroupGreeting}
             onUpdateGroupSecurity={handleUpdateGroupSecurity}
+            onUpdateModerationPolicy={handleUpdateModerationPolicy}
             onClearGroupWarnings={handleClearGroupWarnings}
             onGoToPair={() => setActiveTab('pair')}
           />
@@ -1257,10 +1384,13 @@ export default function App() {
             antiEditLogs={whatsappState.antiEditLogs}
             statusAutomationConfig={whatsappState.statusAutomationConfig}
             statusAutomationLogs={whatsappState.statusAutomationLogs}
+            pendingStatuses={whatsappState.pendingStatuses}
+            pendingStatusProcessing={whatsappState.pendingStatusProcessing}
             autoReplyConfig={whatsappState.autoReplyConfig}
             autoReplyLogs={whatsappState.autoReplyLogs}
             groupGreetingsConfig={whatsappState.groupGreetingsConfig}
             greetingLogs={whatsappState.greetingLogs}
+            groupSecurityConfig={whatsappState.groupSecurityConfig}
             groupSecurityLogs={whatsappState.groupSecurityLogs}
             scheduledStatuses={whatsappState.scheduledStatuses}
             spamSettings={whatsappState.spamSettings}
@@ -1273,6 +1403,10 @@ export default function App() {
             onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
             onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
             onUpdateStatusAutomation={handleUpdateStatusAutomation}
+            onProcessPendingStatuses={handleProcessPendingStatuses}
+            onStopPendingStatuses={handleStopPendingStatuses}
+            onClearPendingStatuses={handleClearPendingStatuses}
+            onUpdateModerationPolicy={handleUpdateModerationPolicy}
             onUpdateAutoReplyEnabled={handleUpdateAutoReplyEnabled}
             onAddAutoReplyRule={handleAddAutoReplyRule}
             onUpdateAutoReplyRule={handleUpdateAutoReplyRule}

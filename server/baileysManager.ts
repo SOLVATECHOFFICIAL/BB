@@ -77,11 +77,18 @@ import {
   isAntiEditEnabledForChat,
 } from '../src/utils/antiEdit.ts';
 import {
+  DEFAULT_PENDING_STATUS_PROGRESS,
   DEFAULT_STATUS_AUTOMATION_CONFIG,
+  MAX_PENDING_STATUSES,
+  STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
+  type PendingStatusItem,
+  type PendingStatusProgress,
   type StatusAutomationConfig,
   type StatusAutomationLogEntry,
+  isPendingStatusExpired,
   isStatusBroadcastJid,
+  prunePendingStatuses,
   sanitizeStatusAutomationConfig,
 } from '../src/utils/statusAutomation.ts';
 import {
@@ -144,18 +151,27 @@ import {
 import { runAiAssistant, runImageOcr } from './geminiService.ts';
 import {
   DEFAULT_GROUP_SECURITY_SETTINGS,
+  DEFAULT_UNIFIED_MODERATION_POLICY,
+  MAX_WARNING_HISTORY_ENTRIES,
+  SpamIncidentTracker,
   type GroupSecurityConfig,
   type GroupSecurityLogEntry,
   type GroupSecuritySettings,
   type ParsedUtilityCommand,
+  type UnifiedModerationPolicy,
+  type WarningHistoryEntry,
+  type WarningSource,
+  buildModerationNotice,
   createDefaultGroupSecurityConfig,
   detectDisallowedLink,
   formatDurationMs,
+  formatGroupAge,
   hasGroupStatusMention,
   isLikelyRogueBotMessage,
   parseExtendedCommand,
   sanitizeGroupSecurityConfig,
   sanitizeGroupSecuritySettings,
+  sanitizeUnifiedModerationPolicy,
 } from '../src/utils/groupSecurity.ts';
 import {
   type ScheduledStatusItem,
@@ -288,6 +304,8 @@ export interface WhatsAppStateSnapshot {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
+  pendingStatuses: PendingStatusItem[];
+  pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
   autoReplyLogs: AutoReplyLogEntry[];
   groupGreetingsConfig: GroupGreetingsConfig;
@@ -488,6 +506,17 @@ export class BaileysManager {
     ...DEFAULT_STATUS_AUTOMATION_CONFIG,
   };
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
+  private pendingStatuses: PendingStatusItem[] = [];
+  private pendingStatusMessages = new Map<string, WAMessage>();
+  private pendingStatusAbort = false;
+  private pendingStatusProcessing: PendingStatusProgress = {
+    ...DEFAULT_PENDING_STATUS_PROGRESS,
+  };
+  private spamIncidentTracker = new SpamIncidentTracker();
+  private groupPictureCache = new Map<string, { url: string | null; fetchedAtMs: number }>();
+  private groupDetailsCache = new Map<string, { data: WhatsAppGroupSummary; fetchedAtMs: number }>();
+  private groupActivityMap = new Map<string, { score: number; lastAt: string }>();
+  private moderatedEventIds = new Set<string>();
   private autoReplyConfig: AutoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] };
   private autoReplyLogs: AutoReplyLogEntry[] = [];
   private autoReplyCooldowns = new Map<string, number>();
@@ -1762,6 +1791,8 @@ export class BaileysManager {
       antiEditLogs: this.antiEditLogs,
       statusAutomationConfig: this.statusAutomationConfig,
       statusAutomationLogs: this.statusAutomationLogs,
+      pendingStatuses: prunePendingStatuses(this.pendingStatuses),
+      pendingStatusProcessing: this.pendingStatusProcessing,
       autoReplyConfig: this.autoReplyConfig,
       autoReplyLogs: this.autoReplyLogs,
       groupGreetingsConfig: this.groupGreetingsConfig,
@@ -2954,8 +2985,15 @@ export class BaileysManager {
           void this.handleAutoReply(sock, msg, text);
         }
 
-        // 0f. Group Security enforcement (Anti-Link / Anti-Bot / Anti-Status — live group messages only)
+        // 0f. Group Activity tracking + Security enforcement (Anti-Link / Anti-Spam / Anti-Bot / Anti-Status)
         if (type === 'notify' && (msg.key.remoteJid || '').endsWith('@g.us')) {
+          const gJid = msg.key.remoteJid || '';
+          const prevAct = this.groupActivityMap.get(gJid);
+          const nowIso = new Date().toISOString();
+          this.groupActivityMap.set(gJid, {
+            score: (prevAct?.score ?? 0) + 1,
+            lastAt: nowIso,
+          });
           void this.enforceGroupSecurity(sock, msg, text);
         }
 
@@ -3732,14 +3770,44 @@ export class BaileysManager {
         // Always update baseline snapshot so next reconnect diffs cleanly
         this.groupParticipantsSnapshot[metadata.id] = participantJids;
 
-        list.push({
+        const adminsList = participants
+          .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
+          .map((p) => ({
+            jid: p.id,
+            name: this.resolveGreetingDisplayName(p.phoneNumber || p.id),
+            role: (p.admin === 'superadmin' ? 'owner' : 'admin') as 'owner' | 'admin',
+          }));
+        const cachedPic = this.groupPictureCache.get(metadata.id);
+        const activity = this.groupActivityMap.get(metadata.id);
+        const ownerJidMeta = metadata.owner || null;
+        const summary: WhatsAppGroupSummary = {
           jid: metadata.id,
           subject,
           participantCount: participants.length || Number(metadata.size || 0),
           isAdmin,
           isSuperAdmin,
-        });
+          pictureUrl: cachedPic?.url ?? null,
+          description: metadata.desc || null,
+          owner: ownerJidMeta,
+          ownerName: ownerJidMeta ? this.resolveGreetingDisplayName(ownerJidMeta) : null,
+          creation: typeof metadata.creation === 'number' ? metadata.creation : null,
+          adminCount: adminsList.length,
+          admins: adminsList,
+          announce: Boolean(metadata.announce),
+          restrict: Boolean(metadata.restrict),
+          joinApprovalMode: Boolean((metadata as { joinApprovalMode?: boolean }).joinApprovalMode),
+          ephemeralDuration:
+            typeof metadata.ephemeralDuration === 'number' ? metadata.ephemeralDuration : null,
+          activityScore: activity?.score ?? 0,
+          lastActivityAt: activity?.lastAt ?? null,
+          profileFetchedAt: cachedPic ? new Date(cachedPic.fetchedAtMs).toISOString() : null,
+        };
+        list.push(summary);
+        this.groupDetailsCache.set(metadata.id, { data: summary, fetchedAtMs: Date.now() });
       }
+
+      // Fetch fresh group pictures in the background with a 15-minute TTL cache
+      void this.refreshGroupPicturesInBackground(sock, list.map((g) => g.jid));
 
       list.sort((a, b) => {
         if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
@@ -6248,19 +6316,275 @@ export class BaileysManager {
     }
   }
 
+  private async refreshGroupPicturesInBackground(
+    sock: WASocket,
+    groupJids: string[]
+  ): Promise<void> {
+    const PIC_TTL_MS = 15 * 60 * 1000;
+    const now = Date.now();
+    let updatedAny = false;
+    for (const jid of groupJids) {
+      if (!this.isSocketLive() || this.sock !== sock) break;
+      const cached = this.groupPictureCache.get(jid);
+      if (cached && now - cached.fetchedAtMs < PIC_TTL_MS) continue;
+      try {
+        const url = await sock.profilePictureUrl(jid, 'image');
+        this.groupPictureCache.set(jid, { url: url || null, fetchedAtMs: Date.now() });
+        updatedAny = true;
+      } catch {
+        this.groupPictureCache.set(jid, { url: null, fetchedAtMs: Date.now() });
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (updatedAny) {
+      this.groups = this.groups.map((g) => {
+        const pic = this.groupPictureCache.get(g.jid);
+        return pic
+          ? { ...g, pictureUrl: pic.url, profileFetchedAt: new Date(pic.fetchedAtMs).toISOString() }
+          : g;
+      });
+      this.emitState();
+    }
+  }
+
+  public async getGroupDetails(
+    groupJid: string,
+    forceRefresh = false
+  ): Promise<WhatsAppGroupSummary | null> {
+    if (!groupJid.endsWith('@g.us')) return null;
+    const now = Date.now();
+    const cached = this.groupDetailsCache.get(groupJid);
+    const sock = this.sock;
+
+    if (!sock || !this.isSocketLive()) {
+      return cached?.data ?? this.groups.find((g) => g.jid === groupJid) ?? null;
+    }
+
+    if (!forceRefresh && cached && now - cached.fetchedAtMs < 60_000) {
+      return cached.data;
+    }
+
+    try {
+      const metadata = await sock.groupMetadata(groupJid);
+      const participants = Array.isArray(metadata.participants) ? metadata.participants : [];
+      const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+      const ownerLidJid = normalizeOwnerDmJid(
+        (sock.user as { lid?: string } | undefined)?.lid
+      );
+      const { isAdmin, isSuperAdmin } = isOwnerAdminInParticipants(
+        participants,
+        ownerDmJid,
+        ownerLidJid
+      );
+      let pictureUrl = this.groupPictureCache.get(groupJid)?.url ?? null;
+      try {
+        const freshUrl = await sock.profilePictureUrl(groupJid, 'image');
+        pictureUrl = freshUrl || null;
+        this.groupPictureCache.set(groupJid, { url: pictureUrl, fetchedAtMs: Date.now() });
+      } catch {
+        // Keep cached picture URL or null if group has no photo
+      }
+      const adminsList = participants
+        .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
+        .map((p) => ({
+          jid: p.id,
+          name: this.resolveGreetingDisplayName(p.phoneNumber || p.id),
+          role: (p.admin === 'superadmin' ? 'owner' : 'admin') as 'owner' | 'admin',
+        }));
+      const activity = this.groupActivityMap.get(groupJid);
+      const ownerJidMeta = metadata.owner || null;
+      const details: WhatsAppGroupSummary = {
+        jid: metadata.id,
+        subject: metadata.subject?.trim() || metadata.id,
+        participantCount: participants.length || Number(metadata.size || 0),
+        isAdmin,
+        isSuperAdmin,
+        pictureUrl,
+        description: metadata.desc || null,
+        owner: ownerJidMeta,
+        ownerName: ownerJidMeta ? this.resolveGreetingDisplayName(ownerJidMeta) : null,
+        creation: typeof metadata.creation === 'number' ? metadata.creation : null,
+        adminCount: adminsList.length,
+        admins: adminsList,
+        announce: Boolean(metadata.announce),
+        restrict: Boolean(metadata.restrict),
+        joinApprovalMode: Boolean((metadata as { joinApprovalMode?: boolean }).joinApprovalMode),
+        ephemeralDuration:
+          typeof metadata.ephemeralDuration === 'number' ? metadata.ephemeralDuration : null,
+        activityScore: activity?.score ?? 0,
+        lastActivityAt: activity?.lastAt ?? null,
+        profileFetchedAt: new Date().toISOString(),
+      };
+      this.groupNames.set(details.jid, details.subject);
+      this.groupDetailsCache.set(groupJid, { data: details, fetchedAtMs: Date.now() });
+      this.groups = this.groups.map((g) => (g.jid === groupJid ? details : g));
+      this.emitState();
+      return details;
+    } catch {
+      return cached?.data ?? this.groups.find((g) => g.jid === groupJid) ?? null;
+    }
+  }
+
+  public async processPendingStatuses(params: {
+    autoLike: boolean;
+  }): Promise<WhatsAppStateSnapshot> {
+    if (
+      this.statusAutomationConfig.autoViewEnabled ||
+      this.statusAutomationConfig.autoLikeEnabled
+    ) {
+      throw new Error(
+        'Turn OFF both Auto View and Auto Like before processing Pending Statuses.'
+      );
+    }
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) {
+      throw new Error('Connect WhatsApp first to process Pending Statuses.');
+    }
+    if (this.pendingStatusProcessing.running) {
+      return this.getSnapshot();
+    }
+
+    const now = Date.now();
+    this.pendingStatuses = prunePendingStatuses(this.pendingStatuses, now);
+    const snapshotQueue = [...this.pendingStatuses];
+    this.pendingStatusAbort = false;
+
+    this.pendingStatusProcessing = {
+      running: true,
+      autoLikeForSession: Boolean(params.autoLike),
+      total: snapshotQueue.length,
+      processed: 0,
+      viewed: 0,
+      liked: 0,
+      failed: 0,
+      expired: 0,
+      remaining: snapshotQueue.length,
+      currentPosterName: null,
+      lastError: null,
+    };
+    this.emitState();
+
+    void (async () => {
+      for (const item of snapshotQueue) {
+        if (this.pendingStatusAbort || !this.isSocketLive() || this.sock !== sock) {
+          break;
+        }
+        this.pendingStatusProcessing = {
+          ...this.pendingStatusProcessing,
+          currentPosterName: item.posterName,
+        };
+        this.emitState();
+
+        const rawMsg = this.pendingStatusMessages.get(item.id);
+        if (!rawMsg || isPendingStatusExpired(item)) {
+          this.pendingStatusProcessing = {
+            ...this.pendingStatusProcessing,
+            processed: this.pendingStatusProcessing.processed + 1,
+            expired: this.pendingStatusProcessing.expired + 1,
+          };
+          this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== item.id);
+          this.pendingStatusMessages.delete(item.id);
+          this.pendingStatusProcessing.remaining = this.pendingStatuses.length;
+          this.emitState();
+          continue;
+        }
+
+        let viewed = false;
+        let liked = false;
+        let error: string | undefined;
+
+        try {
+          await sock.readMessages([rawMsg.key]);
+          viewed = true;
+          this.statusProcessedIds.add(item.id);
+          this.pendingStatusProcessing.viewed += 1;
+        } catch (err) {
+          error = err instanceof Error ? err.message : 'Status unavailable or expired.';
+          this.pendingStatusProcessing.failed += 1;
+          this.pendingStatusProcessing.lastError = error;
+        }
+
+        if (viewed && params.autoLike && item.posterJid) {
+          try {
+            await sock.sendMessage(
+              'status@broadcast',
+              {
+                react: {
+                  text: STATUS_LIKE_EMOJI,
+                  key: {
+                    ...rawMsg.key,
+                    remoteJid: 'status@broadcast',
+                    participant: item.posterJid,
+                  },
+                },
+              },
+              { statusJidList: [item.posterJid] }
+            );
+            liked = true;
+            this.pendingStatusProcessing.liked += 1;
+          } catch (err) {
+            error = err instanceof Error ? err.message : 'Viewed, but failed to like.';
+          }
+        }
+
+        this.pushStatusAutomationLog({
+          posterJid: item.posterJid,
+          posterName: item.posterName,
+          statusType: item.statusType,
+          viewed,
+          liked,
+          ...(liked ? { emoji: STATUS_LIKE_EMOJI } : {}),
+          ...(error ? { error } : {}),
+        });
+
+        this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== item.id);
+        this.pendingStatusMessages.delete(item.id);
+        this.pendingStatusProcessing = {
+          ...this.pendingStatusProcessing,
+          processed: this.pendingStatusProcessing.processed + 1,
+          remaining: this.pendingStatuses.length,
+        };
+        this.emitState();
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
+      this.pendingStatusProcessing = {
+        ...this.pendingStatusProcessing,
+        running: false,
+        currentPosterName: null,
+        remaining: this.pendingStatuses.length,
+      };
+      this.emitState();
+    })();
+
+    return this.getSnapshot();
+  }
+
+  public stopPendingStatusProcessing(): WhatsAppStateSnapshot {
+    this.pendingStatusAbort = true;
+    this.pendingStatusProcessing = {
+      ...this.pendingStatusProcessing,
+      running: false,
+      currentPosterName: null,
+    };
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public clearPendingStatuses(): WhatsAppStateSnapshot {
+    this.pendingStatusAbort = true;
+    this.pendingStatuses = [];
+    this.pendingStatusMessages.clear();
+    this.pendingStatusProcessing = { ...DEFAULT_PENDING_STATUS_PROGRESS };
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   private async handleIncomingStatus(sock: WASocket, msg: WAMessage): Promise<void> {
     const msgId = msg.key?.id;
     if (!msgId || !msg.message || msg.key.fromMe) return;
     if (msg.message.protocolMessage) return;
-
-    if (!this.statusAutomationConfig.autoViewEnabled) return;
-
     if (this.statusProcessedIds.has(msgId)) return;
-    this.statusProcessedIds.add(msgId);
-    if (this.statusProcessedIds.size > 1000) {
-      const oldest = this.statusProcessedIds.values().next().value;
-      if (oldest) this.statusProcessedIds.delete(oldest);
-    }
 
     const posterJid = msg.key.participant || '';
     const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
@@ -6277,6 +6601,69 @@ export class BaileysManager {
     const content = extractDeletedContent(msg.message as Record<string, unknown>);
     const statusType = content.messageType;
 
+    // When Auto View is OFF, store incoming statuses into Pending Status queue
+    // (unless Auto Like is ON by itself, in which case we still queue for viewing).
+    if (!this.statusAutomationConfig.autoViewEnabled) {
+      const nowMs = Date.now();
+      const rawTs = Number(msg.messageTimestamp || 0);
+      const postedMs = rawTs > 1_000_000_000 ? rawTs * 1000 : nowMs;
+      if (!this.pendingStatuses.some((s) => s.id === msgId)) {
+        const entry: PendingStatusItem = {
+          id: msgId,
+          posterJid,
+          posterName: posterInfo.displayName,
+          statusType,
+          receivedAt: new Date(postedMs).toISOString(),
+          expiresAtMs: postedMs + STATUS_EXPIRY_MS,
+        };
+        this.pendingStatuses = prunePendingStatuses(
+          [entry, ...this.pendingStatuses],
+          nowMs,
+          MAX_PENDING_STATUSES
+        );
+        this.pendingStatusMessages.set(msgId, msg);
+        // If Auto-Like is independently ON, attempt like without viewing
+        if (this.statusAutomationConfig.autoLikeEnabled && posterJid) {
+          try {
+            await sock.sendMessage(
+              'status@broadcast',
+              {
+                react: {
+                  text: STATUS_LIKE_EMOJI,
+                  key: {
+                    ...msg.key,
+                    remoteJid: 'status@broadcast',
+                    participant: posterJid,
+                  },
+                },
+              },
+              { statusJidList: [posterJid] }
+            );
+            this.pushStatusAutomationLog({
+              posterJid,
+              posterName: posterInfo.displayName,
+              statusType,
+              viewed: false,
+              liked: true,
+              emoji: STATUS_LIKE_EMOJI,
+            });
+          } catch {
+            // WhatsApp may reject liking unviewed status on some builds
+          }
+        }
+        this.emitState();
+      }
+      return;
+    }
+
+    this.statusProcessedIds.add(msgId);
+    if (this.statusProcessedIds.size > 1000) {
+      const oldest = this.statusProcessedIds.values().next().value;
+      if (oldest) this.statusProcessedIds.delete(oldest);
+    }
+    this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== msgId);
+    this.pendingStatusMessages.delete(msgId);
+
     let viewed = false;
     let liked = false;
     let error: string | undefined;
@@ -6288,12 +6675,9 @@ export class BaileysManager {
       error = err instanceof Error ? err.message : 'Failed to view status.';
     }
 
-    // Auto-Like strictly runs ONLY when Auto-View is ON and Auto-View succeeded
+    // Independent Auto-Like check
     const shouldLike =
-      viewed &&
-      this.statusAutomationConfig.autoViewEnabled &&
-      this.statusAutomationConfig.autoLikeEnabled &&
-      Boolean(posterJid);
+      this.statusAutomationConfig.autoLikeEnabled && Boolean(posterJid);
 
     const emoji = STATUS_LIKE_EMOJI;
 
@@ -7007,6 +7391,24 @@ export class BaileysManager {
     this.emitState();
   }
 
+  public async updateUnifiedModerationPolicy(
+    patch: Partial<UnifiedModerationPolicy>
+  ): Promise<WhatsAppStateSnapshot> {
+    const policy = sanitizeUnifiedModerationPolicy(patch, this.groupSecurityConfig.policy);
+    const syncedGroups: Record<string, GroupSecuritySettings> = {};
+    for (const [jid, settings] of Object.entries(this.groupSecurityConfig.groups)) {
+      syncedGroups[jid] = sanitizeGroupSecuritySettings(settings, policy.maxWarnings);
+    }
+    this.groupSecurityConfig = {
+      ...this.groupSecurityConfig,
+      policy,
+      groups: syncedGroups,
+    };
+    await this.persistGroupSecurityConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   public async updateGroupSecurity(
     jid: string,
     patch: Partial<GroupSecuritySettings>
@@ -7015,13 +7417,30 @@ export class BaileysManager {
       throw new Error('Valid group JID ending in @g.us is required.');
     }
     const existing = this.groupSecurityConfig.groups[jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-    const next = sanitizeGroupSecuritySettings({ ...existing, ...patch });
+    // Keep unified policy maxWarnings synchronized when updated
+    const policy =
+      patch.warnLimit !== undefined
+        ? sanitizeUnifiedModerationPolicy(
+            { maxWarnings: patch.warnLimit },
+            this.groupSecurityConfig.policy
+          )
+        : this.groupSecurityConfig.policy;
+    const next = sanitizeGroupSecuritySettings(
+      { ...existing, ...patch },
+      policy.maxWarnings
+    );
+    const groups = { ...this.groupSecurityConfig.groups };
+    groups[jid] = next;
+    // Sync warnLimit across all configured groups so there is one source of truth
+    if (patch.warnLimit !== undefined) {
+      for (const [gJid, gSettings] of Object.entries(groups)) {
+        groups[gJid] = { ...gSettings, warnLimit: policy.maxWarnings };
+      }
+    }
     this.groupSecurityConfig = {
       ...this.groupSecurityConfig,
-      groups: {
-        ...this.groupSecurityConfig.groups,
-        [jid]: next,
-      },
+      policy,
+      groups,
     };
     await this.persistGroupSecurityConfig();
     this.emitState();
@@ -7037,8 +7456,10 @@ export class BaileysManager {
       const normalized = normalizeOwnerDmJid(memberJid) || memberJid;
       delete current[normalized];
       delete current[memberJid];
+      this.spamIncidentTracker.clear(groupJid, normalized);
     } else {
       for (const k of Object.keys(current)) delete current[k];
+      this.spamIncidentTracker.clear(groupJid);
     }
     const warnings = { ...this.groupSecurityConfig.warnings };
     if (Object.keys(current).length > 0) {
@@ -7401,23 +7822,54 @@ export class BaileysManager {
 
   private async incrementMemberWarning(
     groupJid: string,
-    memberJid: string
+    memberJid: string,
+    meta?: {
+      source?: WarningSource;
+      reason?: string;
+      actorJid?: string;
+      actorLabel?: string;
+      outcome?: WarningHistoryEntry['outcome'];
+    }
   ): Promise<{ count: number; limit: number }> {
     const normalized = normalizeOwnerDmJid(memberJid) || memberJid;
-    const settings = this.groupSecurityConfig.groups[groupJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+    const limit =
+      this.groupSecurityConfig.policy?.maxWarnings ??
+      DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
     const groupWarns = { ...(this.groupSecurityConfig.warnings[groupJid] || {}) };
     const count = (groupWarns[normalized] || 0) + 1;
     groupWarns[normalized] = count;
+
+    const historyEntry: WarningHistoryEntry = {
+      id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+      timestamp: new Date().toISOString(),
+      groupJid,
+      groupName: this.groupNames.get(groupJid) || groupJid,
+      memberJid: normalized,
+      memberName: this.resolveGreetingDisplayName(normalized),
+      source: meta?.source ?? 'manual',
+      reason: meta?.reason ?? 'Group rule violation',
+      actorJid: meta?.actorJid ?? 'system',
+      actorLabel: meta?.actorLabel ?? 'CipherBot',
+      totalWarnings: count,
+      maxWarnings: limit,
+      outcome:
+        meta?.outcome ?? (count >= limit ? 'removed' : 'warned'),
+    };
+
     this.groupSecurityConfig = {
       ...this.groupSecurityConfig,
       warnings: {
         ...this.groupSecurityConfig.warnings,
         [groupJid]: groupWarns,
       },
+      warningHistory: [
+        historyEntry,
+        ...(this.groupSecurityConfig.warningHistory || []),
+      ].slice(0, MAX_WARNING_HISTORY_ENTRIES),
     };
     await this.persistGroupSecurityConfig();
     this.emitState();
-    return { count, limit: settings.warnLimit };
+    return { count, limit };
   }
 
   private extractTargetParticipants(msg: WAMessage): string[] {
@@ -7468,10 +7920,16 @@ export class BaileysManager {
   ): Promise<void> {
     const groupJid = msg.key?.remoteJid || '';
     if (!groupJid.endsWith('@g.us')) return;
+    const msgId = msg.key?.id || '';
+    if (msgId && this.moderatedEventIds.has(msgId)) return;
+
     const settings = this.groupSecurityConfig.groups[groupJid];
     if (
       !settings ||
-      (!settings.antiLinkEnabled && !settings.antiBotEnabled && !settings.antiStatusEnabled)
+      (!settings.antiLinkEnabled &&
+        !settings.antiSpamEnabled &&
+        !settings.antiBotEnabled &&
+        !settings.antiStatusEnabled)
     ) {
       return;
     }
@@ -7491,74 +7949,139 @@ export class BaileysManager {
       return;
     }
 
+    // Require connected bot account to be an admin/owner in this group before moderating
+    const botIsAdmin = await this.isMemberAdminInGroup(
+      sock,
+      groupJid,
+      ownerDm || ownerLid || ''
+    );
+    if (!botIsAdmin) return;
+
+    // Respect admin/owner exemptions
     const senderIsAdmin = await this.isMemberAdminInGroup(sock, groupJid, senderJid);
     if (senderIsAdmin) return;
 
     const groupName = this.groupNames.get(groupJid) || groupJid;
+    const policy =
+      this.groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+    const normalizedSender = normalizeOwnerDmJid(senderJid) || senderJid;
 
-    let violation: 'antilink' | 'antibot' | 'antistatus' | null = null;
-    let detail = '';
+    let violation: 'antilink' | 'antispam' | 'antibot' | 'antistatus' | null = null;
+    let shouldWarn = true;
+    let reason = '';
+    let spamKeysToDelete: WAMessage['key'][] = [];
 
     if (settings.antiStatusEnabled && hasGroupStatusMention(msg.message)) {
       violation = 'antistatus';
-      detail = 'Status mention removed in group';
-    } else if (settings.antiLinkEnabled) {
+      reason = 'Group status mention removed';
+    }
+    if (!violation && settings.antiLinkEnabled) {
       const badLink = detectDisallowedLink(text, settings.allowedDomains);
       if (badLink) {
         violation = 'antilink';
-        detail = `Blocked link: ${badLink.slice(0, 60)}`;
+        // Privacy rule: never copy the deleted URL into logs or notifications
+        reason = 'Prohibited link removed';
       }
-    } else if (
+    }
+    if (
+      !violation &&
       settings.antiBotEnabled &&
       isLikelyRogueBotMessage({ messageId: msg.key?.id, isFromMe: Boolean(msg.key?.fromMe) })
     ) {
       violation = 'antibot';
-      detail = 'Automated bot message detected';
+      reason = 'Automated bot message removed';
+    }
+    if (!violation && settings.antiSpamEnabled) {
+      const evalSpam = this.spamIncidentTracker.recordAndEvaluate({
+        groupJid,
+        memberJid: normalizedSender,
+        messageId: msgId || `${Date.now()}`,
+        messageKey: msg.key,
+        text,
+        policy,
+      });
+      if (evalSpam.isSpam) {
+        violation = 'antispam';
+        shouldWarn = evalSpam.shouldWarn;
+        reason =
+          evalSpam.reason === 'repeat'
+            ? 'Repeated spam messages removed'
+            : evalSpam.reason === 'burst'
+            ? 'Rapid message burst removed'
+            : 'Follow-up spam message removed';
+        spamKeysToDelete = evalSpam.messagesToDelete.map((m) => m.key as WAMessage['key']);
+      }
     }
 
     if (!violation) return;
+    if (msgId) {
+      this.moderatedEventIds.add(msgId);
+      if (this.moderatedEventIds.size > 1500) {
+        const oldest = this.moderatedEventIds.values().next().value;
+        if (oldest) this.moderatedEventIds.delete(oldest);
+      }
+    }
 
-    await this.safeDeleteMessage(sock, msg.key);
-    const { count, limit } = await this.incrementMemberWarning(groupJid, senderJid);
-    const tag = `@${senderJid.split('@')[0]}`;
-
-    if (count >= limit) {
-      try {
-        await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
-        await sock.sendMessage(groupJid, {
-          text: `🛡️ ${tag} removed (*${violation.toUpperCase()}*, warning ${count}/${limit}).`,
-          mentions: [senderJid],
-        });
-        await this.clearGroupWarnings(groupJid, senderJid);
-        this.pushGroupSecurityLog({
-          groupJid,
-          groupName,
-          actorJid: senderJid,
-          action: violation,
-          detail: `${detail} · removed (${count}/${limit})`,
-        });
-      } catch {
-        this.pushGroupSecurityLog({
-          groupJid,
-          groupName,
-          actorJid: senderJid,
-          action: violation,
-          detail: `${detail} · warned ${count}/${limit} (need admin to kick)`,
-        });
+    // Delete offending message (and associated spam messages when Anti-Spam triggers)
+    if (violation === 'antispam' && spamKeysToDelete.length > 0) {
+      for (const k of spamKeysToDelete) {
+        await this.safeDeleteMessage(sock, k);
       }
     } else {
-      await sock.sendMessage(groupJid, {
-        text: `⚠️ ${tag} warning *${count}/${limit}* — ${detail}`,
-        mentions: [senderJid],
-      });
-      this.pushGroupSecurityLog({
-        groupJid,
-        groupName,
-        actorJid: senderJid,
-        action: violation,
-        detail: `${detail} · warned (${count}/${limit})`,
-      });
+      await this.safeDeleteMessage(sock, msg.key);
     }
+
+    // Ongoing spam cleanup deletes messages WITHOUT adding duplicate warnings
+    if (!shouldWarn) {
+      return;
+    }
+
+    const { count, limit } = await this.incrementMemberWarning(groupJid, senderJid, {
+      source: violation,
+      reason,
+      actorJid: ownerDm || 'system',
+      actorLabel: violation.toUpperCase(),
+    });
+    const tag = `@${senderJid.split('@')[0]}`;
+
+    let outcome: WarningHistoryEntry['outcome'] = 'warned';
+    if (count >= limit) {
+      if (policy.escalationAction === 'warn_only') {
+        outcome = 'limit_reached_warn_only';
+      } else {
+        try {
+          await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
+          outcome = 'removed';
+          await this.clearGroupWarnings(groupJid, senderJid);
+        } catch {
+          outcome = 'limit_reached_no_perm';
+        }
+      }
+    }
+
+    // CRITICAL PRIVACY RULE (Part 9): never reproduce deleted content in notifications
+    await sock.sendMessage(groupJid, {
+      text: buildModerationNotice({
+        source: violation,
+        memberTag: tag,
+        count,
+        maxWarnings: limit,
+        outcome,
+      }),
+      mentions: [senderJid],
+    });
+
+    this.pushGroupSecurityLog({
+      groupJid,
+      groupName,
+      actorJid: senderJid,
+      action: violation,
+      detail: `${reason} · ${
+        outcome === 'removed'
+          ? `removed (${count}/${limit})`
+          : `warned (${count}/${limit})`
+      }`,
+    });
   }
 
   private async handleExtendedCommand(
@@ -7818,10 +8341,35 @@ export class BaileysManager {
             await sock.sendMessage(chatJid, { text: 'Groups only.' });
             return;
           }
+          const isAuthorized = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
+          if (!isAuthorized) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Only group admins can request the invite link.',
+            });
+            return;
+          }
+          const meta = await sock.groupMetadata(chatJid);
           const code = await sock.groupInviteCode(chatJid);
-          await sock.sendMessage(chatJid, {
-            text: `🔗 *Group Invite Link*\nhttps://chat.whatsapp.com/${code}`,
-          });
+          const caption = [
+            `🔗 *${meta.subject}*`,
+            `• Members: *${meta.participants.length}*`,
+            `• Invite: https://chat.whatsapp.com/${code}`,
+          ].join('\n');
+          let picUrl: string | null = null;
+          try {
+            picUrl = (await sock.profilePictureUrl(chatJid, 'image')) || null;
+          } catch {
+            picUrl = null;
+          }
+          if (picUrl) {
+            await sock
+              .sendMessage(chatJid, { image: { url: picUrl }, caption })
+              .catch(async () => {
+                await sock.sendMessage(chatJid, { text: caption });
+              });
+          } else {
+            await sock.sendMessage(chatJid, { text: caption });
+          }
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -7842,66 +8390,155 @@ export class BaileysManager {
             (p) => p.admin === 'admin' || p.admin === 'superadmin'
           );
           const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+          const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
+          const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
+          const warnLimit =
+            this.groupSecurityConfig.policy?.maxWarnings ??
+            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           const warnTotal = Object.values(
             this.groupSecurityConfig.warnings[chatJid] || {}
           ).reduce((sum, n) => sum + n, 0);
           const created = meta.creation
             ? new Date(meta.creation * 1000).toLocaleDateString()
             : 'Unknown';
+          const age = formatGroupAge(meta.creation);
+          const adminTags = admins.slice(0, 15).map((p) => `@${p.id.split('@')[0]}`);
+          const ephemeralSec =
+            typeof meta.ephemeralDuration === 'number' && meta.ephemeralDuration > 0
+              ? `${Math.round(meta.ephemeralDuration / 86400)}d`
+              : 'OFF';
+          const joinApproval = Boolean(
+            (meta as { joinApprovalMode?: boolean }).joinApprovalMode
+          );
           const infoText = [
             `🛡️ *${meta.subject}*`,
+            `• ID: \`${meta.id}\``,
             `• Members: *${meta.participants.length}* · Admins: *${admins.length}*`,
-            `• Created: *${created}*`,
+            `• Created: *${created}* (Age: *${age}*)`,
             meta.owner ? `• Owner: @${meta.owner.split('@')[0]}` : null,
-            `• Mode: *${meta.announce ? 'Locked (Admins only)' : 'Unlocked'}*`,
-            `• Protections: Link *${sec.antiLinkEnabled ? 'ON' : 'OFF'}* · Bot *${sec.antiBotEnabled ? 'ON' : 'OFF'}* · Status *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
-            `• Active warnings: *${warnTotal}* (limit ${sec.warnLimit})`,
-            meta.desc ? `\n_${meta.desc.slice(0, 200)}_` : null,
+            `• Messaging: *${meta.announce ? 'Admins only' : 'All members'}*`,
+            `• Edit Info: *${meta.restrict ? 'Admins only' : 'All members'}*`,
+            `• Join Approval: *${joinApproval ? 'ON' : 'OFF'}* · Disappearing: *${ephemeralSec}*`,
+            `• Protections: Link *${sec.antiLinkEnabled ? 'ON' : 'OFF'}* · Spam *${sec.antiSpamEnabled ? 'ON' : 'OFF'}* · Bot *${sec.antiBotEnabled ? 'ON' : 'OFF'}* · Status *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
+            `• Recovery: Anti-Delete *${delOn ? 'ON' : 'OFF'}* · Anti-Edit *${editOn ? 'ON' : 'OFF'}*`,
+            `• Unified Warnings: *${warnTotal}* active (limit *${warnLimit}*)`,
+            adminTags.length > 0 ? `• Admins: ${adminTags.join(' ')}` : null,
+            meta.desc ? `\n_${meta.desc.slice(0, 260)}_` : null,
           ]
             .filter(Boolean)
             .join('\n');
-          await sock.sendMessage(chatJid, {
-            text: infoText,
-            mentions: meta.owner ? [meta.owner] : [],
-          });
+          const mentions = Array.from(
+            new Set([
+              ...(meta.owner ? [meta.owner] : []),
+              ...admins.slice(0, 15).map((p) => p.id),
+            ])
+          );
+          let picUrl: string | null = null;
+          try {
+            picUrl = (await sock.profilePictureUrl(chatJid, 'image')) || null;
+          } catch {
+            picUrl = null;
+          }
+          if (picUrl) {
+            await sock
+              .sendMessage(chatJid, { image: { url: picUrl }, caption: infoText, mentions })
+              .catch(async () => {
+                await sock.sendMessage(chatJid, { text: infoText, mentions });
+              });
+          } else {
+            await sock.sendMessage(chatJid, { text: infoText, mentions });
+          }
           break;
         }
 
         case 'profile': {
           const targets = this.extractTargetParticipants(msg);
-          const target = targets[0] || msg.key?.participant || chatJid;
+          const target = targets[0] || ownerJid;
           const normTarget = normalizeOwnerDmJid(target) || target;
-          const isAdmin = isGroup
-            ? await this.isMemberAdminInGroup(sock, chatJid, target)
-            : false;
+          const phoneReadable = /^\d+$/.test(normTarget.split('@')[0] || '')
+            ? `+${normTarget.split('@')[0]}`
+            : 'Unavailable';
+          const contact = this.lookupContactForSender(target, normTarget);
+          const displayName =
+            targets.length === 0
+              ? sock.user?.name || contact?.name || phoneReadable
+              : contact?.name || contact?.notify || this.resolveGreetingDisplayName(target);
+          let roleText = 'Direct Chat';
+          if (isGroup) {
+            try {
+              const meta = await sock.groupMetadata(chatJid);
+              const found = meta.participants.find(
+                (p) =>
+                  p.id === target ||
+                  normalizeOwnerDmJid(p.id) === normTarget ||
+                  normalizeOwnerDmJid((p as { phoneNumber?: string }).phoneNumber) === normTarget
+              );
+              roleText =
+                found?.admin === 'superadmin'
+                  ? 'Group Owner'
+                  : found?.admin === 'admin'
+                  ? 'Group Admin'
+                  : 'Member';
+            } catch {
+              roleText = 'Member';
+            }
+          }
           const warnCount = isGroup
             ? this.groupSecurityConfig.warnings[chatJid]?.[normTarget] || 0
             : 0;
-          const warnLimit = isGroup
-            ? (this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS)
-                .warnLimit
-            : 3;
+          const warnLimit =
+            this.groupSecurityConfig.policy?.maxWarnings ??
+            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           let bio = 'Unavailable';
+          let bioSetAt: string | null = null;
           try {
             const st = await sock.fetchStatus(target);
-            if (Array.isArray(st) && st[0] && typeof st[0] === 'object' && 'status' in st[0]) {
-              bio = String((st[0] as { status?: { status?: string } }).status?.status || '—');
+            const first = Array.isArray(st) ? st[0] : st;
+            if (first && typeof first === 'object' && 'status' in first) {
+              const sObj = (first as { status?: { status?: string; setAt?: string | Date } }).status;
+              bio = String(sObj?.status || '—');
+              if (sObj?.setAt) {
+                const d = new Date(sObj.setAt);
+                if (!Number.isNaN(d.getTime())) bioSetAt = d.toLocaleDateString();
+              }
             }
           } catch {
             // Bio may be hidden by privacy settings
           }
-          await sock.sendMessage(chatJid, {
-            text: [
-              `👤 *User Audit*`,
-              `• User: @${target.split('@')[0]}`,
-              `• Role: *${isGroup ? (isAdmin ? 'Admin' : 'Member') : 'Direct Chat'}*`,
-              isGroup ? `• Warnings: *${warnCount}/${warnLimit}*` : null,
-              `• About: _${bio}_`,
-            ]
-              .filter(Boolean)
-              .join('\n'),
-            mentions: [target],
-          });
+          let picUrl: string | null = null;
+          try {
+            picUrl = (await sock.profilePictureUrl(target, 'image')) || null;
+          } catch {
+            picUrl = null;
+          }
+          const profileText = [
+            `👤 *Profile*`,
+            `• Name: *${displayName}*`,
+            `• Tag: @${target.split('@')[0]}`,
+            `• Phone: *${phoneReadable}*`,
+            isGroup ? `• Role: *${roleText}*` : null,
+            isGroup ? `• Warnings: *${warnCount}/${warnLimit}*` : null,
+            `• About: _${bio}_`,
+            bioSetAt ? `• About updated: *${bioSetAt}*` : null,
+          ]
+            .filter(Boolean)
+            .join('\n');
+          if (picUrl) {
+            await sock
+              .sendMessage(chatJid, {
+                image: { url: picUrl },
+                caption: profileText,
+                mentions: [target],
+              })
+              .catch(async () => {
+                await sock.sendMessage(chatJid, { text: profileText, mentions: [target] });
+              });
+          } else {
+            await sock.sendMessage(chatJid, {
+              text: profileText,
+              mentions: [target],
+            });
+          }
           break;
         }
 
@@ -8057,10 +8694,16 @@ export class BaileysManager {
           if (!isGroup) return;
           if (cmd.feature === 'antilink') {
             await this.updateGroupSecurity(chatJid, { antiLinkEnabled: cmd.enabled });
+          } else if (cmd.feature === 'antispam') {
+            await this.updateGroupSecurity(chatJid, { antiSpamEnabled: cmd.enabled });
           } else if (cmd.feature === 'antibot') {
             await this.updateGroupSecurity(chatJid, { antiBotEnabled: cmd.enabled });
           } else if (cmd.feature === 'antistatus') {
             await this.updateGroupSecurity(chatJid, { antiStatusEnabled: cmd.enabled });
+          } else if (cmd.feature === 'antidelete') {
+            await this.updateAntiDeleteGroup(chatJid, cmd.enabled);
+          } else if (cmd.feature === 'antiedit') {
+            await this.updateAntiEditGroup(chatJid, cmd.enabled);
           } else if (
             cmd.feature === 'autowelcome' ||
             cmd.feature === 'autogoodbye' ||
@@ -8101,18 +8744,34 @@ export class BaileysManager {
           break;
         }
 
+        case 'warnlimit': {
+          await this.updateUnifiedModerationPolicy({ maxWarnings: cmd.limit });
+          await sock.sendMessage(chatJid, {
+            text: `⚙️ Unified max warning limit updated to *${cmd.limit}*.`,
+          });
+          break;
+        }
+
         case 'anti_status': {
           if (!isGroup) return;
           const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
           const gr = this.groupGreetingsConfig.groups[chatJid];
+          const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
+          const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
+          const maxWarnings =
+            this.groupSecurityConfig.policy?.maxWarnings ??
+            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           await sock.sendMessage(chatJid, {
             text: [
-              '🛡️ *Group Protections*',
+              '🛡️ *Group Protections & Recovery*',
               `• Anti-Link: *${sec.antiLinkEnabled ? 'ON' : 'OFF'}*`,
+              `• Anti-Spam: *${sec.antiSpamEnabled ? 'ON' : 'OFF'}*`,
               `• Anti-Bot: *${sec.antiBotEnabled ? 'ON' : 'OFF'}*`,
               `• Anti-Status: *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
+              `• Anti-Delete (Private): *${delOn ? 'ON' : 'OFF'}*`,
+              `• Anti-Edit (Private): *${editOn ? 'ON' : 'OFF'}*`,
               `• Welcome: *${gr?.welcomeEnabled ? 'ON' : 'OFF'}* · Goodbye: *${gr?.goodbyeEnabled ? 'ON' : 'OFF'}*`,
-              `• Warn Limit: *${sec.warnLimit}*`,
+              `• Unified Warn Limit: *${maxWarnings}*`,
             ].join('\n'),
           });
           break;
@@ -8127,50 +8786,70 @@ export class BaileysManager {
             });
             return;
           }
-          const target = targets[0];
-          const { count, limit } = await this.incrementMemberWarning(chatJid, target);
-          if (count >= limit) {
-            await sock.groupParticipantsUpdate(chatJid, [target], 'remove').catch(() => undefined);
-            await this.clearGroupWarnings(chatJid, target);
-            await sock.sendMessage(chatJid, {
-              text: `🚫 @${target.split('@')[0]} reached *${count}/${limit}* warnings and was removed.`,
-              mentions: [target],
-            });
-            this.pushGroupSecurityLog({
-              groupJid: chatJid,
-              groupName,
-              actorJid: target,
-              action: 'warn',
-              detail: `Reached ${count}/${limit} warnings · removed${cmd.reason ? ` (${cmd.reason})` : ''}`,
-            });
-          } else {
-            await sock.sendMessage(chatJid, {
-              text: `⚠️ @${target.split('@')[0]} warned (*${count}/${limit}*)${
-                cmd.reason ? `\nReason: _${cmd.reason}_` : ''
-              }`,
-              mentions: [target],
-            });
-            this.pushGroupSecurityLog({
-              groupJid: chatJid,
-              groupName,
-              actorJid: target,
-              action: 'warn',
-              detail: `Warned ${count}/${limit}${cmd.reason ? ` (${cmd.reason})` : ''}`,
+          // Delete replied-to message when permitted (privacy-safe: never repost content)
+          const quotedCtx = extractQuotedContext(msg.message);
+          if (quotedCtx.stanzaId) {
+            await this.safeDeleteMessage(sock, {
+              remoteJid: chatJid,
+              id: quotedCtx.stanzaId,
+              participant: quotedCtx.participant ?? undefined,
             });
           }
+          const target = targets[0];
+          const policy =
+            this.groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+          const { count, limit } = await this.incrementMemberWarning(chatJid, target, {
+            source: 'manual',
+            reason: cmd.reason || 'Manual warning by admin',
+            actorJid: ownerJid,
+            actorLabel: sock.user?.name || 'Admin',
+          });
+          let outcome: WarningHistoryEntry['outcome'] = 'warned';
+          if (count >= limit) {
+            if (policy.escalationAction === 'warn_only') {
+              outcome = 'limit_reached_warn_only';
+            } else {
+              try {
+                await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
+                outcome = 'removed';
+                await this.clearGroupWarnings(chatJid, target);
+              } catch {
+                outcome = 'limit_reached_no_perm';
+              }
+            }
+          }
+          await sock.sendMessage(chatJid, {
+            text: buildModerationNotice({
+              source: 'manual',
+              memberTag: `@${target.split('@')[0]}`,
+              count,
+              maxWarnings: limit,
+              outcome,
+            }),
+            mentions: [target],
+          });
+          this.pushGroupSecurityLog({
+            groupJid: chatJid,
+            groupName,
+            actorJid: target,
+            action: 'warn',
+            detail: `${
+              outcome === 'removed' ? `Removed at ${count}/${limit}` : `Warned ${count}/${limit}`
+            }${cmd.reason ? ` (${cmd.reason})` : ''}`,
+          });
           break;
         }
 
         case 'warns': {
           if (!isGroup) return;
           const map = this.groupSecurityConfig.warnings[chatJid] || {};
-          const limit = (
-            this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS
-          ).warnLimit;
+          const limit =
+            this.groupSecurityConfig.policy?.maxWarnings ??
+            DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           const entries = Object.entries(map);
           if (entries.length === 0) {
             await sock.sendMessage(chatJid, {
-              text: `✅ No active warnings in this group (limit: ${limit}).`,
+              text: `✅ No active warnings in this group (unified limit: ${limit}).`,
             });
             return;
           }

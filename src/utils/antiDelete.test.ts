@@ -150,15 +150,19 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
     statusLikeEmoji: '💚',
     deviceProfileLabel: 'Chrome · CipherBot',
   });
-  assert.match(menu, /6 active commands/);
+  assert.match(menu, /CIPHERBOT MENU/);
   assert.match(menu, /\.menu/);
   assert.match(menu, /\.send/);
   assert.match(menu, /\.sticker/);
   assert.match(menu, /\.antisticker/);
   assert.match(menu, /\.tagall/);
   assert.match(menu, /open/);
-  assert.match(menu, /20 emojis · 4\/12 groups ON/);
-  assert.match(menu, /1v1 Chats ON · 3\/12 groups ON/);
+  assert.match(menu, /\.antispam/);
+  assert.match(menu, /\.antidelete/);
+  assert.match(menu, /\.antiedit/);
+  assert.match(menu, /\.warnlimit/);
+  assert.match(menu, /20 emojis · 4\/12 groups/);
+  assert.match(menu, /1v1 ON · 3\/12 groups/);
   assert.match(menu, /Anti-Edit:.*1v1 ON · 2\/12 groups ON/);
   assert.match(menu, /Auto-View ON · Auto-Like ON \(💚\)/);
 });

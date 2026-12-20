@@ -1,17 +1,29 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  ArrowLeft,
   ArrowUpDown,
   AtSign,
   ChevronDown,
+  ChevronRight,
+  Clock,
   Crown,
+  EyeOff,
+  FilePenLine,
+  Info,
   Link2,
   Lock,
   MessageSquare,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   User,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -33,10 +45,13 @@ import {
 } from '../utils/groupGreetings';
 import {
   DEFAULT_GROUP_SECURITY_SETTINGS,
+  DEFAULT_UNIFIED_MODERATION_POLICY,
   type GroupSecurityConfig,
   type GroupSecuritySettings,
+  type UnifiedModerationPolicy,
+  formatGroupAge,
 } from '../utils/groupSecurity';
-import { formatShortTime } from '../types/whatsapp';
+import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
 
 const STARTER_EMOJIS = [
   '🔥', '😂', '❤️', '👍', '😍',
@@ -46,7 +61,7 @@ const STARTER_EMOJIS = [
 ];
 
 type GroupFilter = 'all' | 'admin' | 'member' | 'active';
-type GroupSort = 'smart' | 'name' | 'members' | 'admin';
+type GroupSort = 'smart' | 'admin' | 'members' | 'active' | 'name';
 
 interface GroupsTabViewProps {
   connected: boolean;
@@ -62,6 +77,7 @@ interface GroupsTabViewProps {
   groupSecurityConfig: GroupSecurityConfig;
   actionError: string | null;
   onRefreshGroups: () => void;
+  onFetchGroupDetails: (jid: string, forceRefresh?: boolean) => Promise<WhatsAppGroupSummary | null>;
   onUpdateEmojis: (emojis: string[]) => void;
   onUpdateGroup: (jid: string, patch: { enabled?: boolean; mode?: AutoReactMode }) => void;
   onBulkUpdateGroups: (params: {
@@ -75,8 +91,74 @@ interface GroupsTabViewProps {
   onBulkUpdateAntiEditGroups: (params: { jids: string[]; enabled: boolean }) => void;
   onUpdateGroupGreeting: (jid: string, patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
   onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<void>;
+  onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
   onGoToPair: () => void;
+}
+
+function GroupAvatar({
+  group,
+  size = 'md',
+}: {
+  group: WhatsAppGroupSummary;
+  size?: 'md' | 'lg';
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [group.pictureUrl]);
+
+  const dim = size === 'lg' ? 'w-16 h-16 rounded-2xl text-lg' : 'w-12 h-12 rounded-2xl text-sm';
+
+  if (group.pictureUrl && !imgFailed) {
+    return (
+      <img
+        src={group.pictureUrl}
+        alt={group.subject}
+        onError={() => setImgFailed(true)}
+        className={`${dim} object-cover shrink-0 border border-slate-700/80 bg-[#0A0E14]`}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`${dim} shrink-0 flex items-center justify-center font-semibold tracking-tight border ${
+        group.isSuperAdmin
+          ? 'bg-amber-500/15 text-amber-200 border-amber-500/30'
+          : group.isAdmin
+          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+          : 'bg-[#17212E] text-slate-300 border-slate-700/70'
+      }`}
+    >
+      {getUserInitials(group.subject)}
+    </div>
+  );
+}
+
+function RoleBadge({ group }: { group: WhatsAppGroupSummary }) {
+  if (group.isSuperAdmin) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/30">
+        <Crown className="w-3 h-3" aria-hidden="true" />
+        Owner
+      </span>
+    );
+  }
+  if (group.isAdmin) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+        <ShieldCheck className="w-3 h-3" aria-hidden="true" />
+        Admin
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-[#17212E] text-slate-400 border border-slate-700/70">
+      <User className="w-3 h-3" aria-hidden="true" />
+      Member
+    </span>
+  );
 }
 
 export function GroupsTabView({
@@ -92,6 +174,7 @@ export function GroupsTabView({
   groupSecurityConfig,
   actionError,
   onRefreshGroups,
+  onFetchGroupDetails,
   onUpdateEmojis,
   onUpdateGroup,
   onBulkUpdateGroups,
@@ -101,6 +184,7 @@ export function GroupsTabView({
   onBulkUpdateAntiEditGroups,
   onUpdateGroupGreeting,
   onUpdateGroupSecurity,
+  onUpdateModerationPolicy,
   onClearGroupWarnings,
   onGoToPair,
 }: GroupsTabViewProps) {
@@ -110,25 +194,50 @@ export function GroupsTabView({
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
   const [groupSort, setGroupSort] = useState<GroupSort>('smart');
-  const [expandedJid, setExpandedJid] = useState<string | null>(null);
+  const [selectedJid, setSelectedJid] = useState<string | null>(null);
+  const [detailsLoading, setDetailsLoading] = useState(false);
+  const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
   const [showBulk, setShowBulk] = useState(false);
 
-  const isGroupActive = (jid: string) =>
-    Boolean(config.groups[jid]?.enabled) ||
-    Boolean(antiDeleteConfig.groups[jid]) ||
-    Boolean(antiEditConfig.groups[jid]) ||
-    Boolean(groupGreetingsConfig.groups[jid]?.enabled);
+  const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+
+  useEffect(() => {
+    if (!selectedJid) {
+      setLiveDetails(null);
+      return;
+    }
+    let cancelled = false;
+    setDetailsLoading(true);
+    void onFetchGroupDetails(selectedJid, false)
+      .then((res) => {
+        if (!cancelled && res) setLiveDetails(res);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedJid, onFetchGroupDetails]);
+
+  const isGroupActive = (jid: string) => {
+    const sec = groupSecurityConfig.groups[jid];
+    return (
+      Boolean(config.groups[jid]?.enabled) ||
+      Boolean(antiDeleteConfig.groups[jid]) ||
+      Boolean(antiEditConfig.groups[jid]) ||
+      Boolean(groupGreetingsConfig.groups[jid]?.enabled) ||
+      Boolean(sec?.antiLinkEnabled) ||
+      Boolean(sec?.antiSpamEnabled) ||
+      Boolean(sec?.antiBotEnabled) ||
+      Boolean(sec?.antiStatusEnabled)
+    );
+  };
 
   const stats = useMemo(() => {
     const adminCount = groups.filter((g) => g.isAdmin).length;
     const memberCount = groups.length - adminCount;
-    const activeCount = groups.filter(
-      (g) =>
-        Boolean(config.groups[g.jid]?.enabled) ||
-        Boolean(antiDeleteConfig.groups[g.jid]) ||
-        Boolean(antiEditConfig.groups[g.jid]) ||
-        Boolean(groupGreetingsConfig.groups[g.jid]?.enabled)
-    ).length;
+    const activeCount = groups.filter((g) => isGroupActive(g.jid)).length;
     return { adminCount, memberCount, activeCount };
   }, [
     groups,
@@ -136,6 +245,7 @@ export function GroupsTabView({
     antiDeleteConfig.groups,
     antiEditConfig.groups,
     groupGreetingsConfig.groups,
+    groupSecurityConfig.groups,
   ]);
 
   const sortedFilteredGroups = useMemo(() => {
@@ -144,7 +254,9 @@ export function GroupsTabView({
       if (groupFilter === 'admin' && !g.isAdmin) return false;
       if (groupFilter === 'member' && g.isAdmin) return false;
       if (groupFilter === 'active' && !isGroupActive(g.jid)) return false;
-      if (query && !g.subject.toLowerCase().includes(query)) return false;
+      if (query && !g.subject.toLowerCase().includes(query) && !g.jid.toLowerCase().includes(query)) {
+        return false;
+      }
       return true;
     });
 
@@ -157,14 +269,23 @@ export function GroupsTabView({
       if (groupSort === 'members') {
         return b.participantCount - a.participantCount || a.subject.localeCompare(b.subject);
       }
+      if (groupSort === 'active') {
+        return (
+          (b.activityScore ?? 0) - (a.activityScore ?? 0) ||
+          Number(isGroupActive(b.jid)) - Number(isGroupActive(a.jid)) ||
+          a.subject.localeCompare(b.subject)
+        );
+      }
       if (groupSort === 'admin') {
         return roleRank(b) - roleRank(a) || a.subject.localeCompare(b.subject);
       }
-      // Smart sort: Any active toggle first -> Owner/Admin before Member -> Alphabetical
+      // Smart: Active -> Owner/Admin -> Activity -> Name
       const activeDiff = Number(isGroupActive(b.jid)) - Number(isGroupActive(a.jid));
       if (activeDiff !== 0) return activeDiff;
       const roleDiff = roleRank(b) - roleRank(a);
       if (roleDiff !== 0) return roleDiff;
+      const actDiff = (b.activityScore ?? 0) - (a.activityScore ?? 0);
+      if (actDiff !== 0) return actDiff;
       return a.subject.localeCompare(b.subject);
     });
   }, [
@@ -176,6 +297,7 @@ export function GroupsTabView({
     antiDeleteConfig.groups,
     antiEditConfig.groups,
     groupGreetingsConfig.groups,
+    groupSecurityConfig.groups,
   ]);
 
   const handleAddEmojis = (e: FormEvent) => {
@@ -199,18 +321,70 @@ export function GroupsTabView({
     setEmojiNotice(null);
   };
 
+  // Dedicated Group Details Page (NO dropdown expanding inside list!)
+  if (selectedJid) {
+    const baseGroup = groups.find((g) => g.jid === selectedJid);
+    const group = liveDetails && liveDetails.jid === selectedJid ? liveDetails : baseGroup;
+    if (!group) {
+      return (
+        <div className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setSelectedJid(null)}
+            className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl bg-[#111822] border border-slate-800 text-slate-200 hover:bg-[#17212E]"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            Back to Groups
+          </button>
+          <p className="text-sm text-slate-400">Group not found.</p>
+        </div>
+      );
+    }
+
+    return (
+      <GroupDetailsPage
+        group={group}
+        connected={connected}
+        detailsLoading={detailsLoading}
+        connectedAdminJid={connectedAdminJid}
+        autoReactConfig={config.groups[group.jid] ?? { enabled: false, mode: 'all' }}
+        antiDeleteOn={Boolean(antiDeleteConfig.groups[group.jid])}
+        antiEditOn={Boolean(antiEditConfig.groups[group.jid])}
+        groupGreetingsConfig={groupGreetingsConfig}
+        groupSecurityConfig={groupSecurityConfig}
+        onBack={() => setSelectedJid(null)}
+        onRefreshDetails={async () => {
+          setDetailsLoading(true);
+          try {
+            const fresh = await onFetchGroupDetails(group.jid, true);
+            if (fresh) setLiveDetails(fresh);
+          } finally {
+            setDetailsLoading(false);
+          }
+        }}
+        onUpdateAutoReact={(patch) => onUpdateGroup(group.jid, patch)}
+        onUpdateAntiDelete={(enabled) => onUpdateAntiDeleteGroup(group.jid, enabled)}
+        onUpdateAntiEdit={(enabled) => onUpdateAntiEditGroup(group.jid, enabled)}
+        onUpdateGreeting={(patch) => onUpdateGroupGreeting(group.jid, patch)}
+        onUpdateSecurity={(patch) => onUpdateGroupSecurity(group.jid, patch)}
+        onUpdateModerationPolicy={onUpdateModerationPolicy}
+        onClearWarnings={(member) => onClearGroupWarnings(group.jid, member)}
+      />
+    );
+  }
+
   const shownJids = sortedFilteredGroups.map((g) => g.jid);
 
   return (
-    <div className="space-y-3.5">
-      {/* Compact Header Row */}
+    <div className="space-y-4">
+      {/* Header */}
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold tracking-tight text-slate-100">
             Groups
           </h1>
           <p className="text-xs font-mono text-slate-400 tabular-nums truncate">
-            {groups.length} total · {stats.activeCount} active
+            {groups.length} groups · {stats.activeCount} active · Warn limit {policy.maxWarnings}
             {groupsLastUpdatedAt ? ` · ${formatShortTime(groupsLastUpdatedAt)}` : ''}
           </p>
         </div>
@@ -219,23 +393,148 @@ export function GroupsTabView({
           type="button"
           disabled={!connected || groupsLoading}
           onClick={onRefreshGroups}
-          className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] transition-colors whitespace-nowrap shrink-0"
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] transition-colors whitespace-nowrap shrink-0"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 ${groupsLoading ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
-          {groupsLoading ? 'Syncing' : 'Sync'}
+          {groupsLoading ? 'Syncing' : 'Sync Groups'}
         </button>
       </div>
 
       {actionError && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-200">
+        <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200">
           {actionError}
         </div>
       )}
 
-      {/* Collapsible Compact Emoji Pool Strip */}
+      {/* Search + Sort + Filter Toolbar */}
+      <section className="space-y-2.5">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search groups by name..."
+              aria-label="Search WhatsApp groups"
+              className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm rounded-xl bg-[#111822] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div className="relative shrink-0">
+            <ArrowUpDown
+              className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <select
+              value={groupSort}
+              onChange={(e) => setGroupSort(e.target.value as GroupSort)}
+              aria-label="Sort groups"
+              className="min-h-[42px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#111822] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 appearance-none"
+            >
+              <option value="smart">Smart</option>
+              <option value="admin">Admin First</option>
+              <option value="members">Most Members</option>
+              <option value="active">Most Active</option>
+              <option value="name">Name A–Z</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {(
+              [
+                { id: 'all', label: `All Groups (${groups.length})` },
+                { id: 'admin', label: `Admin (${stats.adminCount})` },
+                { id: 'member', label: `Member (${stats.memberCount})` },
+                { id: 'active', label: `Active (${stats.activeCount})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setGroupFilter(tab.id)}
+                className={`min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-xl transition-colors whitespace-nowrap tabular-nums ${
+                  groupFilter === tab.id
+                    ? 'bg-emerald-500 text-[#052E16] font-semibold'
+                    : 'bg-[#111822] text-slate-400 border border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {shownJids.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowBulk((v) => !v)}
+              className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-xl bg-[#111822] text-slate-300 border border-slate-800 hover:border-slate-600 whitespace-nowrap shrink-0"
+            >
+              {showBulk ? 'Hide Bulk' : 'Bulk'}
+            </button>
+          )}
+        </div>
+
+        {showBulk && shownJids.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#111822] border border-slate-800/90 p-2.5">
+            <span className="text-[11px] font-mono text-slate-500 px-1">
+              {shownJids.length} shown:
+            </span>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: true })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-emerald-500/15 text-emerald-300"
+            >
+              React ON
+            </button>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: false })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+            >
+              React OFF
+            </button>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: true })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-sky-500/15 text-sky-300"
+            >
+              Anti-Del ON
+            </button>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: false })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+            >
+              Anti-Del OFF
+            </button>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: true })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-amber-500/15 text-amber-300"
+            >
+              Anti-Edit ON
+            </button>
+            <button
+              type="button"
+              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: false })}
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+            >
+              Anti-Edit OFF
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Collapsible Auto-React Emoji Pool Strip */}
       <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
         <button
           type="button"
@@ -244,7 +543,7 @@ export function GroupsTabView({
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-xs font-semibold text-slate-200 whitespace-nowrap tabular-nums">
-              React Pool ({config.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+              Auto-React Pool ({config.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
             </span>
             <span className="text-sm leading-none truncate">
               {config.emojis.length > 0 ? config.emojis.slice(0, 8).join(' ') : 'Empty'}
@@ -331,635 +630,780 @@ export function GroupsTabView({
         )}
       </section>
 
-      {/* Compact Toolbar: Search + Sort + Filter */}
-      <div className="space-y-2">
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1 min-w-0">
-            <Search
-              className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search groups..."
-              aria-label="Search WhatsApp groups"
-              className="w-full min-h-[38px] pl-8 pr-3 py-1.5 text-xs rounded-xl bg-[#111822] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
-            />
-          </div>
-
-          <div className="relative shrink-0">
-            <ArrowUpDown
-              className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <select
-              value={groupSort}
-              onChange={(e) => setGroupSort(e.target.value as GroupSort)}
-              aria-label="Sort groups"
-              className="min-h-[38px] pl-7 pr-6 py-1.5 text-xs font-medium rounded-xl bg-[#111822] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 appearance-none"
-            >
-              <option value="smart">Smart</option>
-              <option value="name">A–Z</option>
-              <option value="members">Size</option>
-              <option value="admin">Admin</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1 overflow-x-auto">
-            {(
-              [
-                { id: 'all', label: `All ${groups.length}` },
-                { id: 'active', label: `Active ${stats.activeCount}` },
-                { id: 'admin', label: `Admin ${stats.adminCount}` },
-                { id: 'member', label: `Member ${stats.memberCount}` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setGroupFilter(tab.id)}
-                className={`min-h-[32px] px-2.5 py-1 text-[11px] font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
-                  groupFilter === tab.id
-                    ? 'bg-emerald-500 text-[#052E16] font-semibold'
-                    : 'bg-[#111822] text-slate-400 border border-slate-800 hover:text-slate-200'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          {shownJids.length > 0 && (
+      {/* Large Scrollable Group Cards */}
+      {groups.length === 0 ? (
+        <div className="rounded-2xl bg-[#111822] border border-slate-800/90 px-5 py-14 text-center space-y-3">
+          <Users className="w-8 h-8 text-slate-500 mx-auto" aria-hidden="true" />
+          <p className="text-base font-medium text-slate-200">
+            {!connected
+              ? 'Pair WhatsApp to load your groups'
+              : groupsLoading
+              ? 'Fetching live WhatsApp groups...'
+              : 'No groups found yet'}
+          </p>
+          <p className="text-xs text-slate-400 max-w-sm mx-auto">
+            Live group pictures, member counts, admin roles, and moderation controls appear here once linked.
+          </p>
+          {!connected && (
             <button
               type="button"
-              onClick={() => setShowBulk((v) => !v)}
-              className="min-h-[32px] px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#111822] text-slate-300 border border-slate-800 hover:border-slate-600 whitespace-nowrap shrink-0"
+              onClick={onGoToPair}
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#052E16]"
             >
-              {showBulk ? 'Hide Bulk' : 'Bulk'}
+              <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+              Open Pair
             </button>
           )}
         </div>
+      ) : sortedFilteredGroups.length === 0 ? (
+        <div className="rounded-2xl bg-[#111822] border border-slate-800/90 px-5 py-10 text-center">
+          <p className="text-sm text-slate-400">No groups match your current search or filter.</p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3">
+          {sortedFilteredGroups.map((group) => {
+            const sec =
+              groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+            const reactOn = Boolean(config.groups[group.jid]?.enabled);
+            const delOn = Boolean(antiDeleteConfig.groups[group.jid]);
+            const editOn = Boolean(antiEditConfig.groups[group.jid]);
+            const greetingOn = Boolean(
+              group.isAdmin &&
+                groupGreetingsConfig.masterEnabled &&
+                groupGreetingsConfig.groups[group.jid]?.enabled
+            );
+            const warnCount = Object.values(
+              groupSecurityConfig.warnings[group.jid] ?? {}
+            ).reduce((s, n) => s + n, 0);
 
-        {showBulk && shownJids.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#111822] border border-slate-800/90 p-2">
-            <span className="text-[10px] font-mono text-slate-500 px-1">
-              {shownJids.length} shown:
-            </span>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: true })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-emerald-500/15 text-emerald-300"
-            >
-              React ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: false })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-[#17212E] text-slate-400"
-            >
-              React OFF
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: true })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-sky-500/15 text-sky-300"
-            >
-              Del ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: false })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-[#17212E] text-slate-400"
-            >
-              Del OFF
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: true })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-amber-500/15 text-amber-300"
-            >
-              Edit ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: false })}
-              className="px-2 py-1 text-[11px] font-medium rounded-md bg-[#17212E] text-slate-400"
-            >
-              Edit OFF
-            </button>
-          </div>
-        )}
-      </div>
+            const badges: Array<{ label: string; cls: string }> = [];
+            if (sec.antiLinkEnabled) badges.push({ label: 'Anti-Link', cls: 'bg-rose-500/15 text-rose-200 border-rose-500/30' });
+            if (sec.antiSpamEnabled) badges.push({ label: 'Anti-Spam', cls: 'bg-orange-500/15 text-orange-200 border-orange-500/30' });
+            if (sec.antiBotEnabled) badges.push({ label: 'Anti-Bot', cls: 'bg-fuchsia-500/15 text-fuchsia-200 border-fuchsia-500/30' });
+            if (sec.antiStatusEnabled) badges.push({ label: 'Anti-Status', cls: 'bg-pink-500/15 text-pink-200 border-pink-500/30' });
+            if (delOn) badges.push({ label: 'Anti-Delete', cls: 'bg-sky-500/15 text-sky-200 border-sky-500/30' });
+            if (editOn) badges.push({ label: 'Anti-Edit', cls: 'bg-amber-500/15 text-amber-200 border-amber-500/30' });
+            if (greetingOn) badges.push({ label: 'Welcome', cls: 'bg-violet-500/15 text-violet-200 border-violet-500/30' });
+            if (reactOn) badges.push({ label: 'Auto-React', cls: 'bg-emerald-500/15 text-emerald-200 border-emerald-500/30' });
 
-      {/* Tight Sorted Group List */}
-      <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
-        {groups.length > 0 && (
-          <div className="px-3 py-2 bg-[#0A0E14]/70 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[10px] font-mono text-slate-400">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="w-4 h-4 rounded bg-emerald-500/20 text-emerald-400 font-bold inline-flex items-center justify-center">
-                  R
-                </span>
-                Auto-React
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-4 h-4 rounded bg-sky-500/20 text-sky-400 font-bold inline-flex items-center justify-center">
-                  D
-                </span>
-                Anti-Delete
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-4 h-4 rounded bg-amber-500/20 text-amber-300 font-bold inline-flex items-center justify-center">
-                  E
-                </span>
-                Anti-Edit
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="w-4 h-4 rounded bg-violet-500/20 text-violet-300 font-bold inline-flex items-center justify-center">
-                  W
-                </span>
-                Welcome/Bye (Admin)
-                {!groupGreetingsConfig.masterEnabled && (
-                  <span className="ml-1 px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[9px] font-semibold">
-                    Master OFF
-                  </span>
-                )}
-              </span>
-            </div>
-            <span className="text-slate-500">Tap row for options</span>
-          </div>
-        )}
-
-        {groups.length === 0 ? (
-          <div className="px-5 py-12 text-center space-y-3">
-            <Users className="w-7 h-7 text-slate-500 mx-auto" aria-hidden="true" />
-            <p className="text-sm font-medium text-slate-200">
-              {!connected
-                ? 'Pair WhatsApp to load groups'
-                : groupsLoading
-                ? 'Loading groups...'
-                : 'No groups yet'}
-            </p>
-            {!connected && (
+            return (
               <button
+                key={group.jid}
                 type="button"
-                onClick={onGoToPair}
-                className="min-h-[38px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#052E16]"
+                data-testid={`group-card-${group.jid}`}
+                onClick={() => setSelectedJid(group.jid)}
+                className="w-full text-left rounded-2xl bg-[#111822] hover:bg-[#17212E] border border-slate-800/90 hover:border-emerald-500/35 p-4 transition-all flex items-center gap-4 group"
               >
-                <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                Open Pair
-              </button>
-            )}
-          </div>
-        ) : sortedFilteredGroups.length === 0 ? (
-          <p className="text-xs text-slate-400 py-8 text-center">No matching groups.</p>
-        ) : (
-          <div className="divide-y divide-slate-800/80">
-            {sortedFilteredGroups.map((group) => {
-              const gConfig = config.groups[group.jid] ?? {
-                enabled: false,
-                mode: 'all' as AutoReactMode,
-              };
-              const reactOn = gConfig.enabled;
-              const delOn = Boolean(antiDeleteConfig.groups[group.jid]);
-              const editOn = Boolean(antiEditConfig.groups[group.jid]);
-              const greetingSettings =
-                groupGreetingsConfig.groups[group.jid] ?? createDefaultGroupGreetingSettings();
-              const claim = groupGreetingsConfig.claims[group.jid];
-              const claimedByOther = Boolean(
-                claim &&
-                  connectedAdminJid &&
-                  normalizeAdminJid(claim.adminJid) !== normalizeAdminJid(connectedAdminJid)
-              );
-              const welcomeOn = Boolean(group.isAdmin && !claimedByOther && greetingSettings.enabled);
-              const isExpanded = expandedJid === group.jid;
+                <GroupAvatar group={group} size="md" />
 
-              return (
-                <div key={group.jid} className="transition-colors">
-                  {/* Single Compact Row */}
-                  <div className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-[#17212E]/60">
-                    <button
-                      type="button"
-                      onClick={() => setExpandedJid(isExpanded ? null : group.jid)}
-                      className="flex-1 min-w-0 flex items-center gap-2 text-left py-0.5"
-                    >
-                      <span
-                        className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
-                          group.isAdmin
-                            ? 'bg-emerald-500/15 text-emerald-400'
-                            : 'bg-[#17212E] text-slate-500'
-                        }`}
-                      >
-                        {group.isAdmin ? (
-                          <Crown className="w-3 h-3" aria-hidden="true" />
-                        ) : (
-                          <User className="w-3 h-3" aria-hidden="true" />
-                        )}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium text-slate-100 truncate leading-tight">
-                          {group.subject}
-                        </p>
-                        <p className="text-[10px] font-mono text-slate-500 tabular-nums leading-tight mt-0.5">
-                          {group.participantCount} ·{' '}
-                          {group.isSuperAdmin
-                            ? 'Owner'
-                            : group.isAdmin
-                            ? 'Admin'
-                            : 'Member'}
-                          {reactOn ? ` · ${gConfig.mode === 'all' ? 'All' : 'Reply/@'}` : ''}
-                          {claimedByOther && claim ? ` · W: ${claim.adminName}` : ''}
-                        </p>
-                      </div>
-                    </button>
-
-                    {/* Tight Direct Toggles (R / D / E / W) */}
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        title={`Auto-React ${reactOn ? 'ON' : 'OFF'}`}
-                        aria-label={`Auto-React for ${group.subject}`}
-                        aria-pressed={reactOn}
-                        onClick={() => onUpdateGroup(group.jid, { enabled: !reactOn })}
-                        className={`w-7 h-7 text-[11px] font-mono font-bold rounded-md transition-colors ${
-                          reactOn
-                            ? 'bg-emerald-500 text-[#052E16]'
-                            : 'bg-[#0A0E14] text-slate-500 border border-slate-800 hover:text-slate-300'
-                        }`}
-                      >
-                        R
-                      </button>
-                      <button
-                        type="button"
-                        title={`Anti-Delete ${delOn ? 'ON' : 'OFF'}`}
-                        aria-label={`Anti-Delete for ${group.subject}`}
-                        aria-pressed={delOn}
-                        onClick={() => onUpdateAntiDeleteGroup(group.jid, !delOn)}
-                        className={`w-7 h-7 text-[11px] font-mono font-bold rounded-md transition-colors ${
-                          delOn
-                            ? 'bg-sky-400 text-[#062133]'
-                            : 'bg-[#0A0E14] text-slate-500 border border-slate-800 hover:text-slate-300'
-                        }`}
-                      >
-                        D
-                      </button>
-                      <button
-                        type="button"
-                        title={`Anti-Edit ${editOn ? 'ON' : 'OFF'}`}
-                        aria-label={`Anti-Edit for ${group.subject}`}
-                        aria-pressed={editOn}
-                        onClick={() => onUpdateAntiEditGroup(group.jid, !editOn)}
-                        className={`w-7 h-7 text-[11px] font-mono font-bold rounded-md transition-colors ${
-                          editOn
-                            ? 'bg-amber-400 text-[#1F1402]'
-                            : 'bg-[#0A0E14] text-slate-500 border border-slate-800 hover:text-slate-300'
-                        }`}
-                      >
-                        E
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!group.isAdmin || claimedByOther || !groupGreetingsConfig.masterEnabled}
-                        title={
-                          !group.isAdmin
-                            ? 'Admin only — members cannot turn on Welcome/Goodbye'
-                            : !groupGreetingsConfig.masterEnabled
-                            ? 'Group Greetings master is OFF — turn it ON in Automation → Controls'
-                            : claimedByOther && claim
-                            ? `Already turned ON by admin ${claim.adminName}`
-                            : `Welcome/Goodbye ${welcomeOn ? 'ON' : 'OFF'}`
-                        }
-                        aria-label={`Welcome and Goodbye for ${group.subject}`}
-                        aria-pressed={groupGreetingsConfig.masterEnabled && welcomeOn}
-                        onClick={() =>
-                          void onUpdateGroupGreeting(group.jid, { enabled: !welcomeOn })
-                        }
-                        className={`w-7 h-7 text-[11px] font-mono font-bold rounded-md transition-colors inline-flex items-center justify-center ${
-                          !group.isAdmin || claimedByOther || !groupGreetingsConfig.masterEnabled
-                            ? 'bg-[#0A0E14]/50 text-slate-600 border border-slate-800/60 opacity-50 cursor-not-allowed'
-                            : welcomeOn
-                            ? 'bg-violet-400 text-[#1E1038]'
-                            : 'bg-[#0A0E14] text-slate-500 border border-slate-800 hover:text-violet-300'
-                        }`}
-                      >
-                        {!group.isAdmin || claimedByOther ? (
-                          <Lock className="w-3 h-3" aria-hidden="true" />
-                        ) : (
-                          'W'
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`More options for ${group.subject}`}
-                        onClick={() => setExpandedJid(isExpanded ? null : group.jid)}
-                        className="w-5 h-7 flex items-center justify-center text-slate-500 hover:text-slate-300"
-                      >
-                        <ChevronDown
-                          className={`w-3.5 h-3.5 transition-transform ${
-                            isExpanded ? 'rotate-180' : ''
-                          }`}
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </div>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <h2 className="text-[15px] font-semibold text-slate-100 truncate leading-snug">
+                      {group.subject}
+                    </h2>
+                    <ChevronRight
+                      className="w-4 h-4 text-slate-500 group-hover:text-emerald-400 shrink-0 mt-0.5 transition-colors"
+                      aria-hidden="true"
+                    />
                   </div>
 
-                  {/* Expanded Inline Controls */}
-                  {isExpanded && (
-                    <div className="px-3 pb-3 pt-2 bg-[#0A0E14]/70 border-t border-slate-800/60 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="inline-flex rounded-lg p-0.5 bg-[#111822] border border-slate-800">
-                          <button
-                            type="button"
-                            onClick={() => onUpdateGroup(group.jid, { mode: 'all' })}
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
-                              gConfig.mode === 'all'
-                                ? 'bg-[#17212E] text-emerald-400'
-                                : 'text-slate-500'
-                            }`}
-                          >
-                            <MessageSquare className="w-3 h-3" aria-hidden="true" />
-                            All
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onUpdateGroup(group.jid, { mode: 'reply_or_mention' })
-                            }
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
-                              gConfig.mode === 'reply_or_mention'
-                                ? 'bg-[#17212E] text-emerald-400'
-                                : 'text-slate-500'
-                            }`}
-                          >
-                            <AtSign className="w-3 h-3" aria-hidden="true" />
-                            Reply/@
-                          </button>
-                        </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 tabular-nums">
+                    <span className="inline-flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                      {group.participantCount} members
+                    </span>
+                    <RoleBadge group={group} />
+                    {warnCount > 0 && (
+                      <span className="font-mono text-[10px] text-amber-300">
+                        {warnCount} warning{warnCount === 1 ? '' : 's'}
+                      </span>
+                    )}
+                  </div>
 
-                        <div className="text-[10px] font-mono text-slate-400">
-                          {group.isAdmin ? (
-                            claimedByOther && claim ? (
-                              <span className="text-amber-300">
-                                Handled by admin {claim.adminName}
-                              </span>
-                            ) : !groupGreetingsConfig.masterEnabled ? (
-                              <span className="text-amber-300">
-                                Master OFF — W frozen until enabled in Automation
-                              </span>
-                            ) : welcomeOn ? (
-                              <span className="text-violet-300">
-                                Claimed by you · batch {greetingSettings.batchWindowSeconds}s
-                              </span>
-                            ) : (
-                              <span>Admin group · W available</span>
-                            )
-                          ) : (
-                            <span className="text-slate-500">
-                              Member only · W locked (Admin only)
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {group.isAdmin && !claimedByOther && (
-                        <GroupGreetingInlineEditor
-                          settings={greetingSettings}
-                          masterEnabled={groupGreetingsConfig.masterEnabled}
-                          onSave={(patch) => onUpdateGroupGreeting(group.jid, patch)}
-                        />
-                      )}
-
-                      {(() => {
-                        const sec =
-                          groupSecurityConfig.groups[group.jid] ??
-                          DEFAULT_GROUP_SECURITY_SETTINGS;
-                        const warnMap = groupSecurityConfig.warnings[group.jid] ?? {};
-                        const warnEntries = Object.entries(warnMap);
-                        return (
-                          <div className="rounded-lg bg-[#111822] border border-slate-800/90 p-2.5 space-y-2 text-[11px]">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-slate-200">
-                                Group Security
-                              </span>
-                              <label className="inline-flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                                <span>Warn Limit</span>
-                                <input
-                                  type="number"
-                                  min={1}
-                                  max={20}
-                                  value={sec.warnLimit}
-                                  onChange={(e) => {
-                                    const n = Math.max(
-                                      1,
-                                      Math.min(20, Math.floor(Number(e.target.value) || 3))
-                                    );
-                                    void onUpdateGroupSecurity(group.jid, { warnLimit: n });
-                                  }}
-                                  aria-label={`Warn limit for ${group.subject}`}
-                                  className="w-12 px-1.5 py-0.5 rounded bg-[#0A0E14] border border-slate-800 text-slate-200 tabular-nums"
-                                />
-                              </label>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onUpdateGroupSecurity(group.jid, {
-                                    antiLinkEnabled: !sec.antiLinkEnabled,
-                                  })
-                                }
-                                aria-pressed={sec.antiLinkEnabled}
-                                className={`px-2 py-1 rounded-md font-medium border ${
-                                  sec.antiLinkEnabled
-                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
-                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
-                                }`}
-                              >
-                                Anti-Link {sec.antiLinkEnabled ? 'ON' : 'OFF'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onUpdateGroupSecurity(group.jid, {
-                                    antiBotEnabled: !sec.antiBotEnabled,
-                                  })
-                                }
-                                aria-pressed={sec.antiBotEnabled}
-                                className={`px-2 py-1 rounded-md font-medium border ${
-                                  sec.antiBotEnabled
-                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
-                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
-                                }`}
-                              >
-                                Anti-Bot {sec.antiBotEnabled ? 'ON' : 'OFF'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onUpdateGroupSecurity(group.jid, {
-                                    antiStatusEnabled: !sec.antiStatusEnabled,
-                                  })
-                                }
-                                aria-pressed={sec.antiStatusEnabled}
-                                className={`px-2 py-1 rounded-md font-medium border ${
-                                  sec.antiStatusEnabled
-                                    ? 'bg-rose-500/20 text-rose-200 border-rose-500/40'
-                                    : 'bg-[#0A0E14] text-slate-500 border-slate-800'
-                                }`}
-                              >
-                                Anti-Status {sec.antiStatusEnabled ? 'ON' : 'OFF'}
-                              </button>
-
-                              {warnEntries.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => void onClearGroupWarnings(group.jid)}
-                                  className="ml-auto px-2 py-1 rounded-md font-mono text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/35 hover:bg-amber-500/25"
-                                >
-                                  Reset Warns ({warnEntries.length})
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })()}
+                  {badges.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {badges.map((b) => (
+                        <span
+                          key={b.label}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-medium border ${b.cls}`}
+                        >
+                          {b.label}
+                        </span>
+                      ))}
                     </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">
+                      Tap to view details, automation &amp; protections
+                    </p>
                   )}
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
 
-function GroupGreetingInlineEditor({
-  settings,
-  masterEnabled,
-  onSave,
-}: {
-  settings: GroupGreetingSettings;
-  masterEnabled: boolean;
-  onSave: (patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
-}) {
-  const [welcomeEnabled, setWelcomeEnabled] = useState(settings.welcomeEnabled);
-  const [goodbyeEnabled, setGoodbyeEnabled] = useState(settings.goodbyeEnabled);
-  const [batchWindowSeconds, setBatchWindowSeconds] = useState(settings.batchWindowSeconds);
-  const [welcomeTemplate, setWelcomeTemplate] = useState(settings.welcomeTemplate);
-  const [goodbyeTemplate, setGoodbyeTemplate] = useState(settings.goodbyeTemplate);
-  const [saving, setSaving] = useState(false);
+interface GroupDetailsPageProps {
+  group: WhatsAppGroupSummary;
+  connected: boolean;
+  detailsLoading: boolean;
+  connectedAdminJid: string;
+  autoReactConfig: { enabled: boolean; mode: AutoReactMode };
+  antiDeleteOn: boolean;
+  antiEditOn: boolean;
+  groupGreetingsConfig: GroupGreetingsConfig;
+  groupSecurityConfig: GroupSecurityConfig;
+  onBack: () => void;
+  onRefreshDetails: () => Promise<void>;
+  onUpdateAutoReact: (patch: { enabled?: boolean; mode?: AutoReactMode }) => void;
+  onUpdateAntiDelete: (enabled: boolean) => void;
+  onUpdateAntiEdit: (enabled: boolean) => void;
+  onUpdateGreeting: (patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
+  onUpdateSecurity: (patch: Partial<GroupSecuritySettings>) => Promise<void>;
+  onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
+  onClearWarnings: (member?: string) => Promise<void>;
+}
 
-  const handleSave = async () => {
-    setSaving(true);
-    try {
-      await onSave({
-        welcomeEnabled,
-        goodbyeEnabled,
-        batchWindowSeconds,
-        welcomeTemplate,
-        goodbyeTemplate,
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
+function GroupDetailsPage({
+  group,
+  connected,
+  detailsLoading,
+  connectedAdminJid,
+  autoReactConfig,
+  antiDeleteOn,
+  antiEditOn,
+  groupGreetingsConfig,
+  groupSecurityConfig,
+  onBack,
+  onRefreshDetails,
+  onUpdateAutoReact,
+  onUpdateAntiDelete,
+  onUpdateAntiEdit,
+  onUpdateGreeting,
+  onUpdateSecurity,
+  onUpdateModerationPolicy,
+  onClearWarnings,
+}: GroupDetailsPageProps) {
+  const sec = groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+  const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+  const greetingSettings =
+    groupGreetingsConfig.groups[group.jid] ?? createDefaultGroupGreetingSettings();
+  const claim = groupGreetingsConfig.claims[group.jid];
+  const claimedByOther = Boolean(
+    claim &&
+      connectedAdminJid &&
+      normalizeAdminJid(claim.adminJid) !== normalizeAdminJid(connectedAdminJid)
+  );
+  const warnMap = groupSecurityConfig.warnings[group.jid] ?? {};
+  const warnEntries = Object.entries(warnMap);
+  const groupHistory = (groupSecurityConfig.warningHistory ?? []).filter(
+    (h) => h.groupJid === group.jid
+  );
+
+  const [domainsInput, setDomainsInput] = useState(sec.allowedDomains.join(', '));
+  const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
+  const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
+  const [welcomeOnDraft, setWelcomeOnDraft] = useState(greetingSettings.welcomeEnabled);
+  const [goodbyeOnDraft, setGoodbyeOnDraft] = useState(greetingSettings.goodbyeEnabled);
+  const [batchDraft, setBatchDraft] = useState(greetingSettings.batchWindowSeconds);
+  const [savingGreeting, setSavingGreeting] = useState(false);
+
+  useEffect(() => {
+    setDomainsInput(sec.allowedDomains.join(', '));
+  }, [sec.allowedDomains]);
+
+  useEffect(() => {
+    setWelcomeDraft(greetingSettings.welcomeTemplate);
+    setGoodbyeDraft(greetingSettings.goodbyeTemplate);
+    setWelcomeOnDraft(greetingSettings.welcomeEnabled);
+    setGoodbyeOnDraft(greetingSettings.goodbyeEnabled);
+    setBatchDraft(greetingSettings.batchWindowSeconds);
+  }, [
+    greetingSettings.welcomeTemplate,
+    greetingSettings.goodbyeTemplate,
+    greetingSettings.welcomeEnabled,
+    greetingSettings.goodbyeEnabled,
+    greetingSettings.batchWindowSeconds,
+  ]);
+
+  const createdDate = group.creation
+    ? new Date(group.creation * 1000).toLocaleDateString()
+    : 'Unknown';
+  const groupAge = formatGroupAge(group.creation);
+  const disappearingLabel =
+    group.ephemeralDuration && group.ephemeralDuration > 0
+      ? `${Math.round(group.ephemeralDuration / 86400)} days`
+      : 'Off';
 
   return (
-    <fieldset
-      disabled={!masterEnabled}
-      className={`rounded-lg bg-[#111822] border border-violet-500/25 p-2.5 space-y-2 text-[11px] ${
-        !masterEnabled ? 'opacity-50' : ''
-      }`}
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setWelcomeEnabled((v) => !v)}
-            className={`px-2 py-1 rounded-md font-medium border disabled:cursor-not-allowed ${
-              welcomeEnabled
-                ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
-                : 'bg-[#0A0E14] text-slate-500 border-slate-800'
-            }`}
-          >
-            Welcome {welcomeEnabled ? 'ON' : 'OFF'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setGoodbyeEnabled((v) => !v)}
-            className={`px-2 py-1 rounded-md font-medium border disabled:cursor-not-allowed ${
-              goodbyeEnabled
-                ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
-                : 'bg-[#0A0E14] text-slate-500 border-slate-800'
-            }`}
-          >
-            Goodbye {goodbyeEnabled ? 'ON' : 'OFF'}
-          </button>
-        </div>
-
-        <label className="inline-flex items-center gap-1.5 text-[10px] font-mono text-slate-400">
-          <span>Batch</span>
-          <input
-            type="number"
-            min={5}
-            max={600}
-            value={batchWindowSeconds}
-            onChange={(e) => setBatchWindowSeconds(Number(e.target.value) || 10)}
-            aria-label="Bulk batch window in seconds"
-            title="Default 10s sliding wait — resets whenever another person joins or leaves"
-            className="w-14 px-1.5 py-0.5 rounded bg-[#0A0E14] border border-slate-800 text-slate-200 tabular-nums disabled:cursor-not-allowed"
-          />
-          <span>s</span>
-        </label>
-      </div>
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-        <input
-          type="text"
-          value={welcomeTemplate}
-          onChange={(e) => setWelcomeTemplate(e.target.value)}
-          placeholder="Welcome {mentions} to *{group}*! 👋"
-          aria-label="Welcome message template"
-          className="px-2.5 py-1.5 text-[11px] rounded-md bg-[#0A0E14] border border-slate-800 text-slate-200 focus:outline-none focus:border-violet-400 disabled:cursor-not-allowed"
-        />
-        <input
-          type="text"
-          value={goodbyeTemplate}
-          onChange={(e) => setGoodbyeTemplate(e.target.value)}
-          placeholder="Goodbye {mentions}, take care! 👋"
-          aria-label="Goodbye message template"
-          className="px-2.5 py-1.5 text-[11px] rounded-md bg-[#0A0E14] border border-slate-800 text-slate-200 focus:outline-none focus:border-violet-400 disabled:cursor-not-allowed"
-        />
-      </div>
-
+    <div className="space-y-4">
+      {/* Back Header */}
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] text-slate-500">
-          {masterEnabled ? (
-            <>
-              Tags: <span className="font-mono text-slate-400">{'{mentions}'}</span>,{' '}
-              <span className="font-mono text-slate-400">{'{group}'}</span> · Default 10s sliding batch
-            </>
-          ) : (
-            'Frozen because Group Greetings master is OFF'
-          )}
-        </span>
         <button
           type="button"
-          disabled={saving || !masterEnabled}
-          onClick={() => void handleSave()}
-          className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-violet-400 hover:bg-violet-300 disabled:opacity-50 disabled:cursor-not-allowed text-[#1E1038]"
+          onClick={onBack}
+          className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#111822] hover:bg-[#17212E] border border-slate-800 text-slate-100 transition-colors"
         >
-          {saving ? 'Saving...' : 'Save W'}
+          <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+          Back to Groups
+        </button>
+
+        <button
+          type="button"
+          disabled={!connected || detailsLoading}
+          onClick={() => void onRefreshDetails()}
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl bg-[#111822] hover:bg-[#17212E] border border-slate-800 text-emerald-400 disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${detailsLoading ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          Refresh Live
         </button>
       </div>
-    </fieldset>
+
+      {/* Hero Group Information Card */}
+      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-5 space-y-4">
+        <div className="flex items-start gap-4">
+          <GroupAvatar group={group} size="lg" />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <h1 className="text-lg font-semibold text-slate-100 leading-tight break-words">
+              {group.subject}
+            </h1>
+            <p className="text-[11px] font-mono text-slate-500 break-all">{group.jid}</p>
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              <RoleBadge group={group} />
+              <span className="text-xs text-slate-400 tabular-nums">
+                {group.participantCount} members · {group.adminCount ?? group.admins?.length ?? 0} admins
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {group.description && (
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
+            {group.description}
+          </div>
+        )}
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Creator / Owner</p>
+            <p className="mt-1 font-medium text-slate-200 truncate">
+              {group.ownerName || formatReadablePhone(group.owner)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Created &amp; Age</p>
+            <p className="mt-1 font-medium text-slate-200 tabular-nums">
+              {createdDate} · {groupAge}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Messaging</p>
+            <p className="mt-1 font-medium text-slate-200">
+              {group.announce ? 'Admins only' : 'All members'}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Edit Group Info</p>
+            <p className="mt-1 font-medium text-slate-200">
+              {group.restrict ? 'Admins only' : 'All members'}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Join Approval</p>
+            <p className="mt-1 font-medium text-slate-200">
+              {group.joinApprovalMode ? 'Required' : 'Off'}
+            </p>
+          </div>
+          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+            <p className="text-[10px] font-mono uppercase text-slate-500">Disappearing Timer</p>
+            <p className="mt-1 font-medium text-slate-200 inline-flex items-center gap-1">
+              <Clock className="w-3 h-3 text-slate-500" aria-hidden="true" />
+              {disappearingLabel}
+            </p>
+          </div>
+        </div>
+
+        {group.admins && group.admins.length > 0 && (
+          <div className="space-y-1.5">
+            <p className="text-[11px] font-semibold text-slate-300">
+              Administrators ({group.admins.length})
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {group.admins.map((admin) => (
+                <span
+                  key={admin.jid}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-[#0A0E14] border border-slate-800 text-slate-300"
+                >
+                  {admin.role === 'owner' && (
+                    <Crown className="w-3 h-3 text-amber-300" aria-hidden="true" />
+                  )}
+                  <span className="truncate max-w-[160px]">{admin.name}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Permission Banner for Non-Admins */}
+      {!group.isAdmin && (
+        <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-200">
+          <Lock className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">Ordinary Member — Moderation Unavailable</p>
+            <p className="text-amber-200/80">
+              Your linked WhatsApp account is not an administrator in this group. Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, and Welcome/Goodbye require admin permissions. Silent Anti-Delete and Anti-Edit remain available for your own private recovery.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Group Automation */}
+      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-4">
+        <div className="flex items-center gap-2">
+          <Sparkles className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+          <h2 className="text-sm font-semibold text-slate-100">Group Automation</h2>
+        </div>
+
+        {/* Auto-React */}
+        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-200">Auto-React</p>
+            <p className="text-[11px] text-slate-400">
+              React automatically with random emojis from your pool.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-lg p-0.5 bg-[#111822] border border-slate-800">
+              <button
+                type="button"
+                onClick={() => onUpdateAutoReact({ mode: 'all' })}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                  autoReactConfig.mode === 'all'
+                    ? 'bg-[#17212E] text-emerald-400'
+                    : 'text-slate-500'
+                }`}
+              >
+                <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                All
+              </button>
+              <button
+                type="button"
+                onClick={() => onUpdateAutoReact({ mode: 'reply_or_mention' })}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                  autoReactConfig.mode === 'reply_or_mention'
+                    ? 'bg-[#17212E] text-emerald-400'
+                    : 'text-slate-500'
+                }`}
+              >
+                <AtSign className="w-3 h-3" aria-hidden="true" />
+                Reply/@
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => onUpdateAutoReact({ enabled: !autoReactConfig.enabled })}
+              aria-pressed={autoReactConfig.enabled}
+              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border ${
+                autoReactConfig.enabled
+                  ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
+                  : 'bg-[#111822] text-slate-400 border-slate-800'
+              }`}
+            >
+              {autoReactConfig.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {/* Auto Welcome / Goodbye */}
+        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <UserPlus className="w-4 h-4 text-violet-400 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="text-xs font-semibold text-slate-200">
+                  Auto Welcome &amp; Goodbye
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Supports <span className="font-mono text-slate-300">{'{mentions}'}</span> and{' '}
+                  <span className="font-mono text-slate-300">{'{group}'}</span> placeholders.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={!group.isAdmin || claimedByOther || !groupGreetingsConfig.masterEnabled}
+              onClick={() => void onUpdateGreeting({ enabled: !greetingSettings.enabled })}
+              aria-pressed={greetingSettings.enabled}
+              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border disabled:opacity-45 disabled:cursor-not-allowed ${
+                greetingSettings.enabled && group.isAdmin && !claimedByOther
+                  ? 'bg-violet-400 text-[#1E1038] border-violet-300'
+                  : 'bg-[#111822] text-slate-400 border-slate-800'
+              }`}
+            >
+              {greetingSettings.enabled ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          {!groupGreetingsConfig.masterEnabled && (
+            <p className="text-[11px] text-amber-300">
+              Global Group Greetings master switch is OFF in Automation.
+            </p>
+          )}
+          {claimedByOther && claim && (
+            <p className="text-[11px] text-amber-300">
+              Already managed by admin {claim.adminName}.
+            </p>
+          )}
+
+          {group.isAdmin && !claimedByOther && (
+            <div className="space-y-2.5 pt-1 border-t border-slate-800/80">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWelcomeOnDraft((v) => !v)}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border ${
+                    welcomeOnDraft
+                      ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
+                      : 'bg-[#111822] text-slate-400 border-slate-800'
+                  }`}
+                >
+                  Welcome {welcomeOnDraft ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGoodbyeOnDraft((v) => !v)}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border ${
+                    goodbyeOnDraft
+                      ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
+                      : 'bg-[#111822] text-slate-400 border-slate-800'
+                  }`}
+                >
+                  Goodbye {goodbyeOnDraft ? 'ON' : 'OFF'}
+                </button>
+                <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-400">
+                  <span>Batch</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={600}
+                    value={batchDraft}
+                    onChange={(e) => setBatchDraft(Number(e.target.value) || 10)}
+                    className="w-14 px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-200 tabular-nums"
+                  />
+                  <span>s</span>
+                </label>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="text-[10px] font-mono uppercase text-slate-500">
+                    Welcome Message
+                  </span>
+                  <input
+                    type="text"
+                    value={welcomeDraft}
+                    onChange={(e) => setWelcomeDraft(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[10px] font-mono uppercase text-slate-500">
+                    Goodbye Message
+                  </span>
+                  <input
+                    type="text"
+                    value={goodbyeDraft}
+                    onChange={(e) => setGoodbyeDraft(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  disabled={savingGreeting || !groupGreetingsConfig.masterEnabled}
+                  onClick={async () => {
+                    setSavingGreeting(true);
+                    try {
+                      await onUpdateGreeting({
+                        welcomeEnabled: welcomeOnDraft,
+                        goodbyeEnabled: goodbyeOnDraft,
+                        batchWindowSeconds: batchDraft,
+                        welcomeTemplate: welcomeDraft,
+                        goodbyeTemplate: goodbyeDraft,
+                      });
+                    } finally {
+                      setSavingGreeting(false);
+                    }
+                  }}
+                  className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-violet-400 hover:bg-violet-300 disabled:opacity-50 text-[#1E1038]"
+                >
+                  {savingGreeting ? 'Saving...' : 'Save Templates'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Group Protections (Moderation Shields + Silent Recovery) */}
+      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Shield className="w-4 h-4 text-rose-400" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-slate-100">Anti Protections</h2>
+          </div>
+          <span className="text-[10px] font-mono text-slate-400">
+            Shared limit: {policy.maxWarnings} warns
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {(
+            [
+              {
+                key: 'antiLinkEnabled' as const,
+                title: 'Anti-Link',
+                desc: 'Deletes prohibited links without reposting them and adds 1 shared warning.',
+                on: sec.antiLinkEnabled,
+                adminOnly: true,
+              },
+              {
+                key: 'antiSpamEnabled' as const,
+                title: 'Anti-Spam',
+                desc: `Uses unified policy (${policy.spamRepeatThreshold} repeats / ${policy.spamBurstThreshold} bursts in ${policy.spamWindowSeconds}s).`,
+                on: sec.antiSpamEnabled,
+                adminOnly: true,
+              },
+              {
+                key: 'antiBotEnabled' as const,
+                title: 'Anti-Bot',
+                desc: 'Removes suspected automated bot messages and adds 1 shared warning.',
+                on: sec.antiBotEnabled,
+                adminOnly: true,
+              },
+              {
+                key: 'antiStatusEnabled' as const,
+                title: 'Anti-Status',
+                desc: 'Detects group status mentions and adds 1 shared warning privately.',
+                on: sec.antiStatusEnabled,
+                adminOnly: true,
+              },
+            ]
+          ).map((item) => (
+            <div
+              key={item.key}
+              className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 flex items-start justify-between gap-3"
+            >
+              <div className="space-y-0.5 min-w-0">
+                <p className="text-xs font-semibold text-slate-100">{item.title}</p>
+                <p className="text-[11px] text-slate-400 leading-snug">{item.desc}</p>
+              </div>
+              <button
+                type="button"
+                disabled={item.adminOnly && !group.isAdmin}
+                aria-pressed={item.on}
+                onClick={() => void onUpdateSecurity({ [item.key]: !item.on })}
+                className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  item.on
+                    ? 'bg-rose-500 text-white border-rose-400'
+                    : 'bg-[#111822] text-slate-400 border-slate-800'
+                }`}
+              >
+                {item.on ? 'ON' : 'OFF'}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        {/* Allowed Domains for Anti-Link */}
+        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 space-y-2">
+          <p className="text-xs font-semibold text-slate-200">
+            Anti-Link Allowed Domains
+          </p>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              disabled={!group.isAdmin}
+              value={domainsInput}
+              onChange={(e) => setDomainsInput(e.target.value)}
+              placeholder="e.g. youtube.com, github.com"
+              className="flex-1 min-w-0 min-h-[36px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 placeholder:text-slate-600 disabled:opacity-50"
+            />
+            <button
+              type="button"
+              disabled={!group.isAdmin}
+              onClick={() => {
+                const parsed = domainsInput
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                void onUpdateSecurity({ allowedDomains: parsed });
+              }}
+              className="min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-emerald-400 border border-slate-700 disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+
+        {/* Silent Recovery Features (Separate from moderation shields) */}
+        <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="rounded-xl bg-[#0A0E14] border border-sky-500/20 p-3 flex items-start justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5">
+                <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                Anti-Delete (Private)
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Silently preserves deleted messages for your account only. Never warns or reposts.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-pressed={antiDeleteOn}
+              onClick={() => onUpdateAntiDelete(!antiDeleteOn)}
+              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 ${
+                antiDeleteOn
+                  ? 'bg-sky-400 text-[#062133] border-sky-300'
+                  : 'bg-[#111822] text-slate-400 border-slate-800'
+              }`}
+            >
+              {antiDeleteOn ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="rounded-xl bg-[#0A0E14] border border-amber-500/20 p-3 flex items-start justify-between gap-3">
+            <div className="space-y-0.5 min-w-0">
+              <p className="text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5">
+                <FilePenLine className="w-3.5 h-3.5" aria-hidden="true" />
+                Anti-Edit (Private)
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Silently saves original text before edits for owner inspection. Never warns or reposts.
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-pressed={antiEditOn}
+              onClick={() => onUpdateAntiEdit(!antiEditOn)}
+              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 ${
+                antiEditOn
+                  ? 'bg-amber-400 text-[#1F1402] border-amber-300'
+                  : 'bg-[#111822] text-slate-400 border-slate-800'
+              }`}
+            >
+              {antiEditOn ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Unified Warning Management */}
+      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-amber-400" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Unified Warning Management
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                One shared counter for Anti-Link, Anti-Spam, Anti-Bot, Anti-Status &amp; .warn.
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs font-mono text-slate-300">
+            <span>Max Warns</span>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={policy.maxWarnings}
+              onChange={(e) => {
+                const n = Math.max(1, Math.min(20, Math.floor(Number(e.target.value) || 3)));
+                void onUpdateModerationPolicy({ maxWarnings: n });
+              }}
+              className="w-14 px-2 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums"
+            />
+          </label>
+        </div>
+
+        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-slate-300">
+            Active warned members: <strong className="font-mono text-amber-300">{warnEntries.length}</strong>
+          </span>
+          {warnEntries.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void onClearWarnings()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-amber-500/15 text-amber-200 border border-amber-500/35 hover:bg-amber-500/25"
+            >
+              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+              Reset All Group Warnings
+            </button>
+          )}
+        </div>
+
+        {warnEntries.length > 0 ? (
+          <div className="divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80 overflow-hidden">
+            {warnEntries.map(([memberJid, count]) => (
+              <div
+                key={memberJid}
+                className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-200 truncate">
+                    {formatReadablePhone(memberJid)}
+                  </p>
+                  <p className="text-[11px] font-mono text-amber-300 tabular-nums">
+                    {count} / {policy.maxWarnings} warnings
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void onClearWarnings(memberJid)}
+                  className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-slate-300 border border-slate-700"
+                >
+                  Clear
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500 flex items-center gap-1.5">
+            <Info className="w-3.5 h-3.5" aria-hidden="true" />
+            No active member warnings in this group.
+          </p>
+        )}
+
+        {groupHistory.length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            <p className="text-[11px] font-semibold text-slate-300">Recent Moderation History</p>
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80">
+              {groupHistory.slice(0, 15).map((entry) => (
+                <div key={entry.id} className="px-3 py-2 text-[11px] flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-mono text-amber-300 uppercase">{entry.source}</span>{' '}
+                    <span className="text-slate-200">{entry.memberName || formatReadablePhone(entry.memberJid)}</span>
+                    <span className="text-slate-500"> · {entry.totalWarnings}/{entry.maxWarnings} · {entry.reason}</span>
+                  </div>
+                  <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                    {formatShortTime(entry.timestamp)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
   );
 }

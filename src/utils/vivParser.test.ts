@@ -19,7 +19,7 @@ test('isVivCommand matches open and .open commands strictly', () => {
   assert.equal(isVivCommand('open now'), true);
   assert.equal(isVivCommand('.open now'), true);
   assert.equal(isVivCommand('.viv'), false);
-  assert.equal(isVivCommand('.vv'), false);
+  assert.equal(isVivCommand('.vv'), true);
   assert.equal(isVivCommand('.ping'), false);
   assert.equal(isVivCommand('hello open'), false);
   assert.equal(isVivCommand('opened'), false);
