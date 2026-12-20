@@ -56,6 +56,7 @@ export interface SessionMetadataStore {
     ttlMs: number;
     provider: StorageProviderKind;
     nowMs: number;
+    forceTakeover?: boolean;
   }): Promise<{ acquired: true; metadata: SessionBackupMetadata } | { acquired: false; heldBy: string; expiresAt: string }>;
   releaseLease(uid: string, workerId: string): Promise<void>;
 }
@@ -122,12 +123,14 @@ export class MemorySessionMetadataStore implements SessionMetadataStore {
     ttlMs: number;
     provider: StorageProviderKind;
     nowMs: number;
+    forceTakeover?: boolean;
   }) {
     const nowIso = new Date(params.nowMs).toISOString();
     const existing = this.docs.get(params.uid);
     const leaseExpMs = existing?.leaseExpiresAt ? Date.parse(existing.leaseExpiresAt) : 0;
 
     if (
+      !params.forceTakeover &&
       existing?.leaseWorkerId &&
       existing.leaseWorkerId !== params.workerId &&
       Number.isFinite(leaseExpMs) &&
@@ -297,6 +300,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     ttlMs: number;
     provider: StorageProviderKind;
     nowMs: number;
+    forceTakeover?: boolean;
   }) {
     const db = getAdminFirestore();
     if (!db) return this.fallback.acquireLease(params);
@@ -311,6 +315,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
 
       const leaseExpMs = existing.leaseExpiresAt ? Date.parse(existing.leaseExpiresAt) : 0;
       if (
+        !params.forceTakeover &&
         existing.leaseWorkerId &&
         existing.leaseWorkerId !== params.workerId &&
         Number.isFinite(leaseExpMs) &&
@@ -488,7 +493,7 @@ export class SessionBackupService {
     this.workerId = options.workerId || `phantom-worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
     this.debounceMs = options.debounceMs ?? 15_000;
     this.maxRetainedVersions = Math.max(1, options.maxRetainedVersions ?? 3);
-    this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 120_000);
+    this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 45_000);
   }
 
   private withMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -526,7 +531,12 @@ export class SessionBackupService {
     return { ...this.metrics };
   }
 
-  public async acquireWorkerLease(uid: string, sessionId = 'primary', nowMs = Date.now()) {
+  public async acquireWorkerLease(
+    uid: string,
+    sessionId = 'primary',
+    nowMs = Date.now(),
+    options?: { forceTakeover?: boolean }
+  ) {
     const safeUid = assertValidUid(uid);
     const safeSession = assertValidSessionId(sessionId);
     const result = await this.metadataStore.acquireLease({
@@ -536,12 +546,13 @@ export class SessionBackupService {
       ttlMs: this.leaseTtlMs,
       provider: this.provider.kind,
       nowMs,
+      forceTakeover: Boolean(options?.forceTakeover),
     });
     if (!result.acquired) {
       throw new SessionStorageHttpError(
         409,
         'LEASE_HELD_BY_ANOTHER_WORKER',
-        `Session is currently locked by worker ${result.heldBy} until ${result.expiresAt}.`
+        'Your session is syncing. Please try again in a moment.'
       );
     }
     return result.metadata;
@@ -555,6 +566,11 @@ export class SessionBackupService {
   public async getSessionMetadata(uid: string): Promise<SessionBackupMetadata | null> {
     const safeUid = assertValidUid(uid);
     return this.metadataStore.get(safeUid);
+  }
+
+  public async listAllSessionMetadata(): Promise<SessionBackupMetadata[]> {
+    if (!this.metadataStore.listAll) return [];
+    return this.metadataStore.listAll();
   }
 
   /**

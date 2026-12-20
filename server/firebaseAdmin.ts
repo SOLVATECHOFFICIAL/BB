@@ -7,8 +7,10 @@ import {
 } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
+import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  normalizeFullNameKey,
   validateRegistrationInput,
   type RegistrationInput,
 } from '../src/utils/phoneAuth.ts';
@@ -612,20 +614,33 @@ export async function registerCustomerAccount(
   }
 
   const { fullName, email, phoneNumber, phoneNumberNormalized, password } = validated.data;
+  const normalizedName = normalizeFullNameKey(fullName);
+  const nameHash = crypto.createHash('sha256').update(normalizedName).digest('hex');
   const phoneDocRef = adminDb.collection('phoneRegistry').doc(phoneNumberNormalized);
+  const nameDocRef = adminDb.collection('nameRegistry').doc(nameHash);
 
   const adminAuth = getAuth(adminApp);
   let createdUid: string | null = null;
   let stage: RegistrationStage = 'firestore_phone_check';
 
   try {
-    // Fast pre-check to avoid creating an Auth user when the phone is clearly taken
-    const existingPhone = await phoneDocRef.get();
+    // Fast pre-check to avoid creating an Auth user when the phone or name is clearly taken
+    const [existingPhone, existingName] = await Promise.all([
+      phoneDocRef.get(),
+      nameDocRef.get(),
+    ]);
     if (existingPhone.exists) {
       throw new RegistrationHttpError(
         409,
         'PHONE_ALREADY_IN_USE',
         'This phone number is already registered with another PHANTOM account.'
+      );
+    }
+    if (existingName.exists) {
+      throw new RegistrationHttpError(
+        409,
+        'NAME_ALREADY_IN_USE',
+        'This name is already taken. Please choose a different name.'
       );
     }
 
@@ -643,7 +658,10 @@ export async function registerCustomerAccount(
     const userDocRef = adminDb.collection('users').doc(createdUid);
 
     await adminDb.runTransaction(async (tx) => {
-      const lockedPhone = await tx.get(phoneDocRef);
+      const [lockedPhone, lockedName] = await Promise.all([
+        tx.get(phoneDocRef),
+        tx.get(nameDocRef),
+      ]);
       if (lockedPhone.exists) {
         throw new RegistrationHttpError(
           409,
@@ -651,11 +669,24 @@ export async function registerCustomerAccount(
           'This phone number is already registered with another PHANTOM account.'
         );
       }
+      if (lockedName.exists) {
+        throw new RegistrationHttpError(
+          409,
+          'NAME_ALREADY_IN_USE',
+          'This name is already taken. Please choose a different name.'
+        );
+      }
 
       const now = FieldValue.serverTimestamp();
       tx.create(phoneDocRef, {
         uid: createdUid,
         phoneNumberNormalized,
+        createdAt: now,
+      });
+
+      tx.create(nameDocRef, {
+        uid: createdUid,
+        normalizedName,
         createdAt: now,
       });
 

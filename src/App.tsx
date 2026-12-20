@@ -159,7 +159,7 @@ function loadSavedTab(): AppTabId {
   } catch {
     // Ignore storage issues
   }
-  return 'groups';
+  return 'pair';
 }
 
 export default function App() {
@@ -1664,10 +1664,6 @@ export default function App() {
           serverNowMs={serverTickNow}
           onSignOut={() => void signOutUser()}
           onNavigateTab={setActiveTab}
-          notifications={notifications}
-          unreadNotificationCount={unreadNotificationCount}
-          onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
-          onMarkAllNotificationsRead={() => void handleMarkAllNotificationsRead()}
         />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10">

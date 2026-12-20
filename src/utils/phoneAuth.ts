@@ -109,6 +109,13 @@ export function validateFullName(rawName: string): string | null {
   return null;
 }
 
+export function normalizeFullNameKey(rawName: string): string {
+  return String(rawName ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
 export function validateEmail(rawEmail: string): string | null {
   const email = String(rawEmail ?? '').trim().toLowerCase();
   if (!email) return 'Enter your email address.';

@@ -257,7 +257,7 @@ test('customer isolation, concurrent write serialization, worker lease lock, out
   // Worker lease lock prevents worker-B from taking over active session
   await assert.rejects(
     () => workerB.acquireWorkerLease('cust_iso', 'primary'),
-    /locked by worker/
+    /session is syncing/i
   );
 
   // Releasing lease lets worker-B acquire cleanly

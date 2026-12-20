@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Bell,
   CalendarClock,
-  CheckCheck,
   ChevronDown,
   CreditCard,
   LogOut,
@@ -20,7 +18,6 @@ import {
   formatCountdownMMSS,
   formatRemainingTime,
   getSubscriptionStatusLabel,
-  type CustomerNotification,
   type CustomerSubscription,
   type SubscriptionStatus,
 } from '../utils/subscription';
@@ -40,10 +37,6 @@ interface AppHeaderProps {
   serverNowMs?: number;
   onSignOut: () => void;
   onNavigateTab: (tab: AppTabId) => void;
-  notifications?: CustomerNotification[];
-  unreadNotificationCount?: number;
-  onMarkNotificationRead?: (id: string) => void;
-  onMarkAllNotificationsRead?: () => void;
 }
 
 export function AppHeader({
@@ -59,33 +52,20 @@ export function AppHeader({
   serverNowMs,
   onSignOut,
   onNavigateTab,
-  notifications = [],
-  unreadNotificationCount = 0,
-  onMarkNotificationRead,
-  onMarkAllNotificationsRead,
 }: AppHeaderProps) {
   const [profileOpen, setProfileOpen] = useState(false);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [browserPerm, setBrowserPerm] = useState<string>(() =>
-    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'denied'
-  );
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const notifRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!profileOpen && !notifOpen) return;
+    if (!profileOpen) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
         setProfileOpen(false);
-      }
-      if (notifRef.current && !notifRef.current.contains(event.target as Node)) {
-        setNotifOpen(false);
       }
     };
     const handleEsc = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setProfileOpen(false);
-        setNotifOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -94,17 +74,7 @@ export function AppHeader({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleEsc);
     };
-  }, [profileOpen, notifOpen]);
-
-  const handleEnableBrowserAlerts = async () => {
-    if (typeof window === 'undefined' || !('Notification' in window)) return;
-    try {
-      const result = await Notification.requestPermission();
-      setBrowserPerm(result);
-    } catch {
-      // Ignore permission request errors
-    }
-  };
+  }, [profileOpen]);
 
   const connection = getConnectionSummary(state, serverOnline);
   const activeMeta = PHANTOM_NAV_ITEMS.find((item) => item.id === activeTab);
@@ -115,7 +85,7 @@ export function AppHeader({
       ? 'Notifications'
       : activeTab === 'settings'
       ? 'Settings'
-      : activeMeta?.label ?? 'Groups';
+      : activeMeta?.label ?? 'Pair';
   const customerName =
     customerProfile?.fullName ||
     state.connectedUser?.name ||
@@ -184,7 +154,7 @@ export function AppHeader({
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={() => onNavigateTab('groups')}
+            onClick={() => onNavigateTab('pair')}
             className="flex lg:hidden items-center gap-2.5 shrink-0 rounded-lg"
           >
             <PhantomLogo size="sm" />
@@ -216,138 +186,8 @@ export function AppHeader({
           </div>
         </div>
 
-        {/* Right: Notification Center + Account Profile Trigger */}
+        {/* Right: Account Profile Trigger */}
         <div className="flex items-center gap-2 shrink-0">
-          <div className="relative" ref={notifRef}>
-            <button
-              type="button"
-              data-testid="notification-bell-trigger"
-              aria-label="Notifications"
-              aria-expanded={notifOpen}
-              onClick={() => {
-                setNotifOpen((open) => !open);
-                setProfileOpen(false);
-              }}
-              className="relative w-10 h-10 rounded-full bg-[#12121A] hover:bg-[#181824] border border-zinc-800 hover:border-[#8B5CF6]/45 flex items-center justify-center text-zinc-300 hover:text-white transition-colors"
-            >
-              <Bell className="w-4 h-4" aria-hidden="true" />
-              {unreadNotificationCount > 0 && (
-                <span
-                  data-testid="notification-unread-badge"
-                  className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#8B5CF6] text-[10px] font-bold text-white flex items-center justify-center tabular-nums ring-2 ring-[#0D0D14]"
-                >
-                  {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
-                </span>
-              )}
-            </button>
-
-            {notifOpen && (
-              <div
-                role="dialog"
-                aria-label="Notifications"
-                data-testid="notification-popover"
-                className="absolute right-0 mt-2 w-[300px] sm:w-[360px] rounded-2xl phantom-panel-accent p-3.5 space-y-3 z-50 phantom-view-enter"
-              >
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-zinc-800">
-                  <span className="text-xs font-semibold text-white">
-                    Notifications{' '}
-                    {unreadNotificationCount > 0 && (
-                      <span className="text-[#C4B5FD] tabular-nums">
-                        ({unreadNotificationCount} unread)
-                      </span>
-                    )}
-                  </span>
-                  {unreadNotificationCount > 0 && onMarkAllNotificationsRead && (
-                    <button
-                      type="button"
-                      onClick={() => onMarkAllNotificationsRead()}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A78BFA] hover:text-[#C4B5FD]"
-                    >
-                      <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                      Mark all read
-                    </button>
-                  )}
-                </div>
-
-                {browserPerm === 'default' && (
-                  <button
-                    type="button"
-                    onClick={() => void handleEnableBrowserAlerts()}
-                    className="w-full min-h-[34px] px-3 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/30 text-[11px] font-medium text-[#C4B5FD] transition-colors"
-                  >
-                    Enable browser notifications
-                  </button>
-                )}
-
-                <div className="max-h-[300px] overflow-y-auto terminal-scroll space-y-2 pr-0.5">
-                  {notifications.length === 0 ? (
-                    <p className="text-xs text-zinc-400 text-center py-6">
-                      No notifications yet.
-                    </p>
-                  ) : (
-                    notifications.map((n) => (
-                      <div
-                        key={n.id}
-                        className={`rounded-xl p-3 border text-xs space-y-1 transition-colors ${
-                          n.read
-                            ? 'bg-[#12121A] border-zinc-800/70 text-zinc-400'
-                            : n.severity === 'important'
-                            ? 'bg-[#1B142C] border-[#8B5CF6]/55 text-zinc-100'
-                            : 'bg-[#161622] border-zinc-700/80 text-zinc-200'
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!n.read && onMarkNotificationRead) {
-                                onMarkNotificationRead(n.id);
-                              }
-                              if (n.linkTab) {
-                                onNavigateTab(n.linkTab as AppTabId);
-                                setNotifOpen(false);
-                              }
-                            }}
-                            className="text-left min-w-0 flex-1 space-y-0.5"
-                          >
-                            <p className="font-semibold text-white truncate">{n.title}</p>
-                            <p className="text-[11px] leading-relaxed text-zinc-300">
-                              {n.message}
-                            </p>
-                          </button>
-                          {!n.read && onMarkNotificationRead && (
-                            <button
-                              type="button"
-                              onClick={() => onMarkNotificationRead(n.id)}
-                              className="text-[10px] font-medium text-[#A78BFA] hover:text-white shrink-0"
-                            >
-                              Read
-                            </button>
-                          )}
-                        </div>
-                        {n.createdAt && (
-                          <p className="text-[10px] text-zinc-500 tabular-nums">
-                            {new Date(n.createdAt).toLocaleString()}
-                          </p>
-                        )}
-                      </div>
-                    ))
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onNavigateTab('notifications');
-                    setNotifOpen(false);
-                  }}
-                  className="w-full min-h-[34px] px-3 rounded-lg bg-[#181824] hover:bg-[#202030] border border-zinc-800 text-[11px] font-medium text-zinc-200 transition-colors"
-                >
-                  View all & alert settings
-                </button>
-              </div>
-            )}
-          </div>
-
           <div className="relative shrink-0" ref={menuRef}>
           <button
             type="button"

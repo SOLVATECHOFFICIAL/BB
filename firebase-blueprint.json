@@ -284,11 +284,71 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["recipientRole", "type", "title", "message", "severity", "read", "createdAt"]
+    },
+    "NameRegistryEntry": {
+      "title": "NameRegistryEntry",
+      "description": "Server-only uniqueness lock document keyed by SHA-256 hash of normalized lowercase full name.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "normalizedName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "normalizedName", "createdAt"]
+    },
+    "GroupSharedConfig": {
+      "title": "GroupSharedConfig",
+      "description": "Server-only shared WhatsApp group settings, toggles, and persistent member warnings synchronized across all PHANTOM admins in the group.",
+      "type": "object",
+      "properties": {
+        "groupJid": { "type": "string" },
+        "security": { "type": "object" },
+        "greetings": { "type": "object" },
+        "antiDeleteEnabled": { "type": "boolean" },
+        "antiEditEnabled": { "type": "boolean" },
+        "autoReact": { "type": "object" },
+        "warnings": { "type": "object" },
+        "warningHistory": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupJid", "updatedAt"]
+    },
+    "GroupEventClaim": {
+      "title": "GroupEventClaim",
+      "description": "Server-only atomic transaction claim ensuring only one randomly elected admin acts on a shared group event.",
+      "type": "object",
+      "properties": {
+        "groupJid": { "type": "string" },
+        "kind": { "type": "string", "enum": ["welcome", "goodbye", "moderate", "autoreact", "antidelete", "antiedit"] },
+        "ownerUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupJid", "kind", "ownerUid", "createdAt", "expiresAt"]
+    },
+    "UserBotConfig": {
+      "title": "UserBotConfig",
+      "description": "Server-only persistent per-user bot toggles and automation preferences preserved across disconnects and license renewals.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "antiDeleteDirectEnabled": { "type": "boolean" },
+        "antiEditDirectEnabled": { "type": "boolean" },
+        "autoReactEmojis": { "type": "array" },
+        "statusAutomationConfig": { "type": "object" },
+        "autoReplyConfig": { "type": "object" },
+        "greetingsMasterEnabled": { "type": "boolean" },
+        "offlineBackupConfig": { "type": "object" },
+        "spamDelayMs": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Private customer profiles." },
     "/phoneRegistry/{phoneE164}": { "schema": { "$ref": "#/entities/PhoneRegistryEntry" }, "description": "Server-only E.164 phone uniqueness locks." },
+    "/nameRegistry/{nameHash}": { "schema": { "$ref": "#/entities/NameRegistryEntry" }, "description": "Server-only normalized full name uniqueness locks." },
     "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Trusted administrator anchor records." },
     "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Central subscription plans readable by verified users; writable only by trusted admin backend." },
     "/appConfig/paymentDetails": { "schema": { "$ref": "#/entities/PaymentDetailsConfig" }, "description": "Central manual bank transfer details readable by verified users; writable only by trusted admin backend." },
@@ -301,6 +361,9 @@
     "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
     "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." },
     "/suspensionHistory/{entryId}": { "schema": { "$ref": "#/entities/SuspensionHistoryEntry" }, "description": "Immutable suspension and reinstatement history readable by owner/admin; writable only by trusted backend." },
-    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." }
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." },
+    "/groupSharedConfigs/{groupDocId}": { "schema": { "$ref": "#/entities/GroupSharedConfig" }, "description": "Server-only shared WhatsApp group settings and persistent member warnings." },
+    "/groupEventClaims/{claimId}": { "schema": { "$ref": "#/entities/GroupEventClaim" }, "description": "Server-only atomic claims for random single-admin group action execution." },
+    "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Server-only persistent per-user bot configuration toggles." }
   }
 }

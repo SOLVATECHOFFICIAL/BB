@@ -21,6 +21,16 @@ import pino from 'pino';
 import QRCode from 'qrcode';
 import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
 import {
+  appendSharedWarningHistory,
+  claimRandomGroupAction,
+  clearSharedGroupWarnings,
+  getSharedGroupStatesBatch,
+  incrementSharedGroupWarning,
+  loadUserBotConfig,
+  saveSharedGroupPatch,
+  saveUserBotConfigPatch,
+} from './groupSharedStateService.ts';
+import {
   type UnwrappedViewOnceMedia,
   type VivMediaType,
   extractMessageText,
@@ -751,6 +761,9 @@ export class BaileysManager {
   private contactsPersistTimer: NodeJS.Timeout | null = null;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
   private manualDisconnect = false;
+  private reconnectAttempts = 0;
+  private groupFetchAuthFailCount = 0;
+  private failedArchiveIds = new Set<string>();
   private sessionSeq = 0;
   private currentWaVersion: string | null = null;
   private botUpdating = false;
@@ -2215,10 +2228,7 @@ export class BaileysManager {
     this.statusProcessedIds.clear();
     this.antiEditProcessedIds.clear();
     this.antiEditLogs = [];
-    this.antiEditConfig = { directChatsEnabled: false, groups: {} };
     this.statusAutomationLogs = [];
-    this.statusAutomationConfig = { ...DEFAULT_STATUS_AUTOMATION_CONFIG };
-    this.autoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] };
     this.autoReplyLogs = [];
     this.autoReplyCooldowns.clear();
     this.autoReplySentIds.clear();
@@ -2227,10 +2237,8 @@ export class BaileysManager {
     this.botDeletedIds.clear();
     this.antiDeleteProcessedIds.clear();
     this.antiDeleteLogs = [];
-    this.antiDeleteConfig = { directChatsEnabled: false, groups: {} };
     this.contactDirectory.clear();
     this.lidToPn.clear();
-    this.autoReactConfig = { emojis: [], groups: {} };
     this.decryptedMedia = [];
     this.vivLogs = [];
     this.hasSavedSession = false;
@@ -2481,18 +2489,21 @@ export class BaileysManager {
       }
     }
     if (!registered) {
-      // Fallback: if user mistakenly tapped Repair Link and wiped active creds,
-      // automatically recover the most recent archived session without a code!
+      // Try every valid archived session candidate before declaring the link gone
       await this.loadSessionsIndex();
-      const candidate = this.savedSessions.find(
-        (s) => s.hasValidCreds && s.status !== 'expired'
+      const candidates = this.savedSessions.filter(
+        (s) => s.hasValidCreds && s.status !== 'expired' && !this.failedArchiveIds.has(s.id)
       );
-      if (candidate) {
-        return this.restoreAndReconnectSession(candidate.id);
+      for (const candidate of candidates) {
+        try {
+          return await this.restoreAndReconnectSession(candidate.id);
+        } catch {
+          this.failedArchiveIds.add(candidate.id);
+        }
       }
       this.hasSavedSession = false;
       this.removedFromPhone = true;
-      this.lastError = 'No active WhatsApp link saved. Tap Pair Phone or QR Code to link again.';
+      this.lastError = 'WhatsApp disconnected. Please pair again.';
       this.status = 'disconnected';
       this.emitState();
       throw new Error(this.lastError);
@@ -2931,6 +2942,9 @@ export class BaileysManager {
         this.hasSavedSession = true;
         this.hasEverConnected = true;
         this.removedFromPhone = false;
+        this.reconnectAttempts = 0;
+        this.groupFetchAuthFailCount = 0;
+        this.failedArchiveIds.clear();
         this.lastConnectedAt = new Date().toISOString();
         this.connectedUser = {
           jid: ownerJid,
@@ -2979,6 +2993,36 @@ export class BaileysManager {
         void this.persistOfflineBackupConfig();
 
         if (unlinkedFromPhone) {
+          // For badSession/multideviceMismatch, attempt any remaining valid saved archive first
+          if (statusCode !== DisconnectReason.loggedOut) {
+            await this.loadSessionsIndex();
+            const fallbackCandidate = this.savedSessions.find(
+              (s) =>
+                s.hasValidCreds &&
+                s.status !== 'expired' &&
+                !this.failedArchiveIds.has(s.id)
+            );
+            if (fallbackCandidate) {
+              this.failedArchiveIds.add(fallbackCandidate.id);
+              this.status = 'connecting';
+              this.lastError = 'Reconnecting using saved session...';
+              this.emitState();
+              this.clearTimers();
+              this.reconnectTimer = setTimeout(() => {
+                if (this.disposed || this.manualDisconnect) return;
+                void this.restoreAndReconnectSession(fallbackCandidate.id).catch(() => {
+                  this.removedFromPhone = true;
+                  this.hasSavedSession = false;
+                  this.status = 'disconnected';
+                  this.lastError = 'WhatsApp disconnected. Please pair again.';
+                  this.emitState();
+                  this.sessionLifecycleListener?.onRevoked?.(this.lastError);
+                });
+              }, 1500);
+              return;
+            }
+          }
+
           await this.backupCurrentSession({
             markExpired: true,
             reason: 'Removed from WhatsApp on phone — code needed',
@@ -2989,8 +3033,7 @@ export class BaileysManager {
           this.pairingCode = null;
           this.pairingTargetPhone = null;
           this.pairingConfirmedByServer = false;
-          this.lastError =
-            'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing below using your registered phone number or QR code.';
+          this.lastError = 'WhatsApp disconnected. Please pair again.';
           this.hasSavedSession = false;
           this.emitState();
           this.sessionLifecycleListener?.onRevoked?.(this.lastError);
@@ -2999,11 +3042,13 @@ export class BaileysManager {
         }
 
         if (shouldReconnect) {
+          const delayMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(this.reconnectAttempts, 5)));
+          this.reconnectAttempts += 1;
           this.status = 'connecting';
           this.lastError =
             statusCode === DisconnectReason.restartRequired
               ? null
-              : 'Connection interrupted — reconnecting to WhatsApp...';
+              : 'Reconnecting to WhatsApp...';
           this.emitState();
           this.clearTimers();
           const stillWaitingForPairingQr = Boolean(
@@ -3018,10 +3063,10 @@ export class BaileysManager {
                   : { mode: 'qr' }
               );
             }
-          }, 1500);
+          }, delayMs);
         } else if (!this.manualDisconnect) {
           this.status = 'disconnected';
-          this.lastError = 'WhatsApp closed this connection. Tap Reconnect to wake your session.';
+          this.lastError = 'WhatsApp connection paused. Tap Reconnect.';
           this.emitState();
           this.settlePendingPairingError(new Error(this.lastError));
         }
@@ -3998,12 +4043,90 @@ export class BaileysManager {
         return a.subject.localeCompare(b.subject, undefined, { sensitivity: 'base' });
       });
 
+      this.groupFetchAuthFailCount = 0;
+
+      // Hydrate shared Firestore group settings & persistent warnings so all admins see identical state
+      // and all ON buttons / warning counts survive disconnects, re-pairs, and license expirations.
+      const sharedStates = await getSharedGroupStatesBatch(list.map((g) => g.jid));
+      if (sharedStates.size > 0) {
+        const nextSecGroups = { ...this.groupSecurityConfig.groups };
+        const nextWarnings = { ...this.groupSecurityConfig.warnings };
+        const mergedHistoryMap = new Map<string, WarningHistoryEntry>();
+        for (const h of this.groupSecurityConfig.warningHistory || []) {
+          if (h?.id) mergedHistoryMap.set(h.id, h);
+        }
+        const nextGreetingsGroups = { ...this.groupGreetingsConfig.groups };
+        const nextAdGroups = { ...this.antiDeleteConfig.groups };
+        const nextAeGroups = { ...this.antiEditConfig.groups };
+        const nextArGroups = { ...this.autoReactConfig.groups };
+
+        for (const [jid, shared] of sharedStates.entries()) {
+          nextSecGroups[jid] = shared.security;
+          if (Object.keys(shared.warnings).length > 0) {
+            nextWarnings[jid] = shared.warnings;
+          } else {
+            delete nextWarnings[jid];
+          }
+          for (const h of shared.warningHistory) {
+            if (h?.id) mergedHistoryMap.set(h.id, h);
+          }
+          nextGreetingsGroups[jid] = shared.greetings;
+          nextAdGroups[jid] = shared.antiDeleteEnabled;
+          nextAeGroups[jid] = shared.antiEditEnabled;
+          nextArGroups[jid] = shared.autoReact;
+        }
+
+        const mergedHistory = Array.from(mergedHistoryMap.values())
+          .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+          .slice(0, MAX_WARNING_HISTORY_ENTRIES);
+
+        this.groupSecurityConfig = {
+          ...this.groupSecurityConfig,
+          groups: nextSecGroups,
+          warnings: nextWarnings,
+          warningHistory: mergedHistory,
+        };
+        this.groupGreetingsConfig = {
+          ...this.groupGreetingsConfig,
+          groups: nextGreetingsGroups,
+        };
+        this.antiDeleteConfig = {
+          ...this.antiDeleteConfig,
+          groups: nextAdGroups,
+        };
+        this.antiEditConfig = {
+          ...this.antiEditConfig,
+          groups: nextAeGroups,
+        };
+        this.autoReactConfig = {
+          ...this.autoReactConfig,
+          groups: nextArGroups,
+        };
+      }
+
       this.groups = list;
       this.groupsLastUpdatedAt = new Date().toISOString();
       void this.persistGroupParticipantsSnapshot();
     } catch (err) {
-      this.lastError =
-        err instanceof Error ? err.message : 'Failed to load WhatsApp groups.';
+      const errStatusCode = (err as { output?: { statusCode?: number }; data?: number } | undefined)
+        ?.output?.statusCode;
+      const errMsg = err instanceof Error ? err.message : 'Failed to load WhatsApp groups.';
+      const looksUnlinked =
+        errStatusCode === DisconnectReason.loggedOut ||
+        errStatusCode === 401 ||
+        /logged out|connection closed.*401|not authorized/i.test(errMsg);
+      if (looksUnlinked) {
+        this.groupFetchAuthFailCount += 1;
+        if (this.groupFetchAuthFailCount >= 2) {
+          this.removedFromPhone = true;
+          this.hasSavedSession = false;
+          this.status = 'disconnected';
+          this.lastError = 'WhatsApp disconnected. Please pair again.';
+          this.sessionLifecycleListener?.onRevoked?.(this.lastError);
+        }
+      } else {
+        this.lastError = errMsg;
+      }
     } finally {
       this.groupsLoading = false;
       this.emitState();
@@ -4021,6 +4144,7 @@ export class BaileysManager {
       emojis: parsed,
     };
     await this.persistAutoReactConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { autoReactEmojis: parsed });
     this.emitState();
     return this.getSnapshot();
   }
@@ -4056,6 +4180,9 @@ export class BaileysManager {
       },
     };
     await this.persistAutoReactConfig();
+    void saveSharedGroupPatch(chatJid, {
+      autoReact: { enabled: nextEnabled, mode: nextMode },
+    });
     this.emitState();
     return this.getSnapshot();
   }
@@ -4066,27 +4193,32 @@ export class BaileysManager {
     mode?: AutoReactMode;
   }): Promise<WhatsAppStateSnapshot> {
     const nextGroups = { ...this.autoReactConfig.groups };
+    const touched: Array<[string, { enabled: boolean; mode: AutoReactMode }]> = [];
     for (const jid of params.jids) {
       if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
       const existing = nextGroups[jid] ?? {
         enabled: false,
         mode: 'all' as AutoReactMode,
       };
-      nextGroups[jid] = {
+      const entry = {
         enabled: typeof params.enabled === 'boolean' ? params.enabled : existing.enabled,
-        mode:
-          params.mode === 'reply_or_mention'
-            ? 'reply_or_mention'
-            : params.mode === 'all'
-            ? 'all'
-            : existing.mode,
+        mode: (params.mode === 'reply_or_mention'
+          ? 'reply_or_mention'
+          : params.mode === 'all'
+          ? 'all'
+          : existing.mode) as AutoReactMode,
       };
+      nextGroups[jid] = entry;
+      touched.push([jid, entry]);
     }
     this.autoReactConfig = {
       ...this.autoReactConfig,
       groups: nextGroups,
     };
     await this.persistAutoReactConfig();
+    for (const [jid, entry] of touched) {
+      void saveSharedGroupPatch(jid, { autoReact: entry });
+    }
     this.emitState();
     return this.getSnapshot();
   }
@@ -4133,6 +4265,14 @@ export class BaileysManager {
 
     const senderJid = msg.key.participant || chatJid;
     const chatLabel = this.groupNames.get(chatJid) || chatJid;
+
+    const elected = await claimRandomGroupAction({
+      groupJid: chatJid,
+      kind: 'autoreact',
+      eventKey: msgId,
+      ownerUid: this.ownerUid,
+    });
+    if (!elected) return;
 
     try {
       await sock.sendMessage(chatJid, {
@@ -4487,6 +4627,7 @@ export class BaileysManager {
       directChatsEnabled: Boolean(enabled),
     };
     await this.persistAntiDeleteConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { antiDeleteDirectEnabled: Boolean(enabled) });
     this.emitState();
     return this.getSnapshot();
   }
@@ -4506,6 +4647,7 @@ export class BaileysManager {
       },
     };
     await this.persistAntiDeleteConfig();
+    void saveSharedGroupPatch(chatJid, { antiDeleteEnabled: Boolean(enabled) });
     this.emitState();
     return this.getSnapshot();
   }
@@ -4515,15 +4657,20 @@ export class BaileysManager {
     enabled: boolean;
   }): Promise<WhatsAppStateSnapshot> {
     const nextGroups = { ...this.antiDeleteConfig.groups };
+    const touched: string[] = [];
     for (const jid of params.jids) {
       if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
       nextGroups[jid] = Boolean(params.enabled);
+      touched.push(jid);
     }
     this.antiDeleteConfig = {
       ...this.antiDeleteConfig,
       groups: nextGroups,
     };
     await this.persistAntiDeleteConfig();
+    for (const jid of touched) {
+      void saveSharedGroupPatch(jid, { antiDeleteEnabled: Boolean(params.enabled) });
+    }
     this.emitState();
     return this.getSnapshot();
   }
@@ -4729,6 +4876,15 @@ export class BaileysManager {
     }
 
     const isGroup = chatJid.endsWith('@g.us');
+    if (isGroup) {
+      const elected = await claimRandomGroupAction({
+        groupJid: chatJid,
+        kind: 'antidelete',
+        eventKey: targetId,
+        ownerUid: this.ownerUid,
+      });
+      if (!elected) return;
+    }
     const groupName = isGroup
       ? this.groupNames.get(chatJid) ||
         (await this.resolveGroupLabel(sock, chatJid)).replace(/\s*\([^)]+@g\.us\)$/, '')
@@ -5122,6 +5278,49 @@ export class BaileysManager {
       }
     } catch {
       // Ignore corrupt group security config
+    }
+
+    // Hydrate persistent per-user toggles from Firestore so settings survive restarts/re-pairs
+    const remoteUserConfig = await loadUserBotConfig(this.ownerUid);
+    if (remoteUserConfig) {
+      if (typeof remoteUserConfig.antiDeleteDirectEnabled === 'boolean') {
+        this.antiDeleteConfig = {
+          ...this.antiDeleteConfig,
+          directChatsEnabled: remoteUserConfig.antiDeleteDirectEnabled,
+        };
+      }
+      if (typeof remoteUserConfig.antiEditDirectEnabled === 'boolean') {
+        this.antiEditConfig = {
+          ...this.antiEditConfig,
+          directChatsEnabled: remoteUserConfig.antiEditDirectEnabled,
+        };
+      }
+      if (Array.isArray(remoteUserConfig.autoReactEmojis)) {
+        this.autoReactConfig = {
+          ...this.autoReactConfig,
+          emojis: remoteUserConfig.autoReactEmojis,
+        };
+      }
+      if (remoteUserConfig.statusAutomationConfig) {
+        this.statusAutomationConfig = remoteUserConfig.statusAutomationConfig;
+      }
+      if (remoteUserConfig.autoReplyConfig) {
+        this.autoReplyConfig = remoteUserConfig.autoReplyConfig;
+      }
+      if (typeof remoteUserConfig.greetingsMasterEnabled === 'boolean') {
+        this.groupGreetingsConfig = {
+          ...this.groupGreetingsConfig,
+          masterEnabled: remoteUserConfig.greetingsMasterEnabled,
+        };
+      }
+      if (remoteUserConfig.offlineBackupConfig) {
+        this.offlineBackupConfig = remoteUserConfig.offlineBackupConfig;
+      }
+      if (typeof remoteUserConfig.spamDelayMs === 'number') {
+        const delayMs = clampSpamDelayMs(remoteUserConfig.spamDelayMs);
+        this.spamSettings = { ...this.spamSettings, delayMs };
+        this.spamStatus = { ...this.spamStatus, delayMs };
+      }
     }
 
     try {
@@ -5619,6 +5818,7 @@ export class BaileysManager {
       directChatsEnabled: Boolean(enabled),
     };
     await this.persistAntiEditConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { antiEditDirectEnabled: Boolean(enabled) });
     this.emitState();
     return this.getSnapshot();
   }
@@ -5638,6 +5838,7 @@ export class BaileysManager {
       },
     };
     await this.persistAntiEditConfig();
+    void saveSharedGroupPatch(chatJid, { antiEditEnabled: Boolean(enabled) });
     this.emitState();
     return this.getSnapshot();
   }
@@ -5647,15 +5848,20 @@ export class BaileysManager {
     enabled: boolean;
   }): Promise<WhatsAppStateSnapshot> {
     const nextGroups = { ...this.antiEditConfig.groups };
+    const touched: string[] = [];
     for (const jid of params.jids) {
       if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
       nextGroups[jid] = Boolean(params.enabled);
+      touched.push(jid);
     }
     this.antiEditConfig = {
       ...this.antiEditConfig,
       groups: nextGroups,
     };
     await this.persistAntiEditConfig();
+    for (const jid of touched) {
+      void saveSharedGroupPatch(jid, { antiEditEnabled: Boolean(params.enabled) });
+    }
     this.emitState();
     return this.getSnapshot();
   }
@@ -5668,6 +5874,9 @@ export class BaileysManager {
       this.statusAutomationConfig
     );
     await this.persistStatusAutomationConfig();
+    void saveUserBotConfigPatch(this.ownerUid, {
+      statusAutomationConfig: this.statusAutomationConfig,
+    });
     this.emitState();
     return this.getSnapshot();
   }
@@ -5680,6 +5889,7 @@ export class BaileysManager {
         JSON.stringify(this.autoReplyConfig, null, 2),
         'utf8'
       );
+      void saveUserBotConfigPatch(this.ownerUid, { autoReplyConfig: this.autoReplyConfig });
     } catch {
       // Ignore disk write issues
     }
@@ -5874,11 +6084,6 @@ export class BaileysManager {
     if (!settings?.enabled) return false;
     const group = this.groups.find((g) => g.jid === groupJid);
     if (!group?.isAdmin) return false;
-    const { jid: me } = this.getConnectedAdminIdentity();
-    const claim = this.groupGreetingsConfig.claims[groupJid];
-    if (claim && normalizeAdminJid(claim.adminJid) !== normalizeAdminJid(me)) {
-      return false;
-    }
     return true;
   }
 
@@ -6018,7 +6223,7 @@ export class BaileysManager {
       });
 
       for (const plan of plans) {
-      // Final admin + single-claim gate right before sending
+      // Final admin gate + random single-admin election across all PHANTOM admins in the group
       if (!this.isGreetingActiveForMyAdmin(plan.groupJid)) {
         this.pushGreetingLog({
           groupJid: plan.groupJid,
@@ -6029,7 +6234,28 @@ export class BaileysManager {
           participants: plan.participants,
           messagePreview: plan.text.slice(0, 120),
           status: 'skipped',
-          detail: 'Skipped: not active admin or claimed by another admin.',
+          detail: 'Skipped: not active admin.',
+        });
+        continue;
+      }
+
+      const elected = await claimRandomGroupAction({
+        groupJid: plan.groupJid,
+        kind: plan.action === 'join' ? 'welcome' : 'goodbye',
+        eventKey: plan.eventKeys.join('|') || `${plan.action}:${plan.participants.join(',')}`,
+        ownerUid: this.ownerUid,
+      });
+      if (!elected) {
+        this.pushGreetingLog({
+          groupJid: plan.groupJid,
+          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+          action: plan.action,
+          mode: plan.mode,
+          source: plan.source,
+          participants: plan.participants,
+          messagePreview: plan.text.slice(0, 120),
+          status: 'skipped',
+          detail: 'Skipped: another admin was randomly selected to send.',
         });
         continue;
       }
@@ -6125,6 +6351,7 @@ export class BaileysManager {
       this.pendingGreetingEvents = [];
     }
     await this.persistGroupGreetingsConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { greetingsMasterEnabled: nextEnabled });
     this.emitState();
     return this.getSnapshot();
   }
@@ -6138,26 +6365,7 @@ export class BaileysManager {
     }
     const group = this.groups.find((g) => g.jid === groupJid);
     const isAdmin = Boolean(group?.isAdmin);
-    const { jid: adminJid, name: adminName } = this.getConnectedAdminIdentity();
-    const existingClaim = this.groupGreetingsConfig.claims[groupJid];
-
-    if (patch.enabled === true || (patch.enabled === undefined && !this.groupGreetingsConfig.groups[groupJid]?.enabled)) {
-      const access = evaluateGreetingAdminAccess({
-        groupJid,
-        isAdmin,
-        connectedAdminJid: adminJid,
-        existingClaim,
-      });
-      if (!access.allowed) {
-        const err = new Error(access.reason || 'Not allowed to enable greetings for this group.') as Error & {
-          statusCode?: number;
-          claimedBy?: unknown;
-        };
-        err.statusCode = access.claimedByOther ? 409 : 403;
-        if (access.claimedByOther) err.claimedBy = access.claimedByOther;
-        throw err;
-      }
-    } else if (!isAdmin) {
+    if (!isAdmin) {
       const err = new Error('Only group admins can manage Welcome/Goodbye messages.') as Error & {
         statusCode?: number;
       };
@@ -6169,29 +6377,13 @@ export class BaileysManager {
       this.groupGreetingsConfig.groups[groupJid] ?? createDefaultGroupGreetingSettings();
     const updated = sanitizeGroupGreetingSettings(patch, current);
     const nextGroups = { ...this.groupGreetingsConfig.groups, [groupJid]: updated };
-    const nextClaims = { ...this.groupGreetingsConfig.claims };
-
-    const nowIso = new Date().toISOString();
-    if (updated.enabled && adminJid) {
-      if (!nextClaims[groupJid] || normalizeAdminJid(nextClaims[groupJid].adminJid) === normalizeAdminJid(adminJid)) {
-        nextClaims[groupJid] = {
-          groupJid,
-          adminJid,
-          adminName,
-          claimedAt: nextClaims[groupJid]?.claimedAt || nowIso,
-          updatedAt: nowIso,
-        };
-      }
-    } else if (!updated.enabled && nextClaims[groupJid] && normalizeAdminJid(nextClaims[groupJid].adminJid) === normalizeAdminJid(adminJid)) {
-      delete nextClaims[groupJid];
-    }
 
     this.groupGreetingsConfig = {
       ...this.groupGreetingsConfig,
       groups: nextGroups,
-      claims: nextClaims,
     };
     await this.persistGroupGreetingsConfig();
+    void saveSharedGroupPatch(groupJid, { greetings: updated });
     this.emitState();
     return this.getSnapshot();
   }
@@ -6284,6 +6476,7 @@ export class BaileysManager {
       enabled: Boolean(enabled),
     };
     await this.persistOfflineBackupConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { offlineBackupConfig: this.offlineBackupConfig });
     this.emitState();
     return this.getSnapshot();
   }
@@ -7011,6 +7204,15 @@ export class BaileysManager {
     }
 
     const isGroup = chatJid.endsWith('@g.us');
+    if (isGroup) {
+      const elected = await claimRandomGroupAction({
+        groupJid: chatJid,
+        kind: 'antiedit',
+        eventKey: dedupeKey,
+        ownerUid: this.ownerUid,
+      });
+      if (!elected) return;
+    }
     const groupName = isGroup
       ? this.groupNames.get(chatJid) ||
         (await this.resolveGroupLabel(sock, chatJid)).replace(/\s*\([^)]+@g\.us\)$/, '')
@@ -7680,6 +7882,7 @@ export class BaileysManager {
       groups,
     };
     await this.persistGroupSecurityConfig();
+    void saveSharedGroupPatch(jid, { security: next });
     this.emitState();
 
     // If the group's max warning limit was lowered, notify & remove any already over-limit members after 5s.
@@ -7796,26 +7999,25 @@ export class BaileysManager {
         await sock.groupParticipantsUpdate(groupJid, [entry.memberJid], 'remove');
         removedMembers.push(entry.memberJid);
         await this.clearGroupWarnings(groupJid, entry.memberJid);
+        const historyEntry: WarningHistoryEntry = {
+          id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
+          timestamp: new Date().toISOString(),
+          groupJid,
+          groupName,
+          memberJid: normalized,
+          memberName: this.resolveGreetingDisplayName(normalized),
+          source: 'manual' as const,
+          reason: `Exceeded new max warnings limit (${latestCount}/${currentLimit})`,
+          actorJid: ownerDm || 'system',
+          actorLabel: 'RULE UPDATE',
+          totalWarnings: latestCount,
+          maxWarnings: currentLimit,
+          outcome: 'removed' as const,
+        };
+        const updatedHistory = await appendSharedWarningHistory(groupJid, historyEntry);
         this.groupSecurityConfig = {
           ...this.groupSecurityConfig,
-          warningHistory: [
-            {
-              id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
-              timestamp: new Date().toISOString(),
-              groupJid,
-              groupName,
-              memberJid: normalized,
-              memberName: this.resolveGreetingDisplayName(normalized),
-              source: 'manual' as const,
-              reason: `Exceeded new max warnings limit (${latestCount}/${currentLimit})`,
-              actorJid: ownerDm || 'system',
-              actorLabel: 'RULE UPDATE',
-              totalWarnings: latestCount,
-              maxWarnings: currentLimit,
-              outcome: 'removed' as const,
-            },
-            ...(this.groupSecurityConfig.warningHistory || []),
-          ].slice(0, MAX_WARNING_HISTORY_ENTRIES),
+          warningHistory: updatedHistory,
         };
       } catch {
         // Ignore individual removal failures so other over-limit members are still processed
@@ -7854,9 +8056,13 @@ export class BaileysManager {
       for (const k of Object.keys(current)) delete current[k];
       this.spamIncidentTracker.clear(groupJid);
     }
+    const keysToClear = memberJid
+      ? Array.from(new Set([normalizeOwnerDmJid(memberJid) || memberJid, memberJid]))
+      : undefined;
+    const sharedNextWarnings = await clearSharedGroupWarnings(groupJid, keysToClear);
     const warnings = { ...this.groupSecurityConfig.warnings };
-    if (Object.keys(current).length > 0) {
-      warnings[groupJid] = current;
+    if (Object.keys(sharedNextWarnings).length > 0) {
+      warnings[groupJid] = sharedNextWarnings;
     } else {
       delete warnings[groupJid];
     }
@@ -7871,6 +8077,7 @@ export class BaileysManager {
     this.spamSettings = { ...this.spamSettings, delayMs };
     this.spamStatus = { ...this.spamStatus, delayMs };
     await this.persistSpamSettings();
+    void saveUserBotConfigPatch(this.ownerUid, { spamDelayMs: delayMs });
     this.emitState();
     return this.getSnapshot();
   }
@@ -8225,12 +8432,9 @@ export class BaileysManager {
     }
   ): Promise<{ count: number; limit: number }> {
     const normalized = normalizeOwnerDmJid(memberJid) || memberJid;
-    const limit =
+    const defaultLimit =
       this.groupSecurityConfig.groups[groupJid]?.warnLimit ??
       DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
-    const groupWarns = { ...(this.groupSecurityConfig.warnings[groupJid] || {}) };
-    const count = (groupWarns[normalized] || 0) + 1;
-    groupWarns[normalized] = count;
 
     const historyEntry: WarningHistoryEntry = {
       id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
@@ -8243,26 +8447,33 @@ export class BaileysManager {
       reason: meta?.reason ?? 'Group rule violation',
       actorJid: meta?.actorJid ?? 'system',
       actorLabel: meta?.actorLabel ?? PHANTOM_BRAND.productName,
-      totalWarnings: count,
-      maxWarnings: limit,
-      outcome:
-        meta?.outcome ?? (count >= limit ? 'removed' : 'warned'),
+      totalWarnings: 0,
+      maxWarnings: defaultLimit,
+      outcome: meta?.outcome ?? 'warned',
     };
+
+    const shared = await incrementSharedGroupWarning({
+      groupJid,
+      memberJid: normalized,
+      historyEntry,
+      defaultLimit,
+    });
+    const finalOutcome = meta?.outcome ?? (shared.count >= shared.limit ? 'removed' : 'warned');
+    const updatedHistory = shared.warningHistory.map((e) =>
+      e.id === historyEntry.id ? { ...e, outcome: finalOutcome } : e
+    );
 
     this.groupSecurityConfig = {
       ...this.groupSecurityConfig,
       warnings: {
         ...this.groupSecurityConfig.warnings,
-        [groupJid]: groupWarns,
+        [groupJid]: shared.warnings,
       },
-      warningHistory: [
-        historyEntry,
-        ...(this.groupSecurityConfig.warningHistory || []),
-      ].slice(0, MAX_WARNING_HISTORY_ENTRIES),
+      warningHistory: updatedHistory,
     };
     await this.persistGroupSecurityConfig();
     this.emitState();
-    return { count, limit };
+    return { count: shared.count, limit: shared.limit };
   }
 
   private extractTargetParticipants(msg: WAMessage): string[] {
@@ -8409,6 +8620,16 @@ export class BaileysManager {
     }
 
     if (!violation) return;
+
+    // Randomly elect ONLY ONE PHANTOM admin in this group to delete, warn, or remove
+    const elected = await claimRandomGroupAction({
+      groupJid,
+      kind: 'moderate',
+      eventKey: msgId || `${normalizedSender}:${violation}:${Math.floor(Date.now() / 3000)}`,
+      ownerUid: this.ownerUid,
+    });
+    if (!elected) return;
+
     if (msgId) {
       this.moderatedEventIds.add(msgId);
       if (this.moderatedEventIds.size > 1500) {

@@ -23,18 +23,18 @@ export interface NavItemConfig {
 /** Exactly 4 compulsory primary navigation tabs — no Home tab. */
 export const PHANTOM_PRIMARY_TABS: NavItemConfig[] = [
   {
+    id: 'pair',
+    label: 'Pair',
+    shortLabel: 'Pair',
+    description: 'Link and reconnect WhatsApp',
+    icon: Link2,
+  },
+  {
     id: 'groups',
     label: 'Groups',
     shortLabel: 'Groups',
     description: 'Group management & auto-react',
     icon: Users,
-  },
-  {
-    id: 'pair',
-    label: 'Connect',
-    shortLabel: 'Connect',
-    description: 'QR code, phone link & recovery',
-    icon: Link2,
   },
   {
     id: 'notifications',
@@ -189,7 +189,7 @@ export function DesktopSidebar({
       <div className="h-16 px-5 flex items-center gap-3 border-b border-zinc-800/80">
         <button
           type="button"
-          onClick={() => onChangeTab('groups')}
+          onClick={() => onChangeTab('pair')}
           className="flex items-center gap-3 min-w-0 text-left group rounded-lg"
         >
           <PhantomLogo size="md" />

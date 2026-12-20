@@ -1827,10 +1827,23 @@ async function bootstrap() {
     });
   });
 
-  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows
+  const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
+    try {
+      const access = await checkPaidBotAccess(
+        { uid, email: '', name: '', emailVerified: true },
+        sessionHooks
+      );
+      return access.allowed;
+    } catch {
+      return false;
+    }
+  };
+
+  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows + bot auto-reconnect watchdog
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
+    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
   }, 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
@@ -1838,11 +1851,13 @@ async function bootstrap() {
 
   // Graceful controlled shutdown preserving customer credentials & R2 backup state
   let shuttingDown = false;
+  let startupReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   const handleShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
+    if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     void sessionManager
       .shutdownAll()
       .catch(() => undefined)
@@ -1862,6 +1877,15 @@ async function bootstrap() {
         isEncryptionConfigured() ? 'configured' : 'unset'
       })`
     );
+    // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy)
+    startupReconnectTimer = setTimeout(() => {
+      if (!shuttingDown) {
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+      }
+    }, 3000);
+    if (typeof startupReconnectTimer.unref === 'function') {
+      startupReconnectTimer.unref();
+    }
   });
 }
 
