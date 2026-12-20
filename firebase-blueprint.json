@@ -343,6 +343,25 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "updatedAt"]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Server-only Firebase Cloud Messaging (FCM) web push device token associated with an authenticated PHANTOM account.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string" },
+        "isAdmin": { "type": "boolean" },
+        "token": { "type": "string", "minLength": 32, "maxLength": 4096 },
+        "platform": { "type": "string", "enum": ["android", "ios", "desktop", "unknown"] },
+        "isStandalone": { "type": "boolean" },
+        "userAgent": { "type": "string", "maxLength": 200 },
+        "failureCount": { "type": "integer" },
+        "lastSentAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "token", "platform"]
     }
   },
   "firestore": {
@@ -364,6 +383,7 @@
     "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." },
     "/groupSharedConfigs/{groupDocId}": { "schema": { "$ref": "#/entities/GroupSharedConfig" }, "description": "Server-only shared WhatsApp group settings and persistent member warnings." },
     "/groupEventClaims/{claimId}": { "schema": { "$ref": "#/entities/GroupEventClaim" }, "description": "Server-only atomic claims for random single-admin group action execution." },
-    "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Server-only persistent per-user bot configuration toggles." }
+    "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Server-only persistent per-user bot configuration toggles." },
+    "/pushSubscriptions/{subscriptionId}": { "schema": { "$ref": "#/entities/PushSubscription" }, "description": "Server-only FCM Web Push device token registrations." }
   }
 }

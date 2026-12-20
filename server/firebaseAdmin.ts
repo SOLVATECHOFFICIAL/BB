@@ -7,7 +7,9 @@ import {
 } from 'firebase-admin/app';
 import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { getMessaging, type Messaging } from 'firebase-admin/messaging';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import type { NextFunction, Request, Response } from 'express';
 import {
   normalizeFullNameKey,
@@ -55,8 +57,10 @@ declare global {
 let verifierApp: App | null = null;
 let adminApp: App | null = null;
 let adminDb: Firestore | null = null;
+let adminMessaging: Messaging | null = null;
 let adminConfigError: string | null = null;
-let adminInitialized = false;
+let adminCredentialsSource: 'service_account_json' | 'application_default' | 'none' = 'none';
+let adminInitErrorStage: 'none' | 'missing_env' | 'parse_error' | 'gac_missing_file' | 'project_mismatch' | 'init_error' = 'none';
 
 function getVerifierApp(): App {
   if (verifierApp) return verifierApp;
@@ -85,6 +89,11 @@ export type ParsedServiceAccount = ServiceAccount & {
  */
 export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
   let candidate = String(raw ?? '').trim();
+  if (!candidate) {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is empty.');
+  }
+
+  // Strip accidental surrounding quotes from Railway/shell pasting
   if (
     (candidate.startsWith("'") && candidate.endsWith("'")) ||
     (candidate.startsWith('"') && candidate.endsWith('"') && !candidate.startsWith('"{'))
@@ -92,7 +101,27 @@ export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
     candidate = candidate.slice(1, -1).trim();
   }
 
-  let parsed: unknown = JSON.parse(candidate);
+  // Support base64-encoded service account JSON (common Railway env workaround)
+  if (!candidate.startsWith('{') && !candidate.startsWith('"{') && /^[A-Za-z0-9+/=\s]+$/.test(candidate)) {
+    try {
+      const decoded = Buffer.from(candidate.replace(/\s+/g, ''), 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        candidate = decoded;
+      }
+    } catch {
+      // Fall through to normal JSON parse so exact error surfaces
+    }
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    // Handle raw unescaped newlines pasted inside private_key in some env editors
+    const repaired = candidate.replace(/\r?\n/g, '\\n');
+    parsed = JSON.parse(repaired);
+  }
+
   if (typeof parsed === 'string') {
     parsed = JSON.parse(parsed);
   }
@@ -118,14 +147,28 @@ export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
   return record;
 }
 
-function initAdminResources(): void {
-  if (adminInitialized) return;
-  adminInitialized = true;
+function getEffectiveProjectId(): string {
+  return sanitizeProjectId(process.env.FIREBASE_PROJECT_ID);
+}
 
+function initAdminResources(): void {
+  if (adminApp && adminDb) return;
+
+  const expectedProjectId = getEffectiveProjectId();
   const existing = getApps().find((a) => a.name === 'phantom-admin-sdk');
   if (existing) {
     adminApp = existing;
     adminDb = getFirestore(adminApp);
+    adminMessaging = getMessaging(adminApp);
+    adminConfigError = null;
+    adminInitErrorStage = 'none';
+    if (adminCredentialsSource === 'none') {
+      adminCredentialsSource = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim()
+        ? 'service_account_json'
+        : process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()
+        ? 'application_default'
+        : 'none';
+    }
     return;
   }
 
@@ -133,10 +176,20 @@ function initAdminResources(): void {
   const gacPath = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 
   if (rawServiceAccount) {
+    let rawParsed: ParsedServiceAccount;
     try {
-      const rawParsed = parseServiceAccountEnv(rawServiceAccount);
+      rawParsed = parseServiceAccountEnv(rawServiceAccount);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid JSON';
+      adminCredentialsSource = 'service_account_json';
+      adminInitErrorStage = 'parse_error';
+      adminConfigError = `FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed (${msg.slice(0, 140)}).`;
+      return;
+    }
+
+    try {
       const effectiveProjectId = sanitizeProjectId(
-        rawParsed.project_id || rawParsed.projectId || FIREBASE_PROJECT_ID
+        rawParsed.project_id || rawParsed.projectId || expectedProjectId
       );
       adminApp = initializeApp(
         {
@@ -146,45 +199,71 @@ function initAdminResources(): void {
         'phantom-admin-sdk'
       );
       adminDb = getFirestore(adminApp);
-      adminConfigError =
-        effectiveProjectId !== FIREBASE_PROJECT_ID
-          ? `Service account project_id (${effectiveProjectId}) does not match FIREBASE_PROJECT_ID (${FIREBASE_PROJECT_ID}).`
-          : null;
+      adminMessaging = getMessaging(adminApp);
+      adminCredentialsSource = 'service_account_json';
+      if (effectiveProjectId !== expectedProjectId) {
+        adminInitErrorStage = 'project_mismatch';
+        adminConfigError = `Service account project_id (${effectiveProjectId}) does not match FIREBASE_PROJECT_ID (${expectedProjectId}).`;
+      } else {
+        adminInitErrorStage = 'none';
+        adminConfigError = null;
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Invalid JSON';
-      adminConfigError = `FIREBASE_SERVICE_ACCOUNT_JSON could not initialize Firebase Admin (${msg.slice(0, 160)}).`;
+      const msg = err instanceof Error ? err.message : 'Initialization failed';
+      adminCredentialsSource = 'service_account_json';
+      adminInitErrorStage = 'init_error';
+      adminConfigError = `FIREBASE_SERVICE_ACCOUNT_JSON could not initialize Firebase Admin (${msg.slice(0, 140)}).`;
     }
     return;
   }
 
   if (gacPath) {
+    if (!fs.existsSync(gacPath)) {
+      adminCredentialsSource = 'application_default';
+      adminInitErrorStage = 'gac_missing_file';
+      adminConfigError =
+        'GOOGLE_APPLICATION_CREDENTIALS points to a file that does not exist on this server.';
+      return;
+    }
     try {
       adminApp = initializeApp(
-        { projectId: FIREBASE_PROJECT_ID },
+        { projectId: expectedProjectId },
         'phantom-admin-sdk'
       );
       adminDb = getFirestore(adminApp);
+      adminMessaging = getMessaging(adminApp);
+      adminCredentialsSource = 'application_default';
+      adminInitErrorStage = 'none';
       adminConfigError = null;
     } catch {
+      adminCredentialsSource = 'application_default';
+      adminInitErrorStage = 'init_error';
       adminConfigError =
         'GOOGLE_APPLICATION_CREDENTIALS is set but Firebase Admin could not initialize.';
     }
     return;
   }
 
+  adminCredentialsSource = 'none';
+  adminInitErrorStage = 'missing_env';
   adminConfigError =
     'Server Firebase Admin credentials are not configured. Set FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS in your server environment.';
 }
 
 export function getAuthHealth() {
   initAdminResources();
+  const expectedProjectId = getEffectiveProjectId();
   const activeProjectId =
-    (adminApp?.options?.projectId as string | undefined) || FIREBASE_PROJECT_ID;
+    (adminApp?.options?.projectId as string | undefined) || expectedProjectId;
   return {
     projectId: activeProjectId,
+    expectedProjectId,
+    projectMatches: activeProjectId === expectedProjectId,
     databaseId: '(default)',
     tokenVerificationReady: true,
     adminConfigured: Boolean(adminApp && adminDb),
+    credentialsSource: adminCredentialsSource,
+    errorStage: adminInitErrorStage,
     adminStatusMessage: adminConfigError,
   };
 }
@@ -192,6 +271,54 @@ export function getAuthHealth() {
 export function getAdminFirestore(): Firestore | null {
   initAdminResources();
   return adminDb;
+}
+
+export function getAdminMessaging(): Messaging | null {
+  initAdminResources();
+  return adminMessaging;
+}
+
+/**
+ * Performs a safe, bounded live Firestore connectivity check without exposing
+ * credentials, private keys, emails, tokens, or JSON secrets.
+ */
+export async function probeFirestoreConnectivity(timeoutMs = 4000): Promise<{
+  reachable: boolean;
+  error: string | null;
+  latencyMs: number | null;
+}> {
+  const db = getAdminFirestore();
+  if (!db) {
+    return {
+      reachable: false,
+      error: adminConfigError || 'Firebase Admin is not initialized.',
+      latencyMs: null,
+    };
+  }
+  const started = Date.now();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const probe = db.collection('appConfig').doc('paymentDetails').get();
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Firestore connectivity probe timed out.')), timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+    await Promise.race([probe, timeout]);
+    return {
+      reachable: true,
+      error: null,
+      latencyMs: Date.now() - started,
+    };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : 'Firestore probe failed.';
+    return {
+      reachable: false,
+      error: raw.slice(0, 180),
+      latencyMs: Date.now() - started,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function ensureSuperAdminAnchorIfEligible(

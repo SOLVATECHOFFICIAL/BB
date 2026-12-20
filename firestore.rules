@@ -211,5 +211,10 @@ service cloud.firestore {
     match /userBotConfigs/{uid} {
       allow read, write: if false;
     }
+
+    // --- FCM Web Push Device Tokens (Backend Admin SDK Only; Never Client-Readable) ---
+    match /pushSubscriptions/{subscriptionId} {
+      allow read, write: if false;
+    }
   }
 }

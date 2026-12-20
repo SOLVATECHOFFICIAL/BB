@@ -18,7 +18,11 @@ import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { PhantomLogo } from './components/PhantomBrand';
 import { useAuth } from './contexts/AuthContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
-import { showDeviceNotification } from './utils/pwa';
+import {
+  showDeviceNotification,
+  subscribeForegroundPush,
+  syncExistingPushToken,
+} from './utils/pwa';
 import {
   formatCountdownMMSS,
   type CustomerNotification,
@@ -140,24 +144,32 @@ function saveSeenPushIds(ids: Set<string>): void {
   }
 }
 
+function isValidTabId(value: string | null): value is AppTabId {
+  return (
+    value === 'groups' ||
+    value === 'pair' ||
+    value === 'notifications' ||
+    value === 'settings' ||
+    value === 'automation' ||
+    value === 'security' ||
+    value === 'vault' ||
+    value === 'subscription' ||
+    value === 'admin'
+  );
+}
+
 function loadSavedTab(): AppTabId {
   try {
+    const urlTab = new URLSearchParams(window.location.search).get('tab');
+    if (isValidTabId(urlTab)) {
+      return urlTab;
+    }
     const saved = localStorage.getItem(STORAGE_TAB_KEY);
-    if (
-      saved === 'groups' ||
-      saved === 'pair' ||
-      saved === 'notifications' ||
-      saved === 'settings' ||
-      saved === 'automation' ||
-      saved === 'security' ||
-      saved === 'vault' ||
-      saved === 'subscription' ||
-      saved === 'admin'
-    ) {
+    if (isValidTabId(saved)) {
       return saved;
     }
   } catch {
-    // Ignore storage issues
+    // Ignore storage or URL parsing issues
   }
   return 'pair';
 }
@@ -391,6 +403,38 @@ export default function App() {
     const id = window.setInterval(() => void fetchNotifications(), 60_000);
     return () => window.clearInterval(id);
   }, [isVerifiedSession, fetchSubscriptionSummary, fetchNotifications]);
+
+  // Refresh/sync existing FCM token & listen for foreground messages ONLY when permission is already granted (never auto-prompts)
+  useEffect(() => {
+    if (!isVerifiedSession || !user?.uid) return;
+    void syncExistingPushToken({ authFetch: apiFetch, uid: user.uid });
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    void subscribeForegroundPush((payload) => {
+      if (disposed) return;
+      void fetchNotifications();
+      const title = payload.notification?.title || payload.data?.title;
+      const body =
+        payload.notification?.body || payload.data?.body || payload.data?.message;
+      const url = payload.data?.url || '/?tab=notifications';
+      if (title && body) {
+        void showDeviceNotification(title, body, {
+          tag: payload.data?.type || 'phantom-push',
+          url,
+        });
+      }
+    }).then((unsub) => {
+      if (disposed) {
+        unsub();
+      } else {
+        unsubscribe = unsub;
+      }
+    });
+    return () => {
+      disposed = true;
+      unsubscribe?.();
+    };
+  }, [isVerifiedSession, user?.uid, apiFetch, fetchNotifications]);
 
   // Tick a 1-second server-authoritative clock for trial and active licences (never pauses on disconnect)
   const trialSyncedExpiryRef = useRef<number | null>(null);
@@ -1948,8 +1992,10 @@ export default function App() {
 
           {activeTab === 'notifications' && (
             <NotificationsView
+              uid={user.uid}
               notifications={notifications}
               unreadCount={unreadNotificationCount}
+              authFetch={apiFetch}
               onMarkRead={(id) => void handleMarkNotificationRead(id)}
               onMarkAllRead={() => void handleMarkAllNotificationsRead()}
               onDismiss={(id) => void handleDismissNotification(id)}

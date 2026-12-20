@@ -9,6 +9,7 @@ import {
   getAuthHealth,
   getCustomerPermanentPhone,
   isUserAdmin,
+  probeFirestoreConnectivity,
   registerCustomerAccount,
   requireAdminUser,
   requireAuthenticatedUser,
@@ -54,10 +55,16 @@ import {
 import {
   createGlobalNotification,
   dismissNotification,
+  getPushPublicConfig,
   listGlobalBroadcasts,
   listNotificationsForUser,
+  listUserPushDevices,
   markAllNotificationsRead,
   markNotificationRead,
+  registerPushToken,
+  sendPushNotification,
+  unregisterPushToken,
+  type PushPlatform,
 } from './server/notificationService.ts';
 import {
   MultiCustomerSessionManager,
@@ -69,23 +76,19 @@ import {
 } from './server/sessionBackupService.ts';
 import { getStorageConfigStatus } from './server/r2StorageProvider.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
+import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-function resolvePublicSiteUrl(req: express.Request): string {
+function resolvePublicSiteUrl(_req?: express.Request): string {
   const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
     .trim()
     .replace(/\/+$/, '');
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured;
   }
-  const host = req.get('host');
-  if (host) {
-    const proto = req.protocol === 'https' || req.get('x-forwarded-proto') === 'https' ? 'https' : req.protocol || 'http';
-    return `${proto}://${host}`;
-  }
-  return `http://localhost:${PORT}`;
+  return DEFAULT_PUBLIC_SITE_URL;
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -128,6 +131,31 @@ const checkRegisterRateLimit = createRateLimiter(10, 10 * 60 * 1000);
 const checkPairingRateLimit = createRateLimiter(12, 5 * 60 * 1000);
 const checkPaymentOrderRateLimit = createRateLimiter(15, 10 * 60 * 1000);
 const checkLicenseRateLimit = createRateLimiter(10, 10 * 60 * 1000);
+const checkDiagnosticRateLimit = createRateLimiter(20, 60 * 1000);
+const checkPushRegisterRateLimit = createRateLimiter(20, 5 * 60 * 1000);
+const checkPushTestRateLimit = createRateLimiter(5, 5 * 60 * 1000);
+
+function collectMissingRequiredEnvVars(params: {
+  adminConfigured: boolean;
+  storageConfigured: boolean;
+  encryptionConfigured: boolean;
+  vapidKeyConfigured: boolean;
+}): string[] {
+  const missing: string[] = [];
+  if (!params.adminConfigured) {
+    missing.push('FIREBASE_SERVICE_ACCOUNT_JSON');
+  }
+  if (!params.storageConfigured) {
+    missing.push('B2_KEY_ID', 'B2_APPLICATION_KEY', 'B2_BUCKET_NAME', 'B2_ENDPOINT');
+  }
+  if (!params.encryptionConfigured) {
+    missing.push('SESSION_ENCRYPTION_KEY');
+  }
+  if (!params.vapidKeyConfigured) {
+    missing.push('FIREBASE_VAPID_KEY');
+  }
+  return missing;
+}
 
 function sendKnownError(res: express.Response, err: unknown, fallback: string, code = 'SERVER_ERROR') {
   if (
@@ -176,23 +204,114 @@ async function bootstrap() {
       sessionManager.reconnectCustomerIfLoaded(uid),
   };
 
-  // --- Public Readiness, Auth Health & SEO Crawlers ---
+  // --- Public Readiness, Auth Health, Safe Diagnostics & SEO Crawlers ---
+  let cachedFirebaseDiag: { expiresAt: number; payload: Record<string, unknown> } | null = null;
+
   app.get('/api/health', (_req, res) => {
     const authHealth = getAuthHealth();
     const storageStatus = getStorageConfigStatus();
     const encryptionConfigured = isEncryptionConfigured();
+    const pushConfig = getPushPublicConfig();
+    const usingLocalOrMockFallback = !storageStatus.configured && storageStatus.provider === 'mock';
+    const missingEnvVars = collectMissingRequiredEnvVars({
+      adminConfigured: authHealth.adminConfigured,
+      storageConfigured: storageStatus.configured,
+      encryptionConfigured,
+      vapidKeyConfigured: pushConfig.vapidKeyConfigured,
+    });
     res.json({
       ok: true,
       nodeEnv: process.env.NODE_ENV || 'development',
       port: PORT,
+      publicSiteUrl: resolvePublicSiteUrl(),
       firebaseAdminConfigured: authHealth.adminConfigured,
+      firebaseProjectId: authHealth.projectId,
+      firebaseProjectMatches: authHealth.projectMatches,
+      firebaseCredentialsSource: authHealth.credentialsSource,
+      firebaseErrorStage: authHealth.errorStage,
       storageProvider: storageStatus.provider,
       storageConfigured: storageStatus.configured,
       b2Configured: storageStatus.b2Configured,
       r2Configured: storageStatus.r2Configured,
+      storageUsingFallback: usingLocalOrMockFallback,
       storageError: storageStatus.productionError,
       encryptionConfigured,
+      fcmVapidConfigured: pushConfig.vapidKeyConfigured,
+      fcmConfigured: pushConfig.fcmConfigured,
+      missingEnvVars,
     });
+  });
+
+  app.get('/api/diagnostics/firebase', async (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkDiagnosticRateLimit(clientIp)) {
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Too many diagnostic requests. Please wait a moment.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    if (cachedFirebaseDiag && now < cachedFirebaseDiag.expiresAt) {
+      res.json(cachedFirebaseDiag.payload);
+      return;
+    }
+
+    const authHealth = getAuthHealth();
+    const storageStatus = getStorageConfigStatus();
+    const encryptionConfigured = isEncryptionConfigured();
+    const pushConfig = getPushPublicConfig();
+    const firestoreProbe = await probeFirestoreConnectivity(4000);
+    const usingLocalOrMockFallback = !storageStatus.configured && storageStatus.provider === 'mock';
+    const missingRequiredEnvVars = collectMissingRequiredEnvVars({
+      adminConfigured: authHealth.adminConfigured,
+      storageConfigured: storageStatus.configured,
+      encryptionConfigured,
+      vapidKeyConfigured: pushConfig.vapidKeyConfigured,
+    });
+
+    const payload = {
+      ok: Boolean(
+        authHealth.adminConfigured &&
+          authHealth.projectMatches &&
+          firestoreProbe.reachable &&
+          !usingLocalOrMockFallback
+      ),
+      nodeEnv: process.env.NODE_ENV || 'development',
+      publicSiteUrl: resolvePublicSiteUrl(),
+      checkedAt: new Date(now).toISOString(),
+      firebase: {
+        adminInitialized: authHealth.adminConfigured,
+        projectId: authHealth.projectId,
+        expectedProjectId: authHealth.expectedProjectId,
+        projectMatches: authHealth.projectMatches,
+        databaseId: authHealth.databaseId,
+        credentialsSource: authHealth.credentialsSource,
+        errorStage: authHealth.errorStage,
+        statusMessage: authHealth.adminStatusMessage,
+        firestoreReachable: firestoreProbe.reachable,
+        firestoreError: firestoreProbe.error,
+        firestoreLatencyMs: firestoreProbe.latencyMs,
+        messagingReady: pushConfig.fcmConfigured,
+        vapidKeyConfigured: pushConfig.vapidKeyConfigured,
+      },
+      storage: {
+        provider: storageStatus.provider,
+        configured: storageStatus.configured,
+        b2Configured: storageStatus.b2Configured,
+        r2Configured: storageStatus.r2Configured,
+        usingLocalOrMockFallback,
+        storageError: storageStatus.productionError,
+      },
+      encryptionConfigured,
+      missingRequiredEnvVars,
+    };
+
+    cachedFirebaseDiag = { expiresAt: now + 15_000, payload };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(payload);
   });
 
   app.get('/api/auth/health', (_req, res) => {
@@ -336,6 +455,103 @@ async function bootstrap() {
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to dismiss notification.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  // --- Genuine FCM Web Push Registration & Self-Test Routes ---
+  app.get('/api/notifications/push/config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPushPublicConfig());
+  });
+
+  app.get('/api/notifications/push/status', requireVerifiedUser, async (req, res) => {
+    try {
+      const devices = await listUserPushDevices(req.authUser!.uid);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        deviceCount: devices.length,
+        devices,
+        ...getPushPublicConfig(),
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load push registration status.', 'PUSH_STATUS_ERROR');
+    }
+  });
+
+  app.post('/api/notifications/push/register', requireVerifiedUser, async (req, res) => {
+    if (!checkPushRegisterRateLimit(req.authUser!.uid)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many push registration attempts. Please wait a moment.',
+      });
+      return;
+    }
+    const token = typeof req.body?.token === 'string' ? req.body.token : '';
+    const previousToken =
+      typeof req.body?.previousToken === 'string' ? req.body.previousToken : null;
+    const rawPlatform = typeof req.body?.platform === 'string' ? req.body.platform : 'unknown';
+    const platform: PushPlatform =
+      rawPlatform === 'android' || rawPlatform === 'ios' || rawPlatform === 'desktop'
+        ? rawPlatform
+        : 'unknown';
+    try {
+      const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
+      const saved = await registerPushToken({
+        uid: req.authUser!.uid,
+        email: req.authUser!.email,
+        isAdmin: admin,
+        token,
+        previousToken,
+        platform,
+        isStandalone: Boolean(req.body?.isStandalone),
+        userAgent: req.get('user-agent') || null,
+      });
+      res.status(201).json({ ok: true, ...saved });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to register push device.',
+        code: 'PUSH_REGISTER_FAILED',
+      });
+    }
+  });
+
+  app.post('/api/notifications/push/unregister', requireVerifiedUser, async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token : '';
+    try {
+      const removed = await unregisterPushToken({
+        uid: req.authUser!.uid,
+        token,
+      });
+      res.json({ ok: true, removed });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to unregister push device.', 'PUSH_UNREGISTER_ERROR');
+    }
+  });
+
+  app.post('/api/notifications/push/test', requireVerifiedUser, async (req, res) => {
+    if (!checkPushTestRateLimit(req.authUser!.uid)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Please wait a moment before sending another test push.',
+      });
+      return;
+    }
+    try {
+      const result = await sendPushNotification({
+        recipientRole: 'customer',
+        recipientUid: req.authUser!.uid,
+        type: 'push_test',
+        title: 'PHANTOM Push Active',
+        message: 'Real-time Firebase Cloud Messaging alerts are connected to this device.',
+        severity: 'info',
+        linkTab: 'notifications',
+      });
+      res.json({
+        ok: result.sent > 0,
+        ...result,
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to send test push notification.', 'PUSH_TEST_ERROR');
     }
   });
 

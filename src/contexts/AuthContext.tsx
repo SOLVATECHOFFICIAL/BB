@@ -25,6 +25,7 @@ import {
   handleFirestoreError,
   testFirestoreConnection,
 } from '../lib/firebase';
+import { unregisterCurrentPushToken } from '../utils/pwa';
 import {
   mapFirebaseAuthError,
   validateRegistrationInput,
@@ -120,6 +121,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOutUser = useCallback(async (notice?: string) => {
     try {
+      const current = auth.currentUser;
+      const bearerToken = current ? await current.getIdToken(false).catch(() => null) : null;
+      await unregisterCurrentPushToken({ bearerToken });
       await signOut(auth);
     } finally {
       if (mountedRef.current) {

@@ -1,21 +1,28 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   BellOff,
   CheckCheck,
   ChevronRight,
+  Loader2,
   Megaphone,
+  Send,
   Share,
   Smartphone,
   Trash2,
 } from 'lucide-react';
 import type { AppTabId } from '../types/whatsapp';
 import type { CustomerNotification } from '../utils/subscription';
-import { useNotificationSupport } from '../utils/pwa';
+import {
+  enablePushNotifications,
+  useNotificationSupport,
+} from '../utils/pwa';
 
 interface NotificationsViewProps {
+  uid?: string | null;
   notifications: CustomerNotification[];
   unreadCount: number;
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   onMarkRead: (id: string) => void;
   onMarkAllRead: () => void;
   onDismiss: (id: string) => void;
@@ -86,9 +93,9 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
   const opacity = dismissing ? 0 : Math.max(0.25, 1 - Math.abs(dragX) / 240);
 
   return (
-    <div className="relative overflow-hidden rounded-xl border border-[#222d34] bg-[#0b1216]">
+    <div className="relative overflow-hidden rounded-xl border border-zinc-800 bg-[#0A0A0F]">
       {/* Subtle swipe reveal background */}
-      <div className="absolute inset-0 flex items-center justify-between px-4 bg-[#2a1517] text-[#f87171] text-[12px] font-medium pointer-events-none">
+      <div className="absolute inset-0 flex items-center justify-between px-4 bg-rose-950/70 text-rose-300 text-[12px] font-medium pointer-events-none">
         <span>Dismiss</span>
         <span>Dismiss</span>
       </div>
@@ -114,18 +121,18 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
         }}
         className={`relative p-4 touch-pan-y select-none cursor-pointer transition-colors ${
           n.read
-            ? 'bg-[#0e1513] hover:bg-[#131c19]'
-            : 'bg-[#12201b] hover:bg-[#162721]'
+            ? 'bg-[#11111A] hover:bg-[#161622]'
+            : 'bg-[#19142B] hover:bg-[#211A38]'
         }`}
       >
         <div className="flex items-start gap-3">
           <div
-            className={`mt-1 w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+            className={`mt-0.5 w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
               isGlobal
-                ? 'bg-[#00a884]/15 text-[#25d366]'
+                ? 'bg-[#8B5CF6]/20 text-[#A78BFA]'
                 : isImportant
-                ? 'bg-amber-500/15 text-amber-400'
-                : 'bg-[#1a262c] text-[#8696a0]'
+                ? 'bg-amber-500/15 text-amber-300'
+                : 'bg-zinc-800 text-zinc-400'
             }`}
           >
             {isGlobal ? (
@@ -141,20 +148,20 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   {!n.read && (
                     <span
-                      className="w-2 h-2 rounded-full bg-[#25d366] shrink-0"
+                      className="w-2 h-2 rounded-full bg-[#8B5CF6] shrink-0"
                       aria-label="Unread"
                     />
                   )}
-                  <h3 className="text-[14px] font-semibold text-[#e9edef] leading-snug">
+                  <h3 className="text-[14px] font-semibold text-zinc-100 leading-snug">
                     {n.title}
                   </h3>
                   {isGlobal && (
-                    <span className="text-[11px] font-medium text-[#25d366]">
+                    <span className="text-[11px] font-medium text-[#A78BFA]">
                       Announcement
                     </span>
                   )}
                 </div>
-                <p className="text-[13px] text-[#aebac1] mt-1 leading-relaxed break-words">
+                <p className="text-[13px] text-zinc-300 mt-1 leading-relaxed break-words">
                   {n.message}
                 </p>
               </div>
@@ -167,13 +174,13 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
                 }}
                 aria-label="Dismiss notification"
                 title="Dismiss"
-                className="p-1.5 rounded-lg text-[#667781] hover:text-[#f87171] hover:bg-red-500/10 transition shrink-0 cursor-pointer"
+                className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[#667781]">
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
               <span>
                 {n.createdAt
                   ? new Date(n.createdAt).toLocaleString(undefined, {
@@ -185,7 +192,7 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
                   : 'Just now'}
               </span>
               {n.linkTab && (
-                <span className="inline-flex items-center gap-0.5 text-[#00a884] font-medium">
+                <span className="inline-flex items-center gap-0.5 text-[#A78BFA] font-medium">
                   Open
                   <ChevronRight className="w-3.5 h-3.5" />
                 </span>
@@ -198,16 +205,37 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
   );
 };
 
+interface PushStatusState {
+  loaded: boolean;
+  deviceCount: number;
+  vapidKeyConfigured: boolean;
+  fcmConfigured: boolean;
+}
+
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
+  uid,
   notifications,
   unreadCount,
+  authFetch,
   onMarkRead,
   onMarkAllRead,
   onDismiss,
   onNavigateTab,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
-  const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [busyPush, setBusyPush] = useState(false);
+  const [busyTest, setBusyTest] = useState(false);
+  const [statusFeedback, setStatusFeedback] = useState<{
+    tone: 'ok' | 'warn' | 'error';
+    text: string;
+  } | null>(null);
+  const [pushStatus, setPushStatus] = useState<PushStatusState>({
+    loaded: false,
+    deviceCount: 0,
+    vapidKeyConfigured: false,
+    fcmConfigured: false,
+  });
+
   const {
     supported,
     permission,
@@ -216,52 +244,132 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     isStandalone,
     needsIOSInstallFirst,
     canPromptNow,
-    requestPermission,
-    sendTestAlert,
+    refreshPermission,
   } = useNotificationSupport();
+
+  const loadPushStatus = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/notifications/push/status', {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        deviceCount?: number;
+        vapidKeyConfigured?: boolean;
+        fcmConfigured?: boolean;
+      };
+      setPushStatus({
+        loaded: true,
+        deviceCount: typeof data.deviceCount === 'number' ? data.deviceCount : 0,
+        vapidKeyConfigured: Boolean(data.vapidKeyConfigured),
+        fcmConfigured: Boolean(data.fcmConfigured),
+      });
+    } catch {
+      // Non-fatal — user can still tap Enable Notifications
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    void loadPushStatus();
+  }, [loadPushStatus]);
 
   const visibleItems =
     filter === 'unread' ? notifications.filter((n) => !n.read) : notifications;
 
-  const handleEnableAlerts = async () => {
+  const handleEnableNotifications = async () => {
+    setBusyPush(true);
     setStatusFeedback(null);
-    const result = await requestPermission();
-    if (result === 'granted') {
-      const sent = await sendTestAlert();
-      setStatusFeedback(
-        sent
-          ? 'Alerts enabled! A test alert was sent to your device.'
-          : 'Alerts enabled for PHANTOM.'
-      );
-    } else if (result === 'denied') {
-      setStatusFeedback(
-        'Alerts are blocked in your browser settings. Allow notifications for this site to receive alerts.'
-      );
-    } else if (result === 'unsupported') {
-      setStatusFeedback(
-        'Your current browser does not support device notifications.'
-      );
+    try {
+      const result = await enablePushNotifications({ authFetch, uid });
+      refreshPermission();
+      if (result.status === 'registered') {
+        setPushStatus((prev) => ({
+          ...prev,
+          loaded: true,
+          deviceCount: result.deviceCount ?? Math.max(1, prev.deviceCount),
+        }));
+        setStatusFeedback({ tone: 'ok', text: result.message });
+        void loadPushStatus();
+      } else if (result.status === 'denied' || result.status === 'server_failed' || result.status === 'token_failed' || result.status === 'sw_failed') {
+        setStatusFeedback({ tone: 'error', text: result.message });
+      } else {
+        setStatusFeedback({ tone: 'warn', text: result.message });
+      }
+    } finally {
+      setBusyPush(false);
     }
   };
 
-  const handleTestAlert = async () => {
-    const sent = await sendTestAlert();
-    setStatusFeedback(
-      sent
-        ? 'Test alert delivered.'
-        : 'Could not display a device alert right now. Check notification permissions.'
-    );
+  const handleSendTestPush = async () => {
+    setBusyTest(true);
+    setStatusFeedback(null);
+    try {
+      const res = await authFetch('/api/notifications/push/test', {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        sent?: number;
+        failed?: number;
+        removedInvalid?: number;
+        skippedReason?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setStatusFeedback({
+          tone: 'error',
+          text: data.error || 'Could not send test push notification.',
+        });
+        return;
+      }
+      if (data.ok && (data.sent ?? 0) > 0) {
+        setStatusFeedback({
+          tone: 'ok',
+          text: `Test push delivered to ${data.sent} registered ${
+            data.sent === 1 ? 'device' : 'devices'
+          }.`,
+        });
+      } else if (data.skippedReason === 'FCM_NOT_CONFIGURED') {
+        setStatusFeedback({
+          tone: 'warn',
+          text: 'Firebase Cloud Messaging is not configured on the server yet.',
+        });
+      } else if (data.skippedReason === 'NO_REGISTERED_DEVICES') {
+        setStatusFeedback({
+          tone: 'warn',
+          text: 'No push device is registered yet. Tap Enable Notifications first.',
+        });
+      } else {
+        setStatusFeedback({
+          tone: 'error',
+          text: `Push delivery failed (${data.failed ?? 0} failed${
+            data.removedInvalid ? `, ${data.removedInvalid} expired token removed` : ''
+          }). Tap Enable Notifications to refresh this device.`,
+        });
+        void loadPushStatus();
+      }
+    } catch {
+      setStatusFeedback({
+        tone: 'error',
+        text: 'Network error while sending test push notification.',
+      });
+    } finally {
+      setBusyTest(false);
+    }
   };
 
+  const isRegisteredOnServer = permission === 'granted' && pushStatus.deviceCount > 0;
+  const needsResync = permission === 'granted' && pushStatus.loaded && pushStatus.deviceCount === 0;
+
   return (
-    <div className="max-w-3xl mx-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5">
+    <div className="max-w-3xl mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-[#e9edef]">
+          <h2 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-zinc-100">
             Notifications
           </h2>
-          <p className="text-[13px] text-[#8696a0] mt-0.5">
+          <p className="text-[13px] text-zinc-400 mt-0.5">
             Alerts, payment updates, and announcements. Swipe any card away to dismiss it.
           </p>
         </div>
@@ -270,25 +378,25 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           <button
             type="button"
             onClick={onMarkAllRead}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d3d35] bg-[#111917] hover:bg-[#172320] text-[#e9edef] text-[12px] font-medium px-3 py-2 transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#11111A] hover:bg-[#19142B] text-zinc-100 text-[12px] font-medium px-3 py-2 transition cursor-pointer"
           >
-            <CheckCheck className="w-4 h-4 text-[#00a884]" />
+            <CheckCheck className="w-4 h-4 text-[#A78BFA]" />
             Mark all read
           </button>
         )}
       </div>
 
-      {/* Cross-platform Device Alerts Prompt Card */}
-      <section className="rounded-xl border border-[#222d34] bg-[#0e1513] p-4 sm:p-5">
+      {/* Real FCM Push Notifications Control Card */}
+      <section className="rounded-xl border border-zinc-800 bg-[#11111A] p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3 min-w-0">
             <div
               className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
-                permission === 'granted'
-                  ? 'bg-[#00a884]/15 text-[#25d366]'
+                isRegisteredOnServer
+                  ? 'bg-[#8B5CF6]/20 text-[#A78BFA]'
                   : permission === 'denied'
-                  ? 'bg-red-500/15 text-red-400'
-                  : 'bg-[#1a262c] text-[#aebac1]'
+                  ? 'bg-rose-500/15 text-rose-400'
+                  : 'bg-zinc-800 text-zinc-300'
               }`}
             >
               {permission === 'denied' ? (
@@ -301,80 +409,122 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
             </div>
 
             <div className="min-w-0">
-              <h3 className="text-[14px] font-semibold text-[#e9edef]">
-                {permission === 'granted'
-                  ? 'Device alerts are enabled'
+              <h3 className="text-[14px] font-semibold text-zinc-100">
+                {isRegisteredOnServer
+                  ? `Push alerts enabled (${pushStatus.deviceCount} ${
+                      pushStatus.deviceCount === 1 ? 'device' : 'devices'
+                    })`
                   : needsIOSInstallFirst
-                  ? 'Install app to enable iPhone alerts'
+                  ? 'Install PHANTOM for iPhone push alerts'
                   : permission === 'denied'
-                  ? 'Device alerts are blocked'
-                  : 'Allow device notifications'}
+                  ? 'Push notifications are blocked'
+                  : needsResync
+                  ? 'Finish push registration on this device'
+                  : 'Enable push notifications'}
               </h3>
-              <p className="text-[12px] text-[#8696a0] mt-0.5 leading-relaxed">
-                {permission === 'granted'
+              <p className="text-[12px] text-zinc-400 mt-0.5 leading-relaxed">
+                {isRegisteredOnServer
                   ? isIOS && isStandalone
-                    ? 'Active inside your installed iPhone app.'
+                    ? 'Registered inside your installed iPhone Home Screen app.'
                     : isAndroid
                     ? isStandalone
-                      ? 'Active inside your installed Android app.'
-                      : 'Active on Android web (and automatically works when installed as an app).'
-                    : 'Active on this device.'
+                      ? 'Registered inside your installed Android app.'
+                      : 'Registered on Android web for real-time FCM alerts.'
+                    : 'Registered on this account for real-time Firebase Cloud Messaging alerts.'
                   : needsIOSInstallFirst
-                  ? 'On iPhone, tap Share in Safari then Add to Home Screen, open PHANTOM from your Home Screen, and tap Allow alerts here.'
+                  ? 'On iPhone, tap Share in Safari then Add to Home Screen, open PHANTOM from your Home Screen, and tap Enable Notifications.'
                   : permission === 'denied'
-                  ? 'Enable notifications in your device or browser site settings, then refresh.'
-                  : supported
-                  ? isIOS && isStandalone
-                    ? 'Get instant licence, payment, and admin announcements right on your iPhone.'
-                    : 'Get instant licence, payment, and admin announcements on web and installed app.'
-                  : 'This browser does not support pop-up notifications. In-app alerts still appear below.'}
+                  ? 'Allow notifications in your browser or device site settings, then refresh this page.'
+                  : !supported
+                  ? 'This browser does not support Web Push notifications. In-app alerts still appear below.'
+                  : needsResync
+                  ? 'Browser permission is granted, but this device is not yet registered with Firebase Cloud Messaging.'
+                  : pushStatus.loaded && !pushStatus.vapidKeyConfigured
+                  ? 'Browser permission can be granted now. Server push delivery requires FIREBASE_VAPID_KEY.'
+                  : 'Get real-time licence, payment, disconnect, and admin alerts even when PHANTOM is closed.'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {needsIOSInstallFirst ? (
-              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#25d366]">
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#A78BFA]">
                 <Share className="w-4 h-4" />
                 Add to Home Screen
               </span>
-            ) : canPromptNow && permission === 'default' ? (
-              <button
-                type="button"
-                onClick={handleEnableAlerts}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#00a884] hover:bg-[#029475] text-[#0b141a] text-[13px] font-semibold px-3.5 py-2 transition cursor-pointer"
-              >
-                <Bell className="w-4 h-4" />
-                Allow Alerts
-              </button>
-            ) : permission === 'granted' ? (
-              <button
-                type="button"
-                onClick={handleTestAlert}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d3d35] bg-[#14201c] hover:bg-[#1a2a24] text-[#e9edef] text-[12px] font-medium px-3 py-2 transition cursor-pointer"
-              >
-                Send Test Alert
-              </button>
-            ) : null}
+            ) : (
+              <>
+                {canPromptNow && !isRegisteredOnServer && permission !== 'denied' && (
+                  <button
+                    type="button"
+                    disabled={busyPush}
+                    onClick={() => void handleEnableNotifications()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-60 text-white text-[13px] font-semibold px-3.5 py-2 transition cursor-pointer"
+                  >
+                    {busyPush ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Bell className="w-4 h-4" />
+                    )}
+                    {busyPush ? 'Enabling...' : 'Enable Notifications'}
+                  </button>
+                )}
+
+                {isRegisteredOnServer && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyTest}
+                      onClick={() => void handleSendTestPush()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#8B5CF6]/40 bg-[#19142B] hover:bg-[#231B3E] disabled:opacity-60 text-zinc-100 text-[12px] font-medium px-3 py-2 transition cursor-pointer"
+                    >
+                      {busyTest ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5 text-[#A78BFA]" />
+                      )}
+                      {busyTest ? 'Sending...' : 'Send Test Push'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyPush}
+                      onClick={() => void handleEnableNotifications()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#0A0A0F] hover:bg-zinc-800/80 disabled:opacity-60 text-zinc-300 text-[12px] font-medium px-3 py-2 transition cursor-pointer"
+                    >
+                      {busyPush ? 'Syncing...' : 'Refresh'}
+                    </button>
+                  </>
+                )}
+              </>
+            )}
           </div>
         </div>
 
         {statusFeedback && (
-          <p className="mt-3 pt-3 border-t border-[#1f2c33] text-[12px] text-[#aebac1]">
-            {statusFeedback}
+          <p
+            role="status"
+            className={`mt-3 pt-3 border-t border-zinc-800 text-[12px] ${
+              statusFeedback.tone === 'ok'
+                ? 'text-[#C4B5FD]'
+                : statusFeedback.tone === 'error'
+                ? 'text-rose-300'
+                : 'text-amber-200'
+            }`}
+          >
+            {statusFeedback.text}
           </p>
         )}
       </section>
 
       {/* Filter Bar */}
-      <div className="flex items-center gap-2 border-b border-[#1f2c33] pb-2">
+      <div className="flex items-center gap-2 border-b border-zinc-800 pb-2">
         <button
           type="button"
           onClick={() => setFilter('all')}
           className={`px-3 py-1.5 rounded-lg text-[13px] font-medium transition cursor-pointer ${
             filter === 'all'
-              ? 'bg-[#00a884]/15 text-[#25d366]'
-              : 'text-[#8696a0] hover:text-[#e9edef]'
+              ? 'bg-[#8B5CF6]/20 text-[#C4B5FD]'
+              : 'text-zinc-400 hover:text-zinc-100'
           }`}
         >
           All ({notifications.length})
@@ -384,8 +534,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           onClick={() => setFilter('unread')}
           className={`px-3 py-1.5 rounded-lg text-[13px] font-medium transition cursor-pointer ${
             filter === 'unread'
-              ? 'bg-[#00a884]/15 text-[#25d366]'
-              : 'text-[#8696a0] hover:text-[#e9edef]'
+              ? 'bg-[#8B5CF6]/20 text-[#C4B5FD]'
+              : 'text-zinc-400 hover:text-zinc-100'
           }`}
         >
           Unread ({unreadCount})
@@ -394,12 +544,12 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
 
       {/* Notification Feed */}
       {visibleItems.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[#222d34] bg-[#0c1316] px-6 py-12 text-center">
-          <Bell className="w-8 h-8 text-[#4e5d66] mx-auto mb-2.5" />
-          <p className="text-[14px] font-medium text-[#e9edef]">
+        <div className="rounded-xl border border-dashed border-zinc-800 bg-[#11111A] px-6 py-12 text-center">
+          <Bell className="w-8 h-8 text-zinc-600 mx-auto mb-2.5" />
+          <p className="text-[14px] font-medium text-zinc-100">
             {filter === 'unread' ? 'You are all caught up' : 'No notifications yet'}
           </p>
-          <p className="text-[12px] text-[#8696a0] mt-1">
+          <p className="text-[12px] text-zinc-400 mt-1">
             {filter === 'unread'
               ? 'Unread alerts and announcements will show up here.'
               : 'Payment updates, expiry reminders, and announcements appear here.'}

@@ -1,7 +1,173 @@
+import crypto from 'node:crypto';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { getAdminFirestore } from './firebaseAdmin.ts';
+import {
+  SUPER_ADMIN_EMAIL,
+  getAdminFirestore,
+  getAdminMessaging,
+} from './firebaseAdmin.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
+import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
+
+export type PushPlatform = 'android' | 'ios' | 'desktop' | 'unknown';
+
+export interface PushDeviceSummary {
+  id: string;
+  platform: PushPlatform;
+  isStandalone: boolean;
+  updatedAt: string | null;
+}
+
+export interface PushDeliveryResult {
+  attempted: number;
+  sent: number;
+  failed: number;
+  removedInvalid: number;
+  skippedReason?: string;
+}
+
+const INVALID_FCM_ERROR_CODES = new Set([
+  'messaging/registration-token-not-registered',
+  'messaging/invalid-registration-token',
+  'messaging/unregistered',
+  'messaging/mismatched-credential',
+]);
+
+export function isInvalidFcmErrorCode(code: string | null | undefined): boolean {
+  return typeof code === 'string' && INVALID_FCM_ERROR_CODES.has(code);
+}
+
+export interface MulticastLikeMessaging {
+  sendEachForMulticast: (message: Record<string, unknown>) => Promise<{
+    responses: Array<{ success: boolean; error?: { code?: string } }>;
+  }>;
+}
+
+export interface PushStoreAdapter {
+  deleteById: (id: string) => Promise<void>;
+  markSent: (id: string) => Promise<void>;
+  markTransientFailure: (id: string, code: string) => Promise<void>;
+}
+
+/**
+ * Shared delivery + invalid-token cleanup engine used by sendPushNotification
+ * and exercised directly by automated unit tests.
+ */
+export async function dispatchPushMulticast(params: {
+  messaging: MulticastLikeMessaging;
+  store: PushStoreAdapter;
+  targets: Array<{ id: string; token: string }>;
+  type: string;
+  title: string;
+  body: string;
+  severity: NotificationSeverity;
+  linkTab?: AppTabId | null;
+  clickUrl: string;
+  iconUrl: string;
+}): Promise<PushDeliveryResult> {
+  if (params.targets.length === 0) {
+    return {
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      removedInvalid: 0,
+      skippedReason: 'NO_REGISTERED_DEVICES',
+    };
+  }
+
+  let sent = 0;
+  let failed = 0;
+  let removedInvalid = 0;
+
+  for (let i = 0; i < params.targets.length; i += 500) {
+    const chunk = params.targets.slice(i, i + 500);
+    const response = await params.messaging.sendEachForMulticast({
+      tokens: chunk.map((t) => t.token),
+      notification: {
+        title: params.title,
+        body: params.body,
+      },
+      data: {
+        type: String(params.type).slice(0, 64),
+        severity: params.severity === 'important' ? 'important' : 'info',
+        linkTab: params.linkTab || 'notifications',
+        url: params.clickUrl,
+        title: params.title,
+        body: params.body,
+      },
+      webpush: {
+        headers: {
+          Urgency: params.severity === 'important' ? 'high' : 'normal',
+        },
+        notification: {
+          title: params.title,
+          body: params.body,
+          icon: params.iconUrl,
+          badge: params.iconUrl,
+          tag: `phantom-${params.type}`.slice(0, 64),
+          requireInteraction: params.severity === 'important',
+        },
+        fcmOptions: {
+          link: params.clickUrl,
+        },
+      },
+    });
+
+    await Promise.all(
+      response.responses.map(async (res, idx) => {
+        const target = chunk[idx];
+        if (!target) return;
+        if (res.success) {
+          sent += 1;
+          await params.store.markSent(target.id).catch(() => undefined);
+          return;
+        }
+        failed += 1;
+        const code = res.error?.code || '';
+        if (isInvalidFcmErrorCode(code)) {
+          await params.store.deleteById(target.id).catch(() => undefined);
+          removedInvalid += 1;
+        } else {
+          await params.store
+            .markTransientFailure(target.id, String(code).slice(0, 80))
+            .catch(() => undefined);
+        }
+      })
+    );
+  }
+
+  return {
+    attempted: params.targets.length,
+    sent,
+    failed,
+    removedInvalid,
+  };
+}
+
+function resolveSiteBaseUrl(): string {
+  const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) return configured;
+  return DEFAULT_PUBLIC_SITE_URL;
+}
+
+export function buildPushClickUrl(linkTab?: AppTabId | null): string {
+  const base = resolveSiteBaseUrl();
+  if (!linkTab) return `${base}/`;
+  return `${base}/?tab=${encodeURIComponent(linkTab)}`;
+}
+
+export function hashPushSubscriptionId(uid: string, token: string): string {
+  return crypto.createHash('sha256').update(`${uid}:${token}`).digest('hex').slice(0, 48);
+}
+
+export function sanitizePushToken(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  if (cleaned.length < 32 || cleaned.length > 4096 || /\s/.test(cleaned)) return '';
+  return cleaned;
+}
 
 function toIso(value: unknown): string | null {
   if (!value) return null;
@@ -45,6 +211,261 @@ function mapNotificationDoc(
   };
 }
 
+export function getPushPublicConfig() {
+  const vapidPublicKey = (
+    process.env.FIREBASE_VAPID_KEY ||
+    process.env.VITE_FIREBASE_VAPID_KEY ||
+    ''
+  ).trim();
+  return {
+    vapidKeyConfigured: Boolean(vapidPublicKey),
+    vapidPublicKey: vapidPublicKey || null,
+    fcmConfigured: Boolean(getAdminMessaging() && getAdminFirestore()),
+    publicSiteUrl: resolveSiteBaseUrl(),
+  };
+}
+
+export async function registerPushToken(params: {
+  uid: string;
+  email: string | null;
+  isAdmin: boolean;
+  token: string;
+  previousToken?: string | null;
+  platform?: PushPlatform;
+  isStandalone?: boolean;
+  userAgent?: string | null;
+}): Promise<{ id: string; deviceCount: number; rotatedFromPrevious: boolean }> {
+  const db = getAdminFirestore();
+  if (!db) {
+    throw new Error('Firebase Admin is not configured on the server.');
+  }
+  const cleanToken = sanitizePushToken(params.token);
+  if (!cleanToken) {
+    throw new Error('Invalid push notification token.');
+  }
+  const cleanPrev = sanitizePushToken(params.previousToken);
+  const platform: PushPlatform =
+    params.platform === 'android' ||
+    params.platform === 'ios' ||
+    params.platform === 'desktop'
+      ? params.platform
+      : 'unknown';
+
+  const normalizedEmail = (params.email || '').trim().toLowerCase() || null;
+  const effectiveAdmin = Boolean(
+    params.isAdmin || normalizedEmail === SUPER_ADMIN_EMAIL
+  );
+  const docId = hashPushSubscriptionId(params.uid, cleanToken);
+  const ref = db.collection('pushSubscriptions').doc(docId);
+  const existing = await ref.get().catch(() => null);
+
+  await ref.set(
+    {
+      uid: params.uid,
+      email: normalizedEmail,
+      isAdmin: effectiveAdmin,
+      token: cleanToken,
+      platform,
+      isStandalone: Boolean(params.isStandalone),
+      userAgent: typeof params.userAgent === 'string' ? params.userAgent.slice(0, 200) : '',
+      failureCount: 0,
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(existing?.exists ? {} : { createdAt: FieldValue.serverTimestamp() }),
+    },
+    { merge: true }
+  );
+
+  // Clean up rotated previous token owned strictly by the same user
+  let rotatedFromPrevious = false;
+  if (cleanPrev && cleanPrev !== cleanToken) {
+    const prevDocId = hashPushSubscriptionId(params.uid, cleanPrev);
+    if (prevDocId !== docId) {
+      const prevRef = db.collection('pushSubscriptions').doc(prevDocId);
+      const prevSnap = await prevRef.get().catch(() => null);
+      if (prevSnap?.exists && prevSnap.data()?.uid === params.uid) {
+        await prevRef.delete().catch(() => undefined);
+        rotatedFromPrevious = true;
+      }
+    }
+  }
+
+  const devices = await listUserPushDevices(params.uid);
+  return { id: docId, deviceCount: devices.length, rotatedFromPrevious };
+}
+
+export async function unregisterPushToken(params: {
+  uid: string;
+  token: string;
+}): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db) return false;
+  const cleanToken = sanitizePushToken(params.token);
+  if (!cleanToken) return false;
+  const docId = hashPushSubscriptionId(params.uid, cleanToken);
+  const ref = db.collection('pushSubscriptions').doc(docId);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.uid !== params.uid) return false;
+  await ref.delete();
+  return true;
+}
+
+/** Returns device metadata only — NEVER returns raw FCM tokens to clients. */
+export async function listUserPushDevices(uid: string): Promise<PushDeviceSummary[]> {
+  const db = getAdminFirestore();
+  if (!db) return [];
+  const snap = await db
+    .collection('pushSubscriptions')
+    .where('uid', '==', uid)
+    .limit(25)
+    .get();
+  return snap.docs.map((doc) => {
+    const data = doc.data() as Record<string, unknown>;
+    const platform: PushPlatform =
+      data.platform === 'android' ||
+      data.platform === 'ios' ||
+      data.platform === 'desktop'
+        ? data.platform
+        : 'unknown';
+    return {
+      id: doc.id,
+      platform,
+      isStandalone: Boolean(data.isStandalone),
+      updatedAt: toIso(data.updatedAt),
+    };
+  });
+}
+
+async function resolveTargetTokenDocs(params: {
+  recipientRole: 'customer' | 'admin' | 'all';
+  recipientUid?: string | null;
+}): Promise<Array<{ id: string; token: string }>> {
+  const db = getAdminFirestore();
+  if (!db) return [];
+  const col = db.collection('pushSubscriptions');
+  const seen = new Map<string, string>();
+
+  const collect = (docs: FirebaseFirestore.QueryDocumentSnapshot[]) => {
+    for (const d of docs) {
+      const token = sanitizePushToken(d.data()?.token);
+      if (token && !seen.has(token)) {
+        seen.set(token, d.id);
+      }
+    }
+  };
+
+  if (params.recipientRole === 'customer') {
+    if (!params.recipientUid) return [];
+    const snap = await col.where('uid', '==', params.recipientUid).limit(25).get();
+    collect(snap.docs);
+  } else if (params.recipientRole === 'admin') {
+    // Always reach verified admins AND the official Super Admin email
+    const [adminSnap, emailSnap] = await Promise.all([
+      col.where('isAdmin', '==', true).limit(50).get(),
+      col.where('email', '==', SUPER_ADMIN_EMAIL).limit(25).get(),
+    ]);
+    collect(adminSnap.docs);
+    collect(emailSnap.docs);
+  } else {
+    const snap = await col.limit(500).get();
+    collect(snap.docs);
+  }
+
+  return Array.from(seen.entries()).map(([token, id]) => ({ id, token }));
+}
+
+export async function sendPushNotification(params: {
+  recipientRole: 'customer' | 'admin' | 'all';
+  recipientUid?: string | null;
+  type: string;
+  title: string;
+  message: string;
+  severity?: NotificationSeverity;
+  linkTab?: AppTabId | null;
+}): Promise<PushDeliveryResult> {
+  const db = getAdminFirestore();
+  const messaging = getAdminMessaging();
+  if (!db || !messaging) {
+    return {
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      removedInvalid: 0,
+      skippedReason: 'FCM_NOT_CONFIGURED',
+    };
+  }
+
+  const targets = await resolveTargetTokenDocs({
+    recipientRole: params.recipientRole,
+    recipientUid: params.recipientUid,
+  });
+  if (targets.length === 0) {
+    return {
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      removedInvalid: 0,
+      skippedReason: 'NO_REGISTERED_DEVICES',
+    };
+  }
+
+  const clickUrl = buildPushClickUrl(params.linkTab);
+  const title = String(params.title).slice(0, 120);
+  const body = String(params.message).slice(0, 500);
+  const iconUrl = `${resolveSiteBaseUrl()}/icons/phantom-192.png`;
+
+  return dispatchPushMulticast({
+    messaging: messaging as unknown as MulticastLikeMessaging,
+    store: {
+      deleteById: async (id) => {
+        await db.collection('pushSubscriptions').doc(id).delete();
+      },
+      markSent: async (id) => {
+        await db.collection('pushSubscriptions').doc(id).update({
+          lastSentAt: FieldValue.serverTimestamp(),
+          failureCount: 0,
+        });
+      },
+      markTransientFailure: async (id, code) => {
+        await db.collection('pushSubscriptions').doc(id).update({
+          failureCount: FieldValue.increment(1),
+          lastErrorCode: code,
+        });
+      },
+    },
+    targets,
+    type: params.type,
+    title,
+    body,
+    severity: params.severity === 'important' ? 'important' : 'info',
+    linkTab: params.linkTab,
+    clickUrl,
+    iconUrl,
+  });
+}
+
+/**
+ * Sends a background push notification without adding clutter to the in-app
+ * notification centre (use for routine status events like reconnects).
+ */
+export async function sendPushOnlyToUser(params: {
+  uid: string;
+  type: string;
+  title: string;
+  message: string;
+  severity?: NotificationSeverity;
+  linkTab?: AppTabId | null;
+}): Promise<PushDeliveryResult> {
+  return sendPushNotification({
+    recipientRole: 'customer',
+    recipientUid: params.uid,
+    type: params.type,
+    title: params.title,
+    message: params.message,
+    severity: params.severity ?? 'info',
+    linkTab: params.linkTab ?? 'pair',
+  });
+}
+
 export async function createNotification(params: {
   recipientUid?: string | null;
   recipientRole: 'customer' | 'admin';
@@ -53,31 +474,46 @@ export async function createNotification(params: {
   message: string;
   severity?: NotificationSeverity;
   linkTab?: AppTabId | null;
+  persistInApp?: boolean;
 }): Promise<void> {
+  const shouldPersist = params.persistInApp !== false;
   const db = getAdminFirestore();
-  if (!db) return;
-  try {
-    await db.collection('notifications').add({
-      recipientUid: params.recipientRole === 'customer' ? params.recipientUid || null : null,
-      recipientRole: params.recipientRole,
-      isGlobal: false,
-      type: String(params.type).slice(0, 64),
-      title: String(params.title).slice(0, 120),
-      message: String(params.message).slice(0, 500),
-      severity: params.severity === 'important' ? 'important' : 'info',
-      read: false,
-      dismissed: false,
-      linkTab: params.linkTab ?? null,
-      createdAt: FieldValue.serverTimestamp(),
-    });
-  } catch {
-    // Non-fatal: never block core business transactions on notification write failure
+
+  if (shouldPersist && db) {
+    try {
+      await db.collection('notifications').add({
+        recipientUid: params.recipientRole === 'customer' ? params.recipientUid || null : null,
+        recipientRole: params.recipientRole,
+        isGlobal: false,
+        type: String(params.type).slice(0, 64),
+        title: String(params.title).slice(0, 120),
+        message: String(params.message).slice(0, 500),
+        severity: params.severity === 'important' ? 'important' : 'info',
+        read: false,
+        dismissed: false,
+        linkTab: params.linkTab ?? null,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal: never block core business transactions on notification write failure
+    }
   }
+
+  // Deliver real FCM web push asynchronously so business transactions never block
+  void sendPushNotification({
+    recipientRole: params.recipientRole,
+    recipientUid: params.recipientUid,
+    type: params.type,
+    title: params.title,
+    message: params.message,
+    severity: params.severity,
+    linkTab: params.linkTab,
+  }).catch(() => undefined);
 }
 
 /**
  * Publishes one compact global broadcast document delivered to every user's
- * Notifications feed just like a normal notification (with per-user read/dismiss state).
+ * Notifications feed and dispatches an FCM push to registered devices.
  */
 export async function createGlobalNotification(params: {
   adminUid: string;
@@ -127,6 +563,15 @@ export async function createGlobalNotification(params: {
     createdAt: FieldValue.serverTimestamp(),
   };
   await ref.set(payload);
+
+  void sendPushNotification({
+    recipientRole: 'all',
+    type: 'global_broadcast',
+    title: cleanTitle,
+    message: cleanMessage,
+    severity: params.severity === 'important' ? 'important' : 'info',
+    linkTab: safeLinkTab,
+  }).catch(() => undefined);
 
   const snap = await ref.get();
   return mapNotificationDoc(snap.id, snap.data() as Record<string, unknown>, false);

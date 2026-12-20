@@ -3,4 +3,4 @@ Allow: /
 Disallow: /api/
 Disallow: /ws/
 
-Sitemap: /sitemap.xml
+Sitemap: https://phantom-bot.up.railway.app/sitemap.xml

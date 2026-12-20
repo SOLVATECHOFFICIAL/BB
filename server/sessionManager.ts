@@ -3,6 +3,7 @@ import path from 'node:path';
 import { BaileysManager } from './baileysManager.ts';
 import type { SessionBackupService } from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
+import { createNotification, sendPushOnlyToUser } from './notificationService.ts';
 import { assertValidUid } from '../src/utils/sessionStorage.ts';
 import type { WhatsAppStateSnapshot } from '../src/types/whatsapp.ts';
 
@@ -321,17 +322,39 @@ export class MultiCustomerSessionManager {
         // Persist revocation / clear revocation strictly scoped to this customer UID
         worker.setSessionLifecycleListener?.({
           onRevoked: (reason) => {
-            if (!this.sessionBackups) return;
-            void this.sessionBackups.markSessionRevoked(safeUid, reason).catch((err) => {
-              console.warn('[session-manager] failed to persist session revocation:', {
-                uid: safeUid,
-                error: err instanceof Error ? err.message : 'Unknown error',
+            if (this.sessionBackups) {
+              void this.sessionBackups.markSessionRevoked(safeUid, reason).catch((err) => {
+                console.warn('[session-manager] failed to persist session revocation:', {
+                  uid: safeUid,
+                  error: err instanceof Error ? err.message : 'Unknown error',
+                });
               });
-            });
+            }
+            // Important disconnect event: persist in notification centre AND push to user devices
+            void createNotification({
+              recipientUid: safeUid,
+              recipientRole: 'customer',
+              type: 'whatsapp_disconnected',
+              title: 'WhatsApp Disconnected',
+              message: 'Your WhatsApp session was unlinked. Open Pair to reconnect.',
+              severity: 'important',
+              linkTab: 'pair',
+              persistInApp: true,
+            }).catch(() => undefined);
           },
           onConnected: () => {
-            if (!this.sessionBackups) return;
-            void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+            if (this.sessionBackups) {
+              void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+            }
+            // Background connection event: push alert only, do not clutter notification centre
+            void sendPushOnlyToUser({
+              uid: safeUid,
+              type: 'whatsapp_connected',
+              title: 'WhatsApp Connected',
+              message: 'Your PHANTOM WhatsApp session is online.',
+              severity: 'info',
+              linkTab: 'pair',
+            }).catch(() => undefined);
           },
         });
 

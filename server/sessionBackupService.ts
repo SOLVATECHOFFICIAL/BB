@@ -227,8 +227,20 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     };
   }
 
-  public async get(uid: string): Promise<SessionBackupMetadata | null> {
+  private requireDbInProduction() {
     const db = getAdminFirestore();
+    if (!db && process.env.NODE_ENV === 'production') {
+      throw new SessionStorageHttpError(
+        503,
+        'FIRESTORE_NOT_CONFIGURED',
+        'Firebase Admin Firestore is not configured in production. Set FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS.'
+      );
+    }
+    return db;
+  }
+
+  public async get(uid: string): Promise<SessionBackupMetadata | null> {
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.get(uid);
     const snap = await db.collection('whatsappSessions').doc(uid).get();
     if (!snap.exists) return null;
@@ -236,7 +248,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   }
 
   public async save(metadata: SessionBackupMetadata): Promise<void> {
-    const db = getAdminFirestore();
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.save(metadata);
     await db
       .collection('whatsappSessions')
@@ -281,13 +293,13 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   }
 
   public async delete(uid: string): Promise<void> {
-    const db = getAdminFirestore();
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.delete(uid);
     await db.collection('whatsappSessions').doc(uid).delete();
   }
 
   public async listAll(): Promise<SessionBackupMetadata[]> {
-    const db = getAdminFirestore();
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.listAll();
     const snap = await db.collection('whatsappSessions').limit(500).get();
     return snap.docs.map((d) => this.mapDoc(d.id, d.data() as Record<string, unknown>));
@@ -302,7 +314,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     nowMs: number;
     forceTakeover?: boolean;
   }) {
-    const db = getAdminFirestore();
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.acquireLease(params);
 
     const ref = db.collection('whatsappSessions').doc(params.uid);
@@ -352,7 +364,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   }
 
   public async releaseLease(uid: string, workerId: string): Promise<void> {
-    const db = getAdminFirestore();
+    const db = this.requireDbInProduction();
     if (!db) return this.fallback.releaseLease(uid, workerId);
     const ref = db.collection('whatsappSessions').doc(uid);
     await db.runTransaction(async (tx) => {

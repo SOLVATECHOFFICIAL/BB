@@ -1,6 +1,8 @@
 // Central PHANTOM by PSYCHO branding configuration.
 // Update product name, developer brand, or logo asset here so website and bot stay in sync.
 
+export const DEFAULT_PUBLIC_SITE_URL = 'https://phantom-bot.up.railway.app';
+
 export const PHANTOM_BRAND = {
   productName: 'PHANTOM',
   productNameUpper: 'PHANTOM',
@@ -9,6 +11,7 @@ export const PHANTOM_BRAND = {
   tagline: 'WhatsApp Automation Console',
   description:
     'PHANTOM WhatsApp automation console by PSYCHO. Manage pairing, groups, anti-protections, status automation, auto-reply, and View-Once Vault.',
+  productionUrl: DEFAULT_PUBLIC_SITE_URL,
   themeColor: '#0A0A0F',
   backgroundColor: '#0A0A0F',
   accentColor: '#8B5CF6',
