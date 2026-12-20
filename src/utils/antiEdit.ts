@@ -1,4 +1,4 @@
-import { unwrapContainer } from './vivParser';
+import { unwrapContainer } from './vivParser.ts';
 
 export interface AntiEditConfig {
   directChatsEnabled: boolean;

@@ -1,0 +1,478 @@
+import { DEFAULT_LICENSE_CONFIG } from './licenseConfig.ts';
+
+export type SubscriptionStatus =
+  | 'none'
+  | 'trial_active'
+  | 'trial_expired'
+  | 'pending_payment'
+  | 'active'
+  | 'expired'
+  | 'suspended';
+
+export type PaymentSubmissionStatus = 'pending' | 'approved' | 'rejected';
+
+export type LicenseCodeStatus = 'unused' | 'redeemed' | 'revoked';
+
+export interface SubscriptionPlan {
+  id: string;
+  name: string;
+  /** Null until explicitly configured by an administrator. Never invented automatically. */
+  price: number | null;
+  currency: string;
+  durationDays: number;
+  description: string;
+  features: string[];
+  active: boolean;
+  sortOrder: number;
+  updatedAt?: string | null;
+}
+
+export interface BankPaymentDetails {
+  configured: boolean;
+  bankName: string;
+  accountName: string;
+  accountNumber: string;
+  instructions: string;
+  updatedAt?: string | null;
+}
+
+export interface CustomerSubscription {
+  uid: string;
+  planId: string | null;
+  planName: string | null;
+  status: SubscriptionStatus;
+  durationDays: number | null;
+  activatedAt: string | null;
+  expiresAt: string | null;
+  trialEligible?: boolean;
+  trialUsed?: boolean;
+  trialStartedAt?: string | null;
+  trialExpiresAt?: string | null;
+  lastPaymentId: string | null;
+  lastLicenseId: string | null;
+  updatedAt: string | null;
+}
+
+export interface ActivationHistoryEntry {
+  id: string;
+  uid: string;
+  type: 'trial' | 'payment' | 'license';
+  planId: string;
+  planName: string;
+  durationMs: number;
+  previousExpiresAt: string | null;
+  newExpiresAt: string;
+  sourceRef: string;
+  createdAt: string | null;
+}
+
+export interface PaymentSubmission {
+  id: string;
+  uid: string;
+  customerName: string;
+  customerEmail: string;
+  planId: string;
+  planName: string;
+  planDurationDays: number;
+  expectedAmount: number | null;
+  currency: string;
+  senderAccountName: string;
+  senderBank: string;
+  amountTransferred: number;
+  transactionReference: string;
+  paymentDate: string;
+  status: PaymentSubmissionStatus;
+  adminNote: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  appliedToSubscription: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface PaymentAuditEntry {
+  id: string;
+  action:
+    | 'submitted'
+    | 'approved'
+    | 'rejected'
+    | 'expired'
+    | 'suspended'
+    | 'license_redeemed'
+    | 'plan_updated'
+    | 'bank_updated'
+    | 'license_generated'
+    | 'license_revoked';
+  uid: string | null;
+  actorUid: string | null;
+  paymentId: string | null;
+  note: string | null;
+  createdAt: string | null;
+}
+
+export interface LicenseCodeRecord {
+  id: string;
+  maskedCode: string;
+  planId: string;
+  planName: string;
+  durationDays: number;
+  status: LicenseCodeStatus;
+  createdBy: string | null;
+  createdAt: string | null;
+  redeemedBy: string | null;
+  redeemedAt: string | null;
+  revokedBy: string | null;
+  revokedAt: string | null;
+}
+
+export const DAY_MS = 86_400_000;
+export const FREE_TRIAL_DURATION_MS = 30 * 60 * 1000; // One-time 30-minute free trial
+export const PLAN_ID_REGEX = /^[a-zA-Z0-9_-]{2,64}$/;
+export const TX_REF_REGEX = /^[A-Z0-9][A-Z0-9\-_/]{3,79}$/;
+export const LICENSE_CODE_REGEX = /^PHM-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+
+/**
+ * Baseline plan templates copied directly from the existing project's DEFAULT_LICENSE_CONFIG.
+ * Numeric prices are intentionally null so no prices are invented before an admin configures them.
+ */
+export const EXISTING_BASE_PLANS: SubscriptionPlan[] = DEFAULT_LICENSE_CONFIG.plans.map(
+  (plan, index) => ({
+    id: plan.id,
+    name: plan.name,
+    price: null,
+    currency: 'NGN',
+    durationDays: plan.durationDays,
+    description: `${plan.durationDays}-day PHANTOM access plan`,
+    features: plan.features
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    active: true,
+    sortOrder: index,
+    updatedAt: null,
+  })
+);
+
+export const EMPTY_BANK_DETAILS: BankPaymentDetails = {
+  configured: false,
+  bankName: '',
+  accountName: '',
+  accountNumber: '',
+  instructions: '',
+  updatedAt: null,
+};
+
+export function formatPlanPrice(plan: Pick<SubscriptionPlan, 'price' | 'currency'>): string {
+  if (typeof plan.price !== 'number' || !Number.isFinite(plan.price) || plan.price <= 0) {
+    return 'Price not configured';
+  }
+  const currency = (plan.currency || 'NGN').toUpperCase();
+  try {
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency,
+      maximumFractionDigits: Number.isInteger(plan.price) ? 0 : 2,
+    }).format(plan.price);
+  } catch {
+    return `${currency} ${plan.price.toLocaleString('en-US')}`;
+  }
+}
+
+export function normalizeTransactionReference(
+  rawRef: string
+): { valid: true; normalized: string } | { valid: false; error: string } {
+  const cleaned = String(rawRef ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+  if (!cleaned) {
+    return { valid: false, error: 'Enter the bank transfer transaction reference.' };
+  }
+  if (!TX_REF_REGEX.test(cleaned)) {
+    return {
+      valid: false,
+      error: 'Reference must be 4–80 characters using letters, numbers, -, _, or /.',
+    };
+  }
+  return { valid: true, normalized: cleaned };
+}
+
+export function normalizeLicenseCode(rawCode: string): string {
+  return String(rawCode ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '');
+}
+
+export function validateLicenseCodeFormat(rawCode: string): string | null {
+  const normalized = normalizeLicenseCode(rawCode);
+  if (!LICENSE_CODE_REGEX.test(normalized)) {
+    return 'Licence code must match format PHM-XXXX-XXXX-XXXX.';
+  }
+  return null;
+}
+
+export function maskLicenseCode(rawCode: string): string {
+  const normalized = normalizeLicenseCode(rawCode);
+  const parts = normalized.split('-');
+  const last = parts[parts.length - 1] || '****';
+  return `PHM-****-****-${last.slice(-4)}`;
+}
+
+/**
+ * Computes the next expiry timestamp in ms (transaction-safe accumulation):
+ * - Preserves ANY remaining unexpired time from an active licence OR active free trial.
+ * - Never resets, deletes, or shortens remaining paid/trial time.
+ * - Expired / trial_expired / none starts fresh from nowMs.
+ */
+export function calculateNextExpiryMs(params: {
+  nowMs: number;
+  currentStatus: SubscriptionStatus;
+  currentExpiresAtMs: number | null;
+  durationDays?: number;
+  durationMs?: number;
+}): number {
+  const addedMs =
+    typeof params.durationMs === 'number' && Number.isFinite(params.durationMs) && params.durationMs > 0
+      ? Math.floor(params.durationMs)
+      : Math.max(1, Math.floor(params.durationDays ?? 1)) * DAY_MS;
+
+  const hasRemainingUnexpiredTime =
+    (params.currentStatus === 'active' || params.currentStatus === 'trial_active') &&
+    typeof params.currentExpiresAtMs === 'number' &&
+    Number.isFinite(params.currentExpiresAtMs) &&
+    params.currentExpiresAtMs > params.nowMs;
+
+  const baseMs = hasRemainingUnexpiredTime ? params.currentExpiresAtMs! : params.nowMs;
+  return baseMs + addedMs;
+}
+
+export function isSubscriptionExpired(
+  sub: Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt'> | null | undefined,
+  nowMs: number
+): boolean {
+  if (!sub) return false;
+  if (sub.status === 'active' && sub.expiresAt) {
+    const expiresMs = Date.parse(sub.expiresAt);
+    return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+  }
+  if (sub.status === 'trial_active' && (sub.trialExpiresAt || sub.expiresAt)) {
+    const expiresMs = Date.parse((sub.trialExpiresAt || sub.expiresAt)!);
+    return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+  }
+  return false;
+}
+
+export function formatRemainingTime(expiresAtIso: string | null, nowMs: number): string {
+  if (!expiresAtIso) return '—';
+  const expiresMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(expiresMs)) return '—';
+  const diff = expiresMs - nowMs;
+  if (diff <= 0) return 'Expired';
+  const totalSeconds = Math.floor(diff / 1000);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (days > 0) return `${days}d ${hours}h ${minutes}m remaining`;
+  if (hours > 0) return `${hours}h ${minutes}m remaining`;
+  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, '0')}s remaining`;
+  return `${seconds}s remaining`;
+}
+
+export function formatCountdownMMSS(expiresAtIso: string | null, nowMs: number): string {
+  if (!expiresAtIso) return '00:00';
+  const expiresMs = Date.parse(expiresAtIso);
+  if (!Number.isFinite(expiresMs)) return '00:00';
+  const diff = Math.max(0, expiresMs - nowMs);
+  const totalSeconds = Math.floor(diff / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+export function getSubscriptionStatusLabel(status: SubscriptionStatus): string {
+  switch (status) {
+    case 'active':
+      return 'Active Licence';
+    case 'trial_active':
+      return 'Free Trial Active';
+    case 'trial_expired':
+      return 'Trial Expired';
+    case 'pending_payment':
+      return 'Pending Payment';
+    case 'expired':
+      return 'Expired';
+    case 'suspended':
+      return 'Suspended';
+    default:
+      return 'No Licence';
+  }
+}
+
+export function hasActiveAccessStatus(
+  sub: Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt'> | null | undefined,
+  nowMs: number
+): boolean {
+  if (!sub) return false;
+  if (sub.status === 'active' && sub.expiresAt) {
+    return Date.parse(sub.expiresAt) > nowMs;
+  }
+  if (sub.status === 'trial_active' && (sub.trialExpiresAt || sub.expiresAt)) {
+    return Date.parse((sub.trialExpiresAt || sub.expiresAt)!) > nowMs;
+  }
+  return false;
+}
+
+export interface PaymentSubmissionInput {
+  planId: string;
+  senderAccountName: string;
+  senderBank: string;
+  amountTransferred: number | string;
+  transactionReference: string;
+  paymentDate: string;
+}
+
+export function validatePaymentSubmissionInput(input: PaymentSubmissionInput):
+  | {
+      valid: true;
+      data: {
+        planId: string;
+        senderAccountName: string;
+        senderBank: string;
+        amountTransferred: number;
+        transactionReference: string;
+        paymentDate: string;
+      };
+    }
+  | { valid: false; error: string } {
+  const planId = String(input.planId ?? '').trim();
+  if (!PLAN_ID_REGEX.test(planId)) {
+    return { valid: false, error: 'Select a valid subscription plan.' };
+  }
+
+  const senderAccountName = String(input.senderAccountName ?? '').trim().replace(/\s+/g, ' ');
+  if (senderAccountName.length < 2 || senderAccountName.length > 120) {
+    return { valid: false, error: "Enter the sender's account name (2–120 characters)." };
+  }
+
+  const senderBank = String(input.senderBank ?? '').trim().replace(/\s+/g, ' ');
+  if (senderBank.length < 2 || senderBank.length > 100) {
+    return { valid: false, error: "Enter the sender's bank name (2–100 characters)." };
+  }
+
+  const amount = Number(input.amountTransferred);
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 100_000_000) {
+    return { valid: false, error: 'Enter a valid transfer amount greater than 0.' };
+  }
+
+  const refCheck = normalizeTransactionReference(input.transactionReference);
+  if (!refCheck.valid) {
+    return { valid: false, error: refCheck.error };
+  }
+
+  const paymentDate = String(input.paymentDate ?? '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate) || Number.isNaN(Date.parse(paymentDate))) {
+    return { valid: false, error: 'Enter a valid payment date (YYYY-MM-DD).' };
+  }
+
+  return {
+    valid: true,
+    data: {
+      planId,
+      senderAccountName,
+      senderBank,
+      amountTransferred: Math.round(amount * 100) / 100,
+      transactionReference: refCheck.normalized,
+      paymentDate,
+    },
+  };
+}
+
+export interface PlanInput {
+  id: string;
+  name: string;
+  price: number | null;
+  currency: string;
+  durationDays: number;
+  description: string;
+  features: string[] | string;
+  active: boolean;
+  sortOrder?: number;
+}
+
+export function validatePlanInput(input: PlanInput):
+  | { valid: true; data: Omit<SubscriptionPlan, 'updatedAt'> }
+  | { valid: false; error: string } {
+  const id = String(input.id ?? '').trim();
+  if (!PLAN_ID_REGEX.test(id)) {
+    return { valid: false, error: 'Plan ID must be 2–64 alphanumeric, dash, or underscore characters.' };
+  }
+  const name = String(input.name ?? '').trim();
+  if (name.length < 2 || name.length > 80) {
+    return { valid: false, error: 'Plan name must be 2–80 characters.' };
+  }
+  const rawPrice = input.price;
+  let price: number | null = null;
+  if (rawPrice !== null && rawPrice !== undefined && String(rawPrice).trim() !== '') {
+    const parsed = Number(rawPrice);
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 100_000_000) {
+      return { valid: false, error: 'Price must be greater than 0 or left blank until set.' };
+    }
+    price = Math.round(parsed * 100) / 100;
+  }
+  const currency = String(input.currency ?? 'NGN').trim().toUpperCase().slice(0, 8) || 'NGN';
+  const durationDays = Math.floor(Number(input.durationDays));
+  if (!Number.isFinite(durationDays) || durationDays < 1 || durationDays > 3650) {
+    return { valid: false, error: 'Duration must be between 1 and 3650 days.' };
+  }
+  const description = String(input.description ?? '').trim().slice(0, 300);
+  const features = Array.isArray(input.features)
+    ? input.features.map((f) => String(f).trim()).filter(Boolean).slice(0, 15)
+    : String(input.features ?? '')
+        .split(/[\n,]/)
+        .map((f) => f.trim())
+        .filter(Boolean)
+        .slice(0, 15);
+  return {
+    valid: true,
+    data: {
+      id,
+      name,
+      price,
+      currency,
+      durationDays,
+      description,
+      features,
+      active: Boolean(input.active),
+      sortOrder: Math.max(0, Math.floor(Number(input.sortOrder) || 0)),
+    },
+  };
+}
+
+export function validateBankDetailsInput(input: Partial<BankPaymentDetails>):
+  | { valid: true; data: Omit<BankPaymentDetails, 'updatedAt'> }
+  | { valid: false; error: string } {
+  const bankName = String(input.bankName ?? '').trim().slice(0, 120);
+  const accountName = String(input.accountName ?? '').trim().slice(0, 120);
+  const accountNumber = String(input.accountNumber ?? '').trim().slice(0, 40);
+  const instructions = String(input.instructions ?? '').trim().slice(0, 500);
+
+  if (bankName.length < 2 || accountName.length < 2 || accountNumber.length < 4) {
+    return {
+      valid: false,
+      error: 'Bank name, account name, and account number are all required.',
+    };
+  }
+
+  return {
+    valid: true,
+    data: {
+      configured: true,
+      bankName,
+      accountName,
+      accountNumber,
+      instructions,
+    },
+  };
+}

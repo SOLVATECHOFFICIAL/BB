@@ -60,8 +60,8 @@ function getSessionStatusStyle(status: SavedSessionSummary['status']): {
   if (status === 'reconnectable') {
     return {
       label: 'No Code Needed',
-      textClass: 'text-emerald-400',
-      dotClass: 'bg-emerald-400',
+      textClass: 'text-[#A78BFA]',
+      dotClass: 'bg-[#8B5CF6]',
     };
   }
   if (status === 'unverified') {
@@ -162,14 +162,14 @@ export function PairTabView({
       ? 'text-rose-400'
       : connection.tone === 'pending'
       ? 'text-amber-300'
-      : 'text-slate-400';
+      : 'text-zinc-400';
 
   return (
     <div className="max-w-2xl mx-auto space-y-5 phantom-view-enter">
       {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-xl font-semibold tracking-tight text-white">
             WhatsApp Pairing
           </h1>
           <p className={`text-xs font-mono ${statusColor} truncate`}>
@@ -182,10 +182,10 @@ export function PairTabView({
           type="button"
           disabled={busyAction}
           onClick={onRefreshStatus}
-          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl phantom-panel hover:border-emerald-500/35 disabled:opacity-50 text-slate-200 whitespace-nowrap shrink-0"
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl phantom-panel hover:border-[#8B5CF6]/45 disabled:opacity-50 text-zinc-200 whitespace-nowrap shrink-0 transition-colors"
         >
           <RefreshCw
-            className={`w-3.5 h-3.5 text-emerald-400 ${busyAction ? 'animate-spin' : ''}`}
+            className={`w-3.5 h-3.5 text-[#A78BFA] ${busyAction ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
           Refresh
@@ -193,7 +193,7 @@ export function PairTabView({
       </div>
 
       {/* Main Connection Card */}
-      <section className="rounded-2xl phantom-panel-glow p-5 sm:p-6 space-y-5">
+      <section className="rounded-2xl phantom-panel-accent p-5 sm:p-6 space-y-5">
         {!serverOnline && (
           <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
@@ -214,23 +214,23 @@ export function PairTabView({
         {/* Connected View */}
         {isReallyConnected && state.connectedUser && !manualPairView && (
           <div className="space-y-4">
-            <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/30 p-4 sm:p-5 flex items-center justify-between gap-4">
+            <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25 p-4 sm:p-5 flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-emerald-400 text-xs font-semibold">
                   <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
                   Live
                   {state.lastConnectedAt ? ` · ${formatShortTime(state.lastConnectedAt)}` : ''}
                 </div>
-                <p className="text-lg font-semibold text-slate-100 truncate mt-1">
+                <p className="text-lg font-semibold text-white truncate mt-1">
                   {state.connectedUser.name}
                 </p>
-                <p className="text-xs font-mono text-slate-400 tabular-nums">
+                <p className="text-xs font-mono text-zinc-400 tabular-nums">
                   {formatReadablePhone(state.connectedUser.jid)}
                 </p>
               </div>
               <div className="text-right font-mono tabular-nums shrink-0">
-                <p className="text-slate-100 text-xl font-bold">{state.groups.length}</p>
-                <p className="text-[11px] text-slate-400">groups</p>
+                <p className="text-white text-xl font-bold">{state.groups.length}</p>
+                <p className="text-[11px] text-zinc-400">groups</p>
               </div>
             </div>
 
@@ -239,18 +239,18 @@ export function PairTabView({
                 type="button"
                 disabled={busyAction || !serverOnline}
                 onClick={onReconnect}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#10161E] hover:bg-[#17212E] disabled:opacity-50 text-slate-100 border border-slate-700/80 transition-colors"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
               >
-                <RotateCw className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
                 Reconnect
               </button>
               <button
                 type="button"
                 disabled={busyAction}
                 onClick={() => setManualPairView(true)}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#10161E] hover:bg-[#17212E] disabled:opacity-50 text-slate-300 border border-slate-800 transition-colors"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-200 border border-zinc-700/80 transition-colors"
               >
-                <Wrench className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                <Wrench className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
                 Repair Link
               </button>
             </div>
@@ -261,12 +261,13 @@ export function PairTabView({
                 data-testid="find-reconnect-button"
                 disabled={state.sessionsDiscovering || !serverOnline}
                 onClick={handleFindAndReconnect}
-                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-emerald-500/40 disabled:opacity-50 text-emerald-300 transition-colors"
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-[#8B5CF6]/45 disabled:opacity-50 text-[#C4B5FD] transition-colors"
               >
-                <Search
-                  className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
-                  aria-hidden="true"
-                />
+                {state.sessionsDiscovering ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
                 {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
               </button>
             )}
@@ -276,7 +277,7 @@ export function PairTabView({
         {/* Saved Session Disconnected */}
         {!isReallyConnected && !showRepairPanel && (
           <div className="space-y-3.5">
-            <p className="text-sm text-slate-300">
+            <p className="text-sm text-zinc-300">
               {state.status === 'connecting' ? 'Reconnecting to WhatsApp...' : 'Saved session is ready to reconnect.'}
             </p>
             <div className="grid grid-cols-2 gap-2.5">
@@ -287,7 +288,7 @@ export function PairTabView({
                   setManualPairView(false);
                   onReconnect();
                 }}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D] transition-colors"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
               >
                 <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
                 Reconnect
@@ -296,7 +297,7 @@ export function PairTabView({
                 type="button"
                 disabled={busyAction}
                 onClick={() => setManualPairView(true)}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#10161E] hover:bg-[#17212E] text-slate-200 border border-slate-700/80 transition-colors"
+                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 transition-colors"
               >
                 <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
                 Repair Link
@@ -309,12 +310,13 @@ export function PairTabView({
                 data-testid="find-reconnect-button"
                 disabled={state.sessionsDiscovering || !serverOnline}
                 onClick={handleFindAndReconnect}
-                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-emerald-500/40 disabled:opacity-50 text-emerald-300 transition-colors"
+                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-[#8B5CF6]/45 disabled:opacity-50 text-[#C4B5FD] transition-colors"
               >
-                <Search
-                  className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
-                  aria-hidden="true"
-                />
+                {state.sessionsDiscovering ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
                 {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
               </button>
             )}
@@ -334,14 +336,14 @@ export function PairTabView({
             {canShowSavedRecovery && (
               <div className="rounded-xl phantom-inset p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-300 font-medium">
+                  <span className="text-zinc-300 font-medium">
                     Tapped Repair by mistake?
                   </span>
                   {(state.hasSavedSession || isReallyConnected) && !state.removedFromPhone && (
                     <button
                       type="button"
                       onClick={() => setManualPairView(false)}
-                      className="text-slate-400 hover:text-slate-100 font-medium"
+                      className="text-zinc-400 hover:text-white font-medium"
                     >
                       Cancel
                     </button>
@@ -356,7 +358,7 @@ export function PairTabView({
                         setManualPairView(false);
                         onReconnect();
                       }}
-                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-[#10161E] hover:bg-[#17212E] disabled:opacity-50 text-emerald-300 border border-emerald-500/30"
+                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/30"
                     >
                       <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
                       Reconnect
@@ -367,14 +369,15 @@ export function PairTabView({
                     data-testid="find-reconnect-button"
                     disabled={state.sessionsDiscovering || !serverOnline}
                     onClick={handleFindAndReconnect}
-                    className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-emerald-500/12 hover:bg-emerald-500/20 disabled:opacity-50 text-emerald-300 border border-emerald-500/30 ${
+                    className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/35 ${
                       !hasReconnectableFallback ? 'sm:col-span-2' : ''
                     }`}
                   >
-                    <Search
-                      className={`w-3.5 h-3.5 ${state.sessionsDiscovering ? 'animate-pulse' : ''}`}
-                      aria-hidden="true"
-                    />
+                    {state.sessionsDiscovering ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
                     {state.sessionsDiscovering ? 'Scanning...' : 'Find & Reconnect'}
                   </button>
                 </div>
@@ -388,8 +391,8 @@ export function PairTabView({
                 onClick={() => setAuthMode('pairing')}
                 className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors ${
                   authMode === 'pairing'
-                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    ? 'bg-[#8B5CF6] text-white font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
                 <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
@@ -400,8 +403,8 @@ export function PairTabView({
                 onClick={() => setAuthMode('qr')}
                 className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors ${
                   authMode === 'qr'
-                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    ? 'bg-[#8B5CF6] text-white font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
                 <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
@@ -417,7 +420,7 @@ export function PairTabView({
                     value={countryIso}
                     onChange={(e) => setCountryIso(e.target.value)}
                     aria-label="Country"
-                    className="min-h-[44px] px-3 py-2 text-xs rounded-xl phantom-inset text-slate-100 focus:outline-none focus:border-emerald-500"
+                    className="min-h-[44px] px-3 py-2 text-xs rounded-xl phantom-inset text-zinc-100 focus:border-[#8B5CF6]"
                   >
                     {ALL_COUNTRIES.map((country) => (
                       <option key={country.iso} value={country.iso}>
@@ -426,7 +429,7 @@ export function PairTabView({
                     ))}
                   </select>
                   <div className="sm:col-span-2 flex items-center gap-2">
-                    <span className="min-h-[44px] inline-flex items-center px-3 text-xs font-mono rounded-xl phantom-inset text-emerald-400 tabular-nums shrink-0">
+                    <span className="min-h-[44px] inline-flex items-center px-3 text-xs font-mono rounded-xl phantom-inset text-[#A78BFA] tabular-nums shrink-0">
                       +{selectedCountry.dialCode}
                     </span>
                     <input
@@ -437,7 +440,7 @@ export function PairTabView({
                       onChange={(e) => setPhoneInput(e.target.value)}
                       placeholder="Phone number"
                       aria-label="Phone number"
-                      className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-sm font-mono rounded-xl phantom-inset text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+                      className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-sm font-mono rounded-xl phantom-inset text-white placeholder:text-zinc-600 focus:border-[#8B5CF6]"
                     />
                   </div>
                 </div>
@@ -445,7 +448,7 @@ export function PairTabView({
                 {normalizedPhonePreview && (
                   <p
                     className={`text-xs font-mono ${
-                      normalizedPhonePreview.ok ? 'text-emerald-400' : 'text-amber-300'
+                      normalizedPhonePreview.ok ? 'text-[#A78BFA]' : 'text-amber-300'
                     }`}
                   >
                     {normalizedPhonePreview.ok
@@ -455,17 +458,17 @@ export function PairTabView({
                 )}
 
                 {state.pairingCode && (
-                  <div className="rounded-xl bg-[#04070B] border border-emerald-500/40 shadow-[0_0_24px_rgba(16,185,129,0.12)] p-4 flex items-center justify-between gap-3">
+                  <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
                     <span
                       data-testid="wa-pairing-code"
-                      className="font-mono text-2xl font-bold tracking-[0.18em] text-emerald-400 tabular-nums"
+                      className="font-mono text-2xl font-bold tracking-[0.18em] text-[#C4B5FD] tabular-nums"
                     >
                       {state.pairingCode}
                     </span>
                     <button
                       type="button"
                       onClick={handleCopyCode}
-                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#10161E] hover:bg-[#18222F] text-slate-100 border border-slate-700"
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-white border border-zinc-700"
                     >
                       {copiedCode ? (
                         <>
@@ -485,7 +488,7 @@ export function PairTabView({
                 <button
                   type="submit"
                   disabled={busyAction || !serverOnline}
-                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D] transition-colors shadow-[0_0_22px_rgba(16,185,129,0.18)]"
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
                 >
                   <KeyRound className="w-4 h-4" aria-hidden="true" />
                   {busyAction ? 'Requesting...' : 'Get Pairing Code'}
@@ -494,21 +497,23 @@ export function PairTabView({
             ) : (
               <div className="space-y-3.5">
                 {state.qrDataUrl ? (
-                  <div className="flex flex-col items-center gap-3 p-5 rounded-2xl phantom-inset border-emerald-500/25">
-                    <img
-                      src={state.qrDataUrl}
-                      alt="WhatsApp pairing QR code"
-                      referrerPolicy="no-referrer"
-                      className="w-52 h-52 sm:w-56 sm:h-56 rounded-xl bg-white p-2.5 shadow-[0_0_30px_rgba(16,185,129,0.18)]"
-                    />
-                    <p className="text-xs text-slate-400 text-center">
+                  <div className="flex flex-col items-center gap-3.5 p-5 sm:p-6 rounded-2xl phantom-inset border-[#8B5CF6]/25">
+                    <div className="phantom-qr-frame">
+                      <img
+                        src={state.qrDataUrl}
+                        alt="WhatsApp pairing QR code"
+                        referrerPolicy="no-referrer"
+                        className="w-52 h-52 sm:w-60 sm:h-60 rounded-lg block"
+                      />
+                    </div>
+                    <p className="text-xs text-zinc-300 text-center max-w-xs leading-relaxed">
                       Open WhatsApp → Linked Devices → Link a Device, then scan this code.
                     </p>
                   </div>
                 ) : (
                   <div className="flex flex-col items-center justify-center gap-2 py-10 px-4 rounded-2xl phantom-inset text-center">
-                    <QrCode className="w-8 h-8 text-emerald-400/75" aria-hidden="true" />
-                    <p className="text-xs text-slate-400">
+                    <QrCode className="w-8 h-8 text-[#A78BFA]/80" aria-hidden="true" />
+                    <p className="text-xs text-zinc-400">
                       Generate a Web or Android QR code below to link WhatsApp.
                     </p>
                   </div>
@@ -518,7 +523,7 @@ export function PairTabView({
                     type="button"
                     disabled={busyAction || !serverOnline}
                     onClick={() => onConnectQr('ubuntu')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#022C1D] disabled:opacity-50 transition-colors"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-50 transition-colors"
                   >
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                     Web QR
@@ -527,9 +532,9 @@ export function PairTabView({
                     type="button"
                     disabled={busyAction || !serverOnline}
                     onClick={() => onConnectQr('android')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#10161E] hover:bg-[#17212E] text-slate-200 border border-slate-700/80 disabled:opacity-50 transition-colors"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 disabled:opacity-50 transition-colors"
                   >
-                    <QrCode className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                    <QrCode className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
                     Android QR
                   </button>
                 </div>
@@ -556,8 +561,8 @@ export function PairTabView({
         >
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">Saved Connections</h2>
-              <p className="text-[11px] font-mono text-slate-400">
+              <h2 className="text-sm font-semibold text-white">Saved Connections</h2>
+              <p className="text-[11px] font-mono text-zinc-400">
                 {state.sessionsDiscovering
                   ? 'Checking WhatsApp for links that work without a code...'
                   : state.lastSessionDiscoveryAt
@@ -568,7 +573,7 @@ export function PairTabView({
             <button
               type="button"
               onClick={() => setShowDiscoveryPanel(false)}
-              className="text-xs text-slate-400 hover:text-slate-100 px-2.5 py-1.5 rounded-lg"
+              className="text-xs text-zinc-400 hover:text-white px-2.5 py-1.5 rounded-lg"
             >
               Hide
             </button>
@@ -581,14 +586,14 @@ export function PairTabView({
           )}
 
           {state.sessionsDiscovering && state.savedSessions.length === 0 && (
-            <div className="rounded-xl phantom-inset p-4 text-xs text-slate-400 flex items-center gap-2">
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-400" aria-hidden="true" />
+            <div className="rounded-xl phantom-inset p-4 text-xs text-zinc-400 flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#A78BFA]" aria-hidden="true" />
               Checking saved WhatsApp links...
             </div>
           )}
 
           {!state.sessionsDiscovering && state.savedSessions.length === 0 && (
-            <div className="rounded-xl phantom-inset p-4 text-xs text-slate-400">
+            <div className="rounded-xl phantom-inset p-4 text-xs text-zinc-400">
               No saved WhatsApp links found on this server yet.
             </div>
           )}
@@ -610,7 +615,7 @@ export function PairTabView({
                           className={`w-2 h-2 rounded-full shrink-0 ${badge.dotClass}`}
                           aria-hidden="true"
                         />
-                        <span className="text-sm font-semibold text-slate-100 truncate">
+                        <span className="text-sm font-semibold text-white truncate">
                           {session.name}
                         </span>
                         <span className={`text-[11px] font-mono ${badge.textClass}`}>
@@ -623,13 +628,13 @@ export function PairTabView({
                           </span>
                         )}
                       </div>
-                      <p className="text-xs font-mono text-slate-400 tabular-nums">
+                      <p className="text-xs font-mono text-zinc-400 tabular-nums">
                         {session.phone} ·{' '}
                         {session.deviceProfile === 'android'
                           ? 'Android · PHANTOM'
                           : 'Chrome · PHANTOM'}
                       </p>
-                      <p className="text-[11px] text-slate-500">{session.statusDetail}</p>
+                      <p className="text-[11px] text-zinc-500">{session.statusDetail}</p>
                     </div>
 
                     {canConnect && (
@@ -640,7 +645,7 @@ export function PairTabView({
                           setManualPairView(false);
                           onRestoreSession(session.id);
                         }}
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D] whitespace-nowrap shrink-0"
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white whitespace-nowrap shrink-0 transition-colors"
                       >
                         <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
                         {session.status === 'active' ? 'Check Backup' : 'Connect'}
@@ -658,8 +663,8 @@ export function PairTabView({
       <section className="rounded-2xl phantom-panel px-5 py-4 space-y-2">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-slate-100">Bot Updates</p>
-            <p className="text-xs font-mono text-slate-400 truncate">
+            <p className="text-sm font-semibold text-white">Bot Updates</p>
+            <p className="text-xs font-mono text-zinc-400 truncate">
               {state.lastBotUpdateAt
                 ? `Updated ${formatShortTime(state.lastBotUpdateAt)}`
                 : 'Apply updates without reconnecting'}
@@ -669,7 +674,7 @@ export function PairTabView({
             type="button"
             disabled={isUpdating || !serverOnline}
             onClick={onUpdateBot}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-55 text-[#022C1D] whitespace-nowrap shrink-0"
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-55 text-white whitespace-nowrap shrink-0 transition-colors"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 ${isUpdating ? 'animate-spin' : ''}`}

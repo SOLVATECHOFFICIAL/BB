@@ -1,4 +1,4 @@
-import { extractMessageText, extractQuotedContext, normalizeOwnerDmJid, unwrapContainer } from './vivParser';
+import { extractMessageText, extractQuotedContext, normalizeOwnerDmJid, unwrapContainer } from './vivParser.ts';
 
 export const MAX_AUTO_REACT_EMOJIS = 20;
 

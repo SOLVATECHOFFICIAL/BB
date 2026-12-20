@@ -1,0 +1,230 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private PHANTOM customer profile record created exclusively by the trusted backend.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 254 },
+        "phoneNumber": { "type": "string", "minLength": 7, "maxLength": 32 },
+        "phoneNumberNormalized": { "type": "string", "minLength": 8, "maxLength": 16, "pattern": "^\\+[1-9][0-9]{6,14}$" },
+        "role": { "type": "string", "enum": ["customer", "admin"] },
+        "accountStatus": { "type": "string", "enum": ["active", "pending_verification", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "phoneNumber", "phoneNumberNormalized", "role", "accountStatus", "createdAt", "updatedAt"]
+    },
+    "PhoneRegistryEntry": {
+      "title": "PhoneRegistryEntry",
+      "description": "Server-only uniqueness lock document keyed by normalized E.164 phone number.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "phoneNumberNormalized": { "type": "string", "pattern": "^\\+[1-9][0-9]{6,14}$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "phoneNumberNormalized", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server/Console-managed marker document granting administrator role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid"]
+    },
+    "SubscriptionPlan": {
+      "title": "SubscriptionPlan",
+      "description": "Central subscription plan catalog managed exclusively by administrators via trusted backend.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "price": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 8 },
+        "durationDays": { "type": "integer" },
+        "description": { "type": "string", "maxLength": 300 },
+        "features": { "type": "array" },
+        "active": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "currency", "durationDays", "active"]
+    },
+    "PaymentDetailsConfig": {
+      "title": "PaymentDetailsConfig",
+      "description": "Central manual bank transfer destination details configured by administrators.",
+      "type": "object",
+      "properties": {
+        "configured": { "type": "boolean" },
+        "bankName": { "type": "string", "maxLength": 120 },
+        "accountName": { "type": "string", "maxLength": 120 },
+        "accountNumber": { "type": "string", "maxLength": 40 },
+        "instructions": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["configured", "bankName", "accountName", "accountNumber"]
+    },
+    "CustomerSubscription": {
+      "title": "CustomerSubscription",
+      "description": "Authoritative per-customer subscription record updated strictly by trusted backend transactions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "status": { "type": "string", "enum": ["none", "trial_active", "trial_expired", "pending_payment", "active", "expired", "suspended"] },
+        "durationDays": { "type": "integer" },
+        "activatedAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "trialEligible": { "type": "boolean" },
+        "trialUsed": { "type": "boolean" },
+        "trialStartedAt": { "type": "string", "format": "date-time" },
+        "trialExpiresAt": { "type": "string", "format": "date-time" },
+        "lastPaymentId": { "type": "string" },
+        "lastLicenseId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "status", "updatedAt"]
+    },
+    "PaymentSubmission": {
+      "title": "PaymentSubmission",
+      "description": "Customer manual bank transfer submission awaiting trusted admin verification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "planDurationDays": { "type": "integer" },
+        "expectedAmount": { "type": "number" },
+        "currency": { "type": "string" },
+        "senderAccountName": { "type": "string" },
+        "senderBank": { "type": "string" },
+        "amountTransferred": { "type": "number" },
+        "transactionReference": { "type": "string" },
+        "referenceHash": { "type": "string" },
+        "paymentDate": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string" },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "appliedToSubscription": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "planId", "senderAccountName", "senderBank", "amountTransferred", "transactionReference", "paymentDate", "status", "appliedToSubscription"]
+    },
+    "PaymentReferenceLock": {
+      "title": "PaymentReferenceLock",
+      "description": "Server-only lock document preventing duplicate bank transfer transaction references.",
+      "type": "object",
+      "properties": {
+        "referenceHash": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "uid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referenceHash", "paymentId", "uid", "createdAt"]
+    },
+    "PaymentAuditLog": {
+      "title": "PaymentAuditLog",
+      "description": "Immutable server-only audit trail for payments, subscriptions, plans, and licence events.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "uid": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "createdAt"]
+    },
+    "LicenseCode": {
+      "title": "LicenseCode",
+      "description": "Server-only hashed single-use licence code record. Plaintext codes are never stored.",
+      "type": "object",
+      "properties": {
+        "codeHash": { "type": "string" },
+        "maskedCode": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "durationDays": { "type": "integer" },
+        "status": { "type": "string", "enum": ["unused", "redeemed", "revoked"] },
+        "createdBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "redeemedBy": { "type": "string" },
+        "redeemedAt": { "type": "string", "format": "date-time" },
+        "revokedBy": { "type": "string" },
+        "revokedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["codeHash", "maskedCode", "planId", "durationDays", "status"]
+    },
+    "WhatsAppSessionMetadata": {
+      "title": "WhatsAppSessionMetadata",
+      "description": "Non-secret metadata pointer and worker lease lock for encrypted Cloudflare R2 Baileys session backups. Never stores unencrypted credentials.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provider": { "type": "string", "enum": ["mock", "r2"] },
+        "objectKey": { "type": "string" },
+        "latestObjectKey": { "type": "string" },
+        "backupVersion": { "type": "integer" },
+        "backupStatus": { "type": "string", "enum": ["never", "backing_up", "verified", "failed", "restored"] },
+        "encryptionFormatVersion": { "type": "integer" },
+        "encryptionKeyId": { "type": "string" },
+        "contentSha256": { "type": "string" },
+        "plaintextBytes": { "type": "integer" },
+        "encryptedBytes": { "type": "integer" },
+        "fileCount": { "type": "integer" },
+        "lastBackupAt": { "type": "string", "format": "date-time" },
+        "lastRestoreAt": { "type": "string", "format": "date-time" },
+        "lastError": { "type": "string" },
+        "leaseWorkerId": { "type": "string" },
+        "leaseExpiresAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "sessionId", "provider", "backupVersion", "backupStatus", "encryptionFormatVersion"]
+    },
+    "ActivationHistoryEntry": {
+      "title": "ActivationHistoryEntry",
+      "description": "Immutable permanent record of every free trial grant, payment activation, and licence redemption.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["trial", "payment", "license"] },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "durationMs": { "type": "integer" },
+        "previousExpiresAt": { "type": "string", "format": "date-time" },
+        "newExpiresAt": { "type": "string", "format": "date-time" },
+        "sourceRef": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "type", "planId", "planName", "durationMs", "newExpiresAt", "sourceRef", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Private customer profiles." },
+    "/phoneRegistry/{phoneE164}": { "schema": { "$ref": "#/entities/PhoneRegistryEntry" }, "description": "Server-only E.164 phone uniqueness locks." },
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Trusted administrator anchor records." },
+    "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Central subscription plans readable by verified users; writable only by trusted admin backend." },
+    "/appConfig/paymentDetails": { "schema": { "$ref": "#/entities/PaymentDetailsConfig" }, "description": "Central manual bank transfer details readable by verified users; writable only by trusted admin backend." },
+    "/subscriptions/{uid}": { "schema": { "$ref": "#/entities/CustomerSubscription" }, "description": "Customer subscription state readable by owner/admin; writable only by trusted backend." },
+    "/paymentSubmissions/{paymentId}": { "schema": { "$ref": "#/entities/PaymentSubmission" }, "description": "Manual bank transfer submissions readable by owner/admin; writable only by trusted backend." },
+    "/paymentReferences/{referenceHash}": { "schema": { "$ref": "#/entities/PaymentReferenceLock" }, "description": "Server-only duplicate transaction reference locks." },
+    "/paymentAuditLogs/{auditId}": { "schema": { "$ref": "#/entities/PaymentAuditLog" }, "description": "Server-only immutable payment/subscription audit trail." },
+    "/licenseCodes/{codeHash}": { "schema": { "$ref": "#/entities/LicenseCode" }, "description": "Server-only hashed single-use licence codes." },
+    "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
+    "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." }
+  }
+}

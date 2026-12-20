@@ -46,12 +46,10 @@ export type AppTabId =
   | 'pair'
   | 'groups'
   | 'automation'
+  | 'security'
   | 'vault'
-  | 'terminal'
-  | 'rain'
-  | 'crypto'
   | 'subscription'
-  | 'account';
+  | 'admin';
 
 export type WhatsAppConnectionStatus =
   | 'disconnected'

@@ -1,0 +1,1076 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
+import { getAdminFirestore } from './firebaseAdmin.ts';
+import {
+  createConfiguredStorageProvider,
+  getR2ConfigStatus,
+  type SessionStorageProvider,
+} from './r2StorageProvider.ts';
+import {
+  SessionEncryptionError,
+  decryptSessionEnvelope,
+  encryptSessionPlaintext,
+  isEncryptionConfigured,
+  loadEncryptionKeyRing,
+  type EncryptionKeyRing,
+} from './sessionEncryption.ts';
+import {
+  assertKeyOwnedByUid,
+  assertValidSessionId,
+  assertValidUid,
+  buildLatestObjectKey,
+  buildVersionedObjectKey,
+  estimateR2MonthlyCost,
+  getCustomerNamespacePrefix,
+  isBaileysAuthFilename,
+  validateSessionBundlePayload,
+  type SessionBackupMetadata,
+  type SessionBundleFile,
+  type SessionBundlePayload,
+  type SessionUsageMetrics,
+  type StorageProviderKind,
+} from '../src/utils/sessionStorage.ts';
+
+export class SessionStorageHttpError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface SessionMetadataStore {
+  get(uid: string): Promise<SessionBackupMetadata | null>;
+  save(metadata: SessionBackupMetadata): Promise<void>;
+  delete(uid: string): Promise<void>;
+  listAll?(): Promise<SessionBackupMetadata[]>;
+  acquireLease(params: {
+    uid: string;
+    sessionId: string;
+    workerId: string;
+    ttlMs: number;
+    provider: StorageProviderKind;
+    nowMs: number;
+  }): Promise<{ acquired: true; metadata: SessionBackupMetadata } | { acquired: false; heldBy: string; expiresAt: string }>;
+  releaseLease(uid: string, workerId: string): Promise<void>;
+}
+
+function createEmptyMetadata(
+  uid: string,
+  sessionId: string,
+  provider: StorageProviderKind,
+  nowIso: string
+): SessionBackupMetadata {
+  return {
+    uid,
+    sessionId,
+    provider,
+    objectKey: null,
+    latestObjectKey: null,
+    backupVersion: 0,
+    backupStatus: 'never',
+    encryptionFormatVersion: 1,
+    encryptionKeyId: 'v1',
+    contentSha256: null,
+    plaintextBytes: 0,
+    encryptedBytes: 0,
+    fileCount: 0,
+    lastBackupAt: null,
+    lastRestoreAt: null,
+    lastError: null,
+    leaseWorkerId: null,
+    leaseExpiresAt: null,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * In-memory metadata store for local mock mode and automated unit tests.
+ */
+export class MemorySessionMetadataStore implements SessionMetadataStore {
+  private readonly docs = new Map<string, SessionBackupMetadata>();
+
+  public async get(uid: string): Promise<SessionBackupMetadata | null> {
+    const found = this.docs.get(uid);
+    return found ? { ...found } : null;
+  }
+
+  public async save(metadata: SessionBackupMetadata): Promise<void> {
+    this.docs.set(metadata.uid, { ...metadata });
+  }
+
+  public async delete(uid: string): Promise<void> {
+    this.docs.delete(uid);
+  }
+
+  public async listAll(): Promise<SessionBackupMetadata[]> {
+    return Array.from(this.docs.values()).map((d) => ({ ...d }));
+  }
+
+  public async acquireLease(params: {
+    uid: string;
+    sessionId: string;
+    workerId: string;
+    ttlMs: number;
+    provider: StorageProviderKind;
+    nowMs: number;
+  }) {
+    const nowIso = new Date(params.nowMs).toISOString();
+    const existing = this.docs.get(params.uid);
+    const leaseExpMs = existing?.leaseExpiresAt ? Date.parse(existing.leaseExpiresAt) : 0;
+
+    if (
+      existing?.leaseWorkerId &&
+      existing.leaseWorkerId !== params.workerId &&
+      Number.isFinite(leaseExpMs) &&
+      leaseExpMs > params.nowMs
+    ) {
+      return {
+        acquired: false as const,
+        heldBy: existing.leaseWorkerId,
+        expiresAt: existing.leaseExpiresAt!,
+      };
+    }
+
+    const base = existing
+      ? { ...existing }
+      : createEmptyMetadata(params.uid, params.sessionId, params.provider, nowIso);
+    base.sessionId = params.sessionId;
+    base.provider = params.provider;
+    base.leaseWorkerId = params.workerId;
+    base.leaseExpiresAt = new Date(params.nowMs + params.ttlMs).toISOString();
+    base.updatedAt = nowIso;
+    this.docs.set(params.uid, base);
+    return { acquired: true as const, metadata: { ...base } };
+  }
+
+  public async releaseLease(uid: string, workerId: string): Promise<void> {
+    const existing = this.docs.get(uid);
+    if (!existing) return;
+    if (existing.leaseWorkerId === workerId) {
+      this.docs.set(uid, {
+        ...existing,
+        leaseWorkerId: null,
+        leaseExpiresAt: null,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+}
+
+function toIso(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toDate' in value &&
+    typeof (value as { toDate?: unknown }).toDate === 'function'
+  ) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  return null;
+}
+
+/**
+ * Production Firestore metadata store writing ONLY non-secret backup pointers & lease fields
+ * to `whatsappSessions/{uid}`. Unencrypted Baileys credentials are NEVER written to Firestore.
+ */
+export class FirestoreSessionMetadataStore implements SessionMetadataStore {
+  private readonly fallback = new MemorySessionMetadataStore();
+
+  private mapDoc(uid: string, data: Record<string, unknown>): SessionBackupMetadata {
+    const nowIso = new Date().toISOString();
+    return {
+      uid,
+      sessionId: typeof data.sessionId === 'string' ? data.sessionId : 'primary',
+      provider: data.provider === 'r2' ? 'r2' : 'mock',
+      objectKey: typeof data.objectKey === 'string' ? data.objectKey : null,
+      latestObjectKey: typeof data.latestObjectKey === 'string' ? data.latestObjectKey : null,
+      backupVersion: typeof data.backupVersion === 'number' ? data.backupVersion : 0,
+      backupStatus:
+        data.backupStatus === 'backing_up' ||
+        data.backupStatus === 'verified' ||
+        data.backupStatus === 'failed' ||
+        data.backupStatus === 'restored'
+          ? data.backupStatus
+          : 'never',
+      encryptionFormatVersion:
+        typeof data.encryptionFormatVersion === 'number' ? data.encryptionFormatVersion : 1,
+      encryptionKeyId:
+        typeof data.encryptionKeyId === 'string' ? data.encryptionKeyId : 'v1',
+      contentSha256: typeof data.contentSha256 === 'string' ? data.contentSha256 : null,
+      plaintextBytes: typeof data.plaintextBytes === 'number' ? data.plaintextBytes : 0,
+      encryptedBytes: typeof data.encryptedBytes === 'number' ? data.encryptedBytes : 0,
+      fileCount: typeof data.fileCount === 'number' ? data.fileCount : 0,
+      lastBackupAt: toIso(data.lastBackupAt),
+      lastRestoreAt: toIso(data.lastRestoreAt),
+      lastError: typeof data.lastError === 'string' ? data.lastError : null,
+      leaseWorkerId: typeof data.leaseWorkerId === 'string' ? data.leaseWorkerId : null,
+      leaseExpiresAt: toIso(data.leaseExpiresAt),
+      updatedAt: toIso(data.updatedAt) || nowIso,
+    };
+  }
+
+  public async get(uid: string): Promise<SessionBackupMetadata | null> {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.get(uid);
+    const snap = await db.collection('whatsappSessions').doc(uid).get();
+    if (!snap.exists) return null;
+    return this.mapDoc(uid, snap.data() as Record<string, unknown>);
+  }
+
+  public async save(metadata: SessionBackupMetadata): Promise<void> {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.save(metadata);
+    await db
+      .collection('whatsappSessions')
+      .doc(metadata.uid)
+      .set(
+        {
+          uid: metadata.uid,
+          sessionId: metadata.sessionId,
+          provider: metadata.provider,
+          objectKey: metadata.objectKey,
+          latestObjectKey: metadata.latestObjectKey,
+          backupVersion: metadata.backupVersion,
+          backupStatus: metadata.backupStatus,
+          encryptionFormatVersion: metadata.encryptionFormatVersion,
+          encryptionKeyId: metadata.encryptionKeyId,
+          contentSha256: metadata.contentSha256,
+          plaintextBytes: metadata.plaintextBytes,
+          encryptedBytes: metadata.encryptedBytes,
+          fileCount: metadata.fileCount,
+          lastBackupAt: metadata.lastBackupAt
+            ? Timestamp.fromDate(new Date(metadata.lastBackupAt))
+            : null,
+          lastRestoreAt: metadata.lastRestoreAt
+            ? Timestamp.fromDate(new Date(metadata.lastRestoreAt))
+            : null,
+          lastError: metadata.lastError ? metadata.lastError.slice(0, 300) : null,
+          leaseWorkerId: metadata.leaseWorkerId,
+          leaseExpiresAt: metadata.leaseExpiresAt
+            ? Timestamp.fromDate(new Date(metadata.leaseExpiresAt))
+            : null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+  }
+
+  public async delete(uid: string): Promise<void> {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.delete(uid);
+    await db.collection('whatsappSessions').doc(uid).delete();
+  }
+
+  public async listAll(): Promise<SessionBackupMetadata[]> {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.listAll();
+    const snap = await db.collection('whatsappSessions').limit(500).get();
+    return snap.docs.map((d) => this.mapDoc(d.id, d.data() as Record<string, unknown>));
+  }
+
+  public async acquireLease(params: {
+    uid: string;
+    sessionId: string;
+    workerId: string;
+    ttlMs: number;
+    provider: StorageProviderKind;
+    nowMs: number;
+  }) {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.acquireLease(params);
+
+    const ref = db.collection('whatsappSessions').doc(params.uid);
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const nowIso = new Date(params.nowMs).toISOString();
+      const existing = snap.exists
+        ? this.mapDoc(params.uid, snap.data() as Record<string, unknown>)
+        : createEmptyMetadata(params.uid, params.sessionId, params.provider, nowIso);
+
+      const leaseExpMs = existing.leaseExpiresAt ? Date.parse(existing.leaseExpiresAt) : 0;
+      if (
+        existing.leaseWorkerId &&
+        existing.leaseWorkerId !== params.workerId &&
+        Number.isFinite(leaseExpMs) &&
+        leaseExpMs > params.nowMs
+      ) {
+        return {
+          acquired: false as const,
+          heldBy: existing.leaseWorkerId,
+          expiresAt: existing.leaseExpiresAt!,
+        };
+      }
+
+      const expiresAtIso = new Date(params.nowMs + params.ttlMs).toISOString();
+      existing.sessionId = params.sessionId;
+      existing.provider = params.provider;
+      existing.leaseWorkerId = params.workerId;
+      existing.leaseExpiresAt = expiresAtIso;
+      existing.updatedAt = nowIso;
+
+      tx.set(
+        ref,
+        {
+          uid: params.uid,
+          sessionId: params.sessionId,
+          provider: params.provider,
+          leaseWorkerId: params.workerId,
+          leaseExpiresAt: Timestamp.fromDate(new Date(expiresAtIso)),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return { acquired: true as const, metadata: existing };
+    });
+  }
+
+  public async releaseLease(uid: string, workerId: string): Promise<void> {
+    const db = getAdminFirestore();
+    if (!db) return this.fallback.releaseLease(uid, workerId);
+    const ref = db.collection('whatsappSessions').doc(uid);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      if (snap.data()?.leaseWorkerId === workerId) {
+        tx.update(ref, {
+          leaseWorkerId: null,
+          leaseExpiresAt: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    });
+  }
+}
+
+export interface BackupResult {
+  uploaded: boolean;
+  skippedDuplicate: boolean;
+  verified: boolean;
+  version: number;
+  objectKey: string | null;
+  plaintextBytes: number;
+  encryptedBytes: number;
+  fileCount: number;
+  contentSha256: string;
+}
+
+export interface RestoreResult {
+  restored: boolean;
+  reason?: string;
+  version?: number;
+  objectKey?: string;
+  fileCount?: number;
+  decryptedBytes?: number;
+}
+
+export interface SessionBackupServiceOptions {
+  provider: SessionStorageProvider;
+  metadataStore: SessionMetadataStore;
+  keyRingLoader?: () => EncryptionKeyRing;
+  workerId?: string;
+  debounceMs?: number;
+  maxRetainedVersions?: number;
+  leaseTtlMs?: number;
+}
+
+function sha256Hex(buffer: Buffer | string): string {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function canonicalizeBundle(files: SessionBundleFile[]): {
+  sorted: SessionBundleFile[];
+  digest: string;
+} {
+  const sorted = [...files].sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  const digest = sha256Hex(
+    JSON.stringify(sorted.map((f) => ({ p: f.relativePath, b: f.contentBase64 })))
+  );
+  return { sorted, digest };
+}
+
+export async function readBaileysAuthBundleFromDir(params: {
+  authDir: string;
+  uid: string;
+  sessionId: string;
+}): Promise<SessionBundlePayload> {
+  const safeUid = assertValidUid(params.uid);
+  const safeSession = assertValidSessionId(params.sessionId);
+  let entries: string[];
+  try {
+    entries = await fs.readdir(params.authDir);
+  } catch {
+    throw new SessionStorageHttpError(
+      404,
+      'SESSION_DIR_MISSING',
+      'Local WhatsApp authentication directory does not exist yet.'
+    );
+  }
+
+  const files: SessionBundleFile[] = [];
+  for (const name of entries.sort()) {
+    if (!isBaileysAuthFilename(name)) continue;
+    const fullPath = path.join(params.authDir, name);
+    const stat = await fs.stat(fullPath).catch(() => null);
+    if (!stat || !stat.isFile()) continue;
+    const content = await fs.readFile(fullPath);
+    files.push({
+      relativePath: name,
+      contentBase64: content.toString('base64'),
+      bytes: content.length,
+    });
+  }
+
+  const payload: SessionBundlePayload = {
+    schemaVersion: 1,
+    uid: safeUid,
+    sessionId: safeSession,
+    capturedAt: new Date().toISOString(),
+    files,
+  };
+
+  const check = validateSessionBundlePayload(payload, safeUid, safeSession);
+  if (!check.valid) {
+    throw new SessionStorageHttpError(400, 'INCOMPLETE_SESSION', check.error);
+  }
+  return check.payload;
+}
+
+export class SessionBackupService {
+  private readonly provider: SessionStorageProvider;
+  private readonly metadataStore: SessionMetadataStore;
+  private readonly keyRingLoader: () => EncryptionKeyRing;
+  public readonly workerId: string;
+  private readonly debounceMs: number;
+  private readonly maxRetainedVersions: number;
+  private readonly leaseTtlMs: number;
+
+  // Per-(uid:sessionId) async mutex chains to prevent concurrent overlapping backups
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private readonly metrics: SessionUsageMetrics = {
+    backupCount: 0,
+    skippedDuplicateCount: 0,
+    failedUploadCount: 0,
+    totalEncryptedBytes: 0,
+    totalPlaintextBytes: 0,
+    avgEncryptedBytes: 0,
+    lastUploadAt: null,
+    lastMeasuredAt: null,
+  };
+
+  constructor(options: SessionBackupServiceOptions) {
+    this.provider = options.provider;
+    this.metadataStore = options.metadataStore;
+    this.keyRingLoader = options.keyRingLoader ?? (() => loadEncryptionKeyRing());
+    this.workerId = options.workerId || `phantom-worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+    this.debounceMs = options.debounceMs ?? 15_000;
+    this.maxRetainedVersions = Math.max(1, options.maxRetainedVersions ?? 3);
+    this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 120_000);
+  }
+
+  private withMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.catch(() => undefined).finally(() => {
+      if (this.locks.get(key) === tail) {
+        this.locks.delete(key);
+      }
+    });
+    this.locks.set(key, tail);
+    return next;
+  }
+
+  private loadKeyRingOrThrow(): EncryptionKeyRing {
+    try {
+      return this.keyRingLoader();
+    } catch (err) {
+      if (err instanceof SessionEncryptionError) {
+        throw new SessionStorageHttpError(503, err.code, err.message);
+      }
+      throw new SessionStorageHttpError(
+        503,
+        'MISSING_ENCRYPTION_KEY',
+        'Session encryption key is not configured.'
+      );
+    }
+  }
+
+  public getProviderKind(): StorageProviderKind {
+    return this.provider.kind;
+  }
+
+  public getMetrics(): SessionUsageMetrics {
+    return { ...this.metrics };
+  }
+
+  public async acquireWorkerLease(uid: string, sessionId = 'primary', nowMs = Date.now()) {
+    const safeUid = assertValidUid(uid);
+    const safeSession = assertValidSessionId(sessionId);
+    const result = await this.metadataStore.acquireLease({
+      uid: safeUid,
+      sessionId: safeSession,
+      workerId: this.workerId,
+      ttlMs: this.leaseTtlMs,
+      provider: this.provider.kind,
+      nowMs,
+    });
+    if (!result.acquired) {
+      throw new SessionStorageHttpError(
+        409,
+        'LEASE_HELD_BY_ANOTHER_WORKER',
+        `Session is currently locked by worker ${result.heldBy} until ${result.expiresAt}.`
+      );
+    }
+    return result.metadata;
+  }
+
+  public async releaseWorkerLease(uid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    await this.metadataStore.releaseLease(safeUid, this.workerId);
+  }
+
+  public async getCustomerBackupStatus(uid: string) {
+    const safeUid = assertValidUid(uid);
+    const metadata = await this.metadataStore.get(safeUid);
+    const r2Status = getR2ConfigStatus();
+    const encryptionConfigured = (() => {
+      try {
+        this.keyRingLoader();
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+    const avgBytes =
+      metadata?.encryptedBytes && metadata.encryptedBytes > 0
+        ? metadata.encryptedBytes
+        : this.metrics.avgEncryptedBytes || 2048;
+
+    return {
+      provider: this.provider.kind,
+      r2Configured: r2Status.r2Configured,
+      missingEnvVars: r2Status.missingEnvVars,
+      encryptionConfigured,
+      metadata:
+        metadata ?? createEmptyMetadata(safeUid, 'primary', this.provider.kind, new Date().toISOString()),
+      metrics: this.getMetrics(),
+      costEstimatePer100Customers: estimateR2MonthlyCost({
+        customerCount: 100,
+        avgEncryptedBytes: avgBytes,
+        backupsPerCustomerPerDay: 4,
+        retainedVersionsPerCustomer: this.maxRetainedVersions,
+      }),
+    };
+  }
+
+  /**
+   * Coalesces rapid Baileys creds.update events into controlled encrypted backups.
+   */
+  public scheduleBackup(params: { uid: string; sessionId?: string; authDir: string }): void {
+    const safeUid = assertValidUid(params.uid);
+    const safeSession = assertValidSessionId(params.sessionId || 'primary');
+    const timerKey = `${safeUid}:${safeSession}`;
+    const existing = this.debounceTimers.get(timerKey);
+    if (existing) clearTimeout(existing);
+
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(timerKey);
+      void this.backupSessionFromDir({
+        uid: safeUid,
+        sessionId: safeSession,
+        authDir: params.authDir,
+      }).catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Backup error';
+        console.error('[session-backup] scheduled backup failed:', { uid: safeUid, error: msg });
+      });
+    }, this.debounceMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.debounceTimers.set(timerKey, timer);
+  }
+
+  public async backupSessionFromDir(params: {
+    uid: string;
+    sessionId?: string;
+    authDir: string;
+    force?: boolean;
+  }): Promise<BackupResult> {
+    const bundle = await readBaileysAuthBundleFromDir({
+      authDir: params.authDir,
+      uid: params.uid,
+      sessionId: params.sessionId || 'primary',
+    });
+    return this.backupSessionBundle({
+      uid: bundle.uid,
+      sessionId: bundle.sessionId,
+      bundle,
+      force: params.force,
+    });
+  }
+
+  /**
+   * Core verified backup workflow:
+   * 1. Acquire per-session mutex + worker lease.
+   * 2. Validate bundle completeness (never overwrite valid session with empty/incomplete data).
+   * 3. Hash canonical contents & skip duplicate uploads when unchanged.
+   * 4. Encrypt with AES-256-GCM bound to AAD(uid|sessionId|version|keyId).
+   * 5. Upload versioned object, verify HEAD size + GET SHA-256 checksum.
+   * 6. Promote verified `latest.enc.json` pointer and verify it.
+   * 7. Update Firestore metadata strictly after verification succeeds & prune stale versions.
+   */
+  public async backupSessionBundle(params: {
+    uid: string;
+    sessionId: string;
+    bundle: SessionBundlePayload;
+    force?: boolean;
+  }): Promise<BackupResult> {
+    const safeUid = assertValidUid(params.uid);
+    const safeSession = assertValidSessionId(params.sessionId);
+    const mutexKey = `${safeUid}:${safeSession}`;
+
+    return this.withMutex(mutexKey, async () => {
+      const check = validateSessionBundlePayload(params.bundle, safeUid, safeSession);
+      if (!check.valid) {
+        throw new SessionStorageHttpError(400, 'INCOMPLETE_SESSION', check.error);
+      }
+
+      const keyRing = this.loadKeyRingOrThrow();
+      const { sorted, digest } = canonicalizeBundle(check.payload.files);
+
+      await this.acquireWorkerLease(safeUid, safeSession);
+
+      const nowIso = new Date().toISOString();
+      const existing =
+        (await this.metadataStore.get(safeUid)) ??
+        createEmptyMetadata(safeUid, safeSession, this.provider.kind, nowIso);
+
+      // Deduplicate unchanged auth state backups
+      if (
+        !params.force &&
+        existing.backupStatus === 'verified' &&
+        existing.contentSha256 === digest &&
+        existing.sessionId === safeSession
+      ) {
+        this.metrics.skippedDuplicateCount += 1;
+        this.metrics.lastMeasuredAt = nowIso;
+        return {
+          uploaded: false,
+          skippedDuplicate: true,
+          verified: true,
+          version: existing.backupVersion,
+          objectKey: existing.objectKey,
+          plaintextBytes: existing.plaintextBytes,
+          encryptedBytes: existing.encryptedBytes,
+          fileCount: existing.fileCount,
+          contentSha256: digest,
+        };
+      }
+
+      const nextVersion = (existing.backupVersion || 0) + 1;
+      const versionKey = assertKeyOwnedByUid(
+        buildVersionedObjectKey(safeUid, safeSession, nextVersion),
+        safeUid
+      );
+      const latestKey = assertKeyOwnedByUid(
+        buildLatestObjectKey(safeUid, safeSession),
+        safeUid
+      );
+
+      const canonicalPayload: SessionBundlePayload = {
+        schemaVersion: 1,
+        uid: safeUid,
+        sessionId: safeSession,
+        capturedAt: nowIso,
+        files: sorted,
+      };
+      const plaintext = Buffer.from(JSON.stringify(canonicalPayload), 'utf8');
+      const envelope = encryptSessionPlaintext({
+        plaintext,
+        uid: safeUid,
+        sessionId: safeSession,
+        keyRing,
+        nowIso,
+      });
+      const encryptedBody = Buffer.from(JSON.stringify(envelope), 'utf8');
+      const expectedUploadSha256 = sha256Hex(encryptedBody);
+
+      await this.metadataStore.save({
+        ...existing,
+        sessionId: safeSession,
+        provider: this.provider.kind,
+        backupStatus: 'backing_up',
+        lastError: null,
+        updatedAt: nowIso,
+      });
+
+      try {
+        // Upload versioned object first (leaves prior verified `latest.enc.json` intact if interrupted)
+        await this.provider.putObject({
+          key: versionKey,
+          body: encryptedBody,
+          contentType: 'application/json',
+          metadata: {
+            'x-phantom-uid': safeUid,
+            'x-phantom-session': safeSession,
+            'x-phantom-version': String(nextVersion),
+            'x-phantom-key-id': envelope.keyId,
+          },
+        });
+
+        // Verify uploaded object before trusting backup
+        const head = await this.provider.headObject(versionKey);
+        if (!head || head.size !== encryptedBody.length) {
+          throw new Error('Uploaded backup verification failed (size mismatch).');
+        }
+        const readBack = await this.provider.getObject(versionKey);
+        if (!readBack || sha256Hex(readBack.body) !== expectedUploadSha256) {
+          throw new Error('Uploaded backup verification failed (checksum mismatch).');
+        }
+
+        // Promote `latest.enc.json` only after versioned object is verified
+        await this.provider.putObject({
+          key: latestKey,
+          body: encryptedBody,
+          contentType: 'application/json',
+          metadata: {
+            'x-phantom-uid': safeUid,
+            'x-phantom-session': safeSession,
+            'x-phantom-version': String(nextVersion),
+            'x-phantom-key-id': envelope.keyId,
+          },
+        });
+        const latestVerify = await this.provider.getObject(latestKey);
+        if (!latestVerify || sha256Hex(latestVerify.body) !== expectedUploadSha256) {
+          throw new Error('Latest backup pointer verification failed.');
+        }
+
+        const verifiedAt = new Date().toISOString();
+        await this.metadataStore.save({
+          ...existing,
+          uid: safeUid,
+          sessionId: safeSession,
+          provider: this.provider.kind,
+          objectKey: versionKey,
+          latestObjectKey: latestKey,
+          backupVersion: nextVersion,
+          backupStatus: 'verified',
+          encryptionFormatVersion: envelope.formatVersion,
+          encryptionKeyId: envelope.keyId,
+          contentSha256: digest,
+          plaintextBytes: plaintext.length,
+          encryptedBytes: encryptedBody.length,
+          fileCount: sorted.length,
+          lastBackupAt: verifiedAt,
+          lastError: null,
+          updatedAt: verifiedAt,
+        });
+
+        // Update usage metrics
+        this.metrics.backupCount += 1;
+        this.metrics.totalEncryptedBytes += encryptedBody.length;
+        this.metrics.totalPlaintextBytes += plaintext.length;
+        this.metrics.avgEncryptedBytes = Math.round(
+          this.metrics.totalEncryptedBytes / this.metrics.backupCount
+        );
+        this.metrics.lastUploadAt = verifiedAt;
+        this.metrics.lastMeasuredAt = verifiedAt;
+
+        // Best-effort retention pruning (keeps most recent N versioned objects + latest)
+        await this.pruneOldVersions(safeUid, safeSession).catch(() => undefined);
+
+        return {
+          uploaded: true,
+          skippedDuplicate: false,
+          verified: true,
+          version: nextVersion,
+          objectKey: versionKey,
+          plaintextBytes: plaintext.length,
+          encryptedBytes: encryptedBody.length,
+          fileCount: sorted.length,
+          contentSha256: digest,
+        };
+      } catch (err) {
+        this.metrics.failedUploadCount += 1;
+        this.metrics.lastMeasuredAt = new Date().toISOString();
+        const safeErrMsg =
+          err instanceof Error ? err.message.slice(0, 200) : 'Backup upload failed.';
+        // Keep previous verified objectKey/backupVersion/contentSha256 untouched!
+        await this.metadataStore.save({
+          ...existing,
+          backupStatus: existing.backupVersion > 0 ? existing.backupStatus : 'failed',
+          lastError: safeErrMsg,
+          updatedAt: new Date().toISOString(),
+        });
+        throw new SessionStorageHttpError(502, 'BACKUP_UPLOAD_FAILED', safeErrMsg);
+      }
+    });
+  }
+
+  private async pruneOldVersions(uid: string, sessionId: string): Promise<void> {
+    const prefix = assertKeyOwnedByUid(`sessions/${uid}/${sessionId}/v`, uid);
+    const objs = await this.provider.listObjects(prefix);
+    if (objs.length <= this.maxRetainedVersions) return;
+    const toDelete = objs.slice(0, objs.length - this.maxRetainedVersions);
+    for (const obj of toDelete) {
+      assertKeyOwnedByUid(obj.key, uid);
+      await this.provider.deleteObject(obj.key);
+    }
+  }
+
+  /**
+   * Lists encrypted backup object metadata strictly inside the authenticated customer's namespace.
+   */
+  public async listCustomerBackups(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    targetUid: string;
+  }) {
+    const safeTarget = assertValidUid(params.targetUid);
+    if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'FORBIDDEN_NAMESPACE',
+        'You are not authorized to access another customer session namespace.'
+      );
+    }
+    const prefix = getCustomerNamespacePrefix(safeTarget);
+    const items = await this.provider.listObjects(prefix);
+    return items.map((item) => ({
+      key: assertKeyOwnedByUid(item.key, safeTarget),
+      size: item.size,
+      etag: item.etag,
+      lastModified: item.lastModified,
+    }));
+  }
+
+  /**
+   * Downloads, decrypts, validates, and returns the customer's session bundle.
+   * Strictly verifies namespace ownership and AES-256-GCM authentication tag + AAD.
+   */
+  public async retrieveAndDecryptBackup(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    targetUid: string;
+    sessionId?: string;
+    objectKey?: string;
+  }): Promise<{ bundle: SessionBundlePayload; objectKey: string; version: number } | null> {
+    const safeTarget = assertValidUid(params.targetUid);
+    if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'FORBIDDEN_NAMESPACE',
+        'Unauthorized session restoration request.'
+      );
+    }
+
+    const safeSession = assertValidSessionId(params.sessionId || 'primary');
+    const metadata = await this.metadataStore.get(safeTarget);
+    const candidateKey =
+      params.objectKey ||
+      metadata?.latestObjectKey ||
+      metadata?.objectKey ||
+      buildLatestObjectKey(safeTarget, safeSession);
+
+    const safeKey = assertKeyOwnedByUid(candidateKey, safeTarget);
+    const stored = await this.provider.getObject(safeKey);
+    if (!stored) return null;
+
+    let envelope: unknown;
+    try {
+      envelope = JSON.parse(stored.body.toString('utf8'));
+    } catch {
+      throw new SessionStorageHttpError(
+        500,
+        'CORRUPTED_BACKUP',
+        'Stored session backup is corrupted and cannot be parsed.'
+      );
+    }
+
+    const keyRing = this.loadKeyRingOrThrow();
+    let plaintext: Buffer;
+    try {
+      plaintext = decryptSessionEnvelope({
+        envelope,
+        uid: safeTarget,
+        sessionId: metadata?.sessionId || safeSession,
+        keyRing,
+      });
+    } catch (err) {
+      const code = err instanceof SessionEncryptionError ? err.code : 'DECRYPTION_FAILED';
+      const msg = err instanceof Error ? err.message : 'Failed to decrypt session backup.';
+      throw new SessionStorageHttpError(500, code, msg);
+    }
+
+    let parsedBundle: unknown;
+    try {
+      parsedBundle = JSON.parse(plaintext.toString('utf8'));
+    } catch {
+      throw new SessionStorageHttpError(
+        500,
+        'CORRUPTED_BACKUP',
+        'Decrypted session backup payload is invalid JSON.'
+      );
+    }
+
+    const validated = validateSessionBundlePayload(
+      parsedBundle,
+      safeTarget,
+      metadata?.sessionId || safeSession
+    );
+    if (!validated.valid) {
+      throw new SessionStorageHttpError(500, 'INVALID_SESSION_BUNDLE', validated.error);
+    }
+
+    return {
+      bundle: validated.payload,
+      objectKey: safeKey,
+      version: metadata?.backupVersion || 1,
+    };
+  }
+
+  /**
+   * Restores a customer's latest encrypted backup into `targetDir` atomically
+   * without destroying existing local credentials if retrieval/decryption fails.
+   */
+  public async restoreSessionToDir(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    targetUid: string;
+    sessionId?: string;
+    targetDir: string;
+  }): Promise<RestoreResult> {
+    const safeTarget = assertValidUid(params.targetUid);
+    if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'FORBIDDEN_NAMESPACE',
+        'Unauthorized session restoration request.'
+      );
+    }
+
+    const safeSession = assertValidSessionId(params.sessionId || 'primary');
+    await this.acquireWorkerLease(safeTarget, safeSession);
+
+    const retrieved = await this.retrieveAndDecryptBackup({
+      actorUid: params.actorUid,
+      actorIsAdmin: params.actorIsAdmin,
+      targetUid: safeTarget,
+      sessionId: safeSession,
+    });
+    if (!retrieved) {
+      return { restored: false, reason: 'NO_BACKUP_FOUND' };
+    }
+
+    // Write to a sibling staging dir first, validate, then promote files atomically
+    await fs.mkdir(params.targetDir, { recursive: true });
+    let decryptedBytes = 0;
+    for (const file of retrieved.bundle.files) {
+      if (!isBaileysAuthFilename(file.relativePath)) continue;
+      const content = Buffer.from(file.contentBase64, 'base64');
+      decryptedBytes += content.length;
+      const finalPath = path.join(params.targetDir, file.relativePath);
+      const tmpPath = `${finalPath}.restore-${crypto.randomBytes(4).toString('hex')}.tmp`;
+      await fs.writeFile(tmpPath, content);
+      await fs.rename(tmpPath, finalPath);
+    }
+
+    const existing = await this.metadataStore.get(safeTarget);
+    if (existing) {
+      const nowIso = new Date().toISOString();
+      await this.metadataStore.save({
+        ...existing,
+        backupStatus: 'restored',
+        lastRestoreAt: nowIso,
+        lastError: null,
+        updatedAt: nowIso,
+      });
+    }
+
+    return {
+      restored: true,
+      version: retrieved.version,
+      objectKey: retrieved.objectKey,
+      fileCount: retrieved.bundle.files.length,
+      decryptedBytes,
+    };
+  }
+
+  /**
+   * Explicitly authorized deletion only (owner data-deletion request or verified admin).
+   */
+  public async deleteCustomerSessionBackups(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    targetUid: string;
+  }): Promise<{ deletedObjects: number }> {
+    const safeTarget = assertValidUid(params.targetUid);
+    if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'FORBIDDEN_NAMESPACE',
+        'Only the session owner or an administrator can delete session backups.'
+      );
+    }
+    const prefix = getCustomerNamespacePrefix(safeTarget);
+    const deletedObjects = await this.provider.deletePrefix(prefix);
+    await this.metadataStore.delete(safeTarget);
+    return { deletedObjects };
+  }
+
+  public async getAdminStorageOverview() {
+    const r2Status = getR2ConfigStatus();
+    const allMeta = this.metadataStore.listAll ? await this.metadataStore.listAll() : [];
+    const totalStoredEncryptedBytes = allMeta.reduce((acc, m) => acc + (m.encryptedBytes || 0), 0);
+    const customersWithBackup = allMeta.filter((m) => m.backupVersion > 0).length;
+    const avgEncryptedBytes =
+      customersWithBackup > 0
+        ? Math.round(totalStoredEncryptedBytes / customersWithBackup)
+        : this.metrics.avgEncryptedBytes;
+
+    return {
+      provider: this.provider.kind,
+      r2Configured: r2Status.r2Configured,
+      missingEnvVars: r2Status.missingEnvVars,
+      encryptionConfigured: isEncryptionConfigured(),
+      sessionsTracked: allMeta.length,
+      customersWithVerifiedBackup: allMeta.filter((m) => m.backupStatus === 'verified').length,
+      totalStoredEncryptedBytes,
+      avgEncryptedBytes,
+      metrics: this.getMetrics(),
+      costEstimate100Customers: estimateR2MonthlyCost({
+        customerCount: 100,
+        avgEncryptedBytes: avgEncryptedBytes || 2048,
+        backupsPerCustomerPerDay: 4,
+        retainedVersionsPerCustomer: this.maxRetainedVersions,
+      }),
+      costEstimate1000Customers: estimateR2MonthlyCost({
+        customerCount: 1000,
+        avgEncryptedBytes: avgEncryptedBytes || 2048,
+        backupsPerCustomerPerDay: 4,
+        retainedVersionsPerCustomer: this.maxRetainedVersions,
+      }),
+    };
+  }
+}
+
+let singletonService: SessionBackupService | null = null;
+
+export function getSessionBackupService(): SessionBackupService {
+  if (!singletonService) {
+    singletonService = new SessionBackupService({
+      provider: createConfiguredStorageProvider(),
+      metadataStore: new FirestoreSessionMetadataStore(),
+    });
+  }
+  return singletonService;
+}

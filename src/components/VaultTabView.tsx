@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ChevronDown,
   Download,
@@ -20,6 +20,7 @@ interface VaultTabViewProps {
   decryptedMedia: DecryptedMediaRecord[];
   vivLogs: VivLogEntry[];
   onDeleteMedia: (mediaId: string) => void;
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 }
 
 function formatSizeKb(bytes?: number): string {
@@ -27,41 +28,167 @@ function formatSizeKb(bytes?: number): string {
   return `${(bytes / 1024).toFixed(0)} KB`;
 }
 
-function renderMediaPreview(params: {
-  mediaType?: VivMediaType;
-  mediaUrl: string;
-  filename?: string;
-  caption?: string;
+/**
+ * Fetches protected /api/whatsapp/media/:id assets with Authorization Bearer header
+ * into a temporary revocable blob URL so tokens never appear in DOM URLs or logs.
+ */
+function useProtectedMediaUrl(
+  mediaUrl: string,
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+): { src: string | null; failed: boolean } {
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setFailed(false);
+    setSrc(null);
+
+    void (async () => {
+      try {
+        const res = await authFetch(mediaUrl, { cache: 'no-store' });
+        if (!res.ok) throw new Error('Unable to load media');
+        const blob = await res.blob();
+        if (!active) return;
+        objectUrl = URL.createObjectURL(blob);
+        setSrc(objectUrl);
+      } catch {
+        if (active) setFailed(true);
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [mediaUrl, authFetch]);
+
+  return { src, failed };
+}
+
+function VaultMediaCard({
+  item,
+  authFetch,
+  onDeleteMedia,
+}: {
+  item: DecryptedMediaRecord;
+  authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  onDeleteMedia: (mediaId: string) => void;
 }) {
-  if (params.mediaType === 'image') {
-    return (
-      <a
-        href={params.mediaUrl}
-        target="_blank"
-        rel="noreferrer"
-        className="block rounded-xl overflow-hidden bg-[#05070A] border border-slate-800/70"
-      >
-        <img
-          src={params.mediaUrl}
-          alt={params.caption || params.filename || 'View-Once image'}
-          referrerPolicy="no-referrer"
-          className="w-full h-44 object-cover bg-[#05070A]"
+  const { src, failed } = useProtectedMediaUrl(item.mediaUrl, authFetch);
+  const [imgError, setImgError] = useState(false);
+
+  const renderPreview = (mediaType?: VivMediaType) => {
+    if (failed || imgError) {
+      return (
+        <div className="w-full h-44 rounded-xl bg-[#0E0E15] border border-zinc-800 flex flex-col items-center justify-center gap-1.5 px-4 text-center">
+          <ImageIcon className="w-6 h-6 text-[#A78BFA]/70" aria-hidden="true" />
+          <span className="text-xs text-zinc-400 truncate max-w-full">
+            {item.caption || item.filename || 'Media preview unavailable'}
+          </span>
+        </div>
+      );
+    }
+
+    if (!src) {
+      return (
+        <div className="w-full h-44 rounded-xl bg-[#0E0E15] border border-zinc-800 animate-pulse" />
+      );
+    }
+
+    if (mediaType === 'image') {
+      return (
+        <a
+          href={src}
+          target="_blank"
+          rel="noreferrer"
+          className="block rounded-xl overflow-hidden bg-[#0A0A0F] border border-zinc-800 hover:border-[#8B5CF6]/45 transition-colors"
+        >
+          <img
+            src={src}
+            alt={item.caption || item.filename || 'View-Once image'}
+            referrerPolicy="no-referrer"
+            onError={() => setImgError(true)}
+            className="w-full h-44 object-cover bg-[#0A0A0F]"
+          />
+        </a>
+      );
+    }
+
+    if (mediaType === 'video') {
+      return (
+        <video
+          src={src}
+          controls
+          playsInline
+          preload="metadata"
+          className="w-full h-44 rounded-xl bg-black object-cover border border-zinc-800"
         />
-      </a>
-    );
-  }
-  if (params.mediaType === 'video') {
-    return (
-      <video
-        src={params.mediaUrl}
-        controls
-        playsInline
-        preload="metadata"
-        className="w-full h-44 rounded-xl bg-black object-cover border border-slate-800/70"
-      />
-    );
-  }
-  return <audio src={params.mediaUrl} controls preload="metadata" className="w-full h-10" />;
+      );
+    }
+
+    return <audio src={src} controls preload="metadata" className="w-full h-10" />;
+  };
+
+  return (
+    <article className="rounded-2xl phantom-panel hover:border-[#8B5CF6]/40 p-3.5 space-y-3 transition-colors">
+      <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-[#A78BFA] capitalize">
+          {item.mediaType === 'image' ? (
+            <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : item.mediaType === 'video' ? (
+            <Video className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+          {item.mediaType}
+        </span>
+        <span className="text-zinc-500 tabular-nums">
+          {formatShortTime(item.timestamp)} · {formatSizeKb(item.sizeBytes)}
+        </span>
+      </div>
+
+      {renderPreview(item.mediaType)}
+
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs text-zinc-300 truncate min-w-0">
+          {item.chatLabel || item.senderJid}
+        </p>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {src ? (
+            <a
+              href={src}
+              download={item.filename}
+              aria-label="Download"
+              className="w-10 h-10 inline-flex items-center justify-center rounded-xl bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-zinc-700/80 transition-colors"
+            >
+              <Download className="w-4 h-4" aria-hidden="true" />
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              aria-label="Download unavailable"
+              className="w-10 h-10 inline-flex items-center justify-center rounded-xl bg-[#181824] opacity-45 text-zinc-500 border border-zinc-700/80"
+            >
+              <Download className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Remove"
+            onClick={() => onDeleteMedia(item.id)}
+            className="w-10 h-10 inline-flex items-center justify-center rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 transition-colors"
+          >
+            <Trash2 className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </article>
+  );
 }
 
 export function VaultTabView({
@@ -69,6 +196,7 @@ export function VaultTabView({
   decryptedMedia,
   vivLogs,
   onDeleteMedia,
+  authFetch,
 }: VaultTabViewProps) {
   const [showLog, setShowLog] = useState(false);
 
@@ -77,10 +205,10 @@ export function VaultTabView({
       {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+          <h1 className="text-xl font-semibold tracking-tight text-white">
             View-Once Vault
           </h1>
-          <p className="text-xs font-mono text-slate-400 tabular-nums">
+          <p className="text-xs font-mono text-zinc-400 tabular-nums">
             {decryptedMedia.length} saved · {vivLogs.length} events
           </p>
         </div>
@@ -88,11 +216,11 @@ export function VaultTabView({
         <button
           type="button"
           onClick={() => setShowLog((v) => !v)}
-          className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-xl phantom-panel text-slate-200 hover:border-emerald-500/35 whitespace-nowrap"
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-xl phantom-panel text-zinc-200 hover:border-[#8B5CF6]/45 whitespace-nowrap transition-colors"
         >
           {showLog ? 'Hide Log' : 'Event Log'}
           <ChevronDown
-            className={`w-3.5 h-3.5 text-emerald-400 transition-transform ${showLog ? 'rotate-180' : ''}`}
+            className={`w-3.5 h-3.5 text-[#A78BFA] transition-transform ${showLog ? 'rotate-180' : ''}`}
             aria-hidden="true"
           />
         </button>
@@ -101,14 +229,14 @@ export function VaultTabView({
       {/* Collapsible Event Log */}
       {showLog && (
         <section className="rounded-2xl phantom-panel overflow-hidden">
-          <div className="terminal-scroll max-h-60 overflow-y-auto divide-y divide-slate-800/75">
+          <div className="terminal-scroll max-h-60 overflow-y-auto divide-y divide-zinc-800/80">
             {vivLogs.length === 0 ? (
-              <p className="px-4 py-8 text-center text-xs text-slate-500">
+              <p className="px-4 py-8 text-center text-xs text-zinc-500">
                 No View-Once events recorded yet.
               </p>
             ) : (
               vivLogs.slice(0, 20).map((entry) => (
-                <div key={entry.id} className="px-4 py-3 text-[11px] font-mono space-y-0.5 hover:bg-[#111822]/60">
+                <div key={entry.id} className="px-4 py-3 text-[11px] font-mono space-y-0.5 hover:bg-[#181824]/70">
                   <div className="flex justify-between gap-2">
                     <span
                       className={
@@ -123,11 +251,11 @@ export function VaultTabView({
                         ? entry.mediaType ?? 'media'
                         : entry.status}
                     </span>
-                    <span className="text-slate-500 tabular-nums shrink-0">
+                    <span className="text-zinc-500 tabular-nums shrink-0">
                       {formatShortTime(entry.timestamp)}
                     </span>
                   </div>
-                  <p className="text-slate-400 truncate">{entry.detail}</p>
+                  <p className="text-zinc-400 truncate">{entry.detail}</p>
                 </div>
               ))
             )}
@@ -138,70 +266,25 @@ export function VaultTabView({
       {/* Gallery Grid */}
       {decryptedMedia.length === 0 ? (
         <div className="rounded-2xl phantom-panel px-6 py-16 text-center space-y-2.5">
-          <span className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center mx-auto">
-            <FolderLock className="w-6 h-6 text-emerald-400" aria-hidden="true" />
+          <span className="w-12 h-12 rounded-2xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center mx-auto">
+            <FolderLock className="w-6 h-6 text-[#A78BFA]" aria-hidden="true" />
           </span>
-          <p className="text-sm font-semibold text-slate-100">
+          <p className="text-sm font-semibold text-white">
             {connected ? 'No View-Once media saved yet' : 'Pair WhatsApp to save media'}
           </p>
-          <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
+          <p className="text-xs text-zinc-400 max-w-sm mx-auto leading-relaxed">
             Recovered photos, videos, and voice notes triggered with open / .vv commands appear here for preview and download.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {decryptedMedia.map((item) => (
-            <article
+            <VaultMediaCard
               key={item.id}
-              className="rounded-2xl phantom-panel hover:border-emerald-500/35 p-3.5 space-y-3 transition-colors"
-            >
-              <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400 capitalize">
-                  {item.mediaType === 'image' ? (
-                    <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
-                  ) : item.mediaType === 'video' ? (
-                    <Video className="w-3.5 h-3.5" aria-hidden="true" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  )}
-                  {item.mediaType}
-                </span>
-                <span className="text-slate-500 tabular-nums">
-                  {formatShortTime(item.timestamp)} · {formatSizeKb(item.sizeBytes)}
-                </span>
-              </div>
-
-              {renderMediaPreview({
-                mediaType: item.mediaType,
-                mediaUrl: item.mediaUrl,
-                filename: item.filename,
-                caption: item.caption,
-              })}
-
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-slate-300 truncate min-w-0">
-                  {item.chatLabel || item.senderJid}
-                </p>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <a
-                    href={item.mediaUrl}
-                    download={item.filename}
-                    aria-label="Download"
-                    className="w-9 h-9 inline-flex items-center justify-center rounded-xl bg-[#10161E] hover:bg-[#17212E] text-emerald-400 border border-slate-700/80 transition-colors"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                  </a>
-                  <button
-                    type="button"
-                    aria-label="Remove"
-                    onClick={() => onDeleteMedia(item.id)}
-                    className="w-9 h-9 inline-flex items-center justify-center rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </article>
+              item={item}
+              authFetch={authFetch}
+              onDeleteMedia={onDeleteMedia}
+            />
           ))}
         </div>
       )}

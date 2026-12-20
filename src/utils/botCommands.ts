@@ -1,4 +1,4 @@
-import type { MatrixCharset, MatrixConfig, MatrixPalette } from './matrixEngine';
+import type { MatrixCharset, MatrixConfig, MatrixPalette } from './matrixEngine.ts';
 
 export interface TerminalEntry {
   id: string;
@@ -243,7 +243,7 @@ export async function executeBotCommand(
           {
             kind: 'output',
             text: [
-              'Available CipherBot commands:',
+              'Available PHANTOM commands:',
               '  help                         Show this command reference',
               '  status                       Inspect active Matrix rain & bot state',
               '  hash <text>                  Compute SHA-256 digest of input text',
@@ -268,7 +268,7 @@ export async function executeBotCommand(
 
     case 'whoami':
       return {
-        entries: [{ kind: 'output', text: 'operator@cipherbot-workstation (local sandbox)' }],
+        entries: [{ kind: 'output', text: 'operator@phantom-workstation (local sandbox)' }],
       };
 
     case 'status':

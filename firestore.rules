@@ -1,0 +1,165 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidE164(phone) {
+      return phone is string && phone.size() >= 8 && phone.size() <= 16 && phone.matches('^\\+[1-9][0-9]{6,14}$');
+    }
+
+    // Trusted RBAC lookup (never relies on client fields or spoofable email strings)
+    function isAdmin() {
+      return isEmailVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Strict schema validation blueprint matching firebase-blueprint.json
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'fullName',
+          'email',
+          'phoneNumber',
+          'phoneNumberNormalized',
+          'role',
+          'accountStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'fullName',
+          'email',
+          'phoneNumber',
+          'phoneNumberNormalized',
+          'role',
+          'accountStatus',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 254
+        && data.phoneNumber is string && data.phoneNumber.size() >= 7 && data.phoneNumber.size() <= 32
+        && isValidE164(data.phoneNumberNormalized)
+        && (data.role == 'customer' || data.role == 'admin')
+        && (data.accountStatus == 'active' || data.accountStatus == 'pending_verification' || data.accountStatus == 'suspended')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Customer Profiles (PII Isolated) ---
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isEmailVerified() && (isOwner(uid) || isAdmin());
+      allow list: if false;
+      allow create: if false;
+      allow update: if isValidId(uid)
+        && isEmailVerified()
+        && isOwner(uid)
+        && isValidUserProfile(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt'])
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().phoneNumber == existing().phoneNumber
+        && incoming().phoneNumberNormalized == existing().phoneNumberNormalized
+        && incoming().role == existing().role
+        && incoming().accountStatus == existing().accountStatus
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // --- Server-Only Phone Uniqueness Registry ---
+    match /phoneRegistry/{phoneE164} {
+      allow read, write: if false;
+    }
+
+    // --- Server/Console-Only Administrator Anchor ---
+    match /admins/{adminUid} {
+      allow read, write: if false;
+    }
+
+    // --- Phase 3: Central Subscription Plans (Read-Only for Verified Users) ---
+    match /subscriptionPlans/{planId} {
+      allow get: if isValidId(planId) && isEmailVerified();
+      allow list: if isEmailVerified();
+      allow write: if false;
+    }
+
+    // --- Phase 3: Central Bank Transfer Details (Read-Only for Verified Users) ---
+    match /appConfig/paymentDetails {
+      allow get: if isEmailVerified();
+      allow list, write: if false;
+    }
+
+    // --- Phase 3: Authoritative Customer Subscriptions (Backend Writes Only) ---
+    match /subscriptions/{uid} {
+      allow get: if isValidId(uid) && isEmailVerified() && (isOwner(uid) || isAdmin());
+      allow list, write: if false;
+    }
+
+    // --- Phase 3: Customer Payment Submissions (Backend Writes Only) ---
+    match /paymentSubmissions/{paymentId} {
+      allow get: if isValidId(paymentId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Phase 3: Server-Only Duplicate Reference Lock ---
+    match /paymentReferences/{referenceHash} {
+      allow read, write: if false;
+    }
+
+    // --- Phase 3: Server-Only Payment & Admin Audit Trail ---
+    match /paymentAuditLogs/{auditId} {
+      allow read, write: if false;
+    }
+
+    // --- Phase 3: Server-Only Hashed Single-Use Licence Codes ---
+    match /licenseCodes/{codeHash} {
+      allow read, write: if false;
+    }
+
+    // --- Phase 4: Encrypted R2 Session Backup Metadata (No Secrets Stored; Backend Writes Only) ---
+    match /whatsappSessions/{uid} {
+      allow get: if isValidId(uid) && isEmailVerified() && (isOwner(uid) || isAdmin());
+      allow list, write: if false;
+    }
+
+    // --- Phase 5: Permanent Licence & Trial Activation History (Backend Writes Only) ---
+    match /activationHistory/{entryId} {
+      allow get: if isValidId(entryId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow write: if false;
+    }
+  }
+}

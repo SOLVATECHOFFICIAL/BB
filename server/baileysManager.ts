@@ -470,6 +470,15 @@ export class BaileysManager {
   private pairingConfirmedByServer = false;
   private connectedUser: { jid: string; name: string } | null = null;
   private hasSavedSession = false;
+  private authStateUpdateListener: (() => void) | null = null;
+
+  public setAuthStateUpdateListener(listener: (() => void) | null): void {
+    this.authStateUpdateListener = listener;
+  }
+
+  public getAuthDir(): string {
+    return AUTH_DIR;
+  }
   private hasEverConnected = false;
   private savedSessions: SavedSessionSummary[] = [];
   private sessionsDiscovering = false;
@@ -2574,6 +2583,7 @@ export class BaileysManager {
     sock.ev.on('creds.update', async () => {
       await saveCreds();
       this.hasSavedSession = Boolean(state.creds?.registered);
+      this.authStateUpdateListener?.();
     });
 
     sock.ev.on('messaging-history.set', ({ messages, contacts, lidPnMappings }) => {

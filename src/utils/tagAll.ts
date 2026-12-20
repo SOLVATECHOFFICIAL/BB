@@ -1,4 +1,4 @@
-import { normalizeOwnerDmJid } from './vivParser';
+import { normalizeOwnerDmJid } from './vivParser.ts';
 
 export interface TagAllLogEntry {
   id: string;

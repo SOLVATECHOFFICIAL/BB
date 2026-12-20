@@ -22,7 +22,7 @@ export function PhantomLogo({ size = 'md', className = '' }: PhantomLogoProps) {
     return (
       <div
         aria-label="PHANTOM"
-        className={`${dims} shrink-0 flex items-center justify-center bg-gradient-to-br from-emerald-500/25 via-[#0B1410] to-[#05070A] border border-emerald-500/35 text-emerald-400 shadow-[0_0_20px_rgba(16,185,129,0.18)] ${className}`}
+        className={`${dims} shrink-0 flex items-center justify-center bg-[#181529] border border-[#8B5CF6]/45 text-[#A78BFA] ${className}`}
       >
         <Shield className={size === 'sm' ? 'w-4 h-4' : size === 'lg' ? 'w-6 h-6' : 'w-4.5 h-4.5'} aria-hidden="true" />
       </div>
@@ -35,7 +35,7 @@ export function PhantomLogo({ size = 'md', className = '' }: PhantomLogoProps) {
       alt="PHANTOM logo"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
-      className={`${dims} shrink-0 object-cover border border-emerald-500/35 bg-[#05070A] shadow-[0_0_18px_rgba(16,185,129,0.18)] ${className}`}
+      className={`${dims} shrink-0 object-cover border border-[#8B5CF6]/40 bg-[#0A0A0F] ${className}`}
     />
   );
 }

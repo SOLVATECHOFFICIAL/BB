@@ -1,19 +1,25 @@
-import { useCallback, useEffect, useState } from 'react';
-import { MatrixRainCanvas } from './components/MatrixRainCanvas';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Clock3 } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
+import { AuthScreen } from './components/AuthScreen';
 import { BottomTabBar } from './components/BottomTabBar';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { DashboardView } from './components/DashboardView';
+import { EmailVerificationScreen } from './components/EmailVerificationScreen';
 import { PairTabView } from './components/PairTabView';
 import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
-import { TerminalWorkspaceView } from './components/TerminalWorkspaceView';
-import { RainStudioView } from './components/RainStudioView';
-import { CryptoLabView } from './components/CryptoLabView';
-import { SubscriptionPreviewView } from './components/SubscriptionPreviewView';
-import { AccountSettingsView } from './components/AccountSettingsView';
+import { SubscriptionTabView } from './components/SubscriptionTabView';
+import { AdminPanelView } from './components/AdminPanelView';
+import { PhantomLogo } from './components/PhantomBrand';
+import { useAuth } from './contexts/AuthContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
+import {
+  formatCountdownMMSS,
+  type CustomerSubscription,
+  type SubscriptionStatus,
+} from './utils/subscription';
 import { type AutoReactMode } from './utils/autoReact';
 import {
   DEFAULT_PENDING_STATUS_PROGRESS,
@@ -40,15 +46,7 @@ import {
   DEFAULT_SPAM_SETTINGS,
   type LicenseConfig,
 } from './utils/licenseConfig';
-import {
-  DEFAULT_MATRIX_CONFIG,
-  type MatrixConfig,
-  clampMatrixConfig,
-} from './utils/matrixEngine';
-
-const STORAGE_CONFIG_KEY = 'cipherbot_matrix_config_v1';
 const STORAGE_TAB_KEY = 'cipherbot_active_tab_v1';
-const STORAGE_RAIN_KEY = 'cipherbot_show_rain_v1';
 
 const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   status: 'disconnected',
@@ -112,16 +110,6 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   lastBotUpdateSummary: null,
 };
 
-function loadSavedConfig(): MatrixConfig {
-  try {
-    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
-    if (!raw) return DEFAULT_MATRIX_CONFIG;
-    return clampMatrixConfig(JSON.parse(raw) as Partial<MatrixConfig>);
-  } catch {
-    return DEFAULT_MATRIX_CONFIG;
-  }
-}
-
 function loadSavedTab(): AppTabId {
   try {
     const saved = localStorage.getItem(STORAGE_TAB_KEY);
@@ -130,12 +118,10 @@ function loadSavedTab(): AppTabId {
       saved === 'pair' ||
       saved === 'groups' ||
       saved === 'automation' ||
+      saved === 'security' ||
       saved === 'vault' ||
-      saved === 'terminal' ||
-      saved === 'rain' ||
-      saved === 'crypto' ||
       saved === 'subscription' ||
-      saved === 'account'
+      saved === 'admin'
     ) {
       return saved;
     }
@@ -145,17 +131,24 @@ function loadSavedTab(): AppTabId {
   return 'dashboard';
 }
 
-function loadSavedShowRain(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_RAIN_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
-
 export default function App() {
-  const [matrixConfig, setMatrixConfig] = useState<MatrixConfig>(loadSavedConfig);
-  const [showRain, setShowRain] = useState<boolean>(loadSavedShowRain);
+  const {
+    authReady,
+    user,
+    profile,
+    emailVerified,
+    signOutUser,
+    getIdToken,
+    authFetch,
+  } = useAuth();
+  const isVerifiedSession = Boolean(authReady && user && emailVerified);
+  const authFetchRef = useRef(authFetch);
+  authFetchRef.current = authFetch;
+  const apiFetch = useCallback(
+    (input: RequestInfo | URL, init?: RequestInit) => authFetchRef.current(input, init),
+    []
+  );
+
   const [activeTab, setActiveTab] = useState<AppTabId>(loadSavedTab);
   const [whatsappState, setWhatsappState] =
     useState<WhatsAppStateSnapshot>(INITIAL_WHATSAPP_STATE);
@@ -168,6 +161,122 @@ export default function App() {
   } | null>(null);
   const [whatsappActionError, setWhatsappActionError] = useState<string | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
+  const [serverIsAdmin, setServerIsAdmin] = useState(false);
+  const [subscription, setSubscription] = useState<CustomerSubscription | null>(null);
+  const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionStatus>('none');
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [serverTickNow, setServerTickNow] = useState(() => Date.now());
+  const [licenseNotice, setLicenseNotice] = useState<string | null>(null);
+  const [adminStatusChecked, setAdminStatusChecked] = useState(false);
+
+  const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
+
+  const handleSubscriptionSync = useCallback(
+    (info: {
+      isAdmin: boolean;
+      status: SubscriptionStatus;
+      subscription?: CustomerSubscription;
+      serverOffsetMs?: number;
+    }) => {
+      setServerIsAdmin(info.isAdmin);
+      setSubscriptionStatus(info.status);
+      if (info.subscription) setSubscription(info.subscription);
+      if (typeof info.serverOffsetMs === 'number' && Number.isFinite(info.serverOffsetMs)) {
+        setServerOffsetMs(info.serverOffsetMs);
+        setServerTickNow(Date.now() + info.serverOffsetMs);
+      }
+      if (info.status === 'active' || info.status === 'trial_active') {
+        setLicenseNotice(null);
+      }
+      setAdminStatusChecked(true);
+    },
+    []
+  );
+
+  // Clear in-memory WhatsApp state whenever the user logs out
+  useEffect(() => {
+    if (!user) {
+      setWhatsappState(INITIAL_WHATSAPP_STATE);
+      setWhatsappActionError(null);
+      setUpdateNotice(null);
+      setServerIsAdmin(false);
+      setSubscription(null);
+      setSubscriptionStatus('none');
+      setServerOffsetMs(0);
+      setLicenseNotice(null);
+      setAdminStatusChecked(false);
+    }
+  }, [user]);
+
+  const fetchSubscriptionSummary = useCallback(async () => {
+    if (!isVerifiedSession) return;
+    try {
+      const res = await apiFetch('/api/subscriptions/me', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        isAdmin?: boolean;
+        serverTime?: string;
+        subscription?: CustomerSubscription;
+      };
+      const serverMs = data.serverTime ? Date.parse(data.serverTime) : NaN;
+      if (Number.isFinite(serverMs)) {
+        setServerOffsetMs(serverMs - Date.now());
+        setServerTickNow(serverMs);
+      }
+      setServerIsAdmin(Boolean(data.isAdmin));
+      if (data.subscription) {
+        setSubscription(data.subscription);
+        setSubscriptionStatus(data.subscription.status);
+        if (
+          data.subscription.status === 'active' ||
+          data.subscription.status === 'trial_active'
+        ) {
+          setLicenseNotice(null);
+        }
+      }
+    } catch {
+      // Ignore transient failures; real access security is enforced on backend
+    } finally {
+      setAdminStatusChecked(true);
+    }
+  }, [isVerifiedSession, apiFetch]);
+
+  // Fetch authoritative subscription status & admin flag once verified
+  useEffect(() => {
+    if (!isVerifiedSession) return;
+    void fetchSubscriptionSummary();
+  }, [isVerifiedSession, fetchSubscriptionSummary]);
+
+  // Tick a 1-second server-authoritative clock while the 30-minute free trial is active
+  const trialSyncedExpiryRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!isVerifiedSession || subscriptionStatus !== 'trial_active') return;
+    const expiryIso = subscription?.trialExpiresAt || subscription?.expiresAt || null;
+    const expiryMs = expiryIso ? Date.parse(expiryIso) : null;
+    const id = window.setInterval(() => {
+      const now = Date.now() + serverOffsetMs;
+      setServerTickNow(now);
+      if (expiryMs !== null && now >= expiryMs && trialSyncedExpiryRef.current !== expiryMs) {
+        trialSyncedExpiryRef.current = expiryMs;
+        void fetchSubscriptionSummary();
+      }
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [
+    isVerifiedSession,
+    subscriptionStatus,
+    subscription?.trialExpiresAt,
+    subscription?.expiresAt,
+    serverOffsetMs,
+    fetchSubscriptionSummary,
+  ]);
+
+  // Redirect back to dashboard if a non-admin had 'admin' persisted from an earlier session
+  useEffect(() => {
+    if (isVerifiedSession && adminStatusChecked && activeTab === 'admin' && !isAdmin) {
+      setActiveTab('dashboard');
+    }
+  }, [isVerifiedSession, adminStatusChecked, activeTab, isAdmin]);
 
   useEffect(() => {
     try {
@@ -176,22 +285,6 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [activeTab]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_RAIN_KEY, String(showRain));
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [showRain]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(matrixConfig));
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [matrixConfig]);
 
   // Hydrate lightweight local-first caches from browser IndexedDB on boot
   useEffect(() => {
@@ -227,18 +320,23 @@ export default function App() {
     void idbSet(LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE, whatsappState.pendingStatuses);
   }, [whatsappState.pendingStatuses]);
 
-  // Real-time Baileys state sync via WebSocket + REST status verification + wake heartbeat
+  // Real-time Baileys state sync via authenticated WebSocket + REST status verification
   useEffect(() => {
+    if (!isVerifiedSession) return;
+
     let closed = false;
+    let licenseBlocked = false;
     let reconnectTimeout: number | null = null;
     let pingInterval: number | null = null;
     let socket: WebSocket | null = null;
 
     const refreshStatus = async () => {
       try {
-        const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+        const res = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
         if (!res.ok) {
-          if (!closed) setServerOnline(false);
+          if (!closed && res.status !== 401 && res.status !== 402 && res.status !== 403) {
+            setServerOnline(false);
+          }
           return;
         }
         const data = (await res.json()) as WhatsAppStateSnapshot;
@@ -261,7 +359,7 @@ export default function App() {
     };
 
     const connectWs = () => {
-      if (closed) return;
+      if (closed || licenseBlocked) return;
       if (
         socket &&
         (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
@@ -271,21 +369,57 @@ export default function App() {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       socket = new WebSocket(`${protocol}//${window.location.host}/ws/whatsapp`);
       socket.onopen = () => {
-        if (!closed) setServerOnline(true);
-        clearPingInterval();
-        pingInterval = window.setInterval(() => {
-          if (socket?.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: 'ping' }));
+        void (async () => {
+          const token = await getIdToken(false);
+          if (closed || !socket || socket.readyState !== WebSocket.OPEN) return;
+          if (!token) {
+            socket.close();
+            return;
           }
-        }, 15000);
+          socket.send(JSON.stringify({ type: 'auth', token }));
+        })();
       };
       socket.onmessage = (event) => {
         if (!closed) setServerOnline(true);
         try {
           const parsed = JSON.parse(event.data as string) as {
             type?: string;
+            code?: string;
+            error?: string;
             payload?: WhatsAppStateSnapshot;
           };
+          if (parsed.type === 'auth_ok') {
+            setLicenseNotice(null);
+            clearPingInterval();
+            pingInterval = window.setInterval(() => {
+              if (socket?.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'ping' }));
+              }
+            }, 15000);
+            return;
+          }
+          if (parsed.type === 'license_required') {
+            licenseBlocked = true;
+            setLicenseNotice(
+              parsed.error ||
+                'A valid PHANTOM licence or active free trial is required to continue.'
+            );
+            void fetchSubscriptionSummary();
+            return;
+          }
+          if (parsed.type === 'auth_error') {
+            if (parsed.code === 'INVALID_TOKEN' || parsed.code === 'AUTH_REQUIRED') {
+              void (async () => {
+                const refreshed = await getIdToken(true);
+                if (!refreshed && !closed) {
+                  await signOutUser(
+                    parsed.error || 'Your session expired. Please sign in again.'
+                  );
+                }
+              })();
+            }
+            return;
+          }
           if (parsed.type === 'state' && parsed.payload) {
             setWhatsappState(parsed.payload);
           }
@@ -296,11 +430,14 @@ export default function App() {
       socket.onerror = () => {
         if (!closed) setServerOnline(false);
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         clearPingInterval();
-        if (!closed) {
-          setServerOnline(false);
-          reconnectTimeout = window.setTimeout(connectWs, 2000);
+        if (event.code === 4402) {
+          licenseBlocked = true;
+          return;
+        }
+        if (!closed && !licenseBlocked) {
+          reconnectTimeout = window.setTimeout(connectWs, 2500);
         }
       };
     };
@@ -328,9 +465,10 @@ export default function App() {
       if (reconnectTimeout !== null) window.clearTimeout(reconnectTimeout);
       socket?.close();
     };
-  }, [refreshNonce]);
+  }, [isVerifiedSession, refreshNonce, subscriptionStatus, apiFetch, getIdToken, signOutUser, fetchSubscriptionSummary]);
 
   useEffect(() => {
+    if (!isVerifiedSession) return;
     const activeTransition =
       whatsappState.status === 'connecting' ||
       whatsappState.status === 'qr' ||
@@ -340,7 +478,7 @@ export default function App() {
     let cancelled = false;
     const pollId = window.setInterval(async () => {
       try {
-        const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+        const res = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as WhatsAppStateSnapshot;
         if (!cancelled && data) {
@@ -356,13 +494,13 @@ export default function App() {
       cancelled = true;
       window.clearInterval(pollId);
     };
-  }, [whatsappState.status]);
+  }, [isVerifiedSession, whatsappState.status, apiFetch]);
 
   const handleRefreshStatus = useCallback(async () => {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+      const res = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
       if (!res.ok) {
         setServerOnline(false);
         setWhatsappActionError('Bot server is still waking up. Try again in a moment.');
@@ -384,7 +522,7 @@ export default function App() {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/connect/qr', {
+      const res = await apiFetch('/api/whatsapp/connect/qr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deviceProfile }),
@@ -409,7 +547,7 @@ export default function App() {
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/connect/pairing', {
+        const res = await apiFetch('/api/whatsapp/connect/pairing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ phone, deviceProfile, countryCode }),
@@ -435,12 +573,12 @@ export default function App() {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/reconnect', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         setWhatsappActionError(data.error || 'Failed to reconnect WhatsApp session.');
         // Refresh full snapshot in case session was removed on phone
-        const statusRes = await fetch('/api/whatsapp/status', { cache: 'no-store' });
+        const statusRes = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
         if (statusRes.ok) {
           setWhatsappState((await statusRes.json()) as WhatsAppStateSnapshot);
         }
@@ -459,7 +597,7 @@ export default function App() {
   const handleDiscoverSessions = useCallback(async () => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/sessions/discover', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/sessions/discover', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         setWhatsappActionError(
@@ -479,7 +617,7 @@ export default function App() {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/sessions/restore', {
+      const res = await apiFetch('/api/whatsapp/sessions/restore', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId }),
@@ -504,7 +642,7 @@ export default function App() {
   const handleDeleteMedia = useCallback(async (mediaId: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch(`/api/whatsapp/media/${encodeURIComponent(mediaId)}`, {
+      const res = await apiFetch(`/api/whatsapp/media/${encodeURIComponent(mediaId)}`, {
         method: 'DELETE',
       });
       const data = await res.json();
@@ -523,7 +661,7 @@ export default function App() {
   const handleRefreshGroups = useCallback(async () => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/groups/refresh', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/groups/refresh', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         setWhatsappActionError(data.error || 'Failed to refresh WhatsApp groups.');
@@ -541,7 +679,7 @@ export default function App() {
     async (jid: string, forceRefresh = false) => {
       try {
         const qs = forceRefresh ? '?refresh=true' : '';
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/whatsapp/groups/${encodeURIComponent(jid)}/details${qs}`,
           { cache: 'no-store' }
         );
@@ -557,7 +695,7 @@ export default function App() {
   const handleProcessPendingStatuses = useCallback(async (autoLike: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/pending-statuses/process', {
+      const res = await apiFetch('/api/whatsapp/pending-statuses/process', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ autoLike }),
@@ -577,7 +715,7 @@ export default function App() {
 
   const handleStopPendingStatuses = useCallback(async () => {
     try {
-      const res = await fetch('/api/whatsapp/pending-statuses/stop', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/pending-statuses/stop', { method: 'POST' });
       if (res.ok) {
         setServerOnline(true);
         setWhatsappState((await res.json()) as WhatsAppStateSnapshot);
@@ -589,7 +727,7 @@ export default function App() {
 
   const handleClearPendingStatuses = useCallback(async () => {
     try {
-      const res = await fetch('/api/whatsapp/pending-statuses/clear', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/pending-statuses/clear', { method: 'POST' });
       if (res.ok) {
         setServerOnline(true);
         setWhatsappState((await res.json()) as WhatsAppStateSnapshot);
@@ -603,7 +741,7 @@ export default function App() {
     async (patch: Partial<UnifiedModerationPolicy>) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/moderation/policy', {
+        const res = await apiFetch('/api/whatsapp/moderation/policy', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
@@ -626,7 +764,7 @@ export default function App() {
   const handleUpdateEmojis = useCallback(async (emojis: string[]) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/auto-react/emojis', {
+      const res = await apiFetch('/api/whatsapp/auto-react/emojis', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ emojis }),
@@ -648,7 +786,7 @@ export default function App() {
     async (jid: string, patch: { enabled?: boolean; mode?: AutoReactMode }) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/auto-react/group', {
+        const res = await apiFetch('/api/whatsapp/auto-react/group', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jid, ...patch }),
@@ -672,7 +810,7 @@ export default function App() {
     async (params: { jids: string[]; enabled?: boolean; mode?: AutoReactMode }) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/auto-react/bulk', {
+        const res = await apiFetch('/api/whatsapp/auto-react/bulk', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params),
@@ -695,7 +833,7 @@ export default function App() {
   const handleUpdateAntiDeleteDirect = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/anti-delete/direct', {
+      const res = await apiFetch('/api/whatsapp/anti-delete/direct', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -717,7 +855,7 @@ export default function App() {
     async (jid: string, enabled: boolean) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/anti-delete/group', {
+        const res = await apiFetch('/api/whatsapp/anti-delete/group', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jid, enabled }),
@@ -741,7 +879,7 @@ export default function App() {
     async (params: { jids: string[]; enabled: boolean }) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/anti-delete/bulk', {
+        const res = await apiFetch('/api/whatsapp/anti-delete/bulk', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params),
@@ -764,7 +902,7 @@ export default function App() {
   const handleUpdateAntiEditDirect = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/anti-edit/direct', {
+      const res = await apiFetch('/api/whatsapp/anti-edit/direct', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -786,7 +924,7 @@ export default function App() {
     async (jid: string, enabled: boolean) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/anti-edit/group', {
+        const res = await apiFetch('/api/whatsapp/anti-edit/group', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jid, enabled }),
@@ -810,7 +948,7 @@ export default function App() {
     async (params: { jids: string[]; enabled: boolean }) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/anti-edit/bulk', {
+        const res = await apiFetch('/api/whatsapp/anti-edit/bulk', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(params),
@@ -834,7 +972,7 @@ export default function App() {
     async (patch: Partial<StatusAutomationConfig>) => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/status-automation', {
+        const res = await apiFetch('/api/whatsapp/status-automation', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
@@ -857,7 +995,7 @@ export default function App() {
   const handleUpdateAutoReplyEnabled = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/auto-reply/enabled', {
+      const res = await apiFetch('/api/whatsapp/auto-reply/enabled', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -878,7 +1016,7 @@ export default function App() {
   const handleAddAutoReplyRule = useCallback(async (rule: Partial<AutoReplyRule>) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/auto-reply/rules', {
+      const res = await apiFetch('/api/whatsapp/auto-reply/rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(rule),
@@ -902,7 +1040,7 @@ export default function App() {
     async (ruleId: string, patch: Partial<AutoReplyRule>): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/whatsapp/auto-reply/rules/${encodeURIComponent(ruleId)}`,
           {
             method: 'PUT',
@@ -930,7 +1068,7 @@ export default function App() {
   const handleDeleteAutoReplyRule = useCallback(async (ruleId: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/whatsapp/auto-reply/rules/${encodeURIComponent(ruleId)}`,
         { method: 'DELETE' }
       );
@@ -950,7 +1088,7 @@ export default function App() {
   const handleUpdateGreetingsMaster = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/greetings/master', {
+      const res = await apiFetch('/api/whatsapp/greetings/master', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -972,7 +1110,7 @@ export default function App() {
     async (jid: string, patch: Partial<GroupGreetingSettings>): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/greetings/group', {
+        const res = await apiFetch('/api/whatsapp/greetings/group', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jid, ...patch }),
@@ -997,7 +1135,7 @@ export default function App() {
   const handleUpdateOfflineBackupEnabled = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/backup/enabled', {
+      const res = await apiFetch('/api/whatsapp/backup/enabled', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
@@ -1018,7 +1156,7 @@ export default function App() {
   const handleRunOfflineBackupCatchUp = useCallback(async () => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/backup/catchup', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/backup/catchup', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         setWhatsappActionError(data.error || 'Failed to run 24h catch-up.');
@@ -1036,7 +1174,7 @@ export default function App() {
     async (jid: string, patch: Partial<GroupSecuritySettings>): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/group-security', {
+        const res = await apiFetch('/api/whatsapp/group-security', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ jid, ...patch }),
@@ -1065,7 +1203,7 @@ export default function App() {
       setWhatsappActionError(null);
       try {
         const qs = member ? `?member=${encodeURIComponent(member)}` : '';
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/whatsapp/group-security/warnings/${encodeURIComponent(jid)}${qs}`,
           { method: 'DELETE' }
         );
@@ -1087,7 +1225,7 @@ export default function App() {
   const handleUpdateSpamDelay = useCallback(async (delayMs: number) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/spam/settings', {
+      const res = await apiFetch('/api/whatsapp/spam/settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ delayMs }),
@@ -1108,7 +1246,7 @@ export default function App() {
   const handleStopSpam = useCallback(async () => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch('/api/whatsapp/spam/stop', { method: 'POST' });
+      const res = await apiFetch('/api/whatsapp/spam/stop', { method: 'POST' });
       const data = await res.json();
       if (res.ok) {
         setServerOnline(true);
@@ -1124,7 +1262,7 @@ export default function App() {
     async (patch: Partial<LicenseConfig>): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch('/api/whatsapp/license', {
+        const res = await apiFetch('/api/whatsapp/license', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(patch),
@@ -1150,7 +1288,7 @@ export default function App() {
     async (id: string, scheduledFor: string): Promise<boolean> => {
       setWhatsappActionError(null);
       try {
-        const res = await fetch(
+        const res = await apiFetch(
           `/api/whatsapp/schedules/${encodeURIComponent(id)}/time`,
           {
             method: 'PUT',
@@ -1180,7 +1318,7 @@ export default function App() {
   const handleTriggerScheduledStatusNow = useCallback(async (id: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/whatsapp/schedules/${encodeURIComponent(id)}/post-now`,
         { method: 'POST' }
       );
@@ -1200,7 +1338,7 @@ export default function App() {
   const handleCancelScheduledStatus = useCallback(async (id: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/whatsapp/schedules/${encodeURIComponent(id)}/cancel`,
         { method: 'POST' }
       );
@@ -1220,7 +1358,7 @@ export default function App() {
   const handleDeleteScheduledStatus = useCallback(async (id: string) => {
     setWhatsappActionError(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/whatsapp/schedules/${encodeURIComponent(id)}`,
         { method: 'DELETE' }
       );
@@ -1242,7 +1380,7 @@ export default function App() {
     setWhatsappActionError(null);
     setUpdateNotice(null);
     try {
-      const res = await fetch('/api/whatsapp/update', {
+      const res = await apiFetch('/api/whatsapp/update', {
         method: 'POST',
       });
       const data = await res.json();
@@ -1268,18 +1406,6 @@ export default function App() {
     }
   }, []);
 
-  const handleToggleRain = useCallback(() => {
-    setShowRain((prev) => !prev);
-  }, []);
-
-  const handleUpdateMatrixConfig = useCallback((patch: Partial<MatrixConfig>) => {
-    setMatrixConfig((prev) => clampMatrixConfig(patch, prev));
-  }, []);
-
-  const handleResetMatrixConfig = useCallback(() => {
-    setMatrixConfig(DEFAULT_MATRIX_CONFIG);
-  }, []);
-
   const isReallyConnected =
     serverOnline &&
     whatsappState.status === 'connected' &&
@@ -1288,6 +1414,7 @@ export default function App() {
   // Automatically fetch groups when entering Groups tab while connected if none are loaded yet
   useEffect(() => {
     if (
+      isVerifiedSession &&
       activeTab === 'groups' &&
       isReallyConnected &&
       whatsappState.groups.length === 0 &&
@@ -1296,6 +1423,7 @@ export default function App() {
       void handleRefreshGroups();
     }
   }, [
+    isVerifiedSession,
     activeTab,
     isReallyConnected,
     whatsappState.groups.length,
@@ -1310,26 +1438,36 @@ export default function App() {
     Boolean(whatsappState.antiEditConfig.groups[g.jid])
   ).length;
 
+  // --- Auth Readiness & Protection Gates ---
+  if (!authReady) {
+    return (
+      <div className="min-h-screen w-full bg-[#0A0A0F] text-zinc-100 flex flex-col items-center justify-center gap-4 px-4">
+        <PhantomLogo size="lg" />
+        <div className="text-center space-y-1">
+          <p className="text-sm font-bold tracking-[0.12em] text-white">PHANTOM</p>
+          <p className="text-xs text-zinc-400">Checking your session...</p>
+        </div>
+        <div className="w-28 h-1 rounded-full bg-zinc-800 overflow-hidden">
+          <div className="w-1/2 h-full bg-[#8B5CF6] rounded-full animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthScreen />;
+  }
+
+  if (!emailVerified) {
+    return <EmailVerificationScreen />;
+  }
+
   return (
     <div
       data-testid="app-shell"
-      className="relative min-h-screen flex bg-[#05070A] text-slate-100"
+      className="relative min-h-screen flex bg-[#0A0A0F] text-zinc-100"
     >
-      {/* Optional live Matrix code rain backdrop */}
-      {showRain && (
-        <div
-          className={`fixed inset-0 z-0 pointer-events-none transition-opacity duration-300 ${
-            activeTab === 'rain' ? 'opacity-55' : 'opacity-28'
-          }`}
-        >
-          <MatrixRainCanvas
-            config={matrixConfig}
-            interactiveSurface={activeTab === 'rain' || matrixConfig.interactivePointer}
-          />
-        </div>
-      )}
-
-      {/* Desktop Tactical Sidebar */}
+      {/* Desktop Navigation Sidebar */}
       <DesktopSidebar
         activeTab={activeTab}
         onChangeTab={setActiveTab}
@@ -1337,6 +1475,7 @@ export default function App() {
         groupsCount={whatsappState.groups.length}
         vaultCount={whatsappState.decryptedMedia.length}
         pendingCount={whatsappState.pendingStatuses.length}
+        isAdmin={isAdmin}
       />
 
       {/* Right Column: Top Header + Main Viewport */}
@@ -1345,24 +1484,86 @@ export default function App() {
           activeTab={activeTab}
           state={whatsappState}
           serverOnline={serverOnline}
-          updatingBot={updatingBot}
-          rainEnabled={showRain}
-          onUpdateBot={handleUpdateBot}
-          onToggleRain={handleToggleRain}
+          customerProfile={profile}
+          customerEmail={user.email}
+          emailVerified={emailVerified}
+          isAdmin={isAdmin}
+          subscription={subscription}
+          subscriptionStatus={subscriptionStatus}
+          serverNowMs={serverTickNow}
+          onSignOut={() => void signOutUser()}
           onNavigateTab={setActiveTab}
         />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10">
+          {activeTab !== 'subscription' &&
+            activeTab !== 'admin' &&
+            subscriptionStatus === 'trial_active' && (
+              <div
+                data-testid="global-trial-banner"
+                className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 min-w-0">
+                  <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    Free trial active ·{' '}
+                    <span className="font-mono font-semibold text-[#C4B5FD] tabular-nums">
+                      {formatCountdownMMSS(
+                        subscription?.trialExpiresAt || subscription?.expiresAt || null,
+                        serverTickNow
+                      )}
+                    </span>{' '}
+                    remaining
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('subscription')}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors shrink-0"
+                >
+                  Activate Licence
+                </button>
+              </div>
+            )}
+
+          {activeTab !== 'subscription' &&
+            activeTab !== 'admin' &&
+            !isAdmin &&
+            (subscriptionStatus === 'trial_expired' ||
+              subscriptionStatus === 'expired' ||
+              Boolean(licenseNotice)) && (
+              <div
+                role="alert"
+                data-testid="global-licence-expired-banner"
+                className="mb-4 rounded-xl bg-rose-500/10 border border-rose-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-rose-200 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" aria-hidden="true" />
+                  <span>
+                    {licenseNotice ||
+                      (subscriptionStatus === 'trial_expired'
+                        ? 'Your 30-minute free trial has expired. A PHANTOM licence is required to continue.'
+                        : 'Your PHANTOM licence has expired. Renew to resume bot access.')}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('subscription')}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors shrink-0"
+                >
+                  View Plans
+                </button>
+              </div>
+            )}
+
           {activeTab === 'dashboard' && (
             <DashboardView
               state={whatsappState}
               serverOnline={serverOnline}
               updatingBot={updatingBot}
               updateNotice={updateNotice}
-              rainEnabled={showRain}
               onRefreshStatus={handleRefreshStatus}
               onUpdateBot={handleUpdateBot}
-              onToggleRain={handleToggleRain}
               onNavigateTab={setActiveTab}
             />
           )}
@@ -1417,8 +1618,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'automation' && (
+          {(activeTab === 'automation' || activeTab === 'security') && (
             <AutomationTabView
+              key={activeTab}
+              section={activeTab === 'security' ? 'security' : 'automation'}
               connected={isReallyConnected}
               totalGroups={whatsappState.groups.length}
               antiDeleteGroupCount={antiDeleteGroupCount}
@@ -1482,43 +1685,19 @@ export default function App() {
               decryptedMedia={whatsappState.decryptedMedia}
               vivLogs={whatsappState.vivLogs}
               onDeleteMedia={handleDeleteMedia}
+              authFetch={apiFetch}
             />
           )}
-
-          {activeTab === 'terminal' && (
-            <TerminalWorkspaceView
-              matrixConfig={matrixConfig}
-              onUpdateMatrixConfig={handleUpdateMatrixConfig}
-            />
-          )}
-
-          {activeTab === 'rain' && (
-            <RainStudioView
-              config={matrixConfig}
-              rainEnabled={showRain}
-              onToggleRain={handleToggleRain}
-              onChange={handleUpdateMatrixConfig}
-              onReset={handleResetMatrixConfig}
-            />
-          )}
-
-          {activeTab === 'crypto' && <CryptoLabView />}
 
           {activeTab === 'subscription' && (
-            <SubscriptionPreviewView
-              licenseConfig={whatsappState.licenseConfig}
-              onGoToAutomation={() => setActiveTab('automation')}
+            <SubscriptionTabView
+              authFetch={apiFetch}
+              onDashboardSync={handleSubscriptionSync}
             />
           )}
 
-          {activeTab === 'account' && (
-            <AccountSettingsView
-              state={whatsappState}
-              serverOnline={serverOnline}
-              rainEnabled={showRain}
-              onToggleRain={handleToggleRain}
-              onNavigateTab={setActiveTab}
-            />
+          {activeTab === 'admin' && isAdmin && (
+            <AdminPanelView authFetch={apiFetch} />
           )}
         </main>
       </div>
@@ -1529,7 +1708,6 @@ export default function App() {
         onChangeTab={setActiveTab}
         connected={isReallyConnected}
         groupsCount={whatsappState.groups.length}
-        vaultCount={whatsappState.decryptedMedia.length}
       />
     </div>
   );
