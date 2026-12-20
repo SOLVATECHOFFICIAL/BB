@@ -91,16 +91,21 @@ export function AppHeader({
       <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-3">
         {/* Left: Brand Wordmark + Active Section */}
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2.5 shrink-0">
-            <img
-              src="/src/assets/images/cipherbot_logo_1797759963306.jpg"
-              alt="CipherBot"
-              className="w-8 h-8 rounded-lg object-cover border border-emerald-500/35 shadow-sm shadow-emerald-500/15"
-            />
-            <span className="text-base font-bold tracking-tight text-slate-100">
-              CipherBot
-            </span>
-          </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <img
+                src="/src/assets/images/cipherbot_logo_1797759963306.jpg"
+                alt="PHANTOM"
+                className="w-8 h-8 rounded-lg object-cover border border-emerald-500/35 shadow-sm shadow-emerald-500/15"
+              />
+              <div className="leading-none">
+                <span className="block text-sm font-bold tracking-tight text-slate-100">
+                  PHANTOM
+                </span>
+                <span className="block text-[9px] font-mono tracking-widest text-emerald-400 uppercase mt-0.5">
+                  PSYCHO
+                </span>
+              </div>
+            </div>
           <span
             aria-hidden="true"
             className="hidden sm:inline-block w-px h-4 bg-slate-700/80"
