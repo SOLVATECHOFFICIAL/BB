@@ -2,10 +2,17 @@ import { useCallback, useEffect, useState } from 'react';
 import { MatrixRainCanvas } from './components/MatrixRainCanvas';
 import { AppHeader } from './components/AppHeader';
 import { BottomTabBar } from './components/BottomTabBar';
+import { DesktopSidebar } from './components/DesktopSidebar';
+import { DashboardView } from './components/DashboardView';
 import { PairTabView } from './components/PairTabView';
 import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
+import { TerminalWorkspaceView } from './components/TerminalWorkspaceView';
+import { RainStudioView } from './components/RainStudioView';
+import { CryptoLabView } from './components/CryptoLabView';
+import { SubscriptionPreviewView } from './components/SubscriptionPreviewView';
+import { AccountSettingsView } from './components/AccountSettingsView';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
 import { type AutoReactMode } from './utils/autoReact';
 import {
@@ -60,7 +67,7 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   removedFromPhone: false,
   lastConnectedAt: null,
   deviceProfile: 'ubuntu',
-  browserProfile: 'Chrome · CipherBot',
+  browserProfile: 'Chrome · PHANTOM',
   storedMessageCount: 0,
   vaultCount: 0,
   lastError: null,
@@ -119,17 +126,23 @@ function loadSavedTab(): AppTabId {
   try {
     const saved = localStorage.getItem(STORAGE_TAB_KEY);
     if (
+      saved === 'dashboard' ||
       saved === 'pair' ||
       saved === 'groups' ||
       saved === 'automation' ||
-      saved === 'vault'
+      saved === 'vault' ||
+      saved === 'terminal' ||
+      saved === 'rain' ||
+      saved === 'crypto' ||
+      saved === 'subscription' ||
+      saved === 'account'
     ) {
       return saved;
     }
   } catch {
     // Ignore storage issues
   }
-  return 'pair';
+  return 'dashboard';
 }
 
 function loadSavedShowRain(): boolean {
@@ -141,7 +154,7 @@ function loadSavedShowRain(): boolean {
 }
 
 export default function App() {
-  const [matrixConfig] = useState<MatrixConfig>(loadSavedConfig);
+  const [matrixConfig, setMatrixConfig] = useState<MatrixConfig>(loadSavedConfig);
   const [showRain, setShowRain] = useState<boolean>(loadSavedShowRain);
   const [activeTab, setActiveTab] = useState<AppTabId>(loadSavedTab);
   const [whatsappState, setWhatsappState] =
@@ -1259,6 +1272,14 @@ export default function App() {
     setShowRain((prev) => !prev);
   }, []);
 
+  const handleUpdateMatrixConfig = useCallback((patch: Partial<MatrixConfig>) => {
+    setMatrixConfig((prev) => clampMatrixConfig(patch, prev));
+  }, []);
+
+  const handleResetMatrixConfig = useCallback(() => {
+    setMatrixConfig(DEFAULT_MATRIX_CONFIG);
+  }, []);
+
   const isReallyConnected =
     serverOnline &&
     whatsappState.status === 'connected' &&
@@ -1292,151 +1313,217 @@ export default function App() {
   return (
     <div
       data-testid="app-shell"
-      className="relative min-h-screen flex flex-col bg-[#0A0E14] text-slate-100"
+      className="relative min-h-screen flex bg-[#05070A] text-slate-100"
     >
-      {/* Optional subtle code rain backdrop (off by default for crisp modern UI) */}
+      {/* Optional live Matrix code rain backdrop */}
       {showRain && (
-        <div className="fixed inset-0 z-0 opacity-20 pointer-events-none">
+        <div
+          className={`fixed inset-0 z-0 pointer-events-none transition-opacity duration-300 ${
+            activeTab === 'rain' ? 'opacity-55' : 'opacity-28'
+          }`}
+        >
           <MatrixRainCanvas
-            config={clampMatrixConfig({ paused: false }, matrixConfig)}
-            interactiveSurface={false}
+            config={matrixConfig}
+            interactiveSurface={activeTab === 'rain' || matrixConfig.interactivePointer}
           />
         </div>
       )}
 
-      {/* Compact Sticky Top Header + Single-Layer Top-Right User Profile */}
-      <AppHeader
+      {/* Desktop Tactical Sidebar */}
+      <DesktopSidebar
         activeTab={activeTab}
-        state={whatsappState}
-        serverOnline={serverOnline}
-        updatingBot={updatingBot}
-        rainEnabled={showRain}
-        onUpdateBot={handleUpdateBot}
-        onToggleRain={handleToggleRain}
+        onChangeTab={setActiveTab}
+        connected={isReallyConnected}
+        groupsCount={whatsappState.groups.length}
+        vaultCount={whatsappState.decryptedMedia.length}
+        pendingCount={whatsappState.pendingStatuses.length}
       />
 
-      {/* Main Active Tab Content with clearance for fixed bottom bar */}
-      <main className="relative z-10 flex-1 w-full max-w-5xl mx-auto px-3 sm:px-6 pt-3.5 sm:pt-5 pb-20">
-        {activeTab === 'pair' && (
-          <PairTabView
-            state={whatsappState}
-            serverOnline={serverOnline}
-            busyAction={whatsappBusy}
-            updatingBot={updatingBot}
-            updateNotice={updateNotice}
-            actionError={whatsappActionError}
-            onConnectQr={handleConnectQr}
-            onConnectPairing={handleConnectPairing}
-            onReconnect={handleReconnectWhatsApp}
-            onDiscoverSessions={handleDiscoverSessions}
-            onRestoreSession={handleRestoreSession}
-            onRefreshStatus={handleRefreshStatus}
-            onUpdateBot={handleUpdateBot}
-            onNavigateTab={setActiveTab}
-          />
-        )}
+      {/* Right Column: Top Header + Main Viewport */}
+      <div className="relative z-10 flex-1 min-w-0 flex flex-col min-h-screen">
+        <AppHeader
+          activeTab={activeTab}
+          state={whatsappState}
+          serverOnline={serverOnline}
+          updatingBot={updatingBot}
+          rainEnabled={showRain}
+          onUpdateBot={handleUpdateBot}
+          onToggleRain={handleToggleRain}
+          onNavigateTab={setActiveTab}
+        />
 
-        {activeTab === 'groups' && (
-          <GroupsTabView
-            connected={isReallyConnected}
-            connectedAdminJid={whatsappState.connectedUser?.jid ?? ''}
-            config={whatsappState.autoReactConfig}
-            groups={whatsappState.groups}
-            groupsLoading={whatsappState.groupsLoading}
-            groupsLastUpdatedAt={whatsappState.groupsLastUpdatedAt}
-            logs={whatsappState.autoReactLogs}
-            antiDeleteConfig={whatsappState.antiDeleteConfig}
-            antiEditConfig={whatsappState.antiEditConfig}
-            groupGreetingsConfig={whatsappState.groupGreetingsConfig}
-            groupSecurityConfig={whatsappState.groupSecurityConfig}
-            actionError={whatsappActionError}
-            onRefreshGroups={handleRefreshGroups}
-            onFetchGroupDetails={handleFetchGroupDetails}
-            onUpdateEmojis={handleUpdateEmojis}
-            onUpdateGroup={handleUpdateGroup}
-            onBulkUpdateGroups={handleBulkUpdateGroups}
-            onUpdateAntiDeleteGroup={handleUpdateAntiDeleteGroup}
-            onBulkUpdateAntiDeleteGroups={handleBulkUpdateAntiDeleteGroups}
-            onUpdateAntiEditGroup={handleUpdateAntiEditGroup}
-            onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
-            onUpdateGroupGreeting={handleUpdateGroupGreeting}
-            onUpdateGroupSecurity={handleUpdateGroupSecurity}
-            onUpdateModerationPolicy={handleUpdateModerationPolicy}
-            onClearGroupWarnings={handleClearGroupWarnings}
-            onGoToPair={() => setActiveTab('pair')}
-          />
-        )}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10">
+          {activeTab === 'dashboard' && (
+            <DashboardView
+              state={whatsappState}
+              serverOnline={serverOnline}
+              updatingBot={updatingBot}
+              updateNotice={updateNotice}
+              rainEnabled={showRain}
+              onRefreshStatus={handleRefreshStatus}
+              onUpdateBot={handleUpdateBot}
+              onToggleRain={handleToggleRain}
+              onNavigateTab={setActiveTab}
+            />
+          )}
 
-        {activeTab === 'automation' && (
-          <AutomationTabView
-            connected={isReallyConnected}
-            totalGroups={whatsappState.groups.length}
-            antiDeleteGroupCount={antiDeleteGroupCount}
-            antiEditGroupCount={antiEditGroupCount}
-            greetingEnabledGroupCount={
-              whatsappState.groups.filter(
-                (g) =>
-                  g.isAdmin &&
-                  Boolean(whatsappState.groupGreetingsConfig.groups[g.jid]?.enabled)
-              ).length
-            }
-            antiDeleteConfig={whatsappState.antiDeleteConfig}
-            antiDeleteLogs={whatsappState.antiDeleteLogs}
-            antiEditConfig={whatsappState.antiEditConfig}
-            antiEditLogs={whatsappState.antiEditLogs}
-            statusAutomationConfig={whatsappState.statusAutomationConfig}
-            statusAutomationLogs={whatsappState.statusAutomationLogs}
-            pendingStatuses={whatsappState.pendingStatuses}
-            pendingStatusProcessing={whatsappState.pendingStatusProcessing}
-            autoReplyConfig={whatsappState.autoReplyConfig}
-            autoReplyLogs={whatsappState.autoReplyLogs}
-            groupGreetingsConfig={whatsappState.groupGreetingsConfig}
-            greetingLogs={whatsappState.greetingLogs}
-            groupSecurityConfig={whatsappState.groupSecurityConfig}
-            groupSecurityLogs={whatsappState.groupSecurityLogs}
-            scheduledStatuses={whatsappState.scheduledStatuses}
-            spamSettings={whatsappState.spamSettings}
-            spamStatus={whatsappState.spamStatus}
-            licenseConfig={whatsappState.licenseConfig}
-            offlineBackup={whatsappState.offlineBackup}
-            sendStatusLogs={whatsappState.sendStatusLogs}
-            stickerLogs={whatsappState.stickerLogs}
-            tagAllLogs={whatsappState.tagAllLogs}
-            onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
-            onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
-            onUpdateStatusAutomation={handleUpdateStatusAutomation}
-            onProcessPendingStatuses={handleProcessPendingStatuses}
-            onStopPendingStatuses={handleStopPendingStatuses}
-            onClearPendingStatuses={handleClearPendingStatuses}
-            onUpdateModerationPolicy={handleUpdateModerationPolicy}
-            onUpdateAutoReplyEnabled={handleUpdateAutoReplyEnabled}
-            onAddAutoReplyRule={handleAddAutoReplyRule}
-            onUpdateAutoReplyRule={handleUpdateAutoReplyRule}
-            onDeleteAutoReplyRule={handleDeleteAutoReplyRule}
-            onUpdateGreetingsMaster={handleUpdateGreetingsMaster}
-            onUpdateOfflineBackupEnabled={handleUpdateOfflineBackupEnabled}
-            onRunOfflineBackupCatchUp={handleRunOfflineBackupCatchUp}
-            onUpdateSpamDelay={handleUpdateSpamDelay}
-            onStopSpam={handleStopSpam}
-            onUpdateLicenseConfig={handleUpdateLicenseConfig}
-            onSetScheduledStatusTime={handleSetScheduledStatusTime}
-            onTriggerScheduledStatusNow={handleTriggerScheduledStatusNow}
-            onCancelScheduledStatus={handleCancelScheduledStatus}
-            onDeleteScheduledStatus={handleDeleteScheduledStatus}
-          />
-        )}
+          {activeTab === 'pair' && (
+            <PairTabView
+              state={whatsappState}
+              serverOnline={serverOnline}
+              busyAction={whatsappBusy}
+              updatingBot={updatingBot}
+              updateNotice={updateNotice}
+              actionError={whatsappActionError}
+              onConnectQr={handleConnectQr}
+              onConnectPairing={handleConnectPairing}
+              onReconnect={handleReconnectWhatsApp}
+              onDiscoverSessions={handleDiscoverSessions}
+              onRestoreSession={handleRestoreSession}
+              onRefreshStatus={handleRefreshStatus}
+              onUpdateBot={handleUpdateBot}
+              onNavigateTab={setActiveTab}
+            />
+          )}
 
-        {activeTab === 'vault' && (
-          <VaultTabView
-            connected={isReallyConnected}
-            decryptedMedia={whatsappState.decryptedMedia}
-            vivLogs={whatsappState.vivLogs}
-            onDeleteMedia={handleDeleteMedia}
-          />
-        )}
-      </main>
+          {activeTab === 'groups' && (
+            <GroupsTabView
+              connected={isReallyConnected}
+              connectedAdminJid={whatsappState.connectedUser?.jid ?? ''}
+              config={whatsappState.autoReactConfig}
+              groups={whatsappState.groups}
+              groupsLoading={whatsappState.groupsLoading}
+              groupsLastUpdatedAt={whatsappState.groupsLastUpdatedAt}
+              logs={whatsappState.autoReactLogs}
+              antiDeleteConfig={whatsappState.antiDeleteConfig}
+              antiEditConfig={whatsappState.antiEditConfig}
+              groupGreetingsConfig={whatsappState.groupGreetingsConfig}
+              groupSecurityConfig={whatsappState.groupSecurityConfig}
+              actionError={whatsappActionError}
+              onRefreshGroups={handleRefreshGroups}
+              onFetchGroupDetails={handleFetchGroupDetails}
+              onUpdateEmojis={handleUpdateEmojis}
+              onUpdateGroup={handleUpdateGroup}
+              onBulkUpdateGroups={handleBulkUpdateGroups}
+              onUpdateAntiDeleteGroup={handleUpdateAntiDeleteGroup}
+              onBulkUpdateAntiDeleteGroups={handleBulkUpdateAntiDeleteGroups}
+              onUpdateAntiEditGroup={handleUpdateAntiEditGroup}
+              onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
+              onUpdateGroupGreeting={handleUpdateGroupGreeting}
+              onUpdateGroupSecurity={handleUpdateGroupSecurity}
+              onUpdateModerationPolicy={handleUpdateModerationPolicy}
+              onClearGroupWarnings={handleClearGroupWarnings}
+              onGoToPair={() => setActiveTab('pair')}
+            />
+          )}
 
-      {/* Fixed Bottom Tab Navigation Bar */}
+          {activeTab === 'automation' && (
+            <AutomationTabView
+              connected={isReallyConnected}
+              totalGroups={whatsappState.groups.length}
+              antiDeleteGroupCount={antiDeleteGroupCount}
+              antiEditGroupCount={antiEditGroupCount}
+              greetingEnabledGroupCount={
+                whatsappState.groups.filter(
+                  (g) =>
+                    g.isAdmin &&
+                    Boolean(whatsappState.groupGreetingsConfig.groups[g.jid]?.enabled)
+                ).length
+              }
+              antiDeleteConfig={whatsappState.antiDeleteConfig}
+              antiDeleteLogs={whatsappState.antiDeleteLogs}
+              antiEditConfig={whatsappState.antiEditConfig}
+              antiEditLogs={whatsappState.antiEditLogs}
+              statusAutomationConfig={whatsappState.statusAutomationConfig}
+              statusAutomationLogs={whatsappState.statusAutomationLogs}
+              pendingStatuses={whatsappState.pendingStatuses}
+              pendingStatusProcessing={whatsappState.pendingStatusProcessing}
+              autoReplyConfig={whatsappState.autoReplyConfig}
+              autoReplyLogs={whatsappState.autoReplyLogs}
+              groupGreetingsConfig={whatsappState.groupGreetingsConfig}
+              greetingLogs={whatsappState.greetingLogs}
+              groupSecurityConfig={whatsappState.groupSecurityConfig}
+              groupSecurityLogs={whatsappState.groupSecurityLogs}
+              scheduledStatuses={whatsappState.scheduledStatuses}
+              spamSettings={whatsappState.spamSettings}
+              spamStatus={whatsappState.spamStatus}
+              licenseConfig={whatsappState.licenseConfig}
+              offlineBackup={whatsappState.offlineBackup}
+              sendStatusLogs={whatsappState.sendStatusLogs}
+              stickerLogs={whatsappState.stickerLogs}
+              tagAllLogs={whatsappState.tagAllLogs}
+              onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
+              onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
+              onUpdateStatusAutomation={handleUpdateStatusAutomation}
+              onProcessPendingStatuses={handleProcessPendingStatuses}
+              onStopPendingStatuses={handleStopPendingStatuses}
+              onClearPendingStatuses={handleClearPendingStatuses}
+              onUpdateModerationPolicy={handleUpdateModerationPolicy}
+              onUpdateAutoReplyEnabled={handleUpdateAutoReplyEnabled}
+              onAddAutoReplyRule={handleAddAutoReplyRule}
+              onUpdateAutoReplyRule={handleUpdateAutoReplyRule}
+              onDeleteAutoReplyRule={handleDeleteAutoReplyRule}
+              onUpdateGreetingsMaster={handleUpdateGreetingsMaster}
+              onUpdateOfflineBackupEnabled={handleUpdateOfflineBackupEnabled}
+              onRunOfflineBackupCatchUp={handleRunOfflineBackupCatchUp}
+              onUpdateSpamDelay={handleUpdateSpamDelay}
+              onStopSpam={handleStopSpam}
+              onUpdateLicenseConfig={handleUpdateLicenseConfig}
+              onSetScheduledStatusTime={handleSetScheduledStatusTime}
+              onTriggerScheduledStatusNow={handleTriggerScheduledStatusNow}
+              onCancelScheduledStatus={handleCancelScheduledStatus}
+              onDeleteScheduledStatus={handleDeleteScheduledStatus}
+            />
+          )}
+
+          {activeTab === 'vault' && (
+            <VaultTabView
+              connected={isReallyConnected}
+              decryptedMedia={whatsappState.decryptedMedia}
+              vivLogs={whatsappState.vivLogs}
+              onDeleteMedia={handleDeleteMedia}
+            />
+          )}
+
+          {activeTab === 'terminal' && (
+            <TerminalWorkspaceView
+              matrixConfig={matrixConfig}
+              onUpdateMatrixConfig={handleUpdateMatrixConfig}
+            />
+          )}
+
+          {activeTab === 'rain' && (
+            <RainStudioView
+              config={matrixConfig}
+              rainEnabled={showRain}
+              onToggleRain={handleToggleRain}
+              onChange={handleUpdateMatrixConfig}
+              onReset={handleResetMatrixConfig}
+            />
+          )}
+
+          {activeTab === 'crypto' && <CryptoLabView />}
+
+          {activeTab === 'subscription' && (
+            <SubscriptionPreviewView
+              licenseConfig={whatsappState.licenseConfig}
+              onGoToAutomation={() => setActiveTab('automation')}
+            />
+          )}
+
+          {activeTab === 'account' && (
+            <AccountSettingsView
+              state={whatsappState}
+              serverOnline={serverOnline}
+              rainEnabled={showRain}
+              onToggleRain={handleToggleRain}
+              onNavigateTab={setActiveTab}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Fixed Bottom Tab Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar
         activeTab={activeTab}
         onChangeTab={setActiveTab}

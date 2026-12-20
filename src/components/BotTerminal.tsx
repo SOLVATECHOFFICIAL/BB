@@ -70,7 +70,7 @@ export function BotTerminal({
   const entryTextClass = (kind: TerminalEntry['kind']) => {
     switch (kind) {
       case 'command':
-        return 'text-emerald-200 font-semibold';
+        return 'text-emerald-300 font-semibold';
       case 'success':
         return 'text-emerald-400';
       case 'warning':
@@ -78,36 +78,40 @@ export function BotTerminal({
       case 'error':
         return 'text-rose-400';
       default:
-        return 'text-emerald-100/90';
+        return 'text-slate-200';
     }
   };
 
   return (
     <section
       aria-label="Developer Bot Terminal"
-      className="flex flex-col rounded-xl bg-[#050b06]/85 backdrop-blur-md border border-emerald-500/25 overflow-hidden"
+      className="flex flex-col rounded-2xl phantom-panel-glow overflow-hidden"
     >
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-emerald-500/20 bg-[#071109]/80">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 sm:px-5 py-3.5 border-b border-slate-800/80 bg-[#070B10]/90">
         <div className="flex items-center gap-2.5 min-w-0">
-          <TerminalIcon className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
-          <h2 className="text-sm font-semibold text-emerald-50 truncate">
-            Bot Command Terminal
-          </h2>
-          {isRunningScript && (
-            <span className="text-xs font-mono text-emerald-300 tabular-nums whitespace-nowrap">
-              Running script...
-            </span>
-          )}
+          <span className="w-8 h-8 rounded-lg bg-emerald-500/12 border border-emerald-500/30 flex items-center justify-center shrink-0">
+            <TerminalIcon className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-100 truncate">
+              PHANTOM Command Terminal
+            </h2>
+            {isRunningScript && (
+              <p className="text-[11px] font-mono text-emerald-400 tabular-nums">
+                Running script...
+              </p>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {QUICK_COMMANDS.map((item) => (
             <button
               key={item.command}
               type="button"
               onClick={() => onRunQuickAction(item.command)}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-md bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-200 border border-emerald-500/20 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-lg bg-[#0F151E] hover:bg-[#16202C] text-slate-200 border border-slate-800 hover:border-emerald-500/35 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
             >
               {item.label}
             </button>
@@ -116,7 +120,7 @@ export function BotTerminal({
             type="button"
             onClick={onClear}
             aria-label="Clear terminal output"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-transparent hover:bg-emerald-950/60 text-emerald-300/80 hover:text-emerald-100 border border-emerald-500/20 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
+            className="min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-lg bg-transparent hover:bg-rose-500/10 text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/30 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-400"
           >
             <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
             Clear
@@ -128,26 +132,26 @@ export function BotTerminal({
       <div
         ref={outputRef}
         data-testid="terminal-output"
-        className="terminal-scroll h-[380px] sm:h-[430px] overflow-y-auto px-4 py-4 font-mono text-[13px] leading-relaxed space-y-2.5"
+        className="terminal-scroll h-[360px] sm:h-[440px] overflow-y-auto px-4 sm:px-5 py-4 bg-[#040608]/95 font-mono text-[13px] leading-relaxed space-y-2.5"
         onClick={() => inputRef.current?.focus()}
       >
         {entries.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center px-4">
-            <p className="text-sm text-emerald-200/80 font-sans">
+            <p className="text-sm text-slate-200 font-sans font-medium">
               Terminal output cleared.
             </p>
-            <p className="text-xs text-emerald-400/70 mt-1 font-mono">
+            <p className="text-xs text-slate-500 mt-1 font-mono">
               Type &quot;help&quot; or select a quick command above to begin.
             </p>
           </div>
         ) : (
           entries.map((entry) => (
             <div key={entry.id} className="flex items-start gap-3">
-              <span className="text-[11px] text-emerald-500/75 tabular-nums select-none pt-0.5 shrink-0">
+              <span className="text-[11px] text-slate-600 tabular-nums select-none pt-0.5 shrink-0">
                 {entry.timestamp}
               </span>
               <pre
-                className={`whitespace-pre-wrap break-words font-mono flex-1 ${entryTextClass(
+                className={`whitespace-pre-wrap break-words font-mono flex-1 min-w-0 ${entryTextClass(
                   entry.kind
                 )}`}
               >
@@ -161,7 +165,7 @@ export function BotTerminal({
       {/* Prompt Input */}
       <form
         onSubmit={handleSubmit}
-        className="flex items-center gap-2 px-4 py-3 border-t border-emerald-500/20 bg-[#040905]/90"
+        className="flex items-center gap-2.5 px-4 sm:px-5 py-3 border-t border-slate-800/80 bg-[#070B10]/95"
       >
         <label htmlFor="bot-terminal-input" className="sr-only">
           Bot command input
@@ -179,14 +183,14 @@ export function BotTerminal({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder='Enter command (e.g. "help", "hash matrix", "run secret-scan", "matrix charset code")'
+          placeholder='Enter command (e.g. "help", "hash matrix", "run secret-scan")'
           autoComplete="off"
           spellCheck={false}
-          className="flex-1 min-w-0 bg-transparent font-mono text-sm text-emerald-50 placeholder:text-emerald-500/50 focus:outline-none"
+          className="flex-1 min-w-0 min-h-[38px] bg-transparent font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none"
         />
         <button
           type="submit"
-          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#031207] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-300"
+          className="min-h-[38px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#022C1D] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-emerald-300"
         >
           <Play className="w-3.5 h-3.5" aria-hidden="true" />
           Run

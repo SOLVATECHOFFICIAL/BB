@@ -429,14 +429,14 @@ export function AutomationTabView({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 phantom-view-enter">
       {/* Compact Title + Inner Segmented Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <h1 className="text-xl font-semibold tracking-tight text-slate-100">
           Automation
         </h1>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#111822] border border-slate-800 sm:w-auto">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 sm:w-auto">
           {(
             [
               { id: 'controls', label: 'Controls' },
@@ -458,7 +458,7 @@ export function AutomationTabView({
               onClick={() => setSubTab(item.id)}
               className={`min-h-[34px] px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
                 subTab === item.id
-                  ? 'bg-emerald-500 text-[#052E16] font-semibold'
+                  ? 'bg-emerald-500 text-[#022C1D] font-semibold'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -476,7 +476,7 @@ export function AutomationTabView({
           aria-label="Pending Status Queue"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
         >
-          <div className="w-full max-w-md rounded-2xl bg-[#111822] border border-slate-700 p-5 space-y-4 shadow-2xl">
+          <div className="w-full max-w-md rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-700 p-5 space-y-4 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-100">Pending Statuses</h2>
@@ -487,26 +487,26 @@ export function AutomationTabView({
               <button
                 type="button"
                 onClick={() => setPendingModalOpen(false)}
-                className="px-2.5 py-1 text-xs rounded-lg bg-[#17212E] text-slate-300 hover:text-white"
+                className="px-2.5 py-1 text-xs rounded-lg bg-[#121A24] text-slate-300 hover:text-white"
               >
                 Close
               </button>
             </div>
 
             <div className="grid grid-cols-3 gap-2 text-center">
-              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+              <div className="rounded-xl bg-[#06090D] border border-slate-800 p-2.5">
                 <p className="text-[10px] font-mono text-slate-500 uppercase">Queued</p>
                 <p className="text-lg font-semibold text-slate-100 tabular-nums">
                   {pendingStatuses.length}
                 </p>
               </div>
-              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+              <div className="rounded-xl bg-[#06090D] border border-slate-800 p-2.5">
                 <p className="text-[10px] font-mono text-slate-500 uppercase">Viewed</p>
                 <p className="text-lg font-semibold text-emerald-400 tabular-nums">
                   {pendingStatusProcessing.viewed}
                 </p>
               </div>
-              <div className="rounded-xl bg-[#0A0E14] border border-slate-800 p-2.5">
+              <div className="rounded-xl bg-[#06090D] border border-slate-800 p-2.5">
                 <p className="text-[10px] font-mono text-slate-500 uppercase">Remaining</p>
                 <p className="text-lg font-semibold text-amber-300 tabular-nums">
                   {pendingStatusProcessing.running
@@ -537,7 +537,7 @@ export function AutomationTabView({
               </div>
             )}
 
-            <label className="rounded-xl bg-[#0A0E14] border border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer">
+            <label className="rounded-xl bg-[#06090D] border border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer">
               <div>
                 <p className="text-xs font-medium text-slate-200">
                   Auto Like for this session (💚)
@@ -567,7 +567,7 @@ export function AutomationTabView({
                     {pendingStatusProcessing.processed}/{pendingStatusProcessing.total}
                   </span>
                 </div>
-                <div className="h-2 rounded-full bg-[#0A0E14] overflow-hidden border border-slate-800">
+                <div className="h-2 rounded-full bg-[#06090D] overflow-hidden border border-slate-800">
                   <div
                     className="h-full bg-emerald-500 transition-all"
                     style={{
@@ -608,7 +608,7 @@ export function AutomationTabView({
                     statusAutomationConfig.autoLikeEnabled
                   }
                   onClick={() => void onProcessPendingStatuses(pendingSessionAutoLike)}
-                  className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-[#052E16]"
+                  className="flex-1 min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 disabled:cursor-not-allowed text-[#022C1D]"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                   Start Auto View ({pendingStatuses.length})
@@ -619,7 +619,7 @@ export function AutomationTabView({
                 <button
                   type="button"
                   onClick={() => void onClearPendingStatuses()}
-                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl bg-[#17212E] hover:bg-[#1E2B3B] text-slate-300 border border-slate-700"
+                  className="min-h-[40px] px-3 py-2 text-xs font-medium rounded-xl bg-[#121A24] hover:bg-[#192431] text-slate-300 border border-slate-700"
                 >
                   Clear
                 </button>
@@ -632,7 +632,7 @@ export function AutomationTabView({
       {/* Sub-Tab: Anti Protection & Unified Moderation */}
       {subTab === 'protections' && (
         <div className="space-y-4">
-          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+          <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
             <div className="flex items-center gap-2">
               <Shield className="w-4 h-4 text-rose-400" aria-hidden="true" />
               <div>
@@ -645,7 +645,7 @@ export function AutomationTabView({
               </div>
             </div>
 
-            <p className="text-[11px] text-slate-400 rounded-xl bg-[#0A0E14] border border-slate-800/80 px-3 py-2.5">
+            <p className="text-[11px] text-slate-400 rounded-xl bg-[#06090D] border border-slate-800/80 px-3 py-2.5">
               Anti-Spam is locked with fixed rules for everyone: detects repeated messages (3x) or rapid bursts (5x) within 10 seconds, deletes spam, and adds 1 warning to that user&apos;s counter in that group. Members are removed when their warnings reach that group&apos;s max limit or if they keep spamming while the bot is deleting their spam.
             </p>
           </section>
@@ -691,7 +691,7 @@ export function AutomationTabView({
             ].map((card) => (
               <div
                 key={card.name}
-                className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-1.5"
+                className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-semibold text-slate-100">{card.name}</h3>
@@ -705,7 +705,7 @@ export function AutomationTabView({
             ))}
           </div>
 
-          <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+          <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
             <h2 className="text-sm font-semibold text-slate-100">
               Shared Warning History ({(groupSecurityConfig.warningHistory ?? []).length})
             </h2>
@@ -714,7 +714,7 @@ export function AutomationTabView({
                 No moderation warnings recorded yet. Configure per-group toggles inside Groups → Group Details.
               </p>
             ) : (
-              <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80">
+              <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#06090D] border border-slate-800/80">
                 {(groupSecurityConfig.warningHistory ?? []).slice(0, 40).map((entry) => (
                   <div
                     key={entry.id}
@@ -748,7 +748,7 @@ export function AutomationTabView({
         <div className="space-y-4">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Status Automation */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <Eye className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
@@ -764,15 +764,15 @@ export function AutomationTabView({
                   aria-pressed={statusAutomationConfig.autoViewEnabled}
                   className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border transition-colors ${
                     statusAutomationConfig.autoViewEnabled
-                      ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
-                      : 'bg-[#0A0E14] text-slate-400 border-slate-800'
+                      ? 'bg-emerald-500 text-[#022C1D] border-emerald-400'
+                      : 'bg-[#06090D] text-slate-400 border-slate-800'
                   }`}
                 >
                   {statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}
                 </button>
               </div>
 
-              <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0A0E14] border border-slate-800/80">
+              <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#06090D] border border-slate-800/80">
                 <div className="flex items-center gap-2 min-w-0">
                   <Heart
                     className={`w-3.5 h-3.5 shrink-0 ${
@@ -796,8 +796,8 @@ export function AutomationTabView({
                   aria-pressed={statusAutomationConfig.autoLikeEnabled}
                   className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border ${
                     statusAutomationConfig.autoLikeEnabled
-                      ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
-                      : 'bg-[#17212E] text-slate-400 border-slate-700'
+                      ? 'bg-emerald-500 text-[#022C1D] border-emerald-400'
+                      : 'bg-[#121A24] text-slate-400 border-slate-700'
                   }`}
                 >
                   {statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'}
@@ -807,7 +807,7 @@ export function AutomationTabView({
               <button
                 type="button"
                 onClick={() => setPendingModalOpen(true)}
-                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0A0E14] hover:bg-[#17212E] border border-slate-800/80 transition-colors text-left"
+                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#06090D] hover:bg-[#121A24] border border-slate-800/80 transition-colors text-left"
               >
                 <div className="min-w-0">
                   <p className="text-xs font-semibold text-slate-200">
@@ -826,7 +826,7 @@ export function AutomationTabView({
             </section>
 
             {/* 1v1 Protection */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
               <div className="flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-sky-400 shrink-0" aria-hidden="true" />
                 <h2 className="text-sm font-semibold text-slate-100">1v1 Protection</h2>
@@ -842,7 +842,7 @@ export function AutomationTabView({
                   className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-medium border transition-colors ${
                     antiDeleteConfig.directChatsEnabled
                       ? 'bg-sky-400/15 border-sky-400/40 text-sky-300'
-                      : 'bg-[#0A0E14] border-slate-800 text-slate-400'
+                      : 'bg-[#06090D] border-slate-800 text-slate-400'
                   }`}
                 >
                   <span>Anti-Del</span>
@@ -860,7 +860,7 @@ export function AutomationTabView({
                   className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-medium border transition-colors ${
                     antiEditConfig.directChatsEnabled
                       ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
-                      : 'bg-[#0A0E14] border-slate-800 text-slate-400'
+                      : 'bg-[#06090D] border-slate-800 text-slate-400'
                   }`}
                 >
                   <span>Anti-Edit</span>
@@ -876,7 +876,7 @@ export function AutomationTabView({
             </section>
 
             {/* 24-Hour Offline Backup & Catch-Up */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <History className="w-4 h-4 text-cyan-400 shrink-0" aria-hidden="true" />
@@ -889,7 +889,7 @@ export function AutomationTabView({
                     type="button"
                     disabled={!connected || offlineBackup.inProgress || !offlineBackup.enabled}
                     onClick={() => void onRunOfflineBackupCatchUp()}
-                    className="min-h-[32px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] disabled:opacity-45 disabled:cursor-not-allowed text-cyan-300 border border-slate-700/80"
+                    className="min-h-[32px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#121A24] hover:bg-[#192431] disabled:opacity-45 disabled:cursor-not-allowed text-cyan-300 border border-slate-700/80"
                   >
                     <RefreshCw
                       className={`w-3 h-3 ${offlineBackup.inProgress ? 'animate-spin' : ''}`}
@@ -904,7 +904,7 @@ export function AutomationTabView({
                     className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border ${
                       offlineBackup.enabled
                         ? 'bg-cyan-400 text-[#04242E] border-cyan-300'
-                        : 'bg-[#0A0E14] text-slate-400 border-slate-800'
+                        : 'bg-[#06090D] text-slate-400 border-slate-800'
                     }`}
                   >
                     {offlineBackup.enabled ? 'ON' : 'OFF'}
@@ -929,7 +929,7 @@ export function AutomationTabView({
             </section>
 
             {/* Group Greetings Master */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <UserPlus className="w-4 h-4 text-violet-400 shrink-0" aria-hidden="true" />
@@ -944,7 +944,7 @@ export function AutomationTabView({
                   className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border ${
                     groupGreetingsConfig.masterEnabled
                       ? 'bg-violet-400 text-[#1E1038] border-violet-300'
-                      : 'bg-[#0A0E14] text-slate-400 border-slate-800'
+                      : 'bg-[#06090D] text-slate-400 border-slate-800'
                   }`}
                 >
                   {groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'}
@@ -962,7 +962,7 @@ export function AutomationTabView({
           </div>
 
           {/* Scheduled Statuses (Queue-first — time set exclusively on website, max 7 days, locked ≤10s) */}
-          <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+          <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <CalendarClock
@@ -984,12 +984,12 @@ export function AutomationTabView({
             </div>
 
             {scheduledStatuses.length === 0 ? (
-              <div className="rounded-lg bg-[#0A0E14] border border-slate-800/80 px-3.5 py-4 text-xs text-slate-500">
+              <div className="rounded-lg bg-[#06090D] border border-slate-800/80 px-3.5 py-4 text-xs text-slate-500">
                 Queue is empty. In any WhatsApp chat, send a video, photo, audio, or text (with caption), reply{' '}
                 <span className="font-mono text-slate-300">schedule</span>, and it will appear here ready for you to roll &amp; set the exact time.
               </div>
             ) : (
-              <div className="divide-y divide-slate-800/80 rounded-lg bg-[#0A0E14] border border-slate-800/80 overflow-hidden">
+              <div className="divide-y divide-slate-800/80 rounded-lg bg-[#06090D] border border-slate-800/80 overflow-hidden">
                 {[...scheduledStatuses]
                   .sort((a, b) => {
                     const rank = (s: ScheduledStatusItem['status']) =>
@@ -1021,7 +1021,7 @@ export function AutomationTabView({
           {/* Burst Spam Speed + License Controls */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {/* Fast Burst Spam Control (1ms - 100ms) */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <Zap className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
@@ -1057,7 +1057,7 @@ export function AutomationTabView({
                         setSpamDelayDraft(clampSpamDelayMs(Number(e.target.value)))
                       }
                       aria-label="Delay in milliseconds"
-                      className="w-full min-h-[34px] pl-2.5 pr-7 py-1 text-xs font-mono rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums focus:outline-none focus:border-amber-400"
+                      className="w-full min-h-[34px] pl-2.5 pr-7 py-1 text-xs font-mono rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 tabular-nums focus:outline-none focus:border-amber-400"
                     />
                     <span className="pointer-events-none absolute right-2 text-[10px] font-mono text-slate-500">
                       ms
@@ -1094,7 +1094,7 @@ export function AutomationTabView({
             </section>
 
             {/* License & Plans (Firebase-ready) */}
-            <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+            <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <KeyRound className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
@@ -1105,7 +1105,7 @@ export function AutomationTabView({
                 <button
                   type="button"
                   onClick={() => setLicenseOpen((v) => !v)}
-                  className="min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] text-emerald-400 border border-slate-700/80 shrink-0"
+                  className="min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#121A24] hover:bg-[#192431] text-emerald-400 border border-slate-700/80 shrink-0"
                 >
                   {licenseOpen ? 'Close' : 'Configure'}
                 </button>
@@ -1129,7 +1129,7 @@ export function AutomationTabView({
                     {licenseConfig.plans.map((plan) => (
                       <span
                         key={plan.id}
-                        className="px-2 py-0.5 rounded-md bg-[#0A0E14] border border-slate-800 text-[10px] font-mono text-slate-300"
+                        className="px-2 py-0.5 rounded-md bg-[#06090D] border border-slate-800 text-[10px] font-mono text-slate-300"
                       >
                         {plan.name}: {plan.priceLabel}
                       </span>
@@ -1152,7 +1152,7 @@ export function AutomationTabView({
                       }
                       placeholder="Plan name"
                       aria-label="License plan name"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                     />
                     <input
                       type="datetime-local"
@@ -1166,7 +1166,7 @@ export function AutomationTabView({
                         }))
                       }
                       aria-label="License expiry date"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                     />
                     <input
                       type="text"
@@ -1176,7 +1176,7 @@ export function AutomationTabView({
                       }
                       placeholder="Owner name"
                       aria-label="Owner name"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                     />
                     <input
                       type="text"
@@ -1186,7 +1186,7 @@ export function AutomationTabView({
                       }
                       placeholder="Owner contact / WhatsApp"
                       aria-label="Owner contact"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                     />
                   </div>
                   <input
@@ -1197,7 +1197,7 @@ export function AutomationTabView({
                     }
                     placeholder="Website URL (shown in .owner & .share)"
                     aria-label="Owner website"
-                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                   />
                   <input
                     type="text"
@@ -1207,7 +1207,7 @@ export function AutomationTabView({
                     }
                     placeholder="Payment instructions (shown in .plans)"
                     aria-label="Payment note"
-                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100"
+                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100"
                   />
                   <div className="flex items-center justify-between gap-2">
                     <label className="inline-flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
@@ -1224,7 +1224,7 @@ export function AutomationTabView({
                     <button
                       type="submit"
                       disabled={licenseSaving}
-                      className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16]"
+                      className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D]"
                     >
                       {licenseSaving
                         ? 'Saving...'
@@ -1239,7 +1239,7 @@ export function AutomationTabView({
           </div>
 
           {/* Compact Commands Grid */}
-          <section className="rounded-xl bg-[#111822] border border-slate-800/90 p-4 space-y-2.5">
+          <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-2.5">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-slate-100">
                 Commands (<span className="font-mono text-emerald-400">.menu</span>)
@@ -1252,7 +1252,7 @@ export function AutomationTabView({
               {COMMANDS.map((item) => (
                 <div
                   key={item.cmd}
-                  className="rounded-lg bg-[#0A0E14] border border-slate-800/80 px-3 py-2 flex items-center justify-between gap-2"
+                  className="rounded-lg bg-[#06090D] border border-slate-800/80 px-3 py-2 flex items-center justify-between gap-2"
                 >
                   <span className="font-mono text-xs font-semibold text-emerald-400 shrink-0">
                     {item.cmd}
@@ -1271,7 +1271,7 @@ export function AutomationTabView({
       {subTab === 'autoreply' && (
         <div className="space-y-3.5">
           {/* Master Bar */}
-          <section className="rounded-xl bg-[#111822] border border-slate-800/90 px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
+          <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5 min-w-0">
               <MessageSquareReply
                 className="w-4 h-4 text-emerald-400 shrink-0"
@@ -1294,7 +1294,7 @@ export function AutomationTabView({
                 className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                   showInfo
                     ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
-                    : 'bg-[#17212E] text-slate-300 border-slate-700/80 hover:text-slate-100'
+                    : 'bg-[#121A24] text-slate-300 border-slate-700/80 hover:text-slate-100'
                 }`}
               >
                 <Info className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1303,7 +1303,7 @@ export function AutomationTabView({
               <button
                 type="button"
                 onClick={openNewRuleForm}
-                className="min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-emerald-400 border border-slate-700/80 whitespace-nowrap"
+                className="min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-[#121A24] hover:bg-[#192431] text-emerald-400 border border-slate-700/80 whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                 Rule
@@ -1315,8 +1315,8 @@ export function AutomationTabView({
                 aria-pressed={autoReplyConfig.enabled}
                 className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border transition-colors ${
                   autoReplyConfig.enabled
-                    ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
-                    : 'bg-[#0A0E14] text-slate-400 border-slate-800'
+                    ? 'bg-emerald-500 text-[#022C1D] border-emerald-400'
+                    : 'bg-[#06090D] text-slate-400 border-slate-800'
                 }`}
               >
                 {autoReplyConfig.enabled ? 'ON' : 'OFF'}
@@ -1328,7 +1328,7 @@ export function AutomationTabView({
           {showInfo && (
             <section
               data-testid="autoreply-info-panel"
-              className="rounded-xl bg-[#111822] border border-sky-500/25 p-4 space-y-3 text-xs"
+              className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-sky-500/25 p-4 space-y-3 text-xs"
             >
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold text-sky-300">
@@ -1344,37 +1344,37 @@ export function AutomationTabView({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 p-2.5 space-y-0.5">
                   <p className="font-semibold text-slate-200">Contains</p>
                   <p className="text-slate-400">
                     Matches anywhere in the message. e.g. <span className="font-mono text-emerald-400">price</span> matches &ldquo;what is the price?&rdquo;
                   </p>
                 </div>
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 p-2.5 space-y-0.5">
                   <p className="font-semibold text-slate-200">Exact</p>
                   <p className="text-slate-400">
                     Matches only the exact word/phrase. e.g. <span className="font-mono text-emerald-400">okay</span> matches &ldquo;okay&rdquo;, not &ldquo;okay thanks&rdquo;.
                   </p>
                 </div>
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 p-2.5 space-y-0.5">
                   <p className="font-semibold text-slate-200">Starts With</p>
                   <p className="text-slate-400">
                     Matches messages beginning with your word. e.g. <span className="font-mono text-emerald-400">ok</span> catches &ldquo;ok&rdquo;, &ldquo;okay&rdquo;, &ldquo;ok bro&rdquo;.
                   </p>
                 </div>
-                <div className="rounded-lg bg-[#0A0E14] border border-emerald-500/20 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-emerald-500/20 p-2.5 space-y-0.5">
                   <p className="font-semibold text-emerald-300">Similar (1% – 100%)</p>
                   <p className="text-slate-400">
                     Smart fuzzy match for typos &amp; slang. For <span className="font-mono text-emerald-400">okay</span> → 👍: <strong>50%</strong> catches &ldquo;ok&rdquo;, &ldquo;oky&rdquo;, &ldquo;okaaay&rdquo;; <strong>80%</strong> stays strict; <strong>1%</strong> matches almost anything close.
                   </p>
                 </div>
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 p-2.5 space-y-0.5">
                   <p className="font-semibold text-slate-200">Match Case (Aa)</p>
                   <p className="text-slate-400">
                     <strong>OFF (recommended):</strong> ignores capital vs small letters (<span className="font-mono">ok</span>, <span className="font-mono">Ok</span>, <span className="font-mono">OK</span> all match). <strong>ON:</strong> only matches the exact capitalization you typed.
                   </p>
                 </div>
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 p-2.5 space-y-0.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 p-2.5 space-y-0.5">
                   <p className="font-semibold text-slate-200">Wait Time / Cooldown (default 30s)</p>
                   <p className="text-slate-400">
                     After this rule replies in a chat, it waits that many seconds before replying to the same rule in that same chat again (prevents spam). Set <strong>0</strong> to reply every time; <strong>30</strong> = max once per 30 seconds per chat. <strong>All (Everyone)</strong> applies to both old and new contacts.
@@ -1383,7 +1383,7 @@ export function AutomationTabView({
               </div>
 
               <p className="text-[11px] text-slate-400">
-                <strong>No clashes allowed:</strong> If a new or edited rule overlaps an existing one (like <span className="font-mono">ok</span> vs <span className="font-mono">okay</span> in the same chat type), CipherBot asks you to delete or edit the old rule first so one command never gives two different answers.
+                <strong>No clashes allowed:</strong> If a new or edited rule overlaps an existing one (like <span className="font-mono">ok</span> vs <span className="font-mono">okay</span> in the same chat type), PHANTOM asks you to delete or edit the old rule first so one command never gives two different answers.
               </p>
 
               {/* Mini Live Tester */}
@@ -1395,13 +1395,13 @@ export function AutomationTabView({
                     onChange={(e) => setTestSample(e.target.value)}
                     placeholder="Test a message (e.g. ok, okaaay, price)..."
                     aria-label="Test auto-reply message"
-                    className="flex-1 min-w-0 min-h-[36px] px-3 py-1 text-xs rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-400"
+                    className="flex-1 min-w-0 min-h-[36px] px-3 py-1 text-xs rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-sky-400"
                   />
                   <select
                     value={testScope}
                     onChange={(e) => setTestScope(e.target.value as 'direct' | 'groups')}
                     aria-label="Test chat type"
-                    className="min-h-[36px] px-2.5 text-[11px] rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-200"
+                    className="min-h-[36px] px-2.5 text-[11px] rounded-lg bg-[#06090D] border border-slate-800 text-slate-200"
                   >
                     <option value="direct">1v1</option>
                     <option value="groups">Group</option>
@@ -1428,7 +1428,7 @@ export function AutomationTabView({
             <form
               onSubmit={handleSubmitRule}
               data-testid="autoreply-rule-form"
-              className="rounded-xl bg-[#111822] border border-emerald-500/30 p-4 space-y-3"
+              className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-emerald-500/30 p-4 space-y-3"
             >
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-emerald-400">
@@ -1451,14 +1451,14 @@ export function AutomationTabView({
                   onChange={(e) => setTrigger(e.target.value)}
                   placeholder="Keywords (e.g. okay, price, hi)"
                   aria-label="Trigger keywords"
-                  className="min-h-[40px] px-3 py-2 text-xs rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+                  className="min-h-[40px] px-3 py-2 text-xs rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
                 />
                 <div className="grid grid-cols-3 gap-1.5">
                   <select
                     value={matchMode}
                     onChange={(e) => setMatchMode(e.target.value as AutoReplyMatchMode)}
                     aria-label="Match mode"
-                    className="min-h-[40px] px-2 py-1 text-[11px] rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500"
+                    className="min-h-[40px] px-2 py-1 text-[11px] rounded-lg bg-[#06090D] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
                     <option value="contains">Contains</option>
                     <option value="exact">Exact</option>
@@ -1469,7 +1469,7 @@ export function AutomationTabView({
                     value={scope}
                     onChange={(e) => setScope(e.target.value as AutoReplyScope)}
                     aria-label="Chat scope"
-                    className="min-h-[40px] px-2 py-1 text-[11px] rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500"
+                    className="min-h-[40px] px-2 py-1 text-[11px] rounded-lg bg-[#06090D] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500"
                   >
                     <option value="all">All (Everyone)</option>
                     <option value="direct">1v1 Only</option>
@@ -1485,7 +1485,7 @@ export function AutomationTabView({
                       aria-label="Wait cooldown in seconds per chat"
                       title="Wait time in seconds before this rule can reply again in the same chat (default 30s, 0 = every time)"
                       placeholder="30"
-                      className="w-full min-h-[40px] pl-2 pr-6 py-1 text-[11px] font-mono rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 tabular-nums"
+                      className="w-full min-h-[40px] pl-2 pr-6 py-1 text-[11px] font-mono rounded-lg bg-[#06090D] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 tabular-nums"
                     />
                     <span className="pointer-events-none absolute right-2 text-[10px] font-mono text-slate-500">
                       s
@@ -1496,7 +1496,7 @@ export function AutomationTabView({
 
               {/* Group Reply Trigger Options (shown for Everyone or Groups scope) */}
               {(scope === 'all' || scope === 'groups') && (
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 px-3 py-2.5 space-y-2">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 px-3 py-2.5 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-medium text-slate-300">
                       In groups, reply when:
@@ -1511,8 +1511,8 @@ export function AutomationTabView({
                         }}
                         className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
                           !groupOnlyWhenTagged && !groupOnlyWhenReplied
-                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
-                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                            ? 'bg-emerald-500 text-[#022C1D] border-emerald-400 font-semibold'
+                            : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800 hover:text-slate-200'
                         }`}
                       >
                         All
@@ -1523,8 +1523,8 @@ export function AutomationTabView({
                         onClick={() => setGroupOnlyWhenTagged((v) => !v)}
                         className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
                           groupOnlyWhenTagged
-                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
-                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                            ? 'bg-emerald-500 text-[#022C1D] border-emerald-400 font-semibold'
+                            : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800 hover:text-slate-200'
                         }`}
                       >
                         Only Tagged
@@ -1535,8 +1535,8 @@ export function AutomationTabView({
                         onClick={() => setGroupOnlyWhenReplied((v) => !v)}
                         className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
                           groupOnlyWhenReplied
-                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-semibold'
-                            : 'bg-[#111822] text-slate-400 border-slate-800 hover:text-slate-200'
+                            ? 'bg-emerald-500 text-[#022C1D] border-emerald-400 font-semibold'
+                            : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800 hover:text-slate-200'
                         }`}
                       >
                         Only Reply to Me
@@ -1558,7 +1558,7 @@ export function AutomationTabView({
 
               {/* Similarity Percent Control (shown only for Similar mode) */}
               {matchMode === 'similar' && (
-                <div className="rounded-lg bg-[#0A0E14] border border-slate-800 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="rounded-lg bg-[#06090D] border border-slate-800 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex items-center gap-2.5 flex-1 min-w-[180px]">
                     <span className="text-[11px] font-mono text-emerald-400 tabular-nums whitespace-nowrap">
                       Match ≥ {similarityPercent}%
@@ -1581,8 +1581,8 @@ export function AutomationTabView({
                         onClick={() => setSimilarityPercent(pct)}
                         className={`px-2 py-1 text-[10px] font-mono rounded-md border ${
                           similarityPercent === pct
-                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400 font-bold'
-                            : 'bg-[#111822] text-slate-400 border-slate-800'
+                            ? 'bg-emerald-500 text-[#022C1D] border-emerald-400 font-bold'
+                            : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
                         }`}
                       >
                         {pct}%
@@ -1599,7 +1599,7 @@ export function AutomationTabView({
                 onChange={(e) => setReply(e.target.value)}
                 placeholder="Reply message (e.g. 👍 or Thanks for reaching out!)"
                 aria-label="Auto-reply message"
-                className="w-full px-3 py-2 text-xs rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500 resize-none"
+                className="w-full px-3 py-2 text-xs rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500 resize-none"
               />
 
               {/* Live Clash Warning */}
@@ -1624,7 +1624,7 @@ export function AutomationTabView({
                     <button
                       type="button"
                       onClick={() => openEditRule(liveConflict.existingRule)}
-                      className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] text-slate-100 border border-slate-700"
+                      className="px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#121A24] text-slate-100 border border-slate-700"
                     >
                       Edit Old Rule
                     </button>
@@ -1663,7 +1663,7 @@ export function AutomationTabView({
                   <button
                     type="submit"
                     disabled={formBusy || Boolean(liveConflict)}
-                    className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-[#052E16]"
+                    className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-[#022C1D]"
                   >
                     {formBusy
                       ? 'Saving...'
@@ -1691,7 +1691,7 @@ export function AutomationTabView({
 
           {/* Rules List */}
           <section
-            className={`rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden transition-opacity ${
+            className={`rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden transition-opacity ${
               !autoReplyConfig.enabled ? 'opacity-55' : ''
             }`}
           >
@@ -1707,7 +1707,7 @@ export function AutomationTabView({
                 {autoReplyConfig.rules.map((rule) => (
                   <div
                     key={rule.id}
-                    className="px-4 py-3 flex items-start justify-between gap-3 hover:bg-[#17212E]/50 transition-colors"
+                    className="px-4 py-3 flex items-start justify-between gap-3 hover:bg-[#121A24]/50 transition-colors"
                   >
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -1764,8 +1764,8 @@ export function AutomationTabView({
                         aria-pressed={autoReplyConfig.enabled && rule.enabled}
                         className={`min-h-[30px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border disabled:cursor-not-allowed ${
                           autoReplyConfig.enabled && rule.enabled
-                            ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
-                            : 'bg-[#0A0E14] text-slate-500 border-slate-800'
+                            ? 'bg-emerald-500 text-[#022C1D] border-emerald-400'
+                            : 'bg-[#06090D] text-slate-500 border-slate-800'
                         }`}
                       >
                         {rule.enabled ? 'ON' : 'OFF'}
@@ -1791,13 +1791,13 @@ export function AutomationTabView({
       {subTab === 'logs' && (
         <div className="space-y-3">
           {totalLogsCount === 0 ? (
-            <div className="rounded-xl bg-[#111822] border border-slate-800/90 px-5 py-10 text-center text-xs text-slate-400">
+            <div className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors px-5 py-10 text-center text-xs text-slate-400">
               No automation logs yet.
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
               {groupSecurityLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <Shield className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Group Security</h3>
@@ -1821,7 +1821,7 @@ export function AutomationTabView({
               )}
 
               {greetingLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <UserPlus className="w-3.5 h-3.5 text-violet-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Greetings</h3>
@@ -1854,7 +1854,7 @@ export function AutomationTabView({
               )}
 
               {autoReplyLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <MessageSquareReply className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Auto-Reply</h3>
@@ -1878,7 +1878,7 @@ export function AutomationTabView({
               )}
 
               {statusAutomationLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <Eye className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Status</h3>
@@ -1902,7 +1902,7 @@ export function AutomationTabView({
               )}
 
               {antiDeleteLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <ShieldAlert className="w-3.5 h-3.5 text-sky-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Anti-Delete</h3>
@@ -1928,7 +1928,7 @@ export function AutomationTabView({
               )}
 
               {antiEditLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <Pencil className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Anti-Edit</h3>
@@ -1951,7 +1951,7 @@ export function AutomationTabView({
               )}
 
               {stickerLogs.length > 0 && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <Sticker className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">Stickers</h3>
@@ -1975,7 +1975,7 @@ export function AutomationTabView({
               )}
 
               {(sendStatusLogs.length > 0 || tagAllLogs.length > 0) && (
-                <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+                <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-2">
                     <BellOff className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                     <h3 className="text-xs font-semibold text-slate-100">.send &amp; .tagall</h3>
@@ -2150,7 +2150,7 @@ function ScheduledStatusRow({
               className={`px-2 py-1 rounded-md border font-mono text-xs font-semibold tabular-nums ${
                 locked
                   ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
-                  : 'bg-[#111822] border-emerald-500/30 text-emerald-300'
+                  : 'bg-[#0C1118]/92 backdrop-blur-md border-emerald-500/30 text-emerald-300'
               }`}
             >
               {locked ? `Locked · ${formatCountdown(item.scheduledFor, nowMs)}` : formatCountdown(item.scheduledFor, nowMs)}
@@ -2168,7 +2168,7 @@ function ScheduledStatusRow({
                 );
                 setEditing((v) => !v);
               }}
-              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] text-amber-300 border border-slate-700/80"
+              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#121A24] hover:bg-[#192431] text-amber-300 border border-slate-700/80"
             >
               <Pencil className="w-3 h-3" aria-hidden="true" />
               {item.status === 'awaiting_time' ? 'Set Time' : editing ? 'Close' : 'Edit Time'}
@@ -2181,7 +2181,7 @@ function ScheduledStatusRow({
               type="button"
               disabled={!connected}
               onClick={() => void onPostNow(item.id)}
-              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-[#052E16]"
+              className="min-h-[30px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-emerald-500 hover:bg-emerald-400 disabled:opacity-45 text-[#022C1D]"
             >
               <Play className="w-3 h-3" aria-hidden="true" />
               Post Now
@@ -2193,7 +2193,7 @@ function ScheduledStatusRow({
               disabled={locked}
               title={locked ? 'Disabled when 10 seconds or less remain' : 'Cancel schedule'}
               onClick={() => void onCancel(item.id)}
-              className="min-h-[30px] px-2 py-1 text-[11px] font-medium rounded-md bg-[#17212E] hover:bg-[#1E2B3B] disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 border border-slate-700/80"
+              className="min-h-[30px] px-2 py-1 text-[11px] font-medium rounded-md bg-[#121A24] hover:bg-[#192431] disabled:opacity-40 disabled:cursor-not-allowed text-slate-300 border border-slate-700/80"
             >
               Cancel
             </button>
@@ -2213,7 +2213,7 @@ function ScheduledStatusRow({
 
       {/* Rolling Exact Date, Time (with seconds) & Year Editor */}
       {editing && !locked && (
-        <div className="rounded-lg bg-[#111822] border border-amber-500/25 p-2.5 space-y-2">
+        <div className="rounded-lg bg-[#0C1118]/92 backdrop-blur-md border border-amber-500/25 p-2.5 space-y-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {QUICK_SCHEDULE_PRESETS.map((preset) => (
               <button
@@ -2225,7 +2225,7 @@ function ScheduledStatusRow({
                   setDraftValue(toDateTimeLocalWithSeconds(target));
                   setLocalError(null);
                 }}
-                className="px-2 py-1 text-[11px] font-mono rounded-md bg-[#0A0E14] hover:bg-emerald-500/15 text-emerald-300 border border-slate-800 hover:border-emerald-500/40"
+                className="px-2 py-1 text-[11px] font-mono rounded-md bg-[#06090D] hover:bg-emerald-500/15 text-emerald-300 border border-slate-800 hover:border-emerald-500/40"
               >
                 {preset.label}
               </button>
@@ -2244,13 +2244,13 @@ function ScheduledStatusRow({
                 setLocalError(null);
               }}
               aria-label="Exact schedule date, time, and year"
-              className="flex-1 min-h-[36px] px-2.5 py-1 text-xs font-mono rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 focus:outline-none focus:border-emerald-500"
+              className="flex-1 min-h-[36px] px-2.5 py-1 text-xs font-mono rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 focus:outline-none focus:border-emerald-500"
             />
             <button
               type="button"
               disabled={saving}
               onClick={() => void applyTime(new Date(draftValue).getTime())}
-              className="min-h-[36px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] shrink-0"
+              className="min-h-[36px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D] shrink-0"
             >
               {saving ? 'Saving...' : 'Save Schedule'}
             </button>

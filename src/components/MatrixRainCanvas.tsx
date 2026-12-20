@@ -55,7 +55,7 @@ export function MatrixRainCanvas({ config, interactiveSurface = true }: MatrixRa
       canvas.style.height = `${height}px`;
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.fillStyle = '#020603';
+      ctx.fillStyle = '#05070A';
       ctx.fillRect(0, 0, width, height);
 
       const colCount = Math.max(12, Math.ceil(width / currentFontSize));

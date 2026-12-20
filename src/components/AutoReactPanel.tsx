@@ -440,7 +440,7 @@ export function AutoReactPanel({
                 : 'No groups loaded yet'}
             </p>
             <p className="text-xs text-emerald-300/70 max-w-md mx-auto">
-              Once connected, CipherBot automatically loads every group you belong to — whether you are an Admin or a regular Member.
+              Once connected, PHANTOM automatically loads every group you belong to — whether you are an Admin or a regular Member.
             </p>
           </div>
         ) : filteredGroups.length === 0 ? (

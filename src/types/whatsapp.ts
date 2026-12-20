@@ -41,7 +41,17 @@ import {
   type SpamStatusSnapshot,
 } from '../utils/licenseConfig';
 
-export type AppTabId = 'pair' | 'groups' | 'automation' | 'vault';
+export type AppTabId =
+  | 'dashboard'
+  | 'pair'
+  | 'groups'
+  | 'automation'
+  | 'vault'
+  | 'terminal'
+  | 'rain'
+  | 'crypto'
+  | 'subscription'
+  | 'account';
 
 export type WhatsAppConnectionStatus =
   | 'disconnected'
@@ -188,7 +198,7 @@ export function formatReadablePhone(jid: string | null | undefined): string {
 }
 
 export function getUserInitials(name: string | null | undefined): string {
-  if (!name || !name.trim()) return 'CB';
+  if (!name || !name.trim()) return 'PH';
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();

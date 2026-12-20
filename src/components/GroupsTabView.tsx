@@ -116,7 +116,7 @@ function GroupAvatar({
         src={group.pictureUrl}
         alt={group.subject}
         onError={() => setImgFailed(true)}
-        className={`${dim} object-cover shrink-0 border border-slate-700/80 bg-[#0A0E14]`}
+        className={`${dim} object-cover shrink-0 border border-slate-700/80 bg-[#06090D]`}
       />
     );
   }
@@ -128,7 +128,7 @@ function GroupAvatar({
           ? 'bg-amber-500/15 text-amber-200 border-amber-500/30'
           : group.isAdmin
           ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-          : 'bg-[#17212E] text-slate-300 border-slate-700/70'
+          : 'bg-[#121A24] text-slate-300 border-slate-700/70'
       }`}
     >
       {getUserInitials(group.subject)}
@@ -154,7 +154,7 @@ function RoleBadge({ group }: { group: WhatsAppGroupSummary }) {
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-[#17212E] text-slate-400 border border-slate-700/70">
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-[#121A24] text-slate-400 border border-slate-700/70">
       <User className="w-3 h-3" aria-hidden="true" />
       Member
     </span>
@@ -331,7 +331,7 @@ export function GroupsTabView({
           <button
             type="button"
             onClick={() => setSelectedJid(null)}
-            className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl bg-[#111822] border border-slate-800 text-slate-200 hover:bg-[#17212E]"
+            className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-200 hover:bg-[#121A24]"
           >
             <ArrowLeft className="w-4 h-4" aria-hidden="true" />
             Back to Groups
@@ -377,7 +377,7 @@ export function GroupsTabView({
   const shownJids = sortedFilteredGroups.map((g) => g.jid);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 phantom-view-enter">
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
@@ -394,7 +394,7 @@ export function GroupsTabView({
           type="button"
           disabled={!connected || groupsLoading}
           onClick={onRefreshGroups}
-          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#052E16] transition-colors whitespace-nowrap shrink-0"
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-[#022C1D] transition-colors whitespace-nowrap shrink-0"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 ${groupsLoading ? 'animate-spin' : ''}`}
@@ -424,7 +424,7 @@ export function GroupsTabView({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search groups by name..."
               aria-label="Search WhatsApp groups"
-              className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm rounded-xl bg-[#111822] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+              className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
             />
           </div>
 
@@ -437,7 +437,7 @@ export function GroupsTabView({
               value={groupSort}
               onChange={(e) => setGroupSort(e.target.value as GroupSort)}
               aria-label="Sort groups"
-              className="min-h-[42px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#111822] border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 appearance-none"
+              className="min-h-[42px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-200 focus:outline-none focus:border-emerald-500 appearance-none"
             >
               <option value="smart">Smart</option>
               <option value="admin">Admin First</option>
@@ -464,8 +464,8 @@ export function GroupsTabView({
                 onClick={() => setGroupFilter(tab.id)}
                 className={`min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-xl transition-colors whitespace-nowrap tabular-nums ${
                   groupFilter === tab.id
-                    ? 'bg-emerald-500 text-[#052E16] font-semibold'
-                    : 'bg-[#111822] text-slate-400 border border-slate-800 hover:text-slate-200'
+                    ? 'bg-emerald-500 text-[#022C1D] font-semibold'
+                    : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border border-slate-800 hover:text-slate-200'
                 }`}
               >
                 {tab.label}
@@ -477,7 +477,7 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={() => setShowBulk((v) => !v)}
-              className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-xl bg-[#111822] text-slate-300 border border-slate-800 hover:border-slate-600 whitespace-nowrap shrink-0"
+              className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-xl bg-[#0C1118]/92 backdrop-blur-md text-slate-300 border border-slate-800 hover:border-slate-600 whitespace-nowrap shrink-0"
             >
               {showBulk ? 'Hide Bulk' : 'Bulk'}
             </button>
@@ -485,7 +485,7 @@ export function GroupsTabView({
         </div>
 
         {showBulk && shownJids.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#111822] border border-slate-800/90 p-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-2.5">
             <span className="text-[11px] font-mono text-slate-500 px-1">
               {shownJids.length} shown:
             </span>
@@ -499,7 +499,7 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#121A24] text-slate-400"
             >
               React OFF
             </button>
@@ -513,7 +513,7 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#121A24] text-slate-400"
             >
               Anti-Del OFF
             </button>
@@ -527,7 +527,7 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] text-slate-400"
+              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#121A24] text-slate-400"
             >
               Anti-Edit OFF
             </button>
@@ -536,11 +536,11 @@ export function GroupsTabView({
       </section>
 
       {/* Collapsible Auto-React Emoji Pool Strip */}
-      <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
+      <section className="rounded-xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors overflow-hidden">
         <button
           type="button"
           onClick={() => setPoolOpen((v) => !v)}
-          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#17212E]/60 transition-colors text-left"
+          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#121A24]/60 transition-colors text-left"
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-xs font-semibold text-slate-200 whitespace-nowrap tabular-nums">
@@ -568,12 +568,12 @@ export function GroupsTabView({
                 onChange={(e) => setEmojiInput(e.target.value)}
                 placeholder="Paste emojis..."
                 aria-label="Add emojis"
-                className="flex-1 min-w-0 min-h-[38px] px-3 py-1.5 text-sm rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
+                className="flex-1 min-w-0 min-h-[38px] px-3 py-1.5 text-sm rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-emerald-500"
               />
               <button
                 type="submit"
                 disabled={config.emojis.length >= MAX_AUTO_REACT_EMOJIS}
-                className="min-h-[38px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] disabled:opacity-50 text-emerald-400 border border-slate-700/80 whitespace-nowrap"
+                className="min-h-[38px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#121A24] hover:bg-[#192431] disabled:opacity-50 text-emerald-400 border border-slate-700/80 whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                 Add
@@ -584,7 +584,7 @@ export function GroupsTabView({
                   setEmojiNotice(null);
                   onUpdateEmojis(STARTER_EMOJIS.slice(0, MAX_AUTO_REACT_EMOJIS));
                 }}
-                className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-slate-300 border border-slate-700/80 whitespace-nowrap"
+                className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#121A24] hover:bg-[#192431] text-slate-300 border border-slate-700/80 whitespace-nowrap"
               >
                 Preset
               </button>
@@ -610,7 +610,7 @@ export function GroupsTabView({
                 {config.emojis.map((emoji) => (
                   <span
                     key={emoji}
-                    className="inline-flex items-center gap-0.5 pl-2 pr-1 py-0.5 rounded-md bg-[#0A0E14] border border-slate-800 text-sm"
+                    className="inline-flex items-center gap-0.5 pl-2 pr-1 py-0.5 rounded-md bg-[#06090D] border border-slate-800 text-sm"
                   >
                     <span>{emoji}</span>
                     <button
@@ -633,7 +633,7 @@ export function GroupsTabView({
 
       {/* Large Scrollable Group Cards */}
       {groups.length === 0 ? (
-        <div className="rounded-2xl bg-[#111822] border border-slate-800/90 px-5 py-14 text-center space-y-3">
+        <div className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors px-5 py-14 text-center space-y-3">
           <Users className="w-8 h-8 text-slate-500 mx-auto" aria-hidden="true" />
           <p className="text-base font-medium text-slate-200">
             {!connected
@@ -649,7 +649,7 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={onGoToPair}
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#052E16]"
+              className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#022C1D]"
             >
               <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
               Open Pair
@@ -657,7 +657,7 @@ export function GroupsTabView({
           )}
         </div>
       ) : sortedFilteredGroups.length === 0 ? (
-        <div className="rounded-2xl bg-[#111822] border border-slate-800/90 px-5 py-10 text-center">
+        <div className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors px-5 py-10 text-center">
           <p className="text-sm text-slate-400">No groups match your current search or filter.</p>
         </div>
       ) : (
@@ -693,7 +693,7 @@ export function GroupsTabView({
                 type="button"
                 data-testid={`group-card-${group.jid}`}
                 onClick={() => setSelectedJid(group.jid)}
-                className="w-full text-left rounded-2xl bg-[#111822] hover:bg-[#17212E] border border-slate-800/90 hover:border-emerald-500/35 p-4 transition-all flex items-center gap-4 group"
+                className="w-full text-left rounded-2xl bg-[#0C1118]/92 backdrop-blur-md hover:bg-[#121A24] border border-slate-800/75 hover:border-emerald-500/35 p-4 transition-all flex items-center gap-4 group"
               >
                 <GroupAvatar group={group} size="md" />
 
@@ -855,7 +855,7 @@ function GroupDetailsPage({
         <button
           type="button"
           onClick={onBack}
-          className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#111822] hover:bg-[#17212E] border border-slate-800 text-slate-100 transition-colors"
+          className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-xl bg-[#0C1118]/92 backdrop-blur-md hover:bg-[#121A24] border border-slate-800 text-slate-100 transition-colors"
         >
           <ArrowLeft className="w-4 h-4" aria-hidden="true" />
           Back to Groups
@@ -865,7 +865,7 @@ function GroupDetailsPage({
           type="button"
           disabled={!connected || detailsLoading}
           onClick={() => void onRefreshDetails()}
-          className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl bg-[#111822] hover:bg-[#17212E] border border-slate-800 text-emerald-400 disabled:opacity-50"
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-xl bg-[#0C1118]/92 backdrop-blur-md hover:bg-[#121A24] border border-slate-800 text-emerald-400 disabled:opacity-50"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 ${detailsLoading ? 'animate-spin' : ''}`}
@@ -882,7 +882,7 @@ function GroupDetailsPage({
       )}
 
       {/* Hero Group Information Card */}
-      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-5 space-y-4">
+      <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-5 space-y-4">
         <div className="flex items-start gap-4">
           <GroupAvatar group={group} size="lg" />
           <div className="min-w-0 flex-1 space-y-1.5">
@@ -900,43 +900,43 @@ function GroupDetailsPage({
         </div>
 
         {group.description && (
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3 text-xs text-slate-300 leading-relaxed whitespace-pre-wrap">
             {group.description}
           </div>
         )}
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Creator / Owner</p>
             <p className="mt-1 font-medium text-slate-200 truncate">
               {group.ownerName || formatReadablePhone(group.owner)}
             </p>
           </div>
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Created &amp; Age</p>
             <p className="mt-1 font-medium text-slate-200 tabular-nums">
               {createdDate} · {groupAge}
             </p>
           </div>
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Messaging</p>
             <p className="mt-1 font-medium text-slate-200">
               {group.announce ? 'Admins only' : 'All members'}
             </p>
           </div>
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Edit Group Info</p>
             <p className="mt-1 font-medium text-slate-200">
               {group.restrict ? 'Admins only' : 'All members'}
             </p>
           </div>
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Join Approval</p>
             <p className="mt-1 font-medium text-slate-200">
               {group.joinApprovalMode ? 'Required' : 'Off'}
             </p>
           </div>
-          <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3">
+          <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3">
             <p className="text-[10px] font-mono uppercase text-slate-500">Disappearing Timer</p>
             <p className="mt-1 font-medium text-slate-200 inline-flex items-center gap-1">
               <Clock className="w-3 h-3 text-slate-500" aria-hidden="true" />
@@ -954,7 +954,7 @@ function GroupDetailsPage({
               {group.admins.map((admin) => (
                 <span
                   key={admin.jid}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-[#0A0E14] border border-slate-800 text-slate-300"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] bg-[#06090D] border border-slate-800 text-slate-300"
                 >
                   {admin.role === 'owner' && (
                     <Crown className="w-3 h-3 text-amber-300" aria-hidden="true" />
@@ -981,14 +981,14 @@ function GroupDetailsPage({
       )}
 
       {/* Group Automation */}
-      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-4">
+      <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-4">
         <div className="flex items-center gap-2">
           <Sparkles className="w-4 h-4 text-emerald-400" aria-hidden="true" />
           <h2 className="text-sm font-semibold text-slate-100">Group Automation</h2>
         </div>
 
         {/* Auto-React */}
-        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <p className="text-xs font-semibold text-slate-200">Auto-React</p>
             <p className="text-[11px] text-slate-400">
@@ -996,13 +996,13 @@ function GroupDetailsPage({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg p-0.5 bg-[#111822] border border-slate-800">
+            <div className="inline-flex rounded-lg p-0.5 bg-[#0C1118]/92 backdrop-blur-md border border-slate-800">
               <button
                 type="button"
                 onClick={() => onUpdateAutoReact({ mode: 'all' })}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
                   autoReactConfig.mode === 'all'
-                    ? 'bg-[#17212E] text-emerald-400'
+                    ? 'bg-[#121A24] text-emerald-400'
                     : 'text-slate-500'
                 }`}
               >
@@ -1014,7 +1014,7 @@ function GroupDetailsPage({
                 onClick={() => onUpdateAutoReact({ mode: 'reply_or_mention' })}
                 className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
                   autoReactConfig.mode === 'reply_or_mention'
-                    ? 'bg-[#17212E] text-emerald-400'
+                    ? 'bg-[#121A24] text-emerald-400'
                     : 'text-slate-500'
                 }`}
               >
@@ -1028,8 +1028,8 @@ function GroupDetailsPage({
               aria-pressed={autoReactConfig.enabled}
               className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border ${
                 autoReactConfig.enabled
-                  ? 'bg-emerald-500 text-[#052E16] border-emerald-400'
-                  : 'bg-[#111822] text-slate-400 border-slate-800'
+                  ? 'bg-emerald-500 text-[#022C1D] border-emerald-400'
+                  : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
               }`}
             >
               {autoReactConfig.enabled ? 'ON' : 'OFF'}
@@ -1038,7 +1038,7 @@ function GroupDetailsPage({
         </div>
 
         {/* Auto Welcome / Goodbye */}
-        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3.5 space-y-3">
+        <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <UserPlus className="w-4 h-4 text-violet-400 shrink-0" aria-hidden="true" />
@@ -1060,7 +1060,7 @@ function GroupDetailsPage({
               className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border disabled:opacity-45 disabled:cursor-not-allowed ${
                 greetingSettings.enabled && group.isAdmin && !claimedByOther
                   ? 'bg-violet-400 text-[#1E1038] border-violet-300'
-                  : 'bg-[#111822] text-slate-400 border-slate-800'
+                  : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
               }`}
             >
               {greetingSettings.enabled ? 'ON' : 'OFF'}
@@ -1087,7 +1087,7 @@ function GroupDetailsPage({
                   className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border ${
                     welcomeOnDraft
                       ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
-                      : 'bg-[#111822] text-slate-400 border-slate-800'
+                      : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
                   }`}
                 >
                   Welcome {welcomeOnDraft ? 'ON' : 'OFF'}
@@ -1098,7 +1098,7 @@ function GroupDetailsPage({
                   className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border ${
                     goodbyeOnDraft
                       ? 'bg-violet-500/20 text-violet-200 border-violet-500/40'
-                      : 'bg-[#111822] text-slate-400 border-slate-800'
+                      : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
                   }`}
                 >
                   Goodbye {goodbyeOnDraft ? 'ON' : 'OFF'}
@@ -1111,7 +1111,7 @@ function GroupDetailsPage({
                     max={600}
                     value={batchDraft}
                     onChange={(e) => setBatchDraft(Number(e.target.value) || 10)}
-                    className="w-14 px-2 py-1 rounded-lg bg-[#111822] border border-slate-800 text-slate-200 tabular-nums"
+                    className="w-14 px-2 py-1 rounded-lg bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-200 tabular-nums"
                   />
                   <span>s</span>
                 </label>
@@ -1125,7 +1125,7 @@ function GroupDetailsPage({
                     type="text"
                     value={welcomeDraft}
                     onChange={(e) => setWelcomeDraft(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
                   />
                 </label>
                 <label className="space-y-1">
@@ -1136,7 +1136,7 @@ function GroupDetailsPage({
                     type="text"
                     value={goodbyeDraft}
                     onChange={(e) => setGoodbyeDraft(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-100 focus:outline-none focus:border-violet-400"
                   />
                 </label>
               </div>
@@ -1169,7 +1169,7 @@ function GroupDetailsPage({
       </section>
 
       {/* Group Protections (Moderation Shields + Silent Recovery) */}
-      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+      <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Shield className="w-4 h-4 text-rose-400" aria-hidden="true" />
@@ -1215,7 +1215,7 @@ function GroupDetailsPage({
           ).map((item) => (
             <div
               key={item.key}
-              className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 flex items-start justify-between gap-3"
+              className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3 flex items-start justify-between gap-3"
             >
               <div className="space-y-0.5 min-w-0">
                 <p className="text-xs font-semibold text-slate-100">{item.title}</p>
@@ -1229,7 +1229,7 @@ function GroupDetailsPage({
                 className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                   item.on
                     ? 'bg-rose-500 text-white border-rose-400'
-                    : 'bg-[#111822] text-slate-400 border-slate-800'
+                    : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
                 }`}
               >
                 {item.on ? 'ON' : 'OFF'}
@@ -1239,7 +1239,7 @@ function GroupDetailsPage({
         </div>
 
         {/* Allowed Domains for Anti-Link */}
-        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 space-y-2">
+        <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3 space-y-2">
           <p className="text-xs font-semibold text-slate-200">
             Anti-Link Allowed Domains
           </p>
@@ -1250,7 +1250,7 @@ function GroupDetailsPage({
               value={domainsInput}
               onChange={(e) => setDomainsInput(e.target.value)}
               placeholder="e.g. youtube.com, github.com"
-              className="flex-1 min-w-0 min-h-[36px] px-3 py-1.5 text-xs rounded-lg bg-[#111822] border border-slate-800 text-slate-100 placeholder:text-slate-600 disabled:opacity-50"
+              className="flex-1 min-w-0 min-h-[36px] px-3 py-1.5 text-xs rounded-lg bg-[#0C1118]/92 backdrop-blur-md border border-slate-800 text-slate-100 placeholder:text-slate-600 disabled:opacity-50"
             />
             <button
               type="button"
@@ -1262,7 +1262,7 @@ function GroupDetailsPage({
                   .filter(Boolean);
                 void onUpdateSecurity({ allowedDomains: parsed });
               }}
-              className="min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-emerald-400 border border-slate-700 disabled:opacity-40"
+              className="min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#121A24] hover:bg-[#192431] text-emerald-400 border border-slate-700 disabled:opacity-40"
             >
               Save
             </button>
@@ -1271,7 +1271,7 @@ function GroupDetailsPage({
 
         {/* Silent Recovery Features (Separate from moderation shields) */}
         <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div className="rounded-xl bg-[#0A0E14] border border-sky-500/20 p-3 flex items-start justify-between gap-3">
+          <div className="rounded-xl bg-[#06090D] border border-sky-500/20 p-3 flex items-start justify-between gap-3">
             <div className="space-y-0.5 min-w-0">
               <p className="text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5">
                 <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1288,14 +1288,14 @@ function GroupDetailsPage({
               className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 ${
                 antiDeleteOn
                   ? 'bg-sky-400 text-[#062133] border-sky-300'
-                  : 'bg-[#111822] text-slate-400 border-slate-800'
+                  : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
               }`}
             >
               {antiDeleteOn ? 'ON' : 'OFF'}
             </button>
           </div>
 
-          <div className="rounded-xl bg-[#0A0E14] border border-amber-500/20 p-3 flex items-start justify-between gap-3">
+          <div className="rounded-xl bg-[#06090D] border border-amber-500/20 p-3 flex items-start justify-between gap-3">
             <div className="space-y-0.5 min-w-0">
               <p className="text-xs font-semibold text-amber-300 inline-flex items-center gap-1.5">
                 <FilePenLine className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1312,7 +1312,7 @@ function GroupDetailsPage({
               className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 ${
                 antiEditOn
                   ? 'bg-amber-400 text-[#1F1402] border-amber-300'
-                  : 'bg-[#111822] text-slate-400 border-slate-800'
+                  : 'bg-[#0C1118]/92 backdrop-blur-md text-slate-400 border-slate-800'
               }`}
             >
               {antiEditOn ? 'ON' : 'OFF'}
@@ -1322,7 +1322,7 @@ function GroupDetailsPage({
       </section>
 
       {/* Unified Warning Management */}
-      <section className="rounded-2xl bg-[#111822] border border-slate-800/90 p-4 space-y-3">
+      <section className="rounded-2xl bg-[#0C1118]/92 backdrop-blur-md border border-slate-800/75 hover:border-emerald-500/20 transition-colors p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 text-amber-400" aria-hidden="true" />
@@ -1350,7 +1350,7 @@ function GroupDetailsPage({
                   setWarnLimitDraft(n);
                   setWarnLimitSaved(false);
                 }}
-                className="w-16 px-2 py-1.5 rounded-lg bg-[#0A0E14] border border-slate-800 text-slate-100 tabular-nums disabled:opacity-40 disabled:cursor-not-allowed"
+                className="w-16 px-2 py-1.5 rounded-lg bg-[#06090D] border border-slate-800 text-slate-100 tabular-nums disabled:opacity-40 disabled:cursor-not-allowed"
               />
             </label>
             <button
@@ -1369,7 +1369,7 @@ function GroupDetailsPage({
                   setSavingWarnLimit(false);
                 }
               }}
-              className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#052E16] disabled:opacity-40 disabled:cursor-not-allowed"
+              className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#022C1D] disabled:opacity-40 disabled:cursor-not-allowed"
             >
               {savingWarnLimit ? 'Saving...' : warnLimitSaved ? 'Saved' : 'Save'}
             </button>
@@ -1383,7 +1383,7 @@ function GroupDetailsPage({
           </p>
         )}
 
-        <div className="rounded-xl bg-[#0A0E14] border border-slate-800/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="rounded-xl bg-[#06090D] border border-slate-800/80 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="text-slate-300">
             Active warned members: <strong className="font-mono text-amber-300">{warnEntries.length}</strong>
           </span>
@@ -1401,7 +1401,7 @@ function GroupDetailsPage({
         </div>
 
         {warnEntries.length > 0 ? (
-          <div className="divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80 overflow-hidden">
+          <div className="divide-y divide-slate-800/80 rounded-xl bg-[#06090D] border border-slate-800/80 overflow-hidden">
             {warnEntries.map(([memberJid, count]) => (
               <div
                 key={memberJid}
@@ -1418,7 +1418,7 @@ function GroupDetailsPage({
                 <button
                   type="button"
                   onClick={() => void onClearWarnings(memberJid)}
-                  className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#17212E] hover:bg-[#1E2B3B] text-slate-300 border border-slate-700"
+                  className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#121A24] hover:bg-[#192431] text-slate-300 border border-slate-700"
                 >
                   Clear
                 </button>
@@ -1435,7 +1435,7 @@ function GroupDetailsPage({
         {groupHistory.length > 0 && (
           <div className="space-y-1.5 pt-1">
             <p className="text-[11px] font-semibold text-slate-300">Recent Moderation History</p>
-            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#0A0E14] border border-slate-800/80">
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/80 rounded-xl bg-[#06090D] border border-slate-800/80">
               {groupHistory.slice(0, 15).map((entry) => (
                 <div key={entry.id} className="px-3 py-2 text-[11px] flex items-center justify-between gap-2">
                   <div className="min-w-0">

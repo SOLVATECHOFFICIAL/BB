@@ -39,12 +39,13 @@ function renderMediaPreview(params: {
         href={params.mediaUrl}
         target="_blank"
         rel="noreferrer"
-        className="block rounded-lg overflow-hidden bg-[#070A0F]"
+        className="block rounded-xl overflow-hidden bg-[#05070A] border border-slate-800/70"
       >
         <img
           src={params.mediaUrl}
           alt={params.caption || params.filename || 'View-Once image'}
-          className="w-full h-44 object-cover bg-[#070A0F]"
+          referrerPolicy="no-referrer"
+          className="w-full h-44 object-cover bg-[#05070A]"
         />
       </a>
     );
@@ -56,7 +57,7 @@ function renderMediaPreview(params: {
         controls
         playsInline
         preload="metadata"
-        className="w-full h-44 rounded-lg bg-black object-cover"
+        className="w-full h-44 rounded-xl bg-black object-cover border border-slate-800/70"
       />
     );
   }
@@ -72,11 +73,13 @@ export function VaultTabView({
   const [showLog, setShowLog] = useState(false);
 
   return (
-    <div className="space-y-4">
-      {/* Compact Header */}
-      <div className="flex items-center justify-between gap-2">
+    <div className="space-y-4 phantom-view-enter">
+      {/* Header */}
+      <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-slate-100">Vault</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+            View-Once Vault
+          </h1>
           <p className="text-xs font-mono text-slate-400 tabular-nums">
             {decryptedMedia.length} saved · {vivLogs.length} events
           </p>
@@ -85,25 +88,27 @@ export function VaultTabView({
         <button
           type="button"
           onClick={() => setShowLog((v) => !v)}
-          className="min-h-[34px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-xl bg-[#111822] text-slate-300 border border-slate-800 hover:border-slate-600 whitespace-nowrap"
+          className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-xl phantom-panel text-slate-200 hover:border-emerald-500/35 whitespace-nowrap"
         >
           {showLog ? 'Hide Log' : 'Event Log'}
           <ChevronDown
-            className={`w-3.5 h-3.5 transition-transform ${showLog ? 'rotate-180' : ''}`}
+            className={`w-3.5 h-3.5 text-emerald-400 transition-transform ${showLog ? 'rotate-180' : ''}`}
             aria-hidden="true"
           />
         </button>
       </div>
 
-      {/* Collapsible Diagnostic Log (hidden by default for clean gallery) */}
+      {/* Collapsible Event Log */}
       {showLog && (
-        <section className="rounded-xl bg-[#111822] border border-slate-800/90 overflow-hidden">
-          <div className="terminal-scroll max-h-56 overflow-y-auto divide-y divide-slate-800/70">
+        <section className="rounded-2xl phantom-panel overflow-hidden">
+          <div className="terminal-scroll max-h-60 overflow-y-auto divide-y divide-slate-800/75">
             {vivLogs.length === 0 ? (
-              <p className="px-4 py-6 text-center text-xs text-slate-500">No events yet.</p>
+              <p className="px-4 py-8 text-center text-xs text-slate-500">
+                No View-Once events recorded yet.
+              </p>
             ) : (
               vivLogs.slice(0, 20).map((entry) => (
-                <div key={entry.id} className="px-4 py-2.5 text-[11px] font-mono space-y-0.5">
+                <div key={entry.id} className="px-4 py-3 text-[11px] font-mono space-y-0.5 hover:bg-[#111822]/60">
                   <div className="flex justify-between gap-2">
                     <span
                       className={
@@ -132,21 +137,26 @@ export function VaultTabView({
 
       {/* Gallery Grid */}
       {decryptedMedia.length === 0 ? (
-        <div className="rounded-2xl bg-[#111822] border border-slate-800/90 px-5 py-14 text-center space-y-2">
-          <FolderLock className="w-7 h-7 text-slate-500 mx-auto" aria-hidden="true" />
-          <p className="text-sm font-medium text-slate-200">
+        <div className="rounded-2xl phantom-panel px-6 py-16 text-center space-y-2.5">
+          <span className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-center mx-auto">
+            <FolderLock className="w-6 h-6 text-emerald-400" aria-hidden="true" />
+          </span>
+          <p className="text-sm font-semibold text-slate-100">
             {connected ? 'No View-Once media saved yet' : 'Pair WhatsApp to save media'}
+          </p>
+          <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
+            Recovered photos, videos, and voice notes triggered with open / .vv commands appear here for preview and download.
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {decryptedMedia.map((item) => (
             <article
               key={item.id}
-              className="rounded-xl bg-[#111822] border border-slate-800/90 p-3 space-y-2.5"
+              className="rounded-2xl phantom-panel hover:border-emerald-500/35 p-3.5 space-y-3 transition-colors"
             >
               <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                <span className="inline-flex items-center gap-1 font-semibold text-emerald-400 capitalize">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-400 capitalize">
                   {item.mediaType === 'image' ? (
                     <ImageIcon className="w-3.5 h-3.5" aria-hidden="true" />
                   ) : item.mediaType === 'video' ? (
@@ -177,7 +187,7 @@ export function VaultTabView({
                     href={item.mediaUrl}
                     download={item.filename}
                     aria-label="Download"
-                    className="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-[#17212E] text-emerald-400 border border-slate-700/80"
+                    className="w-9 h-9 inline-flex items-center justify-center rounded-xl bg-[#10161E] hover:bg-[#17212E] text-emerald-400 border border-slate-700/80 transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" aria-hidden="true" />
                   </a>
@@ -185,7 +195,7 @@ export function VaultTabView({
                     type="button"
                     aria-label="Remove"
                     onClick={() => onDeleteMedia(item.id)}
-                    className="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-rose-500/10 text-rose-300 border border-rose-500/20"
+                    className="w-9 h-9 inline-flex items-center justify-center rounded-xl bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25 transition-colors"
                   >
                     <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
