@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { PHANTOM_BRAND } from '../src/utils/branding.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -49,8 +50,7 @@ export async function runAiAssistant(params: {
   const interaction = await ai.interactions.create({
     model: 'gemini-helium',
     input,
-    system_instruction:
-      'You are CipherBot AI replying inside WhatsApp. Be concise, accurate, helpful, and format lightly for WhatsApp (*bold*, clean lists, short code blocks). Avoid fluff.',
+    system_instruction: PHANTOM_BRAND.aiPersonaPrompt,
     store: false,
   });
 

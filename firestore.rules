@@ -161,5 +161,35 @@ service cloud.firestore {
       allow list: if isEmailVerified() && existing().uid == request.auth.uid;
       allow write: if false;
     }
+
+    // --- Phase 5: OPay Payment Orders with 5-Minute Server Window (Backend Writes Only) ---
+    match /paymentOrders/{orderId} {
+      allow get: if isValidId(orderId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Phase 5: Account Suspension & Reinstatement Audit History (Backend Writes Only) ---
+    match /suspensionHistory/{entryId} {
+      allow get: if isValidId(entryId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Phase 5: Persistent Customer & Admin Notifications (Backend Writes Only) ---
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isEmailVerified() && (
+        existing().recipientRole == 'all'
+        || (existing().recipientRole == 'customer' && existing().recipientUid == request.auth.uid)
+        || (existing().recipientRole == 'admin' && isAdmin())
+      );
+      allow list: if isEmailVerified() && existing().recipientUid == request.auth.uid;
+      allow write: if false;
+    }
+
+    // --- Per-User Read/Dismiss State for Global Broadcast Notifications ---
+    match /notificationStates/{uid} {
+      allow read, write: if false;
+    }
   }
 }

@@ -1,12 +1,23 @@
 import crypto from 'node:crypto';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import type { BaileysManager } from './baileysManager.ts';
-import { getAdminFirestore, isUserAdmin, type VerifiedRequestUser } from './firebaseAdmin.ts';
+import {
+  getAdminFirestore,
+  isSuperAdminEmail,
+  isUserAdmin,
+  type VerifiedRequestUser,
+} from './firebaseAdmin.ts';
+import { createNotification } from './notificationService.ts';
+import type { CustomerSessionHooks } from './paymentOrdersService.ts';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
   EXISTING_BASE_PLANS,
   FREE_TRIAL_DURATION_MS,
+  LIFETIME_PLAN_ID,
+  LIFETIME_PLAN_NAME,
+  OFFICIAL_SUPPORT_WHATSAPP,
+  PHANTOM_PRICING_PLANS,
   calculateNextExpiryMs,
   maskLicenseCode,
   normalizeLicenseCode,
@@ -156,6 +167,7 @@ function mapSubscriptionDoc(uid: string, data?: Record<string, unknown>): Custom
       planName: null,
       status: 'none',
       durationDays: null,
+      isLifetime: false,
       activatedAt: null,
       expiresAt: null,
       trialEligible: true,
@@ -182,6 +194,7 @@ function mapSubscriptionDoc(uid: string, data?: Record<string, unknown>): Custom
     planName: typeof data.planName === 'string' ? data.planName : null,
     status,
     durationDays: typeof data.durationDays === 'number' ? data.durationDays : null,
+    isLifetime: Boolean(data.isLifetime),
     activatedAt: toIso(data.activatedAt),
     expiresAt: toIso(data.expiresAt),
     trialEligible: typeof data.trialEligible === 'boolean' ? data.trialEligible : !data.trialUsed,
@@ -316,7 +329,7 @@ export async function getPlans(includeInactive = false): Promise<{
   const db = getAdminFirestore();
   if (!db) {
     return {
-      plans: EXISTING_BASE_PLANS,
+      plans: PHANTOM_PRICING_PLANS,
       source: 'base_templates',
       adminConfigured: false,
     };
@@ -325,13 +338,16 @@ export async function getPlans(includeInactive = false): Promise<{
   const snap = await db.collection('subscriptionPlans').orderBy('sortOrder', 'asc').get();
   if (snap.empty) {
     return {
-      plans: EXISTING_BASE_PLANS,
+      plans: PHANTOM_PRICING_PLANS,
       source: 'base_templates',
       adminConfigured: true,
     };
   }
 
-  const mapped = snap.docs.map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>));
+  const mapped = snap.docs
+    .map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>))
+    // Lifetime / Unlimited is strictly admin-only and never exposed in the public plan catalog
+    .filter((p) => p.id !== LIFETIME_PLAN_ID);
   return {
     plans: includeInactive ? mapped : mapped.filter((p) => p.active),
     source: 'firestore',
@@ -355,6 +371,10 @@ export async function getBankPaymentDetails(): Promise<{
   const bankName = typeof data.bankName === 'string' ? data.bankName : '';
   const accountName = typeof data.accountName === 'string' ? data.accountName : '';
   const accountNumber = typeof data.accountNumber === 'string' ? data.accountNumber : '';
+  const savedSupport =
+    typeof data.whatsappSupportNumber === 'string' && data.whatsappSupportNumber.trim()
+      ? data.whatsappSupportNumber.trim()
+      : OFFICIAL_SUPPORT_WHATSAPP;
   return {
     adminConfigured: true,
     details: {
@@ -363,6 +383,11 @@ export async function getBankPaymentDetails(): Promise<{
       accountName,
       accountNumber,
       instructions: typeof data.instructions === 'string' ? data.instructions : '',
+      whatsappSupportNumber: savedSupport,
+      manualPaymentInstructions:
+        typeof data.manualPaymentInstructions === 'string'
+          ? data.manualPaymentInstructions
+          : '',
       updatedAt: toIso(data.updatedAt),
     },
   };
@@ -376,8 +401,10 @@ async function expireSubscriptionIfNeeded(
   db: Firestore,
   uid: string,
   sub: CustomerSubscription,
-  baileys: BaileysManager
+  hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<CustomerSubscription> {
+  // Lifetime / Unlimited subscriptions never expire
+  if (sub.isLifetime && sub.status === 'active') return sub;
   const isTrial = sub.status === 'trial_active';
   const isPaid = sub.status === 'active';
   if (!isTrial && !isPaid) return sub;
@@ -414,22 +441,141 @@ async function expireSubscriptionIfNeeded(
         ? `One-time 30-minute free trial expired (${effectiveExpiryIso}). Licence required to continue. WhatsApp credentials preserved.`
         : `Subscription expired automatically (previous expiry ${effectiveExpiryIso}). WhatsApp credentials preserved.`,
     });
-    await baileys.updateLicenseConfig({
+    await createNotification({
+      recipientUid: uid,
+      recipientRole: 'customer',
+      type: isTrial ? 'trial_expired' : 'licence_expired',
+      title: isTrial ? 'Free Trial Expired' : 'Licence Expired',
+      message: isTrial
+        ? 'Your 30-minute free trial has ended. Your WhatsApp credentials are preserved — select a plan to continue.'
+        : 'Your PHANTOM licence has expired. Your WhatsApp credentials are preserved — renew to resume bot features.',
+      severity: 'important',
+      linkTab: 'subscription',
+    });
+    const licensePayload = {
       source: 'firebase',
       active: false,
       planName: isTrial ? 'Trial Expired' : sub.planName || 'Expired',
       expiresAt: effectiveExpiryIso,
-    });
-    // Non-destructive disconnect: preserves AUTH_DIR credentials & R2 backup for seamless renewal
-    await baileys.disconnect(false).catch(() => {});
+    } as Record<string, unknown>;
+    if (hooks && 'disconnectCustomerNonDestructive' in hooks) {
+      await hooks.updateCustomerLicenseIfLoaded(uid, licensePayload);
+      await hooks.disconnectCustomerNonDestructive(uid);
+    } else if (hooks) {
+      await hooks.updateLicenseConfig(licensePayload);
+      await hooks.disconnect(false).catch(() => {});
+    }
     return { ...sub, status: nextStatus };
   }
   return sub;
 }
 
+export type ExpiryWarningWindow = '24h' | '1h' | '5m';
+
+export const EXPIRY_WARNING_WINDOWS: ReadonlyArray<{
+  key: ExpiryWarningWindow;
+  thresholdMs: number;
+  notificationType: 'licence_expiring_5m' | 'licence_expiring_1h' | 'licence_expiring_24h';
+  fieldName: 'notified5mForExpiry' | 'notified1hForExpiry' | 'notified24hForExpiry';
+  label: string;
+}> = [
+  {
+    key: '5m',
+    thresholdMs: 5 * 60 * 1000,
+    notificationType: 'licence_expiring_5m',
+    fieldName: 'notified5mForExpiry',
+    label: '5 minutes',
+  },
+  {
+    key: '1h',
+    thresholdMs: 60 * 60 * 1000,
+    notificationType: 'licence_expiring_1h',
+    fieldName: 'notified1hForExpiry',
+    label: '1 hour',
+  },
+  {
+    key: '24h',
+    thresholdMs: 24 * 60 * 60 * 1000,
+    notificationType: 'licence_expiring_24h',
+    fieldName: 'notified24hForExpiry',
+    label: '24 hours',
+  },
+];
+
+/**
+ * Selects the tightest expiry warning window (5m, 1h, or 24h) for remaining time.
+ * For 30-minute free trials, only the 5-minute warning is emitted to avoid noisy alerts at signup.
+ */
+export function selectExpiryWarningWindow(
+  remainingMs: number,
+  isTrial: boolean
+): (typeof EXPIRY_WARNING_WINDOWS)[number] | null {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return null;
+  for (const w of EXPIRY_WARNING_WINDOWS) {
+    if (isTrial && w.key !== '5m') continue;
+    if (remainingMs <= w.thresholdMs) {
+      return w;
+    }
+  }
+  return null;
+}
+
+async function emitExpiryWarningNotificationIfNeeded(
+  db: Firestore,
+  uid: string,
+  sub: CustomerSubscription,
+  rawData: Record<string, unknown>,
+  nowMs = Date.now()
+): Promise<ExpiryWarningWindow | null> {
+  if (sub.isLifetime) return null;
+  const isTrial = sub.status === 'trial_active';
+  const isPaid = sub.status === 'active';
+  if (!isTrial && !isPaid) return null;
+
+  const effectiveExpiryIso = isTrial ? sub.trialExpiresAt || sub.expiresAt : sub.expiresAt;
+  if (!effectiveExpiryIso) return null;
+  const expiresMs = Date.parse(effectiveExpiryIso);
+  if (!Number.isFinite(expiresMs)) return null;
+
+  const remainingMs = expiresMs - nowMs;
+  const windowDef = selectExpiryWarningWindow(remainingMs, isTrial);
+  if (!windowDef) return null;
+
+  if (rawData[windowDef.fieldName] === effectiveExpiryIso) {
+    return null;
+  }
+
+  await db
+    .collection('subscriptions')
+    .doc(uid)
+    .set(
+      {
+        [windowDef.fieldName]: effectiveExpiryIso,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+  await createNotification({
+    recipientUid: uid,
+    recipientRole: 'customer',
+    type: windowDef.notificationType,
+    title: isTrial
+      ? `Free Trial Ends in ${windowDef.label}`
+      : `Licence Expires in ${windowDef.label}`,
+    message: isTrial
+      ? `Your 30-minute free trial expires in less than ${windowDef.label}. Choose a PHANTOM plan to avoid interruption.`
+      : `Your PHANTOM licence expires in less than ${windowDef.label}. Renew now to keep automation running — your WhatsApp credentials remain preserved.`,
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
+  return windowDef.key;
+}
+
 export async function getCustomerSubscriptionDashboard(
   user: VerifiedRequestUser,
-  baileys: BaileysManager
+  hooks: CustomerSessionHooks | BaileysManager | null
 ) {
   const db = getAdminFirestore();
   if (!db) {
@@ -437,6 +583,8 @@ export async function getCustomerSubscriptionDashboard(
       adminConfigured: false,
       isAdmin: false,
       serverTime: new Date().toISOString(),
+      accountSuspended: false,
+      suspensionReason: null as string | null,
       subscription: mapSubscriptionDoc(user.uid),
       payments: [] as PaymentSubmission[],
       activationHistory: [] as ActivationHistoryEntry[],
@@ -446,7 +594,8 @@ export async function getCustomerSubscriptionDashboard(
   // Grant one-time 30-minute free trial atomically if this verified customer is brand new
   await ensureOneTimeTrialIfEligible(db, user);
 
-  const [subSnap, paymentsSnap, historySnap, adminFlag] = await Promise.all([
+  const [userSnap, subSnap, paymentsSnap, historySnap, adminFlag] = await Promise.all([
+    db.collection('users').doc(user.uid).get(),
     db.collection('subscriptions').doc(user.uid).get(),
     db
       .collection('paymentSubmissions')
@@ -466,14 +615,39 @@ export async function getCustomerSubscriptionDashboard(
       .catch(async () =>
         db.collection('activationHistory').where('uid', '==', user.uid).limit(50).get()
       ),
-    isUserAdmin(user.uid),
+    isUserAdmin(user.uid, user),
   ]);
+
+  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+  const accountSuspended = !adminFlag && userData?.accountStatus === 'suspended';
+  const suspensionReason =
+    accountSuspended && typeof userData?.suspensionReason === 'string'
+      ? userData.suspensionReason
+      : accountSuspended
+      ? 'Account suspended by administrator.'
+      : null;
 
   let subscription = mapSubscriptionDoc(
     user.uid,
     subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
   );
-  subscription = await expireSubscriptionIfNeeded(db, user.uid, subscription, baileys);
+  if (adminFlag) {
+    subscription = {
+      ...subscription,
+      uid: user.uid,
+      planId: 'admin_unlimited',
+      planName: 'Admin Unlimited',
+      status: 'active',
+      durationDays: null,
+      isLifetime: true,
+      expiresAt: null,
+      trialEligible: false,
+      trialExpiresAt: null,
+    };
+  } else {
+    // Expiry ALWAYS counts down on server time even while suspended or disconnected!
+    subscription = await expireSubscriptionIfNeeded(db, user.uid, subscription, hooks);
+  }
 
   const payments = paymentsSnap.docs
     .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
@@ -487,7 +661,12 @@ export async function getCustomerSubscriptionDashboard(
     adminConfigured: true,
     isAdmin: adminFlag,
     serverTime: new Date().toISOString(),
-    subscription,
+    accountSuspended,
+    suspensionReason,
+    subscription: {
+      ...subscription,
+      suspendedReason: suspensionReason,
+    },
     payments,
     activationHistory,
   };
@@ -651,6 +830,15 @@ export async function submitBankTransferPayment(
     note: `Submitted ${plan.currency} ${amountTransferred} for ${plan.name} (ref ${transactionReference}).`,
   });
 
+  await createNotification({
+    recipientRole: 'admin',
+    type: 'payment_submitted',
+    title: 'New Payment Submission',
+    message: `${customerName || customerEmail || user.uid} submitted ${plan.currency} ${amountTransferred} for ${plan.name}.`,
+    severity: 'important',
+    linkTab: 'admin',
+  });
+
   const saved = await paymentRef.get();
   return mapPaymentDoc(saved.id, saved.data() as Record<string, unknown>);
 }
@@ -781,6 +969,16 @@ export async function approvePaymentByAdmin(params: {
     note: outcome.noteText || `Approved payment for ${outcome.planName}; expires ${outcome.expiresAtIso}.`,
   });
 
+  await createNotification({
+    recipientUid: outcome.uid,
+    recipientRole: 'customer',
+    type: 'payment_approved',
+    title: 'Payment Approved',
+    message: `Your payment for ${outcome.planName} was approved. Your licence is active until ${new Date(outcome.expiresAtIso).toLocaleString()}.`,
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
   await params.baileys.updateLicenseConfig({
     source: 'firebase',
     active: true,
@@ -853,6 +1051,16 @@ export async function rejectPaymentByAdmin(params: {
     note: noteText || 'Payment rejected by administrator.',
   });
 
+  await createNotification({
+    recipientUid: outcome.uid,
+    recipientRole: 'customer',
+    type: 'payment_rejected',
+    title: 'Payment Rejected',
+    message: noteText || 'Your payment submission could not be verified. Check details and resubmit.',
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
   return outcome;
 }
 
@@ -912,22 +1120,37 @@ export async function updateBankDetailsByAdmin(
 
 export async function generateLicenseCodeByAdmin(
   adminUser: VerifiedRequestUser,
-  params: { planId: string; customDurationDays?: number }
+  params: { planId: string; customDurationDays?: number; isLifetime?: boolean }
 ): Promise<{ plainCode: string; record: LicenseCodeRecord }> {
   const db = requireDb();
-  const planSnap = await db.collection('subscriptionPlans').doc(params.planId).get();
-  const plan = planSnap.exists
-    ? mapPlanDoc(planSnap.id, planSnap.data() as Record<string, unknown>)
-    : EXISTING_BASE_PLANS.find((p) => p.id === params.planId);
+  const makeLifetime = Boolean(params.isLifetime || params.planId === LIFETIME_PLAN_ID);
 
-  if (!plan) {
-    throw new SubscriptionHttpError(400, 'INVALID_PLAN', 'Select a valid plan for this licence code.');
+  let planId = LIFETIME_PLAN_ID;
+  let planName = LIFETIME_PLAN_NAME;
+  let durationDays = 0;
+
+  if (!makeLifetime) {
+    const planSnap = await db.collection('subscriptionPlans').doc(params.planId).get();
+    const plan = planSnap.exists
+      ? mapPlanDoc(planSnap.id, planSnap.data() as Record<string, unknown>)
+      : PHANTOM_PRICING_PLANS.find((p) => p.id === params.planId) ||
+        EXISTING_BASE_PLANS.find((p) => p.id === params.planId);
+
+    if (!plan) {
+      throw new SubscriptionHttpError(
+        400,
+        'INVALID_PLAN',
+        'Select a valid plan for this licence code.'
+      );
+    }
+
+    planId = plan.id;
+    planName = plan.name;
+    durationDays = Math.max(
+      1,
+      Math.min(3650, Math.floor(Number(params.customDurationDays) || plan.durationDays))
+    );
   }
-
-  const durationDays = Math.max(
-    1,
-    Math.min(3650, Math.floor(Number(params.customDurationDays) || plan.durationDays))
-  );
 
   const plainCode = generateSecureLicenseCode();
   const codeHash = sha256Hex(plainCode);
@@ -937,9 +1160,10 @@ export async function generateLicenseCodeByAdmin(
   await codeRef.create({
     codeHash,
     maskedCode,
-    planId: plan.id,
-    planName: plan.name,
+    planId,
+    planName,
     durationDays,
+    isLifetime: makeLifetime,
     status: 'unused',
     createdBy: adminUser.uid,
     createdAt: FieldValue.serverTimestamp(),
@@ -952,7 +1176,9 @@ export async function generateLicenseCodeByAdmin(
   await appendAuditLog(db, {
     action: 'license_generated',
     actorUid: adminUser.uid,
-    note: `Generated licence ${maskedCode} for ${plan.name} (${durationDays} days).`,
+    note: makeLifetime
+      ? `Generated UNLIMITED (Lifetime) licence ${maskedCode}.`
+      : `Generated licence ${maskedCode} for ${planName} (${durationDays} days).`,
   });
 
   const saved = await codeRef.get();
@@ -962,9 +1188,10 @@ export async function generateLicenseCodeByAdmin(
     record: {
       id: codeHash,
       maskedCode,
-      planId: plan.id,
-      planName: plan.name,
+      planId,
+      planName,
       durationDays,
+      isLifetime: makeLifetime,
       status: 'unused',
       createdBy: adminUser.uid,
       createdAt: toIso(d.createdAt),
@@ -1054,9 +1281,25 @@ export async function redeemLicenseCode(
       );
     }
 
-    const durationDays = typeof codeData.durationDays === 'number' ? codeData.durationDays : 30;
-    const planId = typeof codeData.planId === 'string' ? codeData.planId : 'license';
-    const planName = typeof codeData.planName === 'string' ? codeData.planName : 'Licence Plan';
+    const codeIsLifetime = Boolean(
+      codeData.isLifetime || codeData.planId === LIFETIME_PLAN_ID
+    );
+    const keepLifetime = Boolean(codeIsLifetime || currentSub.isLifetime);
+    const durationDays = keepLifetime
+      ? 0
+      : typeof codeData.durationDays === 'number'
+      ? codeData.durationDays
+      : 30;
+    const planId = keepLifetime
+      ? LIFETIME_PLAN_ID
+      : typeof codeData.planId === 'string'
+      ? codeData.planId
+      : 'license';
+    const planName = keepLifetime
+      ? LIFETIME_PLAN_NAME
+      : typeof codeData.planName === 'string'
+      ? codeData.planName
+      : 'Licence Plan';
     const maskedCode =
       typeof codeData.maskedCode === 'string' ? codeData.maskedCode : maskLicenseCode(normalized);
 
@@ -1065,17 +1308,18 @@ export async function redeemLicenseCode(
         ? currentSub.trialExpiresAt || currentSub.expiresAt
         : currentSub.expiresAt;
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
-    const nextExpiryMs = calculateNextExpiryMs({
-      nowMs,
-      currentStatus: currentSub.status,
-      currentExpiresAtMs: currentExpiryMs,
-      durationDays,
-    });
+    const nextExpiryMs = keepLifetime
+      ? null
+      : calculateNextExpiryMs({
+          nowMs,
+          currentStatus: currentSub.status,
+          currentExpiresAtMs: currentExpiryMs,
+          durationDays,
+        });
     const nextActivatedAtMs =
       (currentSub.status === 'active' || currentSub.status === 'trial_active') &&
-      currentExpiryMs &&
-      currentExpiryMs > nowMs &&
-      currentSub.activatedAt
+      currentSub.activatedAt &&
+      (keepLifetime || (currentExpiryMs && currentExpiryMs > nowMs))
         ? Date.parse(currentSub.activatedAt)
         : nowMs;
 
@@ -1091,8 +1335,9 @@ export async function redeemLicenseCode(
       planName,
       status: 'active',
       durationDays,
+      isLifetime: keepLifetime,
       activatedAt: Timestamp.fromMillis(nextActivatedAtMs),
-      expiresAt: Timestamp.fromMillis(nextExpiryMs),
+      expiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
       trialEligible: false,
       trialUsed: true,
       trialStartedAt: currentSub.trialStartedAt
@@ -1112,9 +1357,9 @@ export async function redeemLicenseCode(
       type: 'license',
       planId,
       planName,
-      durationMs: Math.max(1, durationDays) * DAY_MS,
+      durationMs: keepLifetime ? 0 : Math.max(1, durationDays) * DAY_MS,
       previousExpiresAt: currentExpiryIso ? Timestamp.fromDate(new Date(currentExpiryIso)) : null,
-      newExpiresAt: Timestamp.fromMillis(nextExpiryMs),
+      newExpiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
       sourceRef: maskedCode,
       createdAt: serverNow,
     });
@@ -1123,7 +1368,8 @@ export async function redeemLicenseCode(
       maskedCode,
       planName,
       durationDays,
-      expiresAtIso: new Date(nextExpiryMs).toISOString(),
+      isLifetime: keepLifetime,
+      expiresAtIso: nextExpiryMs === null ? null : new Date(nextExpiryMs).toISOString(),
     };
   });
 
@@ -1131,7 +1377,9 @@ export async function redeemLicenseCode(
     action: 'license_redeemed',
     uid: user.uid,
     actorUid: user.uid,
-    note: `Redeemed ${outcome.maskedCode} for ${outcome.planName} (${outcome.durationDays}d).`,
+    note: outcome.isLifetime
+      ? `Redeemed ${outcome.maskedCode} for Unlimited (Lifetime).`
+      : `Redeemed ${outcome.maskedCode} for ${outcome.planName} (${outcome.durationDays}d).`,
   });
 
   await baileys.updateLicenseConfig({
@@ -1139,6 +1387,7 @@ export async function redeemLicenseCode(
     active: true,
     planName: outcome.planName,
     expiresAt: outcome.expiresAtIso,
+    isLifetime: outcome.isLifetime,
   });
   const reconnected = await tryReconnectAfterRenewal(baileys);
 
@@ -1151,8 +1400,29 @@ export async function suspendUserByAdmin(
   note: string,
   baileys: BaileysManager
 ): Promise<void> {
+  if (targetUid === adminUser.uid) {
+    throw new SubscriptionHttpError(
+      400,
+      'SELF_SUSPEND_FORBIDDEN',
+      'Administrators cannot suspend their own account.'
+    );
+  }
   const db = requireDb();
   const userRef = db.collection('users').doc(targetUid);
+  const targetSnap = await userRef.get();
+  const targetData = targetSnap.exists ? (targetSnap.data() as Record<string, unknown>) : undefined;
+  const targetEmail = typeof targetData?.email === 'string' ? targetData.email : '';
+  if (
+    targetData?.role === 'admin' ||
+    isSuperAdminEmail(targetEmail) ||
+    (await isUserAdmin(targetUid))
+  ) {
+    throw new SubscriptionHttpError(
+      403,
+      'CANNOT_SUSPEND_ADMIN',
+      'Administrator accounts are protected and cannot be suspended.'
+    );
+  }
   const subRef = db.collection('subscriptions').doc(targetUid);
 
   const batch = db.batch();
@@ -1179,8 +1449,164 @@ export async function suspendUserByAdmin(
     note: note || 'Account suspended by administrator.',
   });
 
+  await createNotification({
+    recipientUid: targetUid,
+    recipientRole: 'customer',
+    type: 'account_suspended',
+    title: 'Account Suspended',
+    message: note || 'Your PHANTOM account was suspended by an administrator.',
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
   await baileys.updateLicenseConfig({ source: 'firebase', active: false });
   await baileys.disconnect(false).catch(() => {});
+}
+
+/**
+ * Lets an admin directly add days (e.g. +7 days, +30 days) or grant Unlimited (Lifetime)
+ * to any customer account, syncing Firestore, notifications, and live worker immediately.
+ */
+export async function grantTimeToUserByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+  days?: number;
+  lifetime?: boolean;
+  note?: string;
+  hooks: CustomerSessionHooks;
+}) {
+  const db = requireDb();
+  const cleanUid = String(params.targetUid ?? '').trim();
+  if (!cleanUid) {
+    throw new SubscriptionHttpError(400, 'INVALID_UID', 'Select a valid customer account.');
+  }
+
+  const makeLifetime = Boolean(params.lifetime);
+  const days = makeLifetime ? 0 : Math.floor(Number(params.days) || 0);
+  if (!makeLifetime && (!Number.isFinite(days) || days < 1 || days > 3650)) {
+    throw new SubscriptionHttpError(
+      400,
+      'INVALID_DAYS',
+      'Enter between 1 and 3650 days to add, or choose Unlimited (Lifetime).'
+    );
+  }
+
+  const subRef = db.collection('subscriptions').doc(cleanUid);
+  const nowMs = Date.now();
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const subSnap = await tx.get(subRef);
+    const currentSub = mapSubscriptionDoc(
+      cleanUid,
+      subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
+    );
+    const keepLifetime = Boolean(makeLifetime || currentSub.isLifetime);
+    const currentExpiryIso =
+      currentSub.status === 'trial_active'
+        ? currentSub.trialExpiresAt || currentSub.expiresAt
+        : currentSub.expiresAt;
+    const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
+    const nextExpiryMs = keepLifetime
+      ? null
+      : calculateNextExpiryMs({
+          nowMs,
+          currentStatus: currentSub.status,
+          currentExpiresAtMs: currentExpiryMs,
+          durationDays: days,
+        });
+    const nextActivatedAtMs =
+      (currentSub.status === 'active' || currentSub.status === 'trial_active') &&
+      currentSub.activatedAt &&
+      (keepLifetime || (currentExpiryMs && currentExpiryMs > nowMs))
+        ? Date.parse(currentSub.activatedAt)
+        : nowMs;
+
+    const planId = keepLifetime ? LIFETIME_PLAN_ID : currentSub.planId || `admin_${days}d`;
+    const planName = keepLifetime
+      ? LIFETIME_PLAN_NAME
+      : currentSub.planName && currentSub.status === 'active'
+      ? currentSub.planName
+      : `Admin Grant (+${days}d)`;
+    const serverNow = FieldValue.serverTimestamp();
+
+    tx.set(subRef, {
+      uid: cleanUid,
+      planId,
+      planName,
+      status: currentSub.status === 'suspended' ? 'suspended' : 'active',
+      durationDays: keepLifetime ? 0 : days,
+      isLifetime: keepLifetime,
+      activatedAt: Timestamp.fromMillis(nextActivatedAtMs),
+      expiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
+      trialEligible: false,
+      trialUsed: true,
+      trialStartedAt: currentSub.trialStartedAt
+        ? Timestamp.fromDate(new Date(currentSub.trialStartedAt))
+        : null,
+      trialExpiresAt: currentSub.trialExpiresAt
+        ? Timestamp.fromDate(new Date(currentSub.trialExpiresAt))
+        : null,
+      lastPaymentId: currentSub.lastPaymentId,
+      lastLicenseId: currentSub.lastLicenseId,
+      updatedAt: serverNow,
+    });
+
+    const histRef = db.collection('activationHistory').doc();
+    tx.create(histRef, {
+      uid: cleanUid,
+      type: 'license',
+      planId,
+      planName: keepLifetime ? LIFETIME_PLAN_NAME : `Admin Grant (+${days}d)`,
+      durationMs: keepLifetime ? 0 : days * DAY_MS,
+      previousExpiresAt: currentExpiryIso ? Timestamp.fromDate(new Date(currentExpiryIso)) : null,
+      newExpiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
+      sourceRef: params.note?.trim().slice(0, 80) || `admin:${params.adminUser.uid.slice(0, 8)}`,
+      createdAt: serverNow,
+    });
+
+    return {
+      isLifetime: keepLifetime,
+      days,
+      planName,
+      status: currentSub.status === 'suspended' ? 'suspended' : 'active',
+      expiresAtIso: nextExpiryMs === null ? null : new Date(nextExpiryMs).toISOString(),
+    };
+  });
+
+  await appendAuditLog(db, {
+    action: 'approved',
+    uid: cleanUid,
+    actorUid: params.adminUser.uid,
+    note: outcome.isLifetime
+      ? `Admin granted Unlimited (Lifetime) access${params.note ? `: ${params.note}` : '.'}`
+      : `Admin added +${days} day(s)${outcome.expiresAtIso ? ` (new expiry ${outcome.expiresAtIso})` : ''}${params.note ? ` — ${params.note}` : '.'}`,
+  });
+
+  await createNotification({
+    recipientUid: cleanUid,
+    recipientRole: 'customer',
+    type: 'licence_extended',
+    title: outcome.isLifetime ? 'Unlimited Access Granted' : 'Licence Extended',
+    message: outcome.isLifetime
+      ? 'An administrator granted your PHANTOM account Unlimited (Lifetime) access.'
+      : `An administrator added +${days} day${days === 1 ? '' : 's'} to your PHANTOM licence.`,
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
+  let reconnected = false;
+  if (outcome.status === 'active') {
+    await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
+      source: 'firebase',
+      active: true,
+      planName: outcome.planName,
+      expiresAt: outcome.expiresAtIso,
+      isLifetime: outcome.isLifetime,
+    });
+    reconnected = await params.hooks.reconnectCustomerIfLoaded(cleanUid);
+  }
+
+  return { ...outcome, reconnected };
 }
 
 export async function getAdminOverview() {
@@ -1215,6 +1641,7 @@ export async function getAdminOverview() {
         planId: typeof data.planId === 'string' ? data.planId : '',
         planName: typeof data.planName === 'string' ? data.planName : '',
         durationDays: typeof data.durationDays === 'number' ? data.durationDays : 30,
+        isLifetime: Boolean(data.isLifetime || data.planId === LIFETIME_PLAN_ID),
         status: (data.status === 'redeemed' || data.status === 'revoked'
           ? data.status
           : 'unused') as LicenseCodeRecord['status'],
@@ -1260,7 +1687,9 @@ export async function getAdminOverview() {
  * Background server-side expiration sweep: safely flips expired active subscriptions
  * to 'expired' and pauses the bot socket WITHOUT deleting WhatsApp credentials.
  */
-export async function runSubscriptionExpirySweep(baileys: BaileysManager): Promise<number> {
+export async function runSubscriptionExpirySweep(
+  hooks: CustomerSessionHooks | BaileysManager | null
+): Promise<number> {
   const db = getAdminFirestore();
   if (!db) return 0;
 
@@ -1272,10 +1701,16 @@ export async function runSubscriptionExpirySweep(baileys: BaileysManager): Promi
       .get();
 
     let expiredCount = 0;
+    const nowMs = Date.now();
     for (const docSnap of snap.docs) {
-      const sub = mapSubscriptionDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
-      const next = await expireSubscriptionIfNeeded(db, docSnap.id, sub, baileys);
-      if (next.status === 'expired' || next.status === 'trial_expired') expiredCount += 1;
+      const rawData = docSnap.data() as Record<string, unknown>;
+      const sub = mapSubscriptionDoc(docSnap.id, rawData);
+      const next = await expireSubscriptionIfNeeded(db, docSnap.id, sub, hooks);
+      if (next.status === 'expired' || next.status === 'trial_expired') {
+        expiredCount += 1;
+      } else {
+        await emitExpiryWarningNotificationIfNeeded(db, docSnap.id, next, rawData, nowMs);
+      }
     }
     return expiredCount;
   } catch {
@@ -1284,20 +1719,37 @@ export async function runSubscriptionExpirySweep(baileys: BaileysManager): Promi
 }
 
 /**
- * Checks whether a verified user currently has an active licence OR remaining one-time
- * 30-minute free trial (or is a verified admin) when Firebase Admin is configured.
- * Read-only status endpoints stay accessible so expired users can inspect state & renew.
+ * Checks whether a verified user is NOT suspended AND currently has an active licence OR
+ * remaining one-time 30-minute free trial (or is a verified admin).
+ * Account suspension is enforced independently of subscription expiry.
  */
 export async function checkPaidBotAccess(
   user: VerifiedRequestUser,
-  baileys: BaileysManager
+  hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<{ allowed: true } | { allowed: false; status: number; code: string; error: string }> {
   const db = getAdminFirestore();
   if (!db) {
     return { allowed: true };
   }
 
-  if (await isUserAdmin(user.uid)) {
+  // Always enforce account suspension separately from subscription status
+  const userSnap = await db.collection('users').doc(user.uid).get();
+  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+  const admin = await isUserAdmin(user.uid, user);
+  if (userData?.accountStatus === 'suspended' && !admin) {
+    const reason =
+      typeof userData.suspensionReason === 'string' && userData.suspensionReason.trim()
+        ? userData.suspensionReason.trim()
+        : 'Account suspended by administrator.';
+    return {
+      allowed: false,
+      status: 403,
+      code: 'ACCOUNT_SUSPENDED',
+      error: `Your account is suspended: ${reason}`,
+    };
+  }
+
+  if (admin) {
     return { allowed: true };
   }
 
@@ -1308,7 +1760,7 @@ export async function checkPaidBotAccess(
     user.uid,
     snap.exists ? (snap.data() as Record<string, unknown>) : undefined
   );
-  sub = await expireSubscriptionIfNeeded(db, user.uid, sub, baileys);
+  sub = await expireSubscriptionIfNeeded(db, user.uid, sub, hooks);
 
   if (sub.status === 'active' || sub.status === 'trial_active') {
     return { allowed: true };
@@ -1326,4 +1778,84 @@ export async function checkPaidBotAccess(
       : 'An active PHANTOM licence is required for this action.';
 
   return { allowed: false, status: 402, code: 'SUBSCRIPTION_REQUIRED', error: message };
+}
+
+/**
+ * Enforces strict eligibility for generating license codes:
+ * - Suspended accounts are always blocked.
+ * - Verified non-suspended admins are exempt from holding a personal paid license.
+ * - Any non-admin account must hold an active, non-expired license or trial.
+ */
+export async function checkCodeGenerationAccess(
+  user: VerifiedRequestUser,
+  hooks: CustomerSessionHooks | BaileysManager | null
+): Promise<
+  | { allowed: true; isAdmin: boolean; licenseActive: boolean }
+  | { allowed: false; status: number; code: string; error: string; isAdmin: boolean; licenseActive: boolean }
+> {
+  const db = getAdminFirestore();
+  if (!db) {
+    return {
+      allowed: false,
+      status: 503,
+      code: 'ADMIN_NOT_CONFIGURED',
+      error: 'License verification requires Firebase Admin credentials on the server.',
+      isAdmin: false,
+      licenseActive: false,
+    };
+  }
+
+  const [userSnap, admin, subSnap] = await Promise.all([
+    db.collection('users').doc(user.uid).get(),
+    isUserAdmin(user.uid, user),
+    db.collection('subscriptions').doc(user.uid).get(),
+  ]);
+
+  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+  if (userData?.accountStatus === 'suspended') {
+    const reason =
+      typeof userData.suspensionReason === 'string' && userData.suspensionReason.trim()
+        ? userData.suspensionReason.trim()
+        : 'Account suspended by administrator.';
+    return {
+      allowed: false,
+      status: 403,
+      code: 'ACCOUNT_SUSPENDED',
+      error: `Your account is suspended and cannot generate license codes: ${reason}`,
+      isAdmin: admin,
+      licenseActive: false,
+    };
+  }
+
+  let sub = mapSubscriptionDoc(
+    user.uid,
+    subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
+  );
+  sub = await expireSubscriptionIfNeeded(db, user.uid, sub, hooks);
+  const licenseActive = sub.status === 'active' || sub.status === 'trial_active';
+
+  // Verified non-suspended administrators are explicitly exempt from personal license requirement
+  if (admin) {
+    return { allowed: true, isAdmin: true, licenseActive };
+  }
+
+  if (licenseActive) {
+    return { allowed: true, isAdmin: false, licenseActive: true };
+  }
+
+  const reason =
+    sub.status === 'trial_expired'
+      ? 'Your 30-minute free trial has expired. An active PHANTOM license is required to generate license codes.'
+      : sub.status === 'expired'
+      ? 'Your PHANTOM license has expired. Renew your license before generating license codes.'
+      : 'An active, non-expired PHANTOM license is required to generate license codes.';
+
+  return {
+    allowed: false,
+    status: 403,
+    code: 'LICENSE_REQUIRED_FOR_CODES',
+    error: reason,
+    isAdmin: false,
+    licenseActive: false,
+  };
 }

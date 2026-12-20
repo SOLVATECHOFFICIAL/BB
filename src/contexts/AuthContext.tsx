@@ -39,6 +39,7 @@ export interface CustomerProfile {
   phoneNumberNormalized: string;
   role: 'customer' | 'admin';
   accountStatus: 'active' | 'pending_verification' | 'suspended';
+  suspensionReason?: string | null;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

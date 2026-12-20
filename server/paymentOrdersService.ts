@@ -1,0 +1,1002 @@
+import crypto from 'node:crypto';
+import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
+import {
+  getAdminFirestore,
+  isSuperAdminEmail,
+  isUserAdmin,
+  type VerifiedRequestUser,
+} from './firebaseAdmin.ts';
+import { createNotification } from './notificationService.ts';
+import {
+  DAY_MS,
+  LIFETIME_PLAN_ID,
+  PAYMENT_WINDOW_DURATION_MS,
+  PHANTOM_PRICING_PLANS,
+  calculateNextExpiryMs,
+  isPaymentWindowExpired,
+  resolveReinstatedSubscriptionStatus,
+  validatePaymentOrderSubmitInput,
+  type CustomerSubscription,
+  type PaymentOrder,
+  type PaymentOrderStatus,
+  type PaymentOrderSubmitInput,
+  type SuspensionHistoryEntry,
+} from '../src/utils/subscription.ts';
+
+export class PaymentOrderHttpError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface CustomerSessionHooks {
+  disconnectCustomerNonDestructive(uid: string): Promise<void>;
+  updateCustomerLicenseIfLoaded(uid: string, config: Record<string, unknown>): Promise<void>;
+  reconnectCustomerIfLoaded(uid: string): Promise<boolean>;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function toIso(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toDate' in value &&
+    typeof (value as { toDate?: unknown }).toDate === 'function'
+  ) {
+    return (value as { toDate: () => Date }).toDate().toISOString();
+  }
+  return null;
+}
+
+function requireDb(): Firestore {
+  const db = getAdminFirestore();
+  if (!db) {
+    throw new PaymentOrderHttpError(
+      503,
+      'ADMIN_NOT_CONFIGURED',
+      'Payment orders and account controls require Firebase Admin credentials on the server.'
+    );
+  }
+  return db;
+}
+
+function mapOrderDoc(id: string, data: Record<string, unknown>): PaymentOrder {
+  const status: PaymentOrderStatus =
+    data.status === 'pending' ||
+    data.status === 'approved' ||
+    data.status === 'rejected' ||
+    data.status === 'window_expired'
+      ? data.status
+      : 'awaiting_transfer';
+  return {
+    id,
+    uid: typeof data.uid === 'string' ? data.uid : '',
+    customerName: typeof data.customerName === 'string' ? data.customerName : '',
+    customerEmail: typeof data.customerEmail === 'string' ? data.customerEmail : '',
+    planId: typeof data.planId === 'string' ? data.planId : '',
+    planName: typeof data.planName === 'string' ? data.planName : '',
+    planDurationDays: typeof data.planDurationDays === 'number' ? data.planDurationDays : 30,
+    expectedAmount: typeof data.expectedAmount === 'number' ? data.expectedAmount : 0,
+    currency: typeof data.currency === 'string' ? data.currency : 'NGN',
+    status,
+    windowStartedAt: toIso(data.windowStartedAt) || new Date(0).toISOString(),
+    windowExpiresAt: toIso(data.windowExpiresAt) || new Date(0).toISOString(),
+    senderAccountName: typeof data.senderAccountName === 'string' ? data.senderAccountName : null,
+    senderName: typeof data.senderName === 'string' ? data.senderName : null,
+    senderBank: typeof data.senderBank === 'string' ? data.senderBank : null,
+    transactionReference:
+      typeof data.transactionReference === 'string' ? data.transactionReference : null,
+    submittedAt: toIso(data.submittedAt),
+    adminNote: typeof data.adminNote === 'string' ? data.adminNote : null,
+    rejectionReason: typeof data.rejectionReason === 'string' ? data.rejectionReason : null,
+    reviewedBy: typeof data.reviewedBy === 'string' ? data.reviewedBy : null,
+    reviewedAt: toIso(data.reviewedAt),
+    appliedToSubscription: Boolean(data.appliedToSubscription),
+    createdAt: toIso(data.createdAt),
+    updatedAt: toIso(data.updatedAt),
+  };
+}
+
+function mapSuspensionHistoryDoc(id: string, data: Record<string, unknown>): SuspensionHistoryEntry {
+  return {
+    id,
+    uid: typeof data.uid === 'string' ? data.uid : '',
+    action: data.action === 'reinstated' ? 'reinstated' : 'suspended',
+    reason: typeof data.reason === 'string' ? data.reason : '',
+    actorUid: typeof data.actorUid === 'string' ? data.actorUid : null,
+    createdAt: toIso(data.createdAt),
+  };
+}
+
+export async function isAccountSuspended(uid: string): Promise<{
+  suspended: boolean;
+  reason: string | null;
+  suspendedAt: string | null;
+}> {
+  const db = getAdminFirestore();
+  if (!db || !uid) return { suspended: false, reason: null, suspendedAt: null };
+  try {
+    const snap = await db.collection('users').doc(uid).get();
+    if (!snap.exists) return { suspended: false, reason: null, suspendedAt: null };
+    const data = snap.data() as Record<string, unknown>;
+    if (data.accountStatus === 'suspended') {
+      return {
+        suspended: true,
+        reason:
+          typeof data.suspensionReason === 'string' && data.suspensionReason.trim()
+            ? data.suspensionReason.trim()
+            : 'Account suspended by administrator.',
+        suspendedAt: toIso(data.suspendedAt),
+      };
+    }
+    return { suspended: false, reason: null, suspendedAt: null };
+  } catch {
+    return { suspended: false, reason: null, suspendedAt: null };
+  }
+}
+
+export async function createPaymentOrder(
+  user: VerifiedRequestUser,
+  planId: string
+): Promise<{ order: PaymentOrder; serverTime: string }> {
+  const db = requireDb();
+  const suspended = await isAccountSuspended(user.uid);
+  if (suspended.suspended) {
+    throw new PaymentOrderHttpError(
+      403,
+      'ACCOUNT_SUSPENDED',
+      `Your account is suspended: ${suspended.reason}`
+    );
+  }
+
+  const cleanPlanId = String(planId ?? '').trim();
+  if (!cleanPlanId) {
+    throw new PaymentOrderHttpError(400, 'INVALID_PLAN', 'Select a valid subscription plan.');
+  }
+  if (cleanPlanId === LIFETIME_PLAN_ID) {
+    throw new PaymentOrderHttpError(
+      403,
+      'PLAN_ADMIN_ONLY',
+      'Unlimited (Lifetime) access cannot be requested or purchased.'
+    );
+  }
+
+  const [planSnap, bankSnap, userSnap] = await Promise.all([
+    db.collection('subscriptionPlans').doc(cleanPlanId).get(),
+    db.doc('appConfig/paymentDetails').get(),
+    db.collection('users').doc(user.uid).get(),
+  ]);
+
+  const fallbackPlan = PHANTOM_PRICING_PLANS.find((p) => p.id === cleanPlanId) ?? null;
+  if (!planSnap.exists && !fallbackPlan) {
+    throw new PaymentOrderHttpError(
+      400,
+      'PLAN_NOT_CONFIGURED',
+      'Selected subscription plan has not been configured by the administrator.'
+    );
+  }
+  const planData = planSnap.exists
+    ? (planSnap.data() as Record<string, unknown>)
+    : ({
+        name: fallbackPlan!.name,
+        price: fallbackPlan!.price,
+        currency: fallbackPlan!.currency,
+        durationDays: fallbackPlan!.durationDays,
+        active: fallbackPlan!.active,
+      } as Record<string, unknown>);
+  if (!planData.active) {
+    throw new PaymentOrderHttpError(400, 'PLAN_INACTIVE', 'Selected plan is currently unavailable.');
+  }
+  const price = typeof planData.price === 'number' && Number.isFinite(planData.price) ? planData.price : 0;
+  if (price <= 0) {
+    throw new PaymentOrderHttpError(
+      400,
+      'PLAN_PRICE_UNSET',
+      'The administrator has not configured a price for this plan yet.'
+    );
+  }
+  if (!bankSnap.exists || !bankSnap.data()?.configured) {
+    throw new PaymentOrderHttpError(
+      400,
+      'BANK_DETAILS_UNCONFIGURED',
+      'Receiving account details have not been configured yet. Use the Manual Transfer button or try again shortly.'
+    );
+  }
+
+  const nowMs = Date.now();
+  // Expire any stale open awaiting_transfer orders for this customer (never deleting records)
+  const existingOpenSnap = await db
+    .collection('paymentOrders')
+    .where('uid', '==', user.uid)
+    .where('status', '==', 'awaiting_transfer')
+    .limit(20)
+    .get()
+    .catch(() => null);
+
+  if (existingOpenSnap && !existingOpenSnap.empty) {
+    const batch = db.batch();
+    let touched = 0;
+    for (const d of existingOpenSnap.docs) {
+      batch.update(d.ref, {
+        status: 'window_expired',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      touched += 1;
+    }
+    if (touched > 0) await batch.commit();
+  }
+
+  const userData = userSnap.data() as Record<string, unknown> | undefined;
+  const customerName =
+    typeof userData?.fullName === 'string' && userData.fullName.trim()
+      ? userData.fullName.trim()
+      : user.name || 'PHANTOM Customer';
+  const customerEmail =
+    typeof userData?.email === 'string' && userData.email.trim()
+      ? userData.email.trim()
+      : user.email || '';
+
+  const orderId = `ord_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  const orderRef = db.collection('paymentOrders').doc(orderId);
+  const windowExpiresMs = nowMs + PAYMENT_WINDOW_DURATION_MS;
+  const planName = typeof planData.name === 'string' ? planData.name : cleanPlanId;
+  const planDurationDays =
+    typeof planData.durationDays === 'number' && planData.durationDays > 0
+      ? Math.floor(planData.durationDays)
+      : 30;
+  const currency =
+    typeof planData.currency === 'string' && planData.currency.trim()
+      ? planData.currency.trim().toUpperCase()
+      : 'NGN';
+
+  await orderRef.create({
+    id: orderId,
+    uid: user.uid,
+    customerName,
+    customerEmail,
+    planId: cleanPlanId,
+    planName,
+    planDurationDays,
+    expectedAmount: price,
+    currency,
+    status: 'awaiting_transfer',
+    windowStartedAt: Timestamp.fromMillis(nowMs),
+    windowExpiresAt: Timestamp.fromMillis(windowExpiresMs),
+    senderAccountName: null,
+    senderName: null,
+    senderBank: null,
+    transactionReference: null,
+    referenceHash: null,
+    submittedAt: null,
+    adminNote: null,
+    rejectionReason: null,
+    reviewedBy: null,
+    reviewedAt: null,
+    appliedToSubscription: false,
+    createdAt: FieldValue.serverTimestamp(),
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  const saved = await orderRef.get();
+  return {
+    order: mapOrderDoc(saved.id, saved.data() as Record<string, unknown>),
+    serverTime: new Date(nowMs).toISOString(),
+  };
+}
+
+export async function getCustomerPaymentOrders(user: VerifiedRequestUser): Promise<{
+  orders: PaymentOrder[];
+  activeOrder: PaymentOrder | null;
+  serverTime: string;
+}> {
+  const db = getAdminFirestore();
+  const nowMs = Date.now();
+  if (!db) {
+    return { orders: [], activeOrder: null, serverTime: new Date(nowMs).toISOString() };
+  }
+
+  const snap = await db
+    .collection('paymentOrders')
+    .where('uid', '==', user.uid)
+    .orderBy('createdAt', 'desc')
+    .limit(50)
+    .get()
+    .catch(async () =>
+      db.collection('paymentOrders').where('uid', '==', user.uid).limit(50).get()
+    );
+
+  const orders: PaymentOrder[] = [];
+  const expiredBatch = db.batch();
+  let expiredCount = 0;
+
+  for (const d of snap.docs) {
+    const order = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
+    if (order.status === 'awaiting_transfer' && isPaymentWindowExpired(order.windowExpiresAt, nowMs)) {
+      order.status = 'window_expired';
+      expiredBatch.update(d.ref, {
+        status: 'window_expired',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      expiredCount += 1;
+    }
+    orders.push(order);
+  }
+  if (expiredCount > 0) {
+    await expiredBatch.commit().catch(() => undefined);
+  }
+
+  orders.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+  const activeOrder =
+    orders.find(
+      (o) => o.status === 'awaiting_transfer' && !isPaymentWindowExpired(o.windowExpiresAt, nowMs)
+    ) ?? null;
+
+  return { orders, activeOrder, serverTime: new Date(nowMs).toISOString() };
+}
+
+export async function submitPaymentOrderTransfer(
+  user: VerifiedRequestUser,
+  orderId: string,
+  input: PaymentOrderSubmitInput
+): Promise<PaymentOrder> {
+  const db = requireDb();
+  const suspended = await isAccountSuspended(user.uid);
+  if (suspended.suspended) {
+    throw new PaymentOrderHttpError(
+      403,
+      'ACCOUNT_SUSPENDED',
+      `Your account is suspended: ${suspended.reason}`
+    );
+  }
+
+  const validated = validatePaymentOrderSubmitInput(input);
+  if (!validated.valid) {
+    throw new PaymentOrderHttpError(400, 'INVALID_INPUT', validated.error);
+  }
+
+  const cleanOrderId = String(orderId ?? '').trim();
+  const orderRef = db.collection('paymentOrders').doc(cleanOrderId);
+  const nowMs = Date.now();
+  const referenceHash = validated.data.transactionReference
+    ? sha256Hex(validated.data.transactionReference)
+    : null;
+
+  const submittedOrder = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) {
+      throw new PaymentOrderHttpError(404, 'ORDER_NOT_FOUND', 'Payment order not found.');
+    }
+    const order = mapOrderDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (order.uid !== user.uid) {
+      throw new PaymentOrderHttpError(403, 'FORBIDDEN_ORDER', 'You do not own this payment order.');
+    }
+    if (order.status !== 'awaiting_transfer') {
+      throw new PaymentOrderHttpError(
+        409,
+        'ORDER_NOT_OPEN',
+        order.status === 'window_expired'
+          ? 'The 5-minute payment window has expired. Create a new payment order or contact support.'
+          : `This payment order is already ${order.status}.`
+      );
+    }
+    if (isPaymentWindowExpired(order.windowExpiresAt, nowMs)) {
+      tx.update(orderRef, {
+        status: 'window_expired',
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      throw new PaymentOrderHttpError(
+        410,
+        'PAYMENT_WINDOW_EXPIRED',
+        'The 5-minute payment transfer window has ended. Please start a new order or contact support.'
+      );
+    }
+
+    if (referenceHash) {
+      const refLock = db.collection('paymentReferences').doc(referenceHash);
+      const existingRef = await tx.get(refLock);
+      if (existingRef.exists) {
+        throw new PaymentOrderHttpError(
+          409,
+          'DUPLICATE_REFERENCE',
+          'This transaction reference has already been submitted.'
+        );
+      }
+      tx.create(refLock, {
+        referenceHash,
+        paymentId: cleanOrderId,
+        uid: user.uid,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    tx.update(orderRef, {
+      status: 'pending',
+      senderAccountName: validated.data.senderAccountName,
+      senderName: validated.data.senderName,
+      senderBank: validated.data.senderBank,
+      transactionReference: validated.data.transactionReference,
+      referenceHash,
+      submittedAt: Timestamp.fromMillis(nowMs),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    return order;
+  });
+
+  await db.collection('paymentAuditLogs').add({
+    action: 'submitted',
+    uid: user.uid,
+    actorUid: user.uid,
+    paymentId: cleanOrderId,
+    note: `OPay transfer submitted for ${submittedOrder.planName} (${submittedOrder.currency} ${submittedOrder.expectedAmount}).`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  await createNotification({
+    recipientRole: 'admin',
+    type: 'payment_submitted',
+    title: 'New OPay Payment Pending',
+    message: `${submittedOrder.customerName} submitted ${submittedOrder.currency} ${submittedOrder.expectedAmount.toLocaleString('en-US')} for ${submittedOrder.planName}.`,
+    severity: 'important',
+    linkTab: 'admin',
+  });
+
+  const updated = await orderRef.get();
+  return mapOrderDoc(updated.id, updated.data() as Record<string, unknown>);
+}
+
+export async function approvePaymentOrderByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  orderId: string;
+  note?: string;
+  hooks: CustomerSessionHooks;
+}) {
+  const db = requireDb();
+  const orderRef = db.collection('paymentOrders').doc(params.orderId);
+  const nowMs = Date.now();
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
+    if (!orderSnap.exists) {
+      throw new PaymentOrderHttpError(404, 'ORDER_NOT_FOUND', 'Payment order not found.');
+    }
+    const order = mapOrderDoc(orderSnap.id, orderSnap.data() as Record<string, unknown>);
+    if (order.status !== 'pending' || order.appliedToSubscription) {
+      throw new PaymentOrderHttpError(
+        409,
+        'ALREADY_PROCESSED',
+        `Payment order is already ${order.status} and cannot be approved again.`
+      );
+    }
+
+    const subRef = db.collection('subscriptions').doc(order.uid);
+    const subSnap = await tx.get(subRef);
+    const subData = subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined;
+    const currentStatus = (subData?.status as CustomerSubscription['status']) || 'none';
+    const currentExpiryIso =
+      currentStatus === 'trial_active'
+        ? toIso(subData?.trialExpiresAt) || toIso(subData?.expiresAt)
+        : toIso(subData?.expiresAt);
+    const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
+
+    const alreadyLifetime = Boolean(subData?.isLifetime) && currentStatus === 'active';
+    const nextExpiryMs = alreadyLifetime
+      ? null
+      : calculateNextExpiryMs({
+          nowMs,
+          currentStatus,
+          currentExpiresAtMs: currentExpiryMs,
+          durationDays: order.planDurationDays,
+        });
+    const nextActivatedAtMs =
+      (alreadyLifetime ||
+        ((currentStatus === 'active' || currentStatus === 'trial_active') &&
+          currentExpiryMs &&
+          currentExpiryMs > nowMs)) &&
+      toIso(subData?.activatedAt)
+        ? Date.parse(toIso(subData?.activatedAt)!)
+        : nowMs;
+
+    const noteText = params.note ? String(params.note).trim().slice(0, 500) : null;
+    const serverNow = FieldValue.serverTimestamp();
+
+    tx.update(orderRef, {
+      status: 'approved',
+      adminNote: noteText,
+      reviewedBy: params.adminUser.uid,
+      reviewedAt: serverNow,
+      appliedToSubscription: true,
+      updatedAt: serverNow,
+    });
+
+    tx.set(
+      subRef,
+      alreadyLifetime
+        ? {
+            uid: order.uid,
+            status: 'active',
+            isLifetime: true,
+            expiresAt: null,
+            trialEligible: false,
+            trialUsed: true,
+            lastPaymentId: order.id,
+            updatedAt: serverNow,
+          }
+        : {
+            uid: order.uid,
+            planId: order.planId,
+            planName: order.planName,
+            status: 'active',
+            durationDays: order.planDurationDays,
+            isLifetime: false,
+            activatedAt: Timestamp.fromMillis(nextActivatedAtMs),
+            expiresAt: Timestamp.fromMillis(nextExpiryMs!),
+            trialEligible: false,
+            trialUsed: true,
+            lastPaymentId: order.id,
+            updatedAt: serverNow,
+          },
+      { merge: true }
+    );
+
+    tx.create(db.collection('activationHistory').doc(), {
+      uid: order.uid,
+      type: 'payment',
+      planId: order.planId,
+      planName: alreadyLifetime ? `${order.planName} (Lifetime preserved)` : order.planName,
+      durationMs: alreadyLifetime ? 0 : Math.max(1, order.planDurationDays) * DAY_MS,
+      previousExpiresAt: currentExpiryIso ? Timestamp.fromDate(new Date(currentExpiryIso)) : null,
+      newExpiresAt: nextExpiryMs !== null ? Timestamp.fromMillis(nextExpiryMs) : null,
+      sourceRef: order.transactionReference || order.id,
+      createdAt: serverNow,
+    });
+
+    return {
+      orderId: order.id,
+      uid: order.uid,
+      planName: alreadyLifetime ? (subData?.planName as string) || order.planName : order.planName,
+      isLifetime: alreadyLifetime,
+      expiresAtIso: nextExpiryMs !== null ? new Date(nextExpiryMs).toISOString() : null,
+    };
+  });
+
+  await db.collection('paymentAuditLogs').add({
+    action: 'approved',
+    uid: outcome.uid,
+    actorUid: params.adminUser.uid,
+    paymentId: outcome.orderId,
+    note: outcome.isLifetime
+      ? `Approved OPay order for ${outcome.planName}; existing Lifetime access preserved.`
+      : `Approved OPay order for ${outcome.planName}; expires ${outcome.expiresAtIso}.`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  await createNotification({
+    recipientUid: outcome.uid,
+    recipientRole: 'customer',
+    type: 'payment_approved',
+    title: 'Payment Approved — Licence Active',
+    message: outcome.isLifetime
+      ? `Your payment was verified. Your ∞ Lifetime licence remains active.`
+      : `Your ${outcome.planName} payment was verified. Licence is active until ${new Date(
+          outcome.expiresAtIso!
+        ).toLocaleString()}.`,
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
+  // Check if customer is currently suspended before reconnecting worker
+  const susp = await isAccountSuspended(outcome.uid);
+  await params.hooks.updateCustomerLicenseIfLoaded(outcome.uid, {
+    source: 'firebase',
+    active: !susp.suspended,
+    planName: outcome.planName,
+    expiresAt: outcome.expiresAtIso,
+  });
+  const reconnected = susp.suspended
+    ? false
+    : await params.hooks.reconnectCustomerIfLoaded(outcome.uid);
+
+  return { ...outcome, reconnected };
+}
+
+export async function rejectPaymentOrderByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  orderId: string;
+  rejectionReason: string;
+}) {
+  const db = requireDb();
+  const orderRef = db.collection('paymentOrders').doc(params.orderId);
+  const reasonText =
+    String(params.rejectionReason ?? '').trim().slice(0, 500) ||
+    'Incoming OPay transfer could not be verified.';
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(orderRef);
+    if (!snap.exists) {
+      throw new PaymentOrderHttpError(404, 'ORDER_NOT_FOUND', 'Payment order not found.');
+    }
+    const order = mapOrderDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (order.status !== 'pending' || order.appliedToSubscription) {
+      throw new PaymentOrderHttpError(
+        409,
+        'ALREADY_PROCESSED',
+        `Payment order is already ${order.status}.`
+      );
+    }
+    tx.update(orderRef, {
+      status: 'rejected',
+      rejectionReason: reasonText,
+      adminNote: reasonText,
+      reviewedBy: params.adminUser.uid,
+      reviewedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return { orderId: order.id, uid: order.uid, planName: order.planName };
+  });
+
+  await db.collection('paymentAuditLogs').add({
+    action: 'rejected',
+    uid: outcome.uid,
+    actorUid: params.adminUser.uid,
+    paymentId: outcome.orderId,
+    note: reasonText,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  await createNotification({
+    recipientUid: outcome.uid,
+    recipientRole: 'customer',
+    type: 'payment_rejected',
+    title: 'Payment Rejected',
+    message: `Your payment for ${outcome.planName} was rejected: ${reasonText}`,
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
+  return outcome;
+}
+
+export async function suspendAccountByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+  reason: string;
+  hooks: CustomerSessionHooks;
+}): Promise<void> {
+  if (params.targetUid === params.adminUser.uid) {
+    throw new PaymentOrderHttpError(
+      400,
+      'SELF_SUSPEND_FORBIDDEN',
+      'Administrators cannot suspend their own account.'
+    );
+  }
+  const db = requireDb();
+  const userRef = db.collection('users').doc(params.targetUid);
+  const targetSnap = await userRef.get();
+  const targetData = targetSnap.exists ? (targetSnap.data() as Record<string, unknown>) : undefined;
+  const targetEmail = typeof targetData?.email === 'string' ? targetData.email : '';
+  const targetIsAdmin =
+    targetData?.role === 'admin' ||
+    isSuperAdminEmail(targetEmail) ||
+    (await isUserAdmin(params.targetUid));
+  if (targetIsAdmin) {
+    throw new PaymentOrderHttpError(
+      403,
+      'CANNOT_SUSPEND_ADMIN',
+      'Administrator accounts are protected and cannot be suspended.'
+    );
+  }
+
+  const reasonText =
+    String(params.reason ?? '').trim().slice(0, 500) ||
+    'Account suspended by administrator.';
+
+  const subRef = db.collection('subscriptions').doc(params.targetUid);
+  const histRef = db.collection('suspensionHistory').doc();
+
+  const batch = db.batch();
+  batch.set(
+    userRef,
+    {
+      accountStatus: 'suspended',
+      suspensionReason: reasonText,
+      suspendedAt: FieldValue.serverTimestamp(),
+      suspendedBy: params.adminUser.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+  // Keep expiresAt untouched so the licence countdown NEVER pauses or freezes!
+  batch.set(
+    subRef,
+    {
+      uid: params.targetUid,
+      suspendedReason: reasonText,
+      suspendedAt: FieldValue.serverTimestamp(),
+      suspendedBy: params.adminUser.uid,
+      updatedAt: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+  batch.create(histRef, {
+    uid: params.targetUid,
+    action: 'suspended',
+    reason: reasonText,
+    actorUid: params.adminUser.uid,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  await batch.commit();
+
+  await db.collection('paymentAuditLogs').add({
+    action: 'suspended',
+    uid: params.targetUid,
+    actorUid: params.adminUser.uid,
+    note: reasonText,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  await createNotification({
+    recipientUid: params.targetUid,
+    recipientRole: 'customer',
+    type: 'account_suspended',
+    title: 'Account Suspended',
+    message: `Your PHANTOM account has been suspended. Reason: ${reasonText}`,
+    severity: 'important',
+    linkTab: 'dashboard',
+  });
+
+  // Non-destructive disconnect: preserves customer credentials & encrypted R2 session backups
+  await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
+    source: 'firebase',
+    active: false,
+  });
+  await params.hooks.disconnectCustomerNonDestructive(params.targetUid);
+}
+
+export async function reinstateAccountByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+  note?: string;
+  hooks: CustomerSessionHooks;
+}): Promise<{ restoredStatus: string; reconnected: boolean }> {
+  const db = requireDb();
+  const noteText =
+    String(params.note ?? '').trim().slice(0, 500) ||
+    'Account reinstated by administrator.';
+
+  const userRef = db.collection('users').doc(params.targetUid);
+  const subRef = db.collection('subscriptions').doc(params.targetUid);
+  const nowMs = Date.now();
+
+  const restoredStatus = await db.runTransaction(async (tx) => {
+    const subSnap = await tx.get(subRef);
+    const subData = subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined;
+    const realStatus = subData
+      ? resolveReinstatedSubscriptionStatus(
+          {
+            planId: typeof subData.planId === 'string' ? subData.planId : null,
+            expiresAt: toIso(subData.expiresAt),
+            trialUsed: Boolean(subData.trialUsed),
+            trialExpiresAt: toIso(subData.trialExpiresAt),
+          },
+          nowMs
+        )
+      : 'none';
+
+    tx.set(
+      userRef,
+      {
+        accountStatus: 'active',
+        suspensionReason: null,
+        suspendedAt: null,
+        suspendedBy: null,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    if (subSnap.exists) {
+      tx.set(
+        subRef,
+        {
+          status: realStatus,
+          suspendedReason: null,
+          suspendedAt: null,
+          suspendedBy: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    tx.create(db.collection('suspensionHistory').doc(), {
+      uid: params.targetUid,
+      action: 'reinstated',
+      reason: noteText,
+      actorUid: params.adminUser.uid,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+    return realStatus;
+  });
+
+  await db.collection('paymentAuditLogs').add({
+    action: 'reinstated',
+    uid: params.targetUid,
+    actorUid: params.adminUser.uid,
+    note: `${noteText} (restored licence status: ${restoredStatus})`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  const hasActiveLicence = restoredStatus === 'active' || restoredStatus === 'trial_active';
+  await createNotification({
+    recipientUid: params.targetUid,
+    recipientRole: 'customer',
+    type: 'account_reinstated',
+    title: 'Account Reinstated',
+    message: hasActiveLicence
+      ? 'Your PHANTOM account has been reinstated. Access matches your remaining licence time.'
+      : 'Your PHANTOM account has been reinstated. Your previous licence has expired — renew to resume bot features.',
+    severity: 'important',
+    linkTab: hasActiveLicence ? 'dashboard' : 'subscription',
+  });
+
+  let reconnected = false;
+  if (hasActiveLicence) {
+    await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
+      source: 'firebase',
+      active: true,
+    });
+    reconnected = await params.hooks.reconnectCustomerIfLoaded(params.targetUid);
+  }
+
+  return { restoredStatus, reconnected };
+}
+
+export async function getAdminPaymentOrdersAndSuspensions(): Promise<{
+  paymentOrders: PaymentOrder[];
+  suspensionHistory: SuspensionHistoryEntry[];
+  customers: Array<{
+    uid: string;
+    fullName: string;
+    email: string;
+    phoneNumberNormalized: string;
+    role: string;
+    accountStatus: string;
+    suspensionReason: string | null;
+    subscriptionStatus: string;
+    planName: string | null;
+    isLifetime: boolean;
+    expiresAt: string | null;
+    trialExpiresAt: string | null;
+    hasSavedSession: boolean;
+    sessionRevoked: boolean;
+    createdAt: string | null;
+  }>;
+}> {
+  const db = requireDb();
+  const nowMs = Date.now();
+  const [ordersSnap, suspSnap, usersSnap, subsSnap, sessionsSnap] = await Promise.all([
+    db
+      .collection('paymentOrders')
+      .orderBy('createdAt', 'desc')
+      .limit(150)
+      .get()
+      .catch(async () => db.collection('paymentOrders').limit(150).get()),
+    db
+      .collection('suspensionHistory')
+      .orderBy('createdAt', 'desc')
+      .limit(100)
+      .get()
+      .catch(async () => db.collection('suspensionHistory').limit(100).get()),
+    db.collection('users').limit(300).get(),
+    db.collection('subscriptions').limit(300).get(),
+    db.collection('whatsappSessions').limit(300).get().catch(() => null),
+  ]);
+
+  const paymentOrders = ordersSnap.docs
+    .map((d) => {
+      const order = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
+      if (order.status === 'awaiting_transfer' && isPaymentWindowExpired(order.windowExpiresAt, nowMs)) {
+        order.status = 'window_expired';
+      }
+      return order;
+    })
+    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+  const suspensionHistory = suspSnap.docs
+    .map((d) => mapSuspensionHistoryDoc(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+  const subsByUid = new Map<string, Record<string, unknown>>();
+  for (const s of subsSnap.docs) {
+    subsByUid.set(s.id, s.data() as Record<string, unknown>);
+  }
+  const sessionsByUid = new Map<string, Record<string, unknown>>();
+  if (sessionsSnap) {
+    for (const sess of sessionsSnap.docs) {
+      sessionsByUid.set(sess.id, sess.data() as Record<string, unknown>);
+    }
+  }
+
+  const customers = usersSnap.docs.map((u) => {
+    const data = u.data() as Record<string, unknown>;
+    const sub = subsByUid.get(u.id);
+    const sess = sessionsByUid.get(u.id);
+    const email = typeof data.email === 'string' ? data.email : '';
+    const isAdminRow = data.role === 'admin' || isSuperAdminEmail(email);
+    return {
+      uid: u.id,
+      fullName: typeof data.fullName === 'string' ? data.fullName : '',
+      email,
+      phoneNumberNormalized:
+        typeof data.phoneNumberNormalized === 'string' ? data.phoneNumberNormalized : '',
+      role: isAdminRow ? 'admin' : typeof data.role === 'string' ? data.role : 'customer',
+      accountStatus: isAdminRow
+        ? 'active'
+        : typeof data.accountStatus === 'string'
+        ? data.accountStatus
+        : 'active',
+      suspensionReason: isAdminRow
+        ? null
+        : typeof data.suspensionReason === 'string'
+        ? data.suspensionReason
+        : null,
+      subscriptionStatus: isAdminRow
+        ? 'active'
+        : typeof sub?.status === 'string'
+        ? sub.status
+        : 'none',
+      planName: isAdminRow
+        ? 'Admin Unlimited'
+        : typeof sub?.planName === 'string'
+        ? sub.planName
+        : null,
+      isLifetime: isAdminRow ? true : Boolean(sub?.isLifetime),
+      expiresAt: isAdminRow ? null : toIso(sub?.expiresAt),
+      trialExpiresAt: isAdminRow ? null : toIso(sub?.trialExpiresAt),
+      hasSavedSession: Boolean(sess?.lastBackupAt || sess?.latestObjectKey),
+      sessionRevoked: Boolean(sess?.sessionRevoked),
+      createdAt: toIso(data.createdAt),
+    };
+  });
+
+  return { paymentOrders, suspensionHistory, customers };
+}
+
+export async function expireStalePaymentOrders(): Promise<number> {
+  const db = getAdminFirestore();
+  if (!db) return 0;
+  try {
+    const nowMs = Date.now();
+    const snap = await db
+      .collection('paymentOrders')
+      .where('status', '==', 'awaiting_transfer')
+      .limit(100)
+      .get();
+    const batch = db.batch();
+    let count = 0;
+    for (const d of snap.docs) {
+      const expIso = toIso(d.data()?.windowExpiresAt);
+      if (isPaymentWindowExpired(expIso, nowMs)) {
+        batch.update(d.ref, {
+          status: 'window_expired',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        count += 1;
+      }
+    }
+    if (count > 0) await batch.commit();
+    return count;
+  } catch {
+    return 0;
+  }
+}

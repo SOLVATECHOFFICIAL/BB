@@ -19,6 +19,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
+import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
 import {
   type UnwrappedViewOnceMedia,
   type VivMediaType,
@@ -345,39 +346,88 @@ export interface BotUpdateReport {
 
 type StateListener = (snapshot: WhatsAppStateSnapshot) => void;
 
-const AUTH_DIR = path.resolve(process.cwd(), '.baileys_auth');
-const SESSIONS_ARCHIVE_DIR = path.resolve(process.cwd(), '.baileys_sessions');
-const SESSIONS_INDEX_PATH = path.resolve(SESSIONS_ARCHIVE_DIR, 'index.json');
+export interface BaileysManagerOptions {
+  ownerUid?: string;
+  baseDir?: string;
+  autoInit?: boolean;
+}
+
+interface BaileysPaths {
+  AUTH_DIR: string;
+  SESSIONS_ARCHIVE_DIR: string;
+  SESSIONS_INDEX_PATH: string;
+  MSG_STORE_PATH: string;
+  VO_VAULT_PATH: string;
+  VIV_LOGS_PATH: string;
+  AUTO_REACT_CONFIG_PATH: string;
+  ANTI_DELETE_CONFIG_PATH: string;
+  ANTI_DELETE_LOGS_PATH: string;
+  ANTI_EDIT_CONFIG_PATH: string;
+  ANTI_EDIT_LOGS_PATH: string;
+  STATUS_AUTOMATION_CONFIG_PATH: string;
+  AUTO_REPLY_CONFIG_PATH: string;
+  GROUP_GREETINGS_CONFIG_PATH: string;
+  GROUP_PARTICIPANTS_SNAPSHOT_PATH: string;
+  GREETING_LEDGER_PATH: string;
+  GREETING_LOGS_PATH: string;
+  OFFLINE_BACKUP_CONFIG_PATH: string;
+  GROUP_SECURITY_CONFIG_PATH: string;
+  GROUP_SECURITY_LOGS_PATH: string;
+  SCHEDULED_STATUSES_PATH: string;
+  SPAM_SETTINGS_PATH: string;
+  LICENSE_CONFIG_PATH: string;
+  CONTACTS_CACHE_PATH: string;
+  DECRYPTED_MEDIA_DIR: string;
+  DECRYPTED_MEDIA_INDEX_PATH: string;
+  STICKER_ORIGINALS_DIR: string;
+  STICKER_ORIGINALS_INDEX_PATH: string;
+  PROFILE_PATH: string;
+}
+
+function createBaileysPaths(baseDir?: string): BaileysPaths {
+  const authDir = baseDir
+    ? path.resolve(baseDir, 'auth')
+    : path.resolve(process.cwd(), '.baileys_auth');
+  const archiveDir = baseDir
+    ? path.resolve(baseDir, 'sessions')
+    : path.resolve(process.cwd(), '.baileys_sessions');
+  return {
+    AUTH_DIR: authDir,
+    SESSIONS_ARCHIVE_DIR: archiveDir,
+    SESSIONS_INDEX_PATH: path.resolve(archiveDir, 'index.json'),
+    MSG_STORE_PATH: path.resolve(authDir, 'msg-store.json'),
+    VO_VAULT_PATH: path.resolve(authDir, 'vo-vault.json'),
+    VIV_LOGS_PATH: path.resolve(authDir, 'viv-logs.json'),
+    AUTO_REACT_CONFIG_PATH: path.resolve(authDir, 'auto-react.json'),
+    ANTI_DELETE_CONFIG_PATH: path.resolve(authDir, 'anti-delete.json'),
+    ANTI_DELETE_LOGS_PATH: path.resolve(authDir, 'anti-delete-logs.json'),
+    ANTI_EDIT_CONFIG_PATH: path.resolve(authDir, 'anti-edit.json'),
+    ANTI_EDIT_LOGS_PATH: path.resolve(authDir, 'anti-edit-logs.json'),
+    STATUS_AUTOMATION_CONFIG_PATH: path.resolve(authDir, 'status-automation.json'),
+    AUTO_REPLY_CONFIG_PATH: path.resolve(authDir, 'auto-reply.json'),
+    GROUP_GREETINGS_CONFIG_PATH: path.resolve(authDir, 'group-greetings.json'),
+    GROUP_PARTICIPANTS_SNAPSHOT_PATH: path.resolve(authDir, 'group-participants-snapshot.json'),
+    GREETING_LEDGER_PATH: path.resolve(authDir, 'greeting-ledger.json'),
+    GREETING_LOGS_PATH: path.resolve(authDir, 'greeting-logs.json'),
+    OFFLINE_BACKUP_CONFIG_PATH: path.resolve(authDir, 'offline-backup.json'),
+    GROUP_SECURITY_CONFIG_PATH: path.resolve(authDir, 'group-security.json'),
+    GROUP_SECURITY_LOGS_PATH: path.resolve(authDir, 'group-security-logs.json'),
+    SCHEDULED_STATUSES_PATH: path.resolve(authDir, 'scheduled-statuses.json'),
+    SPAM_SETTINGS_PATH: path.resolve(authDir, 'spam-settings.json'),
+    LICENSE_CONFIG_PATH: path.resolve(authDir, 'license-config.json'),
+    CONTACTS_CACHE_PATH: path.resolve(authDir, 'contacts.json'),
+    DECRYPTED_MEDIA_DIR: path.resolve(authDir, 'decrypted_media'),
+    DECRYPTED_MEDIA_INDEX_PATH: path.resolve(authDir, 'decrypted-media.json'),
+    STICKER_ORIGINALS_DIR: path.resolve(authDir, 'sticker_originals'),
+    STICKER_ORIGINALS_INDEX_PATH: path.resolve(authDir, 'sticker-originals.json'),
+    PROFILE_PATH: path.resolve(authDir, 'profile.json'),
+  };
+}
+
 const MAX_ARCHIVED_SESSIONS = 10;
 const SESSION_PROBE_TIMEOUT_MS = 8500;
-const MSG_STORE_PATH = path.resolve(AUTH_DIR, 'msg-store.json');
-const VO_VAULT_PATH = path.resolve(AUTH_DIR, 'vo-vault.json');
-const VIV_LOGS_PATH = path.resolve(AUTH_DIR, 'viv-logs.json');
-const AUTO_REACT_CONFIG_PATH = path.resolve(AUTH_DIR, 'auto-react.json');
-const ANTI_DELETE_CONFIG_PATH = path.resolve(AUTH_DIR, 'anti-delete.json');
-const ANTI_DELETE_LOGS_PATH = path.resolve(AUTH_DIR, 'anti-delete-logs.json');
-const ANTI_EDIT_CONFIG_PATH = path.resolve(AUTH_DIR, 'anti-edit.json');
-const ANTI_EDIT_LOGS_PATH = path.resolve(AUTH_DIR, 'anti-edit-logs.json');
-const STATUS_AUTOMATION_CONFIG_PATH = path.resolve(AUTH_DIR, 'status-automation.json');
-const AUTO_REPLY_CONFIG_PATH = path.resolve(AUTH_DIR, 'auto-reply.json');
-const GROUP_GREETINGS_CONFIG_PATH = path.resolve(AUTH_DIR, 'group-greetings.json');
-const GROUP_PARTICIPANTS_SNAPSHOT_PATH = path.resolve(AUTH_DIR, 'group-participants-snapshot.json');
-const GREETING_LEDGER_PATH = path.resolve(AUTH_DIR, 'greeting-ledger.json');
-const GREETING_LOGS_PATH = path.resolve(AUTH_DIR, 'greeting-logs.json');
-const OFFLINE_BACKUP_CONFIG_PATH = path.resolve(AUTH_DIR, 'offline-backup.json');
-const GROUP_SECURITY_CONFIG_PATH = path.resolve(AUTH_DIR, 'group-security.json');
-const GROUP_SECURITY_LOGS_PATH = path.resolve(AUTH_DIR, 'group-security-logs.json');
-const SCHEDULED_STATUSES_PATH = path.resolve(AUTH_DIR, 'scheduled-statuses.json');
-const SPAM_SETTINGS_PATH = path.resolve(AUTH_DIR, 'spam-settings.json');
-const LICENSE_CONFIG_PATH = path.resolve(AUTH_DIR, 'license-config.json');
 const MAX_GROUP_SECURITY_LOGS = 60;
 const MAX_SCHEDULED_STATUSES = 40;
-const CONTACTS_CACHE_PATH = path.resolve(AUTH_DIR, 'contacts.json');
-const DECRYPTED_MEDIA_DIR = path.resolve(AUTH_DIR, 'decrypted_media');
-const DECRYPTED_MEDIA_INDEX_PATH = path.resolve(AUTH_DIR, 'decrypted-media.json');
-const STICKER_ORIGINALS_DIR = path.resolve(AUTH_DIR, 'sticker_originals');
-const STICKER_ORIGINALS_INDEX_PATH = path.resolve(AUTH_DIR, 'sticker-originals.json');
-const PROFILE_PATH = path.resolve(AUTH_DIR, 'profile.json');
 const MAX_GREETING_LOGS = 50;
 const MAX_STORED_MESSAGES = 1200;
 const MAX_VAULT_MESSAGES = 2000;
@@ -396,7 +446,7 @@ const MAX_CONTACTS_CACHE = 3000;
 const logger = pino({ level: 'silent' });
 
 function browserLabelFor(profile: DeviceProfile): string {
-  return profile === 'android' ? 'Android · CipherBot' : 'Chrome · CipherBot';
+  return formatBrowserProfileLabel(profile);
 }
 
 function formatWhatsAppPairingError(code: string, text: string): string {
@@ -462,6 +512,9 @@ function isBotCommandText(text: string): boolean {
 }
 
 export class BaileysManager {
+  public readonly ownerUid: string;
+  private readonly paths: BaileysPaths;
+  private disposed = false;
   private sock: WASocket | null = null;
   private status: WhatsAppConnectionStatus = 'disconnected';
   private qrDataUrl: string | null = null;
@@ -471,13 +524,121 @@ export class BaileysManager {
   private connectedUser: { jid: string; name: string } | null = null;
   private hasSavedSession = false;
   private authStateUpdateListener: (() => void) | null = null;
+  private sessionLifecycleListener: {
+    onRevoked?: (reason: string) => void;
+    onConnected?: () => void;
+  } | null = null;
 
   public setAuthStateUpdateListener(listener: (() => void) | null): void {
     this.authStateUpdateListener = listener;
   }
 
+  public setSessionLifecycleListener(
+    listener: { onRevoked?: (reason: string) => void; onConnected?: () => void } | null
+  ): void {
+    this.sessionLifecycleListener = listener;
+  }
+
+  public async hasLocalRegisteredCreds(): Promise<boolean> {
+    const credsPath = path.resolve(this.paths.AUTH_DIR, 'creds.json');
+    if (!(await fileExists(credsPath))) return false;
+    try {
+      const raw = await fs.readFile(credsPath, 'utf8');
+      const parsed = JSON.parse(raw) as { registered?: boolean };
+      return Boolean(parsed.registered);
+    } catch {
+      return false;
+    }
+  }
+
+  public markRevokedFromMetadata(reason?: string | null): void {
+    this.hasSavedSession = false;
+    this.removedFromPhone = true;
+    this.status = 'disconnected';
+    this.pairingCode = null;
+    this.pairingTargetPhone = null;
+    this.pairingConfirmedByServer = false;
+    this.lastError =
+      reason?.trim() ||
+      'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing below using your registered phone number or QR code.';
+    this.emitState();
+  }
+
+  public getOwnerUid(): string {
+    return this.ownerUid;
+  }
+
   public getAuthDir(): string {
-    return AUTH_DIR;
+    return this.paths.AUTH_DIR;
+  }
+
+  public getArchiveDir(): string {
+    return this.paths.SESSIONS_ARCHIVE_DIR;
+  }
+
+  public async shutdown(): Promise<void> {
+    this.disposed = true;
+    this.manualDisconnect = true;
+    this.spamActiveAbort = true;
+    this.pendingStatusAbort = true;
+    if (this.statusSchedulerTimer) {
+      clearInterval(this.statusSchedulerTimer);
+      this.statusSchedulerTimer = null;
+    }
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.storePersistTimer) {
+      clearTimeout(this.storePersistTimer);
+      this.storePersistTimer = null;
+      await this.persistMessageStore().catch(() => undefined);
+    }
+    if (this.contactsPersistTimer) {
+      clearTimeout(this.contactsPersistTimer);
+      this.contactsPersistTimer = null;
+      await this.persistContactsCache().catch(() => undefined);
+    }
+    if (this.groupRefreshTimer) {
+      clearTimeout(this.groupRefreshTimer);
+      this.groupRefreshTimer = null;
+    }
+    for (const timer of this.pendingWarnLimitTimers.values()) clearTimeout(timer);
+    this.pendingWarnLimitTimers.clear();
+    for (const timer of this.greetingFlushTimers.values()) clearTimeout(timer);
+    this.greetingFlushTimers.clear();
+    this.listeners.clear();
+    this.authStateUpdateListener = null;
+    await this.teardownSocket(true).catch(() => undefined);
+  }
+
+  public async updateBotProfilePicture(customImagePath?: string): Promise<{ ok: boolean; detail: string }> {
+    const sock = this.sock;
+    const rawMeJid = this.connectedUser?.jid || sock?.user?.id;
+    if (!sock || !rawMeJid || !this.isSocketLive()) {
+      return { ok: false, detail: 'Connect WhatsApp first to update the bot profile picture.' };
+    }
+    const meJid = String(rawMeJid);
+    const targetPath = customImagePath
+      ? path.resolve(customImagePath)
+      : path.resolve(process.cwd(), PHANTOM_BRAND.logoRepoPath);
+    if (!isSafeWorkspaceSubdir(targetPath)) {
+      return { ok: false, detail: 'Invalid logo asset path.' };
+    }
+    const logoBuf = await fs.readFile(targetPath);
+    const normalizedJid = meJid ? normalizeOwnerDmJid(meJid) : meJid;
+    if (!normalizedJid) {
+      return { ok: false, detail: 'Valid WhatsApp Jid required.' };
+    }
+    await sock.updateProfilePicture(normalizedJid, logoBuf);
+    return {
+      ok: true,
+      detail: `WhatsApp profile picture updated to the official ${PHANTOM_BRAND.productName} logo.`,
+    };
   }
   private hasEverConnected = false;
   private savedSessions: SavedSessionSummary[] = [];
@@ -603,9 +764,13 @@ export class BaileysManager {
   private msgIdIndex = new Map<string, string>();
   private voVault = new Map<string, WAMessage>();
 
-  constructor() {
-    void this.initExistingSession();
-    this.startStatusScheduler();
+  constructor(options: BaileysManagerOptions = {}) {
+    this.ownerUid = options.ownerUid || 'default';
+    this.paths = createBaileysPaths(options.baseDir);
+    if (options.autoInit !== false) {
+      void this.initExistingSession();
+      this.startStatusScheduler();
+    }
   }
 
   private hasMessageMediaKey(msg: WAMessage | undefined | null): boolean {
@@ -623,8 +788,8 @@ export class BaileysManager {
 
   private async loadMessageStore(): Promise<void> {
     try {
-      if (await fileExists(VIV_LOGS_PATH)) {
-        const rawLogs = await fs.readFile(VIV_LOGS_PATH, 'utf8');
+      if (await fileExists(this.paths.VIV_LOGS_PATH)) {
+        const rawLogs = await fs.readFile(this.paths.VIV_LOGS_PATH, 'utf8');
         const parsedLogs = JSON.parse(rawLogs) as VivLogEntry[];
         if (Array.isArray(parsedLogs)) {
           this.vivLogs = parsedLogs.slice(0, 50);
@@ -636,8 +801,8 @@ export class BaileysManager {
 
     await this.reloadSavedConfigs();
     try {
-      if (await fileExists(ANTI_DELETE_LOGS_PATH)) {
-        const rawAdLogs = await fs.readFile(ANTI_DELETE_LOGS_PATH, 'utf8');
+      if (await fileExists(this.paths.ANTI_DELETE_LOGS_PATH)) {
+        const rawAdLogs = await fs.readFile(this.paths.ANTI_DELETE_LOGS_PATH, 'utf8');
         const parsedAdLogs = JSON.parse(rawAdLogs) as AntiDeleteLogEntry[];
         if (Array.isArray(parsedAdLogs)) {
           this.antiDeleteLogs = parsedAdLogs.slice(0, MAX_ANTI_DELETE_LOGS);
@@ -647,8 +812,8 @@ export class BaileysManager {
       // Ignore corrupt anti-delete logs
     }
     try {
-      if (await fileExists(ANTI_EDIT_LOGS_PATH)) {
-        const rawAeLogs = await fs.readFile(ANTI_EDIT_LOGS_PATH, 'utf8');
+      if (await fileExists(this.paths.ANTI_EDIT_LOGS_PATH)) {
+        const rawAeLogs = await fs.readFile(this.paths.ANTI_EDIT_LOGS_PATH, 'utf8');
         const parsedAeLogs = JSON.parse(rawAeLogs) as AntiEditLogEntry[];
         if (Array.isArray(parsedAeLogs)) {
           this.antiEditLogs = parsedAeLogs.slice(0, MAX_ANTI_EDIT_LOGS);
@@ -659,8 +824,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(DECRYPTED_MEDIA_INDEX_PATH)) {
-        const rawMedia = await fs.readFile(DECRYPTED_MEDIA_INDEX_PATH, 'utf8');
+      if (await fileExists(this.paths.DECRYPTED_MEDIA_INDEX_PATH)) {
+        const rawMedia = await fs.readFile(this.paths.DECRYPTED_MEDIA_INDEX_PATH, 'utf8');
         const parsedMedia = JSON.parse(rawMedia) as DecryptedMediaRecord[];
         if (Array.isArray(parsedMedia)) {
           const validMedia: DecryptedMediaRecord[] = [];
@@ -668,9 +833,9 @@ export class BaileysManager {
             if (!item?.id || !item?.filename || !/^[a-zA-Z0-9-]+$/.test(item.id)) {
               continue;
             }
-            const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(item.filename));
+            const safeFile = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(item.filename));
             if (
-              safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep) &&
+              safeFile.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep) &&
               (await fileExists(safeFile))
             ) {
               validMedia.push(item);
@@ -686,8 +851,8 @@ export class BaileysManager {
     await this.loadStickerOriginals();
 
     try {
-      if (await fileExists(VO_VAULT_PATH)) {
-        const rawVault = await fs.readFile(VO_VAULT_PATH, 'utf8');
+      if (await fileExists(this.paths.VO_VAULT_PATH)) {
+        const rawVault = await fs.readFile(this.paths.VO_VAULT_PATH, 'utf8');
         const vaultItems = JSON.parse(rawVault, BufferJSON.reviver) as WAMessage[];
         if (Array.isArray(vaultItems)) {
           for (const item of vaultItems) {
@@ -702,8 +867,8 @@ export class BaileysManager {
     }
 
     try {
-      if (!(await fileExists(MSG_STORE_PATH))) return;
-      const raw = await fs.readFile(MSG_STORE_PATH, 'utf8');
+      if (!(await fileExists(this.paths.MSG_STORE_PATH))) return;
+      const raw = await fs.readFile(this.paths.MSG_STORE_PATH, 'utf8');
       const items = JSON.parse(raw, BufferJSON.reviver) as WAMessage[];
       if (!Array.isArray(items)) return;
       for (const item of items) {
@@ -724,16 +889,16 @@ export class BaileysManager {
 
   private async persistMessageStore(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       const values = Array.from(this.msgStore.values());
       await fs.writeFile(
-        MSG_STORE_PATH,
+        this.paths.MSG_STORE_PATH,
         JSON.stringify(values, BufferJSON.replacer),
         'utf8'
       );
       const vaultValues = Array.from(this.voVault.values());
       await fs.writeFile(
-        VO_VAULT_PATH,
+        this.paths.VO_VAULT_PATH,
         JSON.stringify(vaultValues, BufferJSON.replacer),
         'utf8'
       );
@@ -744,8 +909,8 @@ export class BaileysManager {
 
   private async persistVivLogs(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
-      await fs.writeFile(VIV_LOGS_PATH, JSON.stringify(this.vivLogs), 'utf8');
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(this.paths.VIV_LOGS_PATH, JSON.stringify(this.vivLogs), 'utf8');
     } catch {
       // Ignore disk write issues
     }
@@ -753,9 +918,9 @@ export class BaileysManager {
 
   private async persistDecryptedMedia(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        DECRYPTED_MEDIA_INDEX_PATH,
+        this.paths.DECRYPTED_MEDIA_INDEX_PATH,
         JSON.stringify(this.decryptedMedia),
         'utf8'
       );
@@ -766,9 +931,9 @@ export class BaileysManager {
 
   private async persistAutoReactConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        AUTO_REACT_CONFIG_PATH,
+        this.paths.AUTO_REACT_CONFIG_PATH,
         JSON.stringify(this.autoReactConfig, null, 2),
         'utf8'
       );
@@ -779,9 +944,9 @@ export class BaileysManager {
 
   private async persistAntiDeleteConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        ANTI_DELETE_CONFIG_PATH,
+        this.paths.ANTI_DELETE_CONFIG_PATH,
         JSON.stringify(this.antiDeleteConfig, null, 2),
         'utf8'
       );
@@ -792,9 +957,9 @@ export class BaileysManager {
 
   private async persistAntiDeleteLogs(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        ANTI_DELETE_LOGS_PATH,
+        this.paths.ANTI_DELETE_LOGS_PATH,
         JSON.stringify(this.antiDeleteLogs),
         'utf8'
       );
@@ -813,9 +978,9 @@ export class BaileysManager {
 
   private async persistContactsCache(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        CONTACTS_CACHE_PATH,
+        this.paths.CONTACTS_CACHE_PATH,
         JSON.stringify({
           contacts: Array.from(this.contactDirectory.entries()),
           lidToPn: Array.from(this.lidToPn.entries()),
@@ -830,8 +995,8 @@ export class BaileysManager {
   private async saveDeviceProfile(profile: DeviceProfile): Promise<void> {
     this.deviceProfile = profile;
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
-      await fs.writeFile(PROFILE_PATH, JSON.stringify({ deviceProfile: profile }), 'utf8');
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(this.paths.PROFILE_PATH, JSON.stringify({ deviceProfile: profile }), 'utf8');
     } catch {
       // Ignore disk write issues
     }
@@ -1068,8 +1233,8 @@ export class BaileysManager {
     let hasEver = false;
 
     try {
-      if (await fileExists(SESSIONS_INDEX_PATH)) {
-        const raw = await fs.readFile(SESSIONS_INDEX_PATH, 'utf8');
+      if (await fileExists(this.paths.SESSIONS_INDEX_PATH)) {
+        const raw = await fs.readFile(this.paths.SESSIONS_INDEX_PATH, 'utf8');
         const parsed = JSON.parse(raw) as Partial<SessionsIndexData>;
         hasEver = Boolean(parsed.hasEverConnected);
         if (Array.isArray(parsed.sessions)) {
@@ -1085,11 +1250,11 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(SESSIONS_ARCHIVE_DIR)) {
-        const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+      if (await fileExists(this.paths.SESSIONS_ARCHIVE_DIR)) {
+        const entries = await fs.readdir(this.paths.SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
         for (const entry of entries) {
           if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
-          const folder = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          const folder = path.resolve(this.paths.SESSIONS_ARCHIVE_DIR, entry.name);
           const inspected = await this.inspectSessionDir(folder, 'archive', entry.name);
           if (!inspected) continue;
           const prev = byId.get(inspected.id);
@@ -1121,12 +1286,12 @@ export class BaileysManager {
 
   private async persistSessionsIndex(): Promise<void> {
     try {
-      await fs.mkdir(SESSIONS_ARCHIVE_DIR, { recursive: true });
+      await fs.mkdir(this.paths.SESSIONS_ARCHIVE_DIR, { recursive: true });
       const data: SessionsIndexData = {
         hasEverConnected: this.hasEverConnected || this.savedSessions.length > 0,
         sessions: this.savedSessions.slice(0, MAX_ARCHIVED_SESSIONS),
       };
-      await fs.writeFile(SESSIONS_INDEX_PATH, JSON.stringify(data, null, 2), 'utf8');
+      await fs.writeFile(this.paths.SESSIONS_INDEX_PATH, JSON.stringify(data, null, 2), 'utf8');
     } catch {
       // Ignore disk persistence errors
     }
@@ -1345,18 +1510,18 @@ export class BaileysManager {
     markExpired?: boolean;
     reason?: string;
   }): Promise<void> {
-    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    const credsPath = path.join(this.paths.AUTH_DIR, 'creds.json');
     if (!(await fileExists(credsPath))) return;
-    const inspected = await this.inspectSessionDir(AUTH_DIR, 'archive', 'current');
+    const inspected = await this.inspectSessionDir(this.paths.AUTH_DIR, 'archive', 'current');
     if (!inspected || !inspected.hasValidCreds) return;
 
-    const targetDir = path.resolve(SESSIONS_ARCHIVE_DIR, inspected.id);
+    const targetDir = path.resolve(this.paths.SESSIONS_ARCHIVE_DIR, inspected.id);
     if (!isSafeWorkspaceSubdir(targetDir)) return;
 
     try {
-      await fs.mkdir(SESSIONS_ARCHIVE_DIR, { recursive: true });
+      await fs.mkdir(this.paths.SESSIONS_ARCHIVE_DIR, { recursive: true });
       await fs.rm(targetDir, { recursive: true, force: true });
-      await this.copyDirFiles(AUTH_DIR, targetDir);
+      await this.copyDirFiles(this.paths.AUTH_DIR, targetDir);
 
       const nowIso = new Date().toISOString();
       const updatedEntry: SavedSessionSummary = {
@@ -1383,11 +1548,11 @@ export class BaileysManager {
 
       // Remove pruned archive folders
       const keepIds = new Set(this.savedSessions.map((s) => s.id));
-      const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+      const entries = await fs.readdir(this.paths.SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
         if (!keepIds.has(entry.name)) {
-          const oldDir = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          const oldDir = path.resolve(this.paths.SESSIONS_ARCHIVE_DIR, entry.name);
           if (isSafeWorkspaceSubdir(oldDir)) {
             await fs.rm(oldDir, { recursive: true, force: true }).catch(() => undefined);
           }
@@ -1409,7 +1574,7 @@ export class BaileysManager {
     canReconnectWithoutCode: boolean;
   }> {
     const probeDir = path.resolve(
-      SESSIONS_ARCHIVE_DIR,
+      this.paths.SESSIONS_ARCHIVE_DIR,
       `.probe-${crypto.randomUUID().slice(0, 8)}`
     );
     let probeSock: WASocket | null = null;
@@ -1463,7 +1628,7 @@ export class BaileysManager {
           logger,
           browser:
             deviceProfile === 'android'
-              ? Browsers.android('CipherBot')
+              ? Browsers.android(PHANTOM_BRAND.productName)
               : Browsers.ubuntu('Chrome'),
           printQRInTerminal: false,
           markOnlineOnConnect: false,
@@ -1559,18 +1724,18 @@ export class BaileysManager {
       const candidateMap = new Map<string, { summary: SavedSessionSummary; dir: string }>();
 
       // 1. Inspect active .baileys_auth directory first
-      const activeInspected = await this.inspectSessionDir(AUTH_DIR, 'active', 'active_session');
+      const activeInspected = await this.inspectSessionDir(this.paths.AUTH_DIR, 'active', 'active_session');
       if (activeInspected) {
-        candidateMap.set(activeInspected.id, { summary: activeInspected, dir: AUTH_DIR });
+        candidateMap.set(activeInspected.id, { summary: activeInspected, dir: this.paths.AUTH_DIR });
         this.hasEverConnected = true;
       }
 
       // 2. Inspect every archived directory inside .baileys_sessions/
-      if (await fileExists(SESSIONS_ARCHIVE_DIR)) {
-        const entries = await fs.readdir(SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
+      if (await fileExists(this.paths.SESSIONS_ARCHIVE_DIR)) {
+        const entries = await fs.readdir(this.paths.SESSIONS_ARCHIVE_DIR, { withFileTypes: true });
         for (const entry of entries) {
           if (!entry.isDirectory() || entry.name.startsWith('.probe-')) continue;
-          const folder = path.resolve(SESSIONS_ARCHIVE_DIR, entry.name);
+          const folder = path.resolve(this.paths.SESSIONS_ARCHIVE_DIR, entry.name);
           const inspected = await this.inspectSessionDir(folder, 'archive', entry.name);
           if (!inspected) continue;
           this.hasEverConnected = true;
@@ -1648,8 +1813,8 @@ export class BaileysManager {
     sessionId: string
   ): Promise<WhatsAppStateSnapshot> {
     const cleanId = sessionId.trim();
-    const archiveDir = path.resolve(SESSIONS_ARCHIVE_DIR, cleanId);
-    const activeInspected = await this.inspectSessionDir(AUTH_DIR, 'active', 'active_session');
+    const archiveDir = path.resolve(this.paths.SESSIONS_ARCHIVE_DIR, cleanId);
+    const activeInspected = await this.inspectSessionDir(this.paths.AUTH_DIR, 'active', 'active_session');
     const isActiveMatch = activeInspected?.id === cleanId;
 
     if (isActiveMatch && this.isSocketLive() && this.sock) {
@@ -1661,7 +1826,7 @@ export class BaileysManager {
       throw new Error('Saved WhatsApp connection not found on disk.');
     }
 
-    // Preserve whatever valid session is currently in AUTH_DIR before swapping
+    // Preserve whatever valid session is currently in this.paths.AUTH_DIR before swapping
     if (activeInspected?.hasValidCreds && !isActiveMatch) {
       await this.backupCurrentSession();
     }
@@ -1678,15 +1843,15 @@ export class BaileysManager {
     await this.teardownSocket();
 
     if (!isActiveMatch) {
-      // Replace AUTH_DIR contents with the chosen archived session backup
-      if (isSafeWorkspaceSubdir(AUTH_DIR)) {
-        await fs.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => undefined);
+      // Replace this.paths.AUTH_DIR contents with the chosen archived session backup
+      if (isSafeWorkspaceSubdir(this.paths.AUTH_DIR)) {
+        await fs.rm(this.paths.AUTH_DIR, { recursive: true, force: true }).catch(() => undefined);
       }
-      await this.copyDirFiles(archiveDir, AUTH_DIR);
+      await this.copyDirFiles(archiveDir, this.paths.AUTH_DIR);
       await this.loadMessageStore();
     }
 
-    const restoredProfilePath = path.join(AUTH_DIR, 'profile.json');
+    const restoredProfilePath = path.join(this.paths.AUTH_DIR, 'profile.json');
     if (await fileExists(restoredProfilePath)) {
       try {
         const parsedProfile = JSON.parse(await fs.readFile(restoredProfilePath, 'utf8')) as {
@@ -1709,10 +1874,10 @@ export class BaileysManager {
   private async initExistingSession(): Promise<void> {
     await this.loadMessageStore();
     await this.loadSessionsIndex();
-    const credsPath = path.resolve(AUTH_DIR, 'creds.json');
-    if (await fileExists(PROFILE_PATH)) {
+    const credsPath = path.resolve(this.paths.AUTH_DIR, 'creds.json');
+    if (await fileExists(this.paths.PROFILE_PATH)) {
       try {
-        const rawProfile = await fs.readFile(PROFILE_PATH, 'utf8');
+        const rawProfile = await fs.readFile(this.paths.PROFILE_PATH, 'utf8');
         const parsedProfile = JSON.parse(rawProfile) as { deviceProfile?: string };
         if (parsedProfile.deviceProfile === 'android' || parsedProfile.deviceProfile === 'ubuntu') {
           this.deviceProfile = parsedProfile.deviceProfile;
@@ -1881,8 +2046,8 @@ export class BaileysManager {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const ext = this.extensionForMedia(params.mediaType, params.mimetype);
     const filename = `viewonce-${id}.${ext}`;
-    await fs.mkdir(DECRYPTED_MEDIA_DIR, { recursive: true });
-    const filePath = path.resolve(DECRYPTED_MEDIA_DIR, filename);
+    await fs.mkdir(this.paths.DECRYPTED_MEDIA_DIR, { recursive: true });
+    const filePath = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, filename);
     await fs.writeFile(filePath, params.buffer);
 
     const record: DecryptedMediaRecord = {
@@ -1906,8 +2071,8 @@ export class BaileysManager {
     this.decryptedMedia = next.slice(0, MAX_DECRYPTED_MEDIA);
 
     for (const oldItem of pruned) {
-      const oldPath = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(oldItem.filename));
-      if (oldPath.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) {
+      const oldPath = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(oldItem.filename));
+      if (oldPath.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep)) {
         await fs.unlink(oldPath).catch(() => {});
       }
     }
@@ -1937,8 +2102,8 @@ export class BaileysManager {
     if (!/^[a-zA-Z0-9-]+$/.test(mediaId)) return null;
     const record = this.decryptedMedia.find((item) => item.id === mediaId);
     if (!record) return null;
-    const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(record.filename));
-    if (!safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) return null;
+    const safeFile = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(record.filename));
+    if (!safeFile.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep)) return null;
     if (!(await fileExists(safeFile))) return null;
     return {
       filePath: safeFile,
@@ -1954,8 +2119,8 @@ export class BaileysManager {
     const target = this.decryptedMedia.find((item) => item.id === mediaId);
     if (target) {
       this.decryptedMedia = this.decryptedMedia.filter((item) => item.id !== mediaId);
-      const safeFile = path.resolve(DECRYPTED_MEDIA_DIR, path.basename(target.filename));
-      if (safeFile.startsWith(DECRYPTED_MEDIA_DIR + path.sep)) {
+      const safeFile = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(target.filename));
+      if (safeFile.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep)) {
         await fs.unlink(safeFile).catch(() => {});
       }
       await this.persistDecryptedMedia();
@@ -2015,7 +2180,7 @@ export class BaileysManager {
   }
 
   private async wipeAuthDir(): Promise<void> {
-    const resolved = path.resolve(AUTH_DIR);
+    const resolved = path.resolve(this.paths.AUTH_DIR);
     if (!resolved.startsWith(path.resolve(process.cwd()) + path.sep)) {
       return;
     }
@@ -2304,7 +2469,7 @@ export class BaileysManager {
   }
 
   public async reconnect(): Promise<WhatsAppStateSnapshot> {
-    const credsPath = path.resolve(AUTH_DIR, 'creds.json');
+    const credsPath = path.resolve(this.paths.AUTH_DIR, 'creds.json');
     let registered = false;
     if (await fileExists(credsPath)) {
       try {
@@ -2349,7 +2514,7 @@ export class BaileysManager {
     }
     if (resetAuth && this.sock && this.status === 'connected') {
       try {
-        await this.sock.logout('Disconnected from CipherBot');
+        await this.sock.logout('Disconnected from PHANTOM');
       } catch {
         // Continue teardown if logout times out
       }
@@ -2542,8 +2707,8 @@ export class BaileysManager {
     this.lastError = null;
     this.emitState();
 
-    await fs.mkdir(AUTH_DIR, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(this.paths.AUTH_DIR);
     this.hasSavedSession = Boolean(state.creds?.registered);
 
     let version: [number, number, number] | undefined;
@@ -2562,7 +2727,7 @@ export class BaileysManager {
       logger,
       browser:
         this.deviceProfile === 'android'
-          ? Browsers.android('CipherBot')
+          ? Browsers.android(PHANTOM_BRAND.productName)
           : Browsers.ubuntu('Chrome'),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
@@ -2772,6 +2937,7 @@ export class BaileysManager {
           name: sock.user?.name || ownerJid.split('@')[0] || 'WhatsApp User',
         };
         this.emitState();
+        this.sessionLifecycleListener?.onConnected?.();
         void this.backupCurrentSession();
 
         // Automatically load all groups (both Admin and Member) on connect & diff missed joins/leaves
@@ -2824,8 +2990,10 @@ export class BaileysManager {
           this.pairingTargetPhone = null;
           this.pairingConfirmedByServer = false;
           this.lastError =
-            'Device was removed from WhatsApp on your phone. Re-pair with Phone Code or QR Code below.';
+            'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing below using your registered phone number or QR code.';
+          this.hasSavedSession = false;
           this.emitState();
+          this.sessionLifecycleListener?.onRevoked?.(this.lastError);
           this.settlePendingPairingError(new Error(this.lastError));
           return;
         }
@@ -2842,6 +3010,7 @@ export class BaileysManager {
             options.mode === 'pairing' && this.pendingPairingPhone && this.pendingPairingReject
           );
           this.reconnectTimer = setTimeout(() => {
+            if (this.disposed) return;
             if (mySeq === this.sessionSeq && !this.manualDisconnect) {
               void this.startSocket(
                 stillWaitingForPairingQr
@@ -4424,7 +4593,7 @@ export class BaileysManager {
       try {
         const logoPath = path.resolve(
           process.cwd(),
-          'src/assets/images/cipherbot_logo_1797759963306.jpg'
+          PHANTOM_BRAND.logoRepoPath
         );
         const logoBuf = await fs.readFile(logoPath);
         sent = await sock.sendMessage(chatJid, {
@@ -4611,7 +4780,7 @@ export class BaileysManager {
         messageType: 'other',
         dmStatus: 'skipped',
         status: 'missing',
-        error: 'Original message was not cached before deletion (sent before CipherBot connected).',
+        error: 'Original message was not cached before deletion (sent before PHANTOM connected).',
       });
       return;
     }
@@ -4806,8 +4975,8 @@ export class BaileysManager {
 
   private async reloadSavedConfigs(): Promise<void> {
     try {
-      if (await fileExists(AUTO_REACT_CONFIG_PATH)) {
-        const rawConfig = await fs.readFile(AUTO_REACT_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.AUTO_REACT_CONFIG_PATH)) {
+        const rawConfig = await fs.readFile(this.paths.AUTO_REACT_CONFIG_PATH, 'utf8');
         const parsedConfig = JSON.parse(rawConfig) as Partial<AutoReactConfig>;
         const emojis = Array.isArray(parsedConfig?.emojis)
           ? parseEmojiPool(parsedConfig.emojis, MAX_AUTO_REACT_EMOJIS)
@@ -4830,8 +4999,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(ANTI_DELETE_CONFIG_PATH)) {
-        const rawAd = await fs.readFile(ANTI_DELETE_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.ANTI_DELETE_CONFIG_PATH)) {
+        const rawAd = await fs.readFile(this.paths.ANTI_DELETE_CONFIG_PATH, 'utf8');
         const parsedAd = JSON.parse(rawAd) as Partial<AntiDeleteConfig>;
         const groups: Record<string, boolean> = {};
         if (parsedAd?.groups && typeof parsedAd.groups === 'object') {
@@ -4850,8 +5019,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(ANTI_EDIT_CONFIG_PATH)) {
-        const rawAe = await fs.readFile(ANTI_EDIT_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.ANTI_EDIT_CONFIG_PATH)) {
+        const rawAe = await fs.readFile(this.paths.ANTI_EDIT_CONFIG_PATH, 'utf8');
         const parsedAe = JSON.parse(rawAe) as Partial<AntiEditConfig>;
         const groups: Record<string, boolean> = {};
         if (parsedAe?.groups && typeof parsedAe.groups === 'object') {
@@ -4870,8 +5039,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(STATUS_AUTOMATION_CONFIG_PATH)) {
-        const rawSt = await fs.readFile(STATUS_AUTOMATION_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.STATUS_AUTOMATION_CONFIG_PATH)) {
+        const rawSt = await fs.readFile(this.paths.STATUS_AUTOMATION_CONFIG_PATH, 'utf8');
         const parsedSt = JSON.parse(rawSt) as Partial<StatusAutomationConfig>;
         this.statusAutomationConfig = sanitizeStatusAutomationConfig(
           parsedSt,
@@ -4883,8 +5052,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(AUTO_REPLY_CONFIG_PATH)) {
-        const rawAr = await fs.readFile(AUTO_REPLY_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.AUTO_REPLY_CONFIG_PATH)) {
+        const rawAr = await fs.readFile(this.paths.AUTO_REPLY_CONFIG_PATH, 'utf8');
         this.autoReplyConfig = sanitizeAutoReplyConfig(JSON.parse(rawAr));
       }
     } catch {
@@ -4892,8 +5061,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GROUP_GREETINGS_CONFIG_PATH)) {
-        const rawGg = await fs.readFile(GROUP_GREETINGS_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.GROUP_GREETINGS_CONFIG_PATH)) {
+        const rawGg = await fs.readFile(this.paths.GROUP_GREETINGS_CONFIG_PATH, 'utf8');
         this.groupGreetingsConfig = sanitizeGroupGreetingsConfig(JSON.parse(rawGg));
       }
     } catch {
@@ -4901,8 +5070,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GROUP_PARTICIPANTS_SNAPSHOT_PATH)) {
-        const rawSnap = await fs.readFile(GROUP_PARTICIPANTS_SNAPSHOT_PATH, 'utf8');
+      if (await fileExists(this.paths.GROUP_PARTICIPANTS_SNAPSHOT_PATH)) {
+        const rawSnap = await fs.readFile(this.paths.GROUP_PARTICIPANTS_SNAPSHOT_PATH, 'utf8');
         const parsedSnap = JSON.parse(rawSnap) as Record<string, string[]>;
         if (parsedSnap && typeof parsedSnap === 'object') {
           this.groupParticipantsSnapshot = parsedSnap;
@@ -4913,8 +5082,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GREETING_LEDGER_PATH)) {
-        const rawLedger = await fs.readFile(GREETING_LEDGER_PATH, 'utf8');
+      if (await fileExists(this.paths.GREETING_LEDGER_PATH)) {
+        const rawLedger = await fs.readFile(this.paths.GREETING_LEDGER_PATH, 'utf8');
         const parsedLedger = JSON.parse(rawLedger) as GreetingSyncLedgerEntry[];
         if (Array.isArray(parsedLedger)) {
           this.greetingLedger = pruneGreetingLedger(parsedLedger);
@@ -4925,8 +5094,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GREETING_LOGS_PATH)) {
-        const rawGLogs = await fs.readFile(GREETING_LOGS_PATH, 'utf8');
+      if (await fileExists(this.paths.GREETING_LOGS_PATH)) {
+        const rawGLogs = await fs.readFile(this.paths.GREETING_LOGS_PATH, 'utf8');
         const parsedGLogs = JSON.parse(rawGLogs) as GreetingLogEntry[];
         if (Array.isArray(parsedGLogs)) {
           this.greetingLogs = parsedGLogs.slice(0, MAX_GREETING_LOGS);
@@ -4937,8 +5106,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(OFFLINE_BACKUP_CONFIG_PATH)) {
-        const rawBk = await fs.readFile(OFFLINE_BACKUP_CONFIG_PATH, 'utf8');
+      if (await fileExists(this.paths.OFFLINE_BACKUP_CONFIG_PATH)) {
+        const rawBk = await fs.readFile(this.paths.OFFLINE_BACKUP_CONFIG_PATH, 'utf8');
         this.offlineBackupConfig = sanitizeOfflineBackupConfig(JSON.parse(rawBk));
       }
     } catch {
@@ -4946,9 +5115,9 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GROUP_SECURITY_CONFIG_PATH)) {
+      if (await fileExists(this.paths.GROUP_SECURITY_CONFIG_PATH)) {
         this.groupSecurityConfig = sanitizeGroupSecurityConfig(
-          JSON.parse(await fs.readFile(GROUP_SECURITY_CONFIG_PATH, 'utf8'))
+          JSON.parse(await fs.readFile(this.paths.GROUP_SECURITY_CONFIG_PATH, 'utf8'))
         );
       }
     } catch {
@@ -4956,8 +5125,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(GROUP_SECURITY_LOGS_PATH)) {
-        const parsed = JSON.parse(await fs.readFile(GROUP_SECURITY_LOGS_PATH, 'utf8'));
+      if (await fileExists(this.paths.GROUP_SECURITY_LOGS_PATH)) {
+        const parsed = JSON.parse(await fs.readFile(this.paths.GROUP_SECURITY_LOGS_PATH, 'utf8'));
         if (Array.isArray(parsed)) {
           this.groupSecurityLogs = parsed.slice(0, MAX_GROUP_SECURITY_LOGS);
         }
@@ -4967,8 +5136,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(SCHEDULED_STATUSES_PATH)) {
-        const parsed = JSON.parse(await fs.readFile(SCHEDULED_STATUSES_PATH, 'utf8'));
+      if (await fileExists(this.paths.SCHEDULED_STATUSES_PATH)) {
+        const parsed = JSON.parse(await fs.readFile(this.paths.SCHEDULED_STATUSES_PATH, 'utf8'));
         if (Array.isArray(parsed)) {
           this.scheduledStatuses = parsed.slice(0, MAX_SCHEDULED_STATUSES);
         }
@@ -4978,8 +5147,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(SPAM_SETTINGS_PATH)) {
-        const parsed = JSON.parse(await fs.readFile(SPAM_SETTINGS_PATH, 'utf8')) as Partial<SpamSettings>;
+      if (await fileExists(this.paths.SPAM_SETTINGS_PATH)) {
+        const parsed = JSON.parse(await fs.readFile(this.paths.SPAM_SETTINGS_PATH, 'utf8')) as Partial<SpamSettings>;
         this.spamSettings = {
           delayMs: clampSpamDelayMs(Number(parsed.delayMs)),
           maxCount: DEFAULT_SPAM_SETTINGS.maxCount,
@@ -4991,9 +5160,9 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(LICENSE_CONFIG_PATH)) {
+      if (await fileExists(this.paths.LICENSE_CONFIG_PATH)) {
         this.licenseConfig = sanitizeLicenseConfig(
-          JSON.parse(await fs.readFile(LICENSE_CONFIG_PATH, 'utf8'))
+          JSON.parse(await fs.readFile(this.paths.LICENSE_CONFIG_PATH, 'utf8'))
         );
       }
     } catch {
@@ -5001,8 +5170,8 @@ export class BaileysManager {
     }
 
     try {
-      if (await fileExists(CONTACTS_CACHE_PATH)) {
-        const rawContacts = await fs.readFile(CONTACTS_CACHE_PATH, 'utf8');
+      if (await fileExists(this.paths.CONTACTS_CACHE_PATH)) {
+        const rawContacts = await fs.readFile(this.paths.CONTACTS_CACHE_PATH, 'utf8');
         const parsedContacts = JSON.parse(rawContacts) as {
           contacts?: Array<[string, ContactDirectoryEntry]>;
           lidToPn?: Array<[string, string]>;
@@ -5371,9 +5540,9 @@ export class BaileysManager {
 
   private async persistAntiEditConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        ANTI_EDIT_CONFIG_PATH,
+        this.paths.ANTI_EDIT_CONFIG_PATH,
         JSON.stringify(this.antiEditConfig, null, 2),
         'utf8'
       );
@@ -5384,9 +5553,9 @@ export class BaileysManager {
 
   private async persistAntiEditLogs(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        ANTI_EDIT_LOGS_PATH,
+        this.paths.ANTI_EDIT_LOGS_PATH,
         JSON.stringify(this.antiEditLogs),
         'utf8'
       );
@@ -5397,9 +5566,9 @@ export class BaileysManager {
 
   private async persistStatusAutomationConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        STATUS_AUTOMATION_CONFIG_PATH,
+        this.paths.STATUS_AUTOMATION_CONFIG_PATH,
         JSON.stringify(this.statusAutomationConfig, null, 2),
         'utf8'
       );
@@ -5505,9 +5674,9 @@ export class BaileysManager {
 
   private async persistAutoReplyConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        AUTO_REPLY_CONFIG_PATH,
+        this.paths.AUTO_REPLY_CONFIG_PATH,
         JSON.stringify(this.autoReplyConfig, null, 2),
         'utf8'
       );
@@ -5631,9 +5800,9 @@ export class BaileysManager {
 
   private async persistGroupGreetingsConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        GROUP_GREETINGS_CONFIG_PATH,
+        this.paths.GROUP_GREETINGS_CONFIG_PATH,
         JSON.stringify(this.groupGreetingsConfig, null, 2),
         'utf8'
       );
@@ -5644,9 +5813,9 @@ export class BaileysManager {
 
   private async persistGroupParticipantsSnapshot(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        GROUP_PARTICIPANTS_SNAPSHOT_PATH,
+        this.paths.GROUP_PARTICIPANTS_SNAPSHOT_PATH,
         JSON.stringify(this.groupParticipantsSnapshot),
         'utf8'
       );
@@ -5657,10 +5826,10 @@ export class BaileysManager {
 
   private async persistGreetingLedger(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       this.greetingLedger = pruneGreetingLedger(this.greetingLedger);
       await fs.writeFile(
-        GREETING_LEDGER_PATH,
+        this.paths.GREETING_LEDGER_PATH,
         JSON.stringify(this.greetingLedger),
         'utf8'
       );
@@ -5671,9 +5840,9 @@ export class BaileysManager {
 
   private async persistGreetingLogs(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        GREETING_LOGS_PATH,
+        this.paths.GREETING_LOGS_PATH,
         JSON.stringify(this.greetingLogs),
         'utf8'
       );
@@ -6064,7 +6233,7 @@ export class BaileysManager {
 
   private async persistOfflineBackupConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       this.offlineBackupConfig.deliveredViewOnceIds = pruneTimestampedIds(
         this.offlineBackupConfig.deliveredViewOnceIds
       );
@@ -6072,7 +6241,7 @@ export class BaileysManager {
         this.offlineBackupConfig.replayedCommandIds
       );
       await fs.writeFile(
-        OFFLINE_BACKUP_CONFIG_PATH,
+        this.paths.OFFLINE_BACKUP_CONFIG_PATH,
         JSON.stringify(this.offlineBackupConfig, null, 2),
         'utf8'
       );
@@ -7158,8 +7327,8 @@ export class BaileysManager {
       const quotedFileShaHex = normalizeFileSha256Hex(content.mediaNode?.fileSha256);
       const trySendOriginal = async (match: StickerOriginalRecord | null): Promise<boolean> => {
         if (!match) return false;
-        const fullPath = path.resolve(STICKER_ORIGINALS_DIR, path.basename(match.filename));
-        if (!fullPath.startsWith(STICKER_ORIGINALS_DIR + path.sep)) return false;
+        const fullPath = path.resolve(this.paths.STICKER_ORIGINALS_DIR, path.basename(match.filename));
+        if (!fullPath.startsWith(this.paths.STICKER_ORIGINALS_DIR + path.sep)) return false;
         if (!(await fileExists(fullPath))) return false;
         const origBuf = await fs.readFile(fullPath);
         const sent =
@@ -7289,16 +7458,16 @@ export class BaileysManager {
 
   private async loadStickerOriginals(): Promise<void> {
     try {
-      if (!(await fileExists(STICKER_ORIGINALS_INDEX_PATH))) return;
-      const raw = await fs.readFile(STICKER_ORIGINALS_INDEX_PATH, 'utf8');
+      if (!(await fileExists(this.paths.STICKER_ORIGINALS_INDEX_PATH))) return;
+      const raw = await fs.readFile(this.paths.STICKER_ORIGINALS_INDEX_PATH, 'utf8');
       const parsed = JSON.parse(raw) as StickerOriginalRecord[];
       if (!Array.isArray(parsed)) return;
       const valid: StickerOriginalRecord[] = [];
       for (const item of parsed.slice(0, MAX_STICKER_ORIGINALS)) {
         if (!item?.id || !item?.filename || !/^[a-zA-Z0-9-]+$/.test(item.id)) continue;
-        const safeFile = path.resolve(STICKER_ORIGINALS_DIR, path.basename(item.filename));
+        const safeFile = path.resolve(this.paths.STICKER_ORIGINALS_DIR, path.basename(item.filename));
         if (
-          safeFile.startsWith(STICKER_ORIGINALS_DIR + path.sep) &&
+          safeFile.startsWith(this.paths.STICKER_ORIGINALS_DIR + path.sep) &&
           (await fileExists(safeFile))
         ) {
           valid.push(item);
@@ -7312,9 +7481,9 @@ export class BaileysManager {
 
   private async persistStickerOriginals(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        STICKER_ORIGINALS_INDEX_PATH,
+        this.paths.STICKER_ORIGINALS_INDEX_PATH,
         JSON.stringify(this.stickerOriginals, null, 2),
         'utf8'
       );
@@ -7332,11 +7501,11 @@ export class BaileysManager {
     sentMsg?: WAMessage;
   }): Promise<void> {
     try {
-      await fs.mkdir(STICKER_ORIGINALS_DIR, { recursive: true });
+      await fs.mkdir(this.paths.STICKER_ORIGINALS_DIR, { recursive: true });
       const safeExt = params.ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || (params.sourceType === 'video' ? 'mp4' : 'jpg');
       const id = crypto.randomUUID();
       const filename = `${id}.${safeExt}`;
-      const filePath = path.resolve(STICKER_ORIGINALS_DIR, filename);
+      const filePath = path.resolve(this.paths.STICKER_ORIGINALS_DIR, filename);
 
       const webpSha256 = crypto.createHash('sha256').update(params.webpBuffer).digest('hex');
       const sentNode = params.sentMsg?.message as Record<string, unknown> | undefined;
@@ -7369,8 +7538,8 @@ export class BaileysManager {
         const evicted = this.stickerOriginals.pop();
         if (!evicted) break;
         totalBytes -= evicted.sizeBytes || 0;
-        const oldPath = path.resolve(STICKER_ORIGINALS_DIR, path.basename(evicted.filename));
-        if (oldPath.startsWith(STICKER_ORIGINALS_DIR + path.sep)) {
+        const oldPath = path.resolve(this.paths.STICKER_ORIGINALS_DIR, path.basename(evicted.filename));
+        if (oldPath.startsWith(this.paths.STICKER_ORIGINALS_DIR + path.sep)) {
           await fs.unlink(oldPath).catch(() => {});
         }
       }
@@ -7385,9 +7554,9 @@ export class BaileysManager {
 
   private async persistGroupSecurityConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        GROUP_SECURITY_CONFIG_PATH,
+        this.paths.GROUP_SECURITY_CONFIG_PATH,
         JSON.stringify(this.groupSecurityConfig, null, 2),
         'utf8'
       );
@@ -7398,9 +7567,9 @@ export class BaileysManager {
 
   private async persistGroupSecurityLogs(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        GROUP_SECURITY_LOGS_PATH,
+        this.paths.GROUP_SECURITY_LOGS_PATH,
         JSON.stringify(this.groupSecurityLogs.slice(0, MAX_GROUP_SECURITY_LOGS), null, 2),
         'utf8'
       );
@@ -7411,9 +7580,9 @@ export class BaileysManager {
 
   private async persistScheduledStatuses(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        SCHEDULED_STATUSES_PATH,
+        this.paths.SCHEDULED_STATUSES_PATH,
         JSON.stringify(this.scheduledStatuses.slice(0, MAX_SCHEDULED_STATUSES), null, 2),
         'utf8'
       );
@@ -7424,9 +7593,9 @@ export class BaileysManager {
 
   private async persistSpamSettings(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        SPAM_SETTINGS_PATH,
+        this.paths.SPAM_SETTINGS_PATH,
         JSON.stringify(this.spamSettings, null, 2),
         'utf8'
       );
@@ -7437,9 +7606,9 @@ export class BaileysManager {
 
   private async persistLicenseConfig(): Promise<void> {
     try {
-      await fs.mkdir(AUTH_DIR, { recursive: true });
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
-        LICENSE_CONFIG_PATH,
+        this.paths.LICENSE_CONFIG_PATH,
         JSON.stringify(this.licenseConfig, null, 2),
         'utf8'
       );
@@ -8073,7 +8242,7 @@ export class BaileysManager {
       source: meta?.source ?? 'manual',
       reason: meta?.reason ?? 'Group rule violation',
       actorJid: meta?.actorJid ?? 'system',
-      actorLabel: meta?.actorLabel ?? 'CipherBot',
+      actorLabel: meta?.actorLabel ?? PHANTOM_BRAND.productName,
       totalWarnings: count,
       maxWarnings: limit,
       outcome:
@@ -8374,7 +8543,7 @@ export class BaileysManager {
             this.offlineBackupConfig.enabled,
           ].filter(Boolean).length;
           const summary = [
-            '⚡ *CipherBot Status*',
+            `⚡ *${PHANTOM_BRAND.productName} Status*`,
             `• Latency: *${latencyMs} ms*`,
             `• Socket: *${this.isSocketLive() ? 'Live' : 'Reconnecting'}*`,
             `• Groups synced: *${this.groups.length}*`,
@@ -8396,7 +8565,7 @@ export class BaileysManager {
             ? Math.max(0, Date.now() - Date.parse(this.lastConnectedAt))
             : 0;
           await sock.sendMessage(chatJid, {
-            text: `⏱️ *CipherBot Uptime*\n• Account linked: *${linkedMs ? formatDurationMs(linkedMs) : 'Connecting'}*\n• Server uptime: *${formatDurationMs(serverMs)}*\n• Saved backups: *${this.savedSessions.length}*`,
+            text: `⏱️ *${PHANTOM_BRAND.productName} Uptime*\n• Account linked: *${linkedMs ? formatDurationMs(linkedMs) : 'Connecting'}*\n• Server uptime: *${formatDurationMs(serverMs)}*\n• Saved backups: *${this.savedSessions.length}*`,
           });
           break;
         }
@@ -8415,7 +8584,7 @@ export class BaileysManager {
 
         case 'signature': {
           await sock.sendMessage(chatJid, {
-            text: `✅ *CipherBot Official Signature*\nOwner: *${this.licenseConfig.ownerName}*\nEdition: *${this.licenseConfig.planName}*\nEngine: *Baileys + Gemini API*`,
+            text: `✅ *${PHANTOM_BRAND.fullBrand} Official Signature*\nOwner: *${this.licenseConfig.ownerName}*\nEdition: *${this.licenseConfig.planName}*\nEngine: *Baileys + Gemini API*`,
           });
           break;
         }
@@ -8423,7 +8592,7 @@ export class BaileysManager {
         case 'share': {
           await sock.sendMessage(chatJid, {
             text: [
-              '⚡ *CipherBot — WhatsApp Automation*',
+              `⚡ *${PHANTOM_BRAND.fullBrand} — WhatsApp Automation*`,
               '• Anti-Delete & Anti-Edit (DM recovery)',
               '• View-Once Vault & Auto-Capture',
               '• Status Auto-View, Auto-Like & *Scheduled Status*',
@@ -8439,7 +8608,7 @@ export class BaileysManager {
         case 'plans': {
           const lc = this.licenseConfig;
           const lines = [
-            '💳 *CipherBot License Plans*',
+            `💳 *${PHANTOM_BRAND.productName} Licence Plans*`,
             ...lc.plans.map(
               (p) => `• *${p.name}* — ${p.priceLabel} (${p.durationDays}d)\n  _${p.features}_`
             ),

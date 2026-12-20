@@ -1,8 +1,9 @@
 import {
+  Bell,
   CreditCard,
   FolderLock,
-  LayoutDashboard,
   Link2,
+  Settings,
   Shield,
   ShieldCheck,
   SlidersHorizontal,
@@ -16,24 +17,11 @@ export interface NavItemConfig {
   label: string;
   shortLabel: string;
   description: string;
-  icon: typeof LayoutDashboard;
+  icon: typeof Users;
 }
 
-export const PHANTOM_NAV_ITEMS: NavItemConfig[] = [
-  {
-    id: 'dashboard',
-    label: 'Dashboard',
-    shortLabel: 'Home',
-    description: 'Overview & quick actions',
-    icon: LayoutDashboard,
-  },
-  {
-    id: 'pair',
-    label: 'Pairing',
-    shortLabel: 'Pair',
-    description: 'QR code, phone link & recovery',
-    icon: Link2,
-  },
+/** Exactly 4 compulsory primary navigation tabs — no Home tab. */
+export const PHANTOM_PRIMARY_TABS: NavItemConfig[] = [
   {
     id: 'groups',
     label: 'Groups',
@@ -41,6 +29,31 @@ export const PHANTOM_NAV_ITEMS: NavItemConfig[] = [
     description: 'Group management & auto-react',
     icon: Users,
   },
+  {
+    id: 'pair',
+    label: 'Connect',
+    shortLabel: 'Connect',
+    description: 'QR code, phone link & recovery',
+    icon: Link2,
+  },
+  {
+    id: 'notifications',
+    label: 'Notifications',
+    shortLabel: 'Alerts',
+    description: 'Updates, device alerts & broadcasts',
+    icon: Bell,
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    shortLabel: 'Settings',
+    description: 'Account, tools & app controls',
+    icon: Settings,
+  },
+];
+
+/** Secondary tools accessed via Settings on mobile or quiet desktop sidebar list. */
+export const PHANTOM_SECONDARY_TOOLS: NavItemConfig[] = [
   {
     id: 'automation',
     label: 'Automation',
@@ -71,6 +84,11 @@ export const PHANTOM_NAV_ITEMS: NavItemConfig[] = [
   },
 ];
 
+export const PHANTOM_NAV_ITEMS: NavItemConfig[] = [
+  ...PHANTOM_PRIMARY_TABS,
+  ...PHANTOM_SECONDARY_TOOLS,
+];
+
 interface DesktopSidebarProps {
   activeTab: AppTabId;
   onChangeTab: (tab: AppTabId) => void;
@@ -78,6 +96,7 @@ interface DesktopSidebarProps {
   groupsCount: number;
   vaultCount: number;
   pendingCount: number;
+  unreadNotificationCount?: number;
   isAdmin?: boolean;
 }
 
@@ -88,13 +107,77 @@ export function DesktopSidebar({
   groupsCount,
   vaultCount,
   pendingCount,
+  unreadNotificationCount = 0,
   isAdmin = false,
 }: DesktopSidebarProps) {
   const getCounter = (id: AppTabId): string | null => {
     if (id === 'groups' && groupsCount > 0) return String(groupsCount);
+    if (id === 'notifications' && unreadNotificationCount > 0) {
+      return unreadNotificationCount > 99 ? '99+' : String(unreadNotificationCount);
+    }
     if (id === 'vault' && vaultCount > 0) return String(vaultCount);
     if (id === 'automation' && pendingCount > 0) return String(pendingCount);
     return null;
+  };
+
+  const renderItem = (item: NavItemConfig, compact = false) => {
+    const Icon = item.icon;
+    const isActive = activeTab === item.id;
+    const counter = getCounter(item.id);
+    const displayLabel =
+      item.id === 'subscription' && isAdmin ? 'Licences' : item.label;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        data-testid={`sidebar-tab-${item.id}`}
+        aria-current={isActive ? 'page' : undefined}
+        onClick={() => onChangeTab(item.id === 'subscription' && isAdmin ? 'admin' : item.id)}
+        className={`w-full ${
+          compact ? 'min-h-[38px] py-1.5 text-[12.5px]' : 'min-h-[42px] py-2 text-[13px]'
+        } flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-colors ${
+          isActive
+            ? 'bg-[#8B5CF6]/15 text-white border border-[#8B5CF6]/40'
+            : compact
+            ? 'text-zinc-400/90 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
+            : 'text-zinc-300 hover:text-white hover:bg-[#181824] border border-transparent'
+        }`}
+      >
+        <span className="flex items-center gap-2.5 min-w-0">
+          <Icon
+            className={`w-4 h-4 shrink-0 ${
+              isActive ? 'text-[#A78BFA]' : 'text-zinc-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="truncate whitespace-nowrap">{displayLabel}</span>
+        </span>
+
+        <span className="flex items-center gap-1.5 shrink-0">
+          {item.id === 'pair' && (
+            <span
+              aria-label={connected ? 'Connected' : 'Disconnected'}
+              className={`w-1.5 h-1.5 rounded-full ${
+                connected ? 'bg-emerald-400' : 'bg-zinc-500'
+              }`}
+            />
+          )}
+          {counter && (
+            <span
+              className={`font-mono text-[11px] tabular-nums ${
+                item.id === 'notifications' && unreadNotificationCount > 0
+                  ? 'px-1.5 py-0.5 rounded-full bg-[#8B5CF6] text-white text-[10px] font-bold leading-none'
+                  : isActive
+                  ? 'text-[#A78BFA]'
+                  : 'text-zinc-500'
+              }`}
+            >
+              {counter}
+            </span>
+          )}
+        </span>
+      </button>
+    );
   };
 
   return (
@@ -106,7 +189,7 @@ export function DesktopSidebar({
       <div className="h-16 px-5 flex items-center gap-3 border-b border-zinc-800/80">
         <button
           type="button"
-          onClick={() => onChangeTab('dashboard')}
+          onClick={() => onChangeTab('groups')}
           className="flex items-center gap-3 min-w-0 text-left group rounded-lg"
         >
           <PhantomLogo size="md" />
@@ -121,69 +204,30 @@ export function DesktopSidebar({
         </button>
       </div>
 
-      {/* Focused Navigation */}
-      <nav className="flex-1 overflow-y-auto terminal-scroll px-3 py-4 space-y-1">
-        {PHANTOM_NAV_ITEMS.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id;
-          const counter = getCounter(item.id);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              data-testid={`sidebar-tab-${item.id}`}
-              aria-current={isActive ? 'page' : undefined}
-              onClick={() => onChangeTab(item.id)}
-              className={`w-full min-h-[42px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors ${
-                isActive
-                  ? 'bg-[#8B5CF6]/15 text-white border border-[#8B5CF6]/40'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
-              }`}
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Icon
-                  className={`w-4 h-4 shrink-0 ${
-                    isActive ? 'text-[#A78BFA]' : 'text-zinc-500'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span className="truncate whitespace-nowrap">{item.label}</span>
-              </span>
+      {/* 4 Compulsory Primary Tabs */}
+      <nav className="flex-1 overflow-y-auto terminal-scroll px-3 py-4 space-y-5">
+        <div className="space-y-1">
+          {PHANTOM_PRIMARY_TABS.map((item) => renderItem(item, false))}
+        </div>
 
-              <span className="flex items-center gap-1.5 shrink-0">
-                {item.id === 'pair' && (
-                  <span
-                    aria-label={connected ? 'Connected' : 'Disconnected'}
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      connected ? 'bg-emerald-400' : 'bg-zinc-500'
-                    }`}
-                  />
-                )}
-                {counter && (
-                  <span
-                    className={`font-mono text-[11px] tabular-nums ${
-                      isActive ? 'text-[#A78BFA]' : 'text-zinc-500'
-                    }`}
-                  >
-                    {counter}
-                  </span>
-                )}
-              </span>
-            </button>
-          );
-        })}
-        {/* Shown strictly as a UX hint from server-verified /api/subscriptions/me; backend enforces real authorization */}
-        {isAdmin && (
-          <div className="pt-3 mt-3 border-t border-zinc-800/80">
+        {/* Quiet Desktop Tools Group */}
+        <div className="pt-3 border-t border-zinc-800/80 space-y-1">
+          <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-500">
+            Tools
+          </p>
+          {PHANTOM_SECONDARY_TOOLS.filter((t) => !(isAdmin && t.id === 'subscription')).map(
+            (item) => renderItem(item, true)
+          )}
+          {isAdmin && (
             <button
               type="button"
               data-testid="sidebar-tab-admin"
               aria-current={activeTab === 'admin' ? 'page' : undefined}
               onClick={() => onChangeTab('admin')}
-              className={`w-full min-h-[42px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-colors ${
+              className={`w-full min-h-[38px] flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors ${
                 activeTab === 'admin'
                   ? 'bg-[#8B5CF6]/15 text-white border border-[#8B5CF6]/40'
-                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
+                  : 'text-zinc-400/90 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
               }`}
             >
               <ShieldCheck
@@ -194,8 +238,8 @@ export function DesktopSidebar({
               />
               <span className="truncate whitespace-nowrap">Admin Console</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </nav>
     </aside>
   );

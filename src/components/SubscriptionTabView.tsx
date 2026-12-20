@@ -8,25 +8,34 @@ import {
   Clock3,
   Copy,
   CreditCard,
+  ExternalLink,
   History,
+  Infinity as InfinityIcon,
   KeyRound,
+  MessageCircle,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
+  X,
 } from 'lucide-react';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
+  LIFETIME_PLAN_ID,
+  OFFICIAL_SUPPORT_WHATSAPP,
+  PHANTOM_PRICING_PLANS,
+  buildManualPaymentWhatsAppUrl,
   formatCountdownMMSS,
   formatPlanPrice,
   formatRemainingTime,
   getSubscriptionStatusLabel,
+  isPaymentWindowExpired,
   normalizeTransactionReference,
   validateLicenseCodeFormat,
-  validatePaymentSubmissionInput,
+  validatePaymentOrderSubmitInput,
   type ActivationHistoryEntry,
   type BankPaymentDetails,
   type CustomerSubscription,
+  type PaymentOrder,
   type PaymentSubmission,
   type SubscriptionPlan,
   type SubscriptionStatus,
@@ -34,6 +43,8 @@ import {
 
 interface SubscriptionTabViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  isAdmin?: boolean;
+  onOpenAdminLicenses?: () => void;
   onDashboardSync?: (info: {
     isAdmin: boolean;
     status: SubscriptionStatus;
@@ -55,16 +66,27 @@ function formatDateTime(iso: string | null): string {
   });
 }
 
-function todayDateInput(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+function formatOrderStatusLabel(status: PaymentOrder['status']): string {
+  switch (status) {
+    case 'awaiting_transfer':
+      return 'Awaiting Transfer';
+    case 'pending':
+      return 'Pending Review';
+    case 'approved':
+      return 'Approved';
+    case 'rejected':
+      return 'Rejected';
+    case 'window_expired':
+      return 'Timer Expired';
+    default:
+      return status;
+  }
 }
 
 export function SubscriptionTabView({
   authFetch,
+  isAdmin = false,
+  onOpenAdminLicenses,
   onDashboardSync,
 }: SubscriptionTabViewProps) {
   const [loading, setLoading] = useState(true);
@@ -77,19 +99,21 @@ export function SubscriptionTabView({
   const [subscription, setSubscription] = useState<CustomerSubscription | null>(null);
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [bankDetails, setBankDetails] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
+  const [orders, setOrders] = useState<PaymentOrder[]>([]);
   const [payments, setPayments] = useState<PaymentSubmission[]>([]);
   const [activationHistory, setActivationHistory] = useState<ActivationHistoryEntry[]>([]);
 
-  const [selectedPlanId, setSelectedPlanId] = useState('');
+  // Active automatic transfer order — only created & shown AFTER customer taps a plan box
+  const [activeOrder, setActiveOrder] = useState<PaymentOrder | null>(null);
+  const [creatingOrderPlanId, setCreatingOrderPlanId] = useState<string | null>(null);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const [submittedOrder, setSubmittedOrder] = useState<PaymentOrder | null>(null);
+
+  // Strictly 3 fields for automatic OPay transfer submission
   const [senderAccountName, setSenderAccountName] = useState('');
   const [senderBank, setSenderBank] = useState('');
-  const [amountTransferred, setAmountTransferred] = useState('');
   const [transactionReference, setTransactionReference] = useState('');
-  const [paymentDate, setPaymentDate] = useState(todayDateInput);
-
-  const [submittingPayment, setSubmittingPayment] = useState(false);
-  const [paymentError, setPaymentError] = useState<string | null>(null);
-  const [submittedReceipt, setSubmittedReceipt] = useState<PaymentSubmission | null>(null);
+  const [submittingOrder, setSubmittingOrder] = useState(false);
 
   const [licenseInput, setLicenseInput] = useState('');
   const [redeemingLicense, setRedeemingLicense] = useState(false);
@@ -99,7 +123,8 @@ export function SubscriptionTabView({
   } | null>(null);
 
   const [copiedAccount, setCopiedAccount] = useState(false);
-  const paymentFormRef = useRef<HTMLDivElement | null>(null);
+  const orderPanelRef = useRef<HTMLDivElement | null>(null);
+  const plansSectionRef = useRef<HTMLElement | null>(null);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -108,10 +133,11 @@ export function SubscriptionTabView({
       setLoadError(null);
 
       try {
-        const [meRes, plansRes, bankRes] = await Promise.all([
+        const [meRes, plansRes, bankRes, ordersRes] = await Promise.all([
           authFetch('/api/subscriptions/me', { cache: 'no-store' }),
           authFetch('/api/subscriptions/plans', { cache: 'no-store' }),
           authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
+          authFetch('/api/subscriptions/payment-orders', { cache: 'no-store' }).catch(() => null),
         ]);
 
         if (!meRes.ok || !plansRes.ok || !bankRes.ok) {
@@ -134,6 +160,10 @@ export function SubscriptionTabView({
           details: BankPaymentDetails;
           adminConfigured: boolean;
         };
+        const ordersData =
+          ordersRes && ordersRes.ok
+            ? ((await ordersRes.json()) as { orders?: PaymentOrder[] })
+            : { orders: [] };
 
         const serverMs = Date.parse(meData.serverTime);
         let computedOffsetMs = 0;
@@ -143,20 +173,29 @@ export function SubscriptionTabView({
           setTickNow(serverMs);
         }
 
+        // Defensively guarantee Unlimited/Lifetime is NEVER rendered on the customer page
+        const customerPlans = (
+          Array.isArray(plansData.plans) && plansData.plans.length > 0
+            ? plansData.plans
+            : PHANTOM_PRICING_PLANS
+        )
+          .filter((p) => p.active && p.id !== LIFETIME_PLAN_ID)
+          .sort((a, b) => a.sortOrder - b.sortOrder);
+
         setAdminConfigured(Boolean(meData.adminConfigured));
         setSubscription(meData.subscription);
         setPayments(Array.isArray(meData.payments) ? meData.payments : []);
+        setOrders(Array.isArray(ordersData.orders) ? ordersData.orders : []);
         setActivationHistory(
           Array.isArray(meData.activationHistory) ? meData.activationHistory : []
         );
-        setPlans(Array.isArray(plansData.plans) ? plansData.plans : []);
-        setBankDetails(bankData.details || EMPTY_BANK_DETAILS);
-
-        if (Array.isArray(plansData.plans) && plansData.plans.length > 0) {
-          setSelectedPlanId((prev) =>
-            prev && plansData.plans.some((p) => p.id === prev) ? prev : plansData.plans[0].id
-          );
-        }
+        setPlans(customerPlans);
+        setBankDetails({
+          ...EMPTY_BANK_DETAILS,
+          ...(bankData.details || {}),
+          whatsappSupportNumber:
+            bankData.details?.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP,
+        });
 
         onDashboardSync?.({
           isAdmin: Boolean(meData.isAdmin),
@@ -181,17 +220,21 @@ export function SubscriptionTabView({
   }, [loadData]);
 
   const activeTrialExpiryMs =
-    subscription?.status === 'trial_active' && (subscription.trialExpiresAt || subscription.expiresAt)
+    subscription?.status === 'trial_active' &&
+    (subscription.trialExpiresAt || subscription.expiresAt)
       ? Date.parse((subscription.trialExpiresAt || subscription.expiresAt)!)
       : null;
 
+  const hasLiveCountdown =
+    subscription?.status === 'trial_active' || activeOrder?.status === 'awaiting_transfer';
+
   useEffect(() => {
-    const intervalMs = subscription?.status === 'trial_active' ? 1_000 : 30_000;
+    const intervalMs = hasLiveCountdown ? 1_000 : 30_000;
     const id = window.setInterval(() => {
       setTickNow(Date.now() + serverOffsetMs);
     }, intervalMs);
     return () => window.clearInterval(id);
-  }, [serverOffsetMs, subscription?.status]);
+  }, [serverOffsetMs, hasLiveCountdown]);
 
   // Re-sync with server once the active 30-minute trial countdown hits 00:00
   const trialExpirySyncedRef = useRef<number | null>(null);
@@ -207,28 +250,36 @@ export function SubscriptionTabView({
     }
   }, [subscription?.status, activeTrialExpiryMs, tickNow, loadData]);
 
-  const selectedPlan = useMemo(
-    () => plans.find((p) => p.id === selectedPlanId) ?? null,
-    [plans, selectedPlanId]
+  const status: SubscriptionStatus = subscription?.status ?? 'none';
+  const isLifetimeActive = Boolean(subscription?.isLifetime) && status === 'active';
+  const statusLabel = isLifetimeActive ? '∞ Lifetime Licence' : getSubscriptionStatusLabel(status);
+
+  const supportNumberDisplay =
+    bankDetails.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP;
+
+  const manualWhatsAppUrl = useMemo(
+    () =>
+      buildManualPaymentWhatsAppUrl({
+        supportNumber: supportNumberDisplay,
+        planName: activeOrder?.planName || null,
+        amountLabel: activeOrder
+          ? formatPlanPrice({ price: activeOrder.expectedAmount, currency: activeOrder.currency })
+          : null,
+        orderId: activeOrder?.id || null,
+      }),
+    [supportNumberDisplay, activeOrder]
   );
 
-  useEffect(() => {
-    if (selectedPlan && typeof selectedPlan.price === 'number' && selectedPlan.price > 0) {
-      setAmountTransferred(String(selectedPlan.price));
-    }
-  }, [selectedPlan]);
-
-  const status: SubscriptionStatus = subscription?.status ?? 'none';
-  const statusLabel = getSubscriptionStatusLabel(status);
-  const canSubmitTransfer =
-    adminConfigured &&
-    bankDetails.configured &&
-    Boolean(selectedPlan && selectedPlan.active && selectedPlan.price !== null && selectedPlan.price > 0) &&
-    status !== 'suspended';
+  const activeOrderExpired = activeOrder
+    ? activeOrder.status === 'window_expired' ||
+      isPaymentWindowExpired(activeOrder.windowExpiresAt, tickNow)
+    : false;
 
   const statusAccentClass =
     status === 'active'
-      ? 'text-emerald-400'
+      ? isLifetimeActive
+        ? 'text-[#C4B5FD]'
+        : 'text-emerald-400'
       : status === 'trial_active'
       ? 'text-[#C4B5FD]'
       : status === 'pending_payment'
@@ -237,11 +288,49 @@ export function SubscriptionTabView({
       ? 'text-rose-400'
       : 'text-zinc-300';
 
-  const handleSelectPlan = (planId: string) => {
-    setSelectedPlanId(planId);
-    setSubmittedReceipt(null);
-    setPaymentError(null);
-    paymentFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const handleTapPlan = async (plan: SubscriptionPlan) => {
+    if (status === 'suspended') {
+      setOrderError('Your account is suspended. Contact customer care for assistance.');
+      return;
+    }
+    setOrderError(null);
+    setSubmittedOrder(null);
+    setCreatingOrderPlanId(plan.id);
+    try {
+      const res = await authFetch('/api/subscriptions/payment-orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: plan.id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setActiveOrder(null);
+        setOrderError(
+          data.error ||
+            'Automatic transfer is unavailable right now. Use the Manual Transfer button below or try again shortly.'
+        );
+        orderPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+
+      const serverMs = Date.parse(data.serverTime || '');
+      if (Number.isFinite(serverMs)) {
+        setServerOffsetMs(serverMs - Date.now());
+        setTickNow(serverMs);
+      }
+
+      setActiveOrder(data.order as PaymentOrder);
+      setSenderAccountName('');
+      setSenderBank('');
+      setTransactionReference('');
+      window.setTimeout(() => {
+        orderPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    } catch {
+      setOrderError('Network error while starting your 5-minute payment window.');
+    } finally {
+      setCreatingOrderPlanId(null);
+    }
   };
 
   const handleCopyAccountNumber = async () => {
@@ -255,45 +344,73 @@ export function SubscriptionTabView({
     }
   };
 
-  const handleSubmitPayment = async (event: React.FormEvent) => {
+  const handleSubmitOrder = async (event: React.FormEvent) => {
     event.preventDefault();
-    setPaymentError(null);
+    if (!activeOrder) return;
+    setOrderError(null);
 
-    const validated = validatePaymentSubmissionInput({
-      planId: selectedPlanId,
-      senderAccountName,
-      senderBank,
-      amountTransferred,
-      transactionReference,
-      paymentDate,
-    });
-    if (!validated.valid) {
-      setPaymentError(validated.error);
+    if (activeOrderExpired) {
+      setOrderError('Your 5-minute payment window has expired. Tap the plan box to start a fresh timer.');
       return;
     }
 
-    setSubmittingPayment(true);
+    const cleanBank = senderBank.trim();
+    if (cleanBank.length < 2) {
+      setOrderError("Enter the bank you sent the transfer from (e.g. OPay, GTBank, Access).");
+      return;
+    }
+
+    const cleanRef = transactionReference.trim();
+    if (!cleanRef) {
+      setOrderError('Enter the transaction reference from your transfer receipt.');
+      return;
+    }
+    const refCheck = normalizeTransactionReference(cleanRef);
+    if (!refCheck.valid) {
+      setOrderError(refCheck.error);
+      return;
+    }
+
+    const validated = validatePaymentOrderSubmitInput({
+      senderAccountName,
+      senderBank: cleanBank,
+      transactionReference: refCheck.normalized,
+    });
+    if (!validated.valid) {
+      setOrderError(validated.error);
+      return;
+    }
+
+    setSubmittingOrder(true);
     try {
-      const res = await authFetch('/api/subscriptions/payments', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(validated.data),
-      });
+      const res = await authFetch(
+        `/api/subscriptions/payment-orders/${encodeURIComponent(activeOrder.id)}/submit`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            senderAccountName: validated.data.senderAccountName,
+            senderBank: validated.data.senderBank,
+            transactionReference: validated.data.transactionReference,
+          }),
+        }
+      );
       const data = await res.json();
       if (!res.ok) {
-        setPaymentError(data.error || 'Could not submit payment details.');
+        setOrderError(data.error || 'Could not submit transfer details.');
         return;
       }
 
-      setSubmittedReceipt(data.payment as PaymentSubmission);
+      setSubmittedOrder(data.order as PaymentOrder);
+      setActiveOrder(null);
       setSenderAccountName('');
       setSenderBank('');
       setTransactionReference('');
       await loadData(true);
     } catch {
-      setPaymentError('Network error while submitting payment details.');
+      setOrderError('Network error while submitting your transfer details.');
     } finally {
-      setSubmittingPayment(false);
+      setSubmittingOrder(false);
     }
   };
 
@@ -325,9 +442,15 @@ export function SubscriptionTabView({
       setLicenseInput('');
       setLicenseMessage({
         tone: 'ok',
-        text: `${data.planName} (+${data.durationDays} days) applied on top of any remaining time${
-          data.expiresAt ? ` — expires ${formatDateTime(data.expiresAt)}` : ''
-        }${data.reconnected ? ' and WhatsApp reconnection started.' : '.'}`,
+        text: data.isLifetime
+          ? `∞ Lifetime licence activated — never expires${
+              data.reconnected ? ' and WhatsApp reconnection started.' : '.'
+            }`
+          : `${data.planName} (+${data.durationDays} days) applied on top of any remaining time${
+              data.expiresAtIso || data.expiresAt
+                ? ` — expires ${formatDateTime(data.expiresAtIso || data.expiresAt)}`
+                : ''
+            }${data.reconnected ? ' and WhatsApp reconnection started.' : '.'}`,
       });
       await loadData(true);
     } catch {
@@ -340,16 +463,63 @@ export function SubscriptionTabView({
     }
   };
 
+  const handleCancelActiveOrder = () => {
+    setActiveOrder(null);
+    setOrderError(null);
+    setSenderAccountName('');
+    setSenderBank('');
+    setTransactionReference('');
+  };
+
   if (loading) {
     return (
       <div className="space-y-4 phantom-view-enter" data-testid="subscription-loading">
         <div className="rounded-2xl bg-[#12121A] border border-zinc-800/80 p-6 animate-pulse space-y-3">
           <div className="h-5 w-44 rounded bg-zinc-800" />
           <div className="h-4 w-72 rounded bg-zinc-800/70" />
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
-            {[0, 1, 2, 3].map((i) => (
-              <div key={i} className="h-16 rounded-xl bg-[#181824]" />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
+            {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => (
+              <div key={i} className="h-20 rounded-xl bg-[#181824]" />
             ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isAdmin) {
+    return (
+      <div className="max-w-2xl mx-auto space-y-5 phantom-view-enter" data-testid="admin-unlimited-subscription-card">
+        <div className="rounded-2xl bg-[#12121A] border border-[#8B5CF6]/40 p-6 sm:p-8 space-y-5">
+          <div className="flex items-start gap-4">
+            <div className="w-12 h-12 rounded-xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/40 flex items-center justify-center shrink-0">
+              <InfinityIcon className="w-6 h-6 text-[#C4B5FD]" aria-hidden="true" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#A78BFA]">
+                Administrator Access
+              </p>
+              <h1 className="text-xl sm:text-2xl font-bold text-white">
+                ∞ Admin Unlimited
+              </h1>
+              <p className="text-sm text-zinc-400 leading-relaxed">
+                Administrators automatically have unlimited access and never need to buy or
+                redeem a licence code. Use the Admin Console to generate codes for customers.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            {onOpenAdminLicenses && (
+              <button
+                type="button"
+                onClick={onOpenAdminLicenses}
+                className="inline-flex items-center gap-2 min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4" aria-hidden="true" />
+                Generate Licence Codes
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -365,7 +535,7 @@ export function SubscriptionTabView({
             Subscription & Billing
           </h1>
           <p className="text-sm text-zinc-400 mt-0.5">
-            Manage your PHANTOM plan, submit manual bank transfers, or redeem a licence code.
+            Tap a plan to start a 5-minute transfer window, message customer care, or redeem a code.
           </p>
         </div>
         <button
@@ -397,11 +567,8 @@ export function SubscriptionTabView({
               Live Billing Storage Not Configured Yet
             </p>
             <p className="text-amber-100/85 text-xs leading-relaxed">
-              Server Firebase Admin credentials (
-              <span className="font-mono">FIREBASE_SERVICE_ACCOUNT_JSON</span> or{' '}
-              <span className="font-mono">GOOGLE_APPLICATION_CREDENTIALS</span>) are not set in
-              this environment. Plan templates are shown below without invented prices or bank
-              details; payment submission and licence redemption will unlock once connected.
+              Server Firebase Admin credentials are not active in this environment. Automatic
+              orders and licence redemption will unlock once connected.
             </p>
           </div>
         </div>
@@ -412,12 +579,23 @@ export function SubscriptionTabView({
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="flex items-start gap-3.5">
             <div className="w-11 h-11 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
-              <CreditCard className="w-5 h-5 text-[#A78BFA]" aria-hidden="true" />
+              {isLifetimeActive ? (
+                <InfinityIcon className="w-5 h-5 text-[#C4B5FD]" aria-hidden="true" />
+              ) : (
+                <CreditCard className="w-5 h-5 text-[#A78BFA]" aria-hidden="true" />
+              )}
             </div>
             <div>
               <p className="text-xs font-medium text-zinc-400">Current Subscription</p>
-              <h2 className="text-lg font-bold text-white mt-0.5">
-                {subscription?.planName || 'No active plan'}
+              <h2 className="text-lg font-bold text-white mt-0.5 flex items-center gap-2">
+                {isLifetimeActive ? (
+                  <>
+                    <span className="text-[#C4B5FD]">∞</span>
+                    <span>Lifetime</span>
+                  </>
+                ) : (
+                  subscription?.planName || 'No active plan'
+                )}
               </h2>
               <p className={`text-xs font-semibold mt-1 ${statusAccentClass}`}>
                 Status: {statusLabel}
@@ -425,19 +603,20 @@ export function SubscriptionTabView({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              paymentFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-            }
-            disabled={status === 'suspended'}
-            className="min-h-[42px] px-5 py-2.5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-          >
-            <Sparkles className="w-4 h-4" aria-hidden="true" />
-            {status === 'active' || status === 'trial_active'
-              ? 'Add Licence (Stack Time)'
-              : 'Activate or Renew Plan'}
-          </button>
+          {!isLifetimeActive && (
+            <button
+              type="button"
+              onClick={() =>
+                plansSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              }
+              disabled={status === 'suspended'}
+              className="min-h-[40px] px-5 py-2 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold transition-colors"
+            >
+              {status === 'active' || status === 'trial_active'
+                ? 'Extend Plan'
+                : 'Choose a Plan'}
+            </button>
+          )}
         </div>
 
         {/* One-Time 30-Minute Free Trial Countdown */}
@@ -452,7 +631,7 @@ export function SubscriptionTabView({
                 <p className="text-sm font-semibold text-white">One-Time 30-Minute Free Trial</p>
                 <p className="text-xs text-zinc-300 leading-relaxed">
                   Tracked securely on the server — refreshing or signing out will not reset this
-                  timer. Any licence you activate adds directly on top of remaining trial time.
+                  timer. Any licence you activate stacks on top of remaining trial time.
                 </p>
               </div>
             </div>
@@ -471,6 +650,20 @@ export function SubscriptionTabView({
           </div>
         )}
 
+        {/* Suspended Notice */}
+        {status === 'suspended' && (
+          <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-4 flex items-start gap-3">
+            <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="space-y-0.5 text-xs">
+              <p className="font-semibold text-rose-200">Account Suspended</p>
+              <p className="text-rose-200/85 leading-relaxed">
+                {subscription?.suspendedReason ||
+                  'Your account is currently suspended. Contact customer care for reinstatement.'}
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Expired / Trial Expired Notice */}
         {(status === 'trial_expired' || status === 'expired') && (
           <div
@@ -481,12 +674,11 @@ export function SubscriptionTabView({
             <div className="space-y-0.5 text-xs">
               <p className="font-semibold text-rose-200">
                 {status === 'trial_expired'
-                  ? 'Your 30-minute free trial has expired. A PHANTOM licence is required to continue.'
+                  ? 'Your 30-minute free trial has expired. Choose a plan below to continue.'
                   : 'Your PHANTOM licence has expired. Renew below to resume bot access.'}
               </p>
               <p className="text-rose-200/80 leading-relaxed">
-                Your bot connection has been paused safely and your encrypted WhatsApp session
-                backup is preserved for seamless reconnection after activation.
+                Your encrypted WhatsApp session backup is safely preserved for quick reconnection.
               </p>
             </div>
           </div>
@@ -502,7 +694,7 @@ export function SubscriptionTabView({
           <div className="rounded-xl bg-[#181824] border border-zinc-800/80 p-3.5">
             <p className="text-[11px] text-zinc-400">Expiration Date</p>
             <p className="text-sm font-medium text-zinc-100 mt-1 tabular-nums">
-              {formatDateTime(subscription?.expiresAt ?? null)}
+              {isLifetimeActive ? '∞ Never' : formatDateTime(subscription?.expiresAt ?? null)}
             </p>
           </div>
           <div className="rounded-xl bg-[#181824] border border-zinc-800/80 p-3.5">
@@ -511,7 +703,9 @@ export function SubscriptionTabView({
               Remaining Time
             </p>
             <p className="text-sm font-semibold text-white mt-1 tabular-nums">
-              {status === 'trial_active'
+              {isLifetimeActive
+                ? '∞ Lifetime'
+                : status === 'trial_active'
                 ? `${formatCountdownMMSS(
                     subscription?.trialExpiresAt || subscription?.expiresAt || null,
                     tickNow
@@ -528,332 +722,371 @@ export function SubscriptionTabView({
         </div>
       </section>
 
-      {/* Plans Grid */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-base font-semibold text-white">Available Plans</h2>
-          <span className="text-xs text-zinc-500">
-            Pricing is controlled by the administrator
+      {/* Compact 8-Plan Boxes — No Unlimited/Lifetime ever displayed here */}
+      <section ref={plansSectionRef} className="space-y-3 scroll-mt-20">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-semibold text-white">Choose a Plan</h2>
+          <span className="text-xs text-zinc-400">
+            Tap any box to open the 5-minute payment account
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div
+          className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+          data-testid="compact-plans-grid"
+        >
           {plans.map((plan) => {
-            const isSelected = plan.id === selectedPlanId;
+            const isActiveBox = activeOrder?.planId === plan.id;
+            const isCreating = creatingOrderPlanId === plan.id;
             const priceLabel = formatPlanPrice(plan);
-            const hasPrice = typeof plan.price === 'number' && plan.price > 0;
             return (
-              <article
+              <button
                 key={plan.id}
-                className={`rounded-2xl p-5 flex flex-col justify-between gap-4 border transition-colors ${
-                  isSelected
-                    ? 'bg-[#151324] border-[#8B5CF6]/70'
-                    : 'bg-[#12121A] border-zinc-800/85 hover:border-zinc-700'
+                type="button"
+                disabled={Boolean(creatingOrderPlanId) || status === 'suspended'}
+                onClick={() => void handleTapPlan(plan)}
+                className={`group text-left rounded-xl p-3.5 border transition-all disabled:opacity-60 ${
+                  isActiveBox
+                    ? 'bg-[#19142B] border-[#8B5CF6] ring-1 ring-[#8B5CF6]/50'
+                    : 'bg-[#12121A] border-zinc-800/90 hover:border-[#8B5CF6]/60 hover:bg-[#171526]'
                 }`}
               >
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <h3 className="text-base font-bold text-white">{plan.name}</h3>
-                      <p className="text-xs text-[#A78BFA] font-medium mt-0.5 tabular-nums">
-                        {plan.durationDays} days
-                      </p>
-                    </div>
-                  </div>
-
-                  <p
-                    className={`text-lg font-bold tabular-nums ${
-                      hasPrice ? 'text-white' : 'text-zinc-400 text-sm font-medium'
-                    }`}
-                  >
-                    {priceLabel}
-                  </p>
-
-                  {plan.description && (
-                    <p className="text-xs text-zinc-400 leading-relaxed">{plan.description}</p>
-                  )}
-
-                  {plan.features.length > 0 && (
-                    <ul className="space-y-1.5 pt-1">
-                      {plan.features.map((feat) => (
-                        <li
-                          key={feat}
-                          className="text-xs text-zinc-300 flex items-start gap-2 leading-snug"
-                        >
-                          <Check className="w-3.5 h-3.5 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
-                          <span>{feat}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-semibold text-zinc-200 group-hover:text-white truncate">
+                    {plan.name}
+                  </span>
+                  <span className="text-[10px] font-mono text-zinc-500 shrink-0 tabular-nums">
+                    {plan.durationDays}d
+                  </span>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={() => handleSelectPlan(plan.id)}
-                  className={`w-full min-h-[42px] rounded-xl text-xs font-semibold transition-colors ${
-                    isSelected
-                      ? 'bg-[#8B5CF6] text-white'
-                      : 'bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80'
-                  }`}
-                >
-                  {isSelected ? 'Selected Plan' : 'Select Plan'}
-                </button>
-              </article>
+                <p className="text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight">
+                  {isCreating ? 'Opening...' : priceLabel}
+                </p>
+              </button>
             );
           })}
         </div>
       </section>
 
-      {/* Bank Transfer Submission & Licence Redemption */}
-      <div
-        ref={paymentFormRef}
-        className="grid grid-cols-1 lg:grid-cols-3 gap-5 scroll-mt-20"
-      >
-        {/* Left 2 Columns: Bank Transfer */}
-        <section className="lg:col-span-2 rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 sm:p-6 space-y-5">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center shrink-0">
-              <Building2 className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+      {/* Active Automatic 5-Minute Transfer Panel (ONLY shown after user taps a plan box) */}
+      <div ref={orderPanelRef} className="scroll-mt-20 space-y-4">
+        {orderError && !activeOrder && (
+          <div className="rounded-2xl bg-rose-500/10 border border-rose-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-rose-200">
+              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <p className="leading-relaxed">{orderError}</p>
             </div>
-            <div>
-              <h2 className="text-base font-semibold text-white">Bank Transfer Payment</h2>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Transfer to the official account below and submit your transaction reference for
-                manual verification. No receipt upload is required.
-              </p>
-            </div>
+            {manualWhatsAppUrl && (
+              <a
+                href={manualWhatsAppUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
+              >
+                <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                Manual Transfer
+              </a>
+            )}
           </div>
+        )}
 
-          {/* Bank Details Box */}
-          {bankDetails.configured ? (
-            <div className="rounded-xl bg-[#181824] border border-[#8B5CF6]/25 p-4 space-y-2.5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-                <div>
-                  <p className="text-[11px] text-zinc-400">Bank Name</p>
-                  <p className="font-semibold text-white mt-0.5">{bankDetails.bankName}</p>
-                </div>
-                <div>
-                  <p className="text-[11px] text-zinc-400">Account Name</p>
-                  <p className="font-semibold text-white mt-0.5">{bankDetails.accountName}</p>
+        {submittedOrder && (
+          <div
+            data-testid="payment-pending-confirmation"
+            className="rounded-2xl bg-[#151324] border border-emerald-500/40 p-5 space-y-3"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-white">Transfer Submitted — Pending Review</h3>
+                  <p className="text-xs text-zinc-300 leading-relaxed">
+                    Your payment for <span className="text-white font-semibold">{submittedOrder.planName}</span> (
+                    {formatPlanPrice({
+                      price: submittedOrder.expectedAmount,
+                      currency: submittedOrder.currency,
+                    })}
+                    ) is queued for admin approval. Your licence will activate automatically once verified.
+                  </p>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800">
+              <button
+                type="button"
+                onClick={() => setSubmittedOrder(null)}
+                aria-label="Dismiss confirmation"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800/80"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+              <div className="rounded-lg bg-[#12121A] border border-zinc-800 p-2.5">
+                <p className="text-zinc-500">Sender Account Name</p>
+                <p className="text-zinc-100 font-medium mt-0.5 truncate">
+                  {submittedOrder.senderAccountName || '—'}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#12121A] border border-zinc-800 p-2.5">
+                <p className="text-zinc-500">Sender Bank</p>
+                <p className="text-zinc-100 font-medium mt-0.5 truncate">
+                  {submittedOrder.senderBank || '—'}
+                </p>
+              </div>
+              <div className="rounded-lg bg-[#12121A] border border-zinc-800 p-2.5">
+                <p className="text-zinc-500">Reference</p>
+                <p className="text-[#C4B5FD] font-mono font-medium mt-0.5 break-all">
+                  {submittedOrder.transactionReference || '—'}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeOrder && (
+          <section
+            data-testid="active-payment-order-panel"
+            className="rounded-2xl bg-[#151324] border border-[#8B5CF6]/55 p-5 sm:p-6 space-y-5"
+          >
+            {/* Top Bar: Plan + 5-Minute Countdown */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-800/90">
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/40 flex items-center justify-center shrink-0">
+                  <Building2 className="w-4 h-4 text-[#C4B5FD]" aria-hidden="true" />
+                </div>
                 <div>
-                  <p className="text-[11px] text-zinc-400">Account Number</p>
-                  <p className="text-base font-mono font-bold text-[#C4B5FD] tabular-nums tracking-wider mt-0.5">
-                    {bankDetails.accountNumber}
+                  <h2 className="text-base font-bold text-white">
+                    Pay {formatPlanPrice({ price: activeOrder.expectedAmount, currency: activeOrder.currency })} for{' '}
+                    {activeOrder.planName}
+                  </h2>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Transfer the exact amount before the timer runs out, then submit the 3 fields below.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 self-start sm:self-auto">
+                <div
+                  className={`rounded-xl px-3.5 py-2 border text-right ${
+                    activeOrderExpired
+                      ? 'bg-rose-500/10 border-rose-500/40'
+                      : 'bg-[#0D0D14] border-[#8B5CF6]/40'
+                  }`}
+                >
+                  <p className="text-[10px] uppercase tracking-wider text-zinc-400">Time Left</p>
+                  <p
+                    data-testid="payment-order-countdown"
+                    className={`text-lg font-mono font-bold tabular-nums leading-tight ${
+                      activeOrderExpired ? 'text-rose-400' : 'text-[#C4B5FD]'
+                    }`}
+                  >
+                    {activeOrderExpired
+                      ? '00:00'
+                      : formatCountdownMMSS(activeOrder.windowExpiresAt, tickNow)}
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => void handleCopyAccountNumber()}
-                  className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD] transition-colors"
+                  onClick={handleCancelActiveOrder}
+                  className="p-2 rounded-xl bg-[#0D0D14] hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-white transition-colors"
+                  aria-label="Cancel and choose another plan"
                 >
-                  {copiedAccount ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                      Copy Number
-                    </>
-                  )}
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-              {bankDetails.instructions && (
-                <p className="text-xs text-zinc-400 pt-1 leading-relaxed">
-                  {bankDetails.instructions}
-                </p>
-              )}
             </div>
-          ) : (
-            <div className="rounded-xl bg-[#181824] border border-zinc-800 p-4 text-xs text-zinc-400 leading-relaxed">
-              Bank transfer account details have not been configured by the administrator yet.
-              Please check back later or redeem a valid licence code on the right.
-            </div>
-          )}
 
-          {/* Post-Submission Pending Verification Screen */}
-          {submittedReceipt ? (
-            <div
-              className="rounded-2xl bg-[#151324] border border-[#8B5CF6]/45 p-5 space-y-4"
-              data-testid="payment-pending-confirmation"
-            >
-              <div className="flex items-start gap-3">
-                <Clock3 className="w-6 h-6 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
-                <div className="space-y-1">
-                  <h3 className="text-base font-bold text-white">Payment Pending Verification</h3>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    Your transfer details have been logged securely. An administrator will verify
-                    your payment and activate your subscription shortly.
-                  </p>
+            {/* Receiving Account Box — ONLY visible inside an active tapped order */}
+            {bankDetails.configured && (
+              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800 p-4 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+                  <div>
+                    <p className="text-[11px] text-zinc-500">Bank / OPay</p>
+                    <p className="font-semibold text-white mt-0.5">{bankDetails.bankName}</p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-zinc-500">Account Name</p>
+                    <p className="font-semibold text-white mt-0.5">{bankDetails.accountName}</p>
+                  </div>
                 </div>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="rounded-xl bg-[#12121A] p-3 border border-zinc-800">
-                  <p className="text-zinc-400">Plan</p>
-                  <p className="font-semibold text-white mt-0.5">{submittedReceipt.planName}</p>
-                </div>
-                <div className="rounded-xl bg-[#12121A] p-3 border border-zinc-800">
-                  <p className="text-zinc-400">Amount</p>
-                  <p className="font-semibold text-white mt-0.5 tabular-nums">
-                    {submittedReceipt.currency}{' '}
-                    {submittedReceipt.amountTransferred.toLocaleString('en-US')}
-                  </p>
-                </div>
-                <div className="rounded-xl bg-[#12121A] p-3 border border-zinc-800 col-span-2">
-                  <p className="text-zinc-400">Reference</p>
-                  <p className="font-mono font-semibold text-[#C4B5FD] mt-0.5 break-all">
-                    {submittedReceipt.transactionReference}
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setSubmittedReceipt(null)}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#181824] hover:bg-[#222233] border border-zinc-700 text-xs font-medium text-zinc-200 transition-colors"
-              >
-                Submit Another Transfer
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={(e) => void handleSubmitPayment(e)} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Selected Plan</span>
-                  <select
-                    value={selectedPlanId}
-                    onChange={(e) => setSelectedPlanId(e.target.value)}
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white"
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-zinc-800/80">
+                  <div>
+                    <p className="text-[11px] text-zinc-500">Account Number</p>
+                    <p className="text-lg font-mono font-bold text-[#C4B5FD] tracking-wider tabular-nums mt-0.5">
+                      {bankDetails.accountNumber}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyAccountNumber()}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD] transition-colors"
                   >
-                    {plans.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} — {formatPlanPrice(p)} ({p.durationDays}d)
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Payment Date</span>
-                  <input
-                    type="date"
-                    value={paymentDate}
-                    onChange={(e) => setPaymentDate(e.target.value)}
-                    required
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white tabular-nums"
-                  />
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Sender Account Name
-                  </span>
-                  <input
-                    type="text"
-                    value={senderAccountName}
-                    onChange={(e) => setSenderAccountName(e.target.value)}
-                    placeholder="Name on sending bank account"
-                    required
-                    maxLength={120}
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
-                  />
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Sender Bank</span>
-                  <input
-                    type="text"
-                    value={senderBank}
-                    onChange={(e) => setSenderBank(e.target.value)}
-                    placeholder="e.g. GTBank, OPay, Access Bank"
-                    required
-                    maxLength={100}
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
-                  />
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Amount Transferred ({selectedPlan?.currency || 'NGN'})
-                  </span>
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={amountTransferred}
-                    onChange={(e) => setAmountTransferred(e.target.value)}
-                    placeholder="Exact amount sent"
-                    required
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white tabular-nums placeholder:text-zinc-500"
-                  />
-                </label>
-
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">
-                    Transaction Reference
-                  </span>
-                  <input
-                    type="text"
-                    value={transactionReference}
-                    onChange={(e) => setTransactionReference(e.target.value.toUpperCase())}
-                    onBlur={() => {
-                      const check = normalizeTransactionReference(transactionReference);
-                      if (check.valid) setTransactionReference(check.normalized);
-                    }}
-                    placeholder="Unique bank reference / session ID"
-                    required
-                    maxLength={80}
-                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm font-mono text-white placeholder:font-sans placeholder:text-zinc-500"
-                  />
-                </label>
-              </div>
-
-              {paymentError && (
-                <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 flex items-start gap-2 text-xs text-rose-200">
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{paymentError}</span>
+                    {copiedAccount ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        Copy Number
+                      </>
+                    )}
+                  </button>
                 </div>
-              )}
+                {bankDetails.instructions && (
+                  <p className="text-xs text-zinc-400 leading-relaxed pt-1">
+                    {bankDetails.instructions}
+                  </p>
+                )}
+              </div>
+            )}
 
-              <button
-                type="submit"
-                disabled={submittingPayment || !canSubmitTransfer}
-                className="w-full sm:w-auto min-h-[44px] px-6 py-2.5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
-              >
-                {submittingPayment
-                  ? 'Submitting Payment...'
-                  : 'Submit Payment for Verification'}
-              </button>
-
-              {!canSubmitTransfer && status !== 'suspended' && (
-                <p className="text-xs text-zinc-500">
-                  {!adminConfigured
-                    ? 'Waiting for server Firebase Admin configuration.'
-                    : !bankDetails.configured
-                    ? 'Waiting for administrator to configure bank account details.'
-                    : 'Waiting for administrator to set a price for the selected plan.'}
+            {activeOrderExpired ? (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-rose-200 leading-relaxed">
+                  The 5-minute transfer window expired. Start a fresh timer before sending money.
                 </p>
-              )}
-            </form>
-          )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const matched = plans.find((p) => p.id === activeOrder.planId);
+                    if (matched) void handleTapPlan(matched);
+                  }}
+                  className="shrink-0 min-h-[38px] px-4 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-xs font-semibold"
+                >
+                  Start Fresh 5-Min Order
+                </button>
+              </div>
+            ) : (
+              /* Strictly 3 Input Fields: Sender Account Name, Sender Bank, Transaction Reference */
+              <form onSubmit={(e) => void handleSubmitOrder(e)} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                  <label className="space-y-1.5 block">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Sender Account Name
+                    </span>
+                    <input
+                      type="text"
+                      value={senderAccountName}
+                      onChange={(e) => setSenderAccountName(e.target.value)}
+                      placeholder="Full name on sender account"
+                      required
+                      maxLength={120}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
+                    />
+                  </label>
+
+                  <label className="space-y-1.5 block">
+                    <span className="text-xs font-medium text-zinc-200">Sender Bank</span>
+                    <input
+                      type="text"
+                      value={senderBank}
+                      onChange={(e) => setSenderBank(e.target.value)}
+                      placeholder="e.g. OPay, GTBank, Kuda"
+                      required
+                      maxLength={100}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
+                    />
+                  </label>
+
+                  <label className="space-y-1.5 block">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Transaction Reference
+                    </span>
+                    <input
+                      type="text"
+                      value={transactionReference}
+                      onChange={(e) => setTransactionReference(e.target.value.toUpperCase())}
+                      onBlur={() => {
+                        const check = normalizeTransactionReference(transactionReference);
+                        if (check.valid) setTransactionReference(check.normalized);
+                      }}
+                      placeholder="Transfer reference / session ID"
+                      required
+                      maxLength={80}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm font-mono text-white placeholder:font-sans placeholder:text-zinc-500"
+                    />
+                  </label>
+                </div>
+
+                {orderError && (
+                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 flex items-start gap-2 text-xs text-rose-200">
+                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{orderError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="submit"
+                    disabled={submittingOrder}
+                    className="min-h-[42px] px-6 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
+                  >
+                    {submittingOrder ? 'Submitting...' : 'I Have Sent the Payment'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelActiveOrder}
+                    className="min-h-[42px] px-4 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-300"
+                  >
+                    Change Plan
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        )}
+      </div>
+
+      {/* Two-Column Secondary Actions: Manual WhatsApp Contact & Redeem Licence Code */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Manual Transfer Button (routes directly to WhatsApp without displaying phone number) */}
+        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 sm:p-6 flex flex-col justify-between gap-4">
+          <div className="space-y-2.5">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                <MessageCircle className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-white">Manual Transfer</h2>
+                <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                  Prefer direct activation? Tap below to continue on WhatsApp and receive your
+                  licence code once confirmed.
+                </p>
+              </div>
+            </div>
+            {bankDetails.manualPaymentInstructions && (
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                {bankDetails.manualPaymentInstructions}
+              </p>
+            )}
+          </div>
+
+          {manualWhatsAppUrl ? (
+            <a
+              href={manualWhatsAppUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="manual-whatsapp-button"
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+            >
+              <MessageCircle className="w-4 h-4" aria-hidden="true" />
+              Manual Transfer
+              <ExternalLink className="w-3.5 h-3.5 opacity-80" aria-hidden="true" />
+            </a>
+          ) : null}
         </section>
 
-        {/* Right Column: Licence Code Redemption */}
-        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 sm:p-6 space-y-4 h-fit">
+        {/* Redeem Licence Code */}
+        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 sm:p-6 space-y-4">
           <div className="flex items-start gap-3">
             <div className="w-9 h-9 rounded-xl bg-[#6D28D9]/25 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
               <KeyRound className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
             </div>
             <div>
               <h2 className="text-base font-semibold text-white">Redeem Licence Code</h2>
-              <p className="text-xs text-zinc-400 mt-0.5">
-                Have a single-use PHANTOM licence code? Activate instantly below.
+              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                Have a code from admin? Enter it below for instant activation.
               </p>
             </div>
           </div>
@@ -899,21 +1132,69 @@ export function SubscriptionTabView({
         </section>
       </div>
 
-      {/* Payment History */}
+      {/* Payment Orders & Legacy Transfer History */}
       <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 sm:p-6 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-white">Payment History</h2>
           <span className="text-xs text-zinc-500 tabular-nums">
-            {payments.length} record{payments.length === 1 ? '' : 's'}
+            {orders.length + payments.length} record{orders.length + payments.length === 1 ? '' : 's'}
           </span>
         </div>
 
-        {payments.length === 0 ? (
+        {orders.length === 0 && payments.length === 0 ? (
           <div className="rounded-xl bg-[#181824] border border-zinc-800/70 p-6 text-center text-sm text-zinc-400">
-            No payment submissions yet.
+            No payment orders yet.
           </div>
         ) : (
           <div className="space-y-2.5">
+            {orders.map((order) => {
+              const toneClass =
+                order.status === 'approved'
+                  ? 'text-emerald-400'
+                  : order.status === 'rejected' || order.status === 'window_expired'
+                  ? 'text-rose-400'
+                  : 'text-amber-300';
+              return (
+                <article
+                  key={order.id}
+                  className="rounded-xl bg-[#181824] border border-zinc-800/80 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <span className="text-sm font-semibold text-white">{order.planName}</span>
+                      <span className={`text-xs font-semibold ${toneClass}`}>
+                        {formatOrderStatusLabel(order.status)}
+                      </span>
+                    </div>
+                    {(order.transactionReference || order.senderBank || order.senderAccountName) && (
+                      <p className="text-xs text-zinc-400 font-mono break-all">
+                        {[
+                          order.transactionReference ? `Ref: ${order.transactionReference}` : null,
+                          order.senderBank || null,
+                          order.senderAccountName || null,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    )}
+                    {(order.rejectionReason || order.adminNote) && (
+                      <p className="text-xs text-zinc-300 pt-0.5">
+                        Note: {order.rejectionReason || order.adminNote}
+                      </p>
+                    )}
+                  </div>
+                  <div className="sm:text-right shrink-0 space-y-0.5">
+                    <p className="text-sm font-bold text-white tabular-nums">
+                      {formatPlanPrice({ price: order.expectedAmount, currency: order.currency })}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 tabular-nums">
+                      {formatDateTime(order.createdAt)}
+                    </p>
+                  </div>
+                </article>
+              );
+            })}
+
             {payments.map((payment) => {
               const toneClass =
                 payment.status === 'approved'
@@ -928,9 +1209,7 @@ export function SubscriptionTabView({
                 >
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                      <span className="text-sm font-semibold text-white">
-                        {payment.planName}
-                      </span>
+                      <span className="text-sm font-semibold text-white">{payment.planName}</span>
                       <span className={`text-xs font-semibold capitalize ${toneClass}`}>
                         {payment.status}
                       </span>
@@ -939,17 +1218,12 @@ export function SubscriptionTabView({
                       Ref: {payment.transactionReference} · {payment.senderBank}
                     </p>
                     {payment.adminNote && (
-                      <p className="text-xs text-zinc-300 pt-0.5">
-                        Note: {payment.adminNote}
-                      </p>
+                      <p className="text-xs text-zinc-300 pt-0.5">Note: {payment.adminNote}</p>
                     )}
                   </div>
                   <div className="sm:text-right shrink-0 space-y-0.5">
                     <p className="text-sm font-bold text-white tabular-nums">
                       {payment.currency} {payment.amountTransferred.toLocaleString('en-US')}
-                    </p>
-                    <p className="text-[11px] text-zinc-400 tabular-nums">
-                      Paid {payment.paymentDate}
                     </p>
                     <p className="text-[11px] text-zinc-500 tabular-nums">
                       {formatDateTime(payment.createdAt)}
@@ -984,16 +1258,18 @@ export function SubscriptionTabView({
         ) : (
           <div className="space-y-2.5">
             {activationHistory.map((entry) => {
-              const durationLabel =
-                entry.durationMs >= DAY_MS
-                  ? `+${Math.round(entry.durationMs / DAY_MS)}d`
-                  : `+${Math.max(1, Math.round(entry.durationMs / 60_000))}m`;
+              const isLifetimeEntry = entry.durationMs === 0;
+              const durationLabel = isLifetimeEntry
+                ? '∞ Lifetime'
+                : entry.durationMs >= DAY_MS
+                ? `+${Math.round(entry.durationMs / DAY_MS)}d`
+                : `+${Math.max(1, Math.round(entry.durationMs / 60_000))}m`;
               const typeLabel =
                 entry.type === 'trial'
                   ? 'Free Trial'
                   : entry.type === 'license'
                   ? 'Licence Code'
-                  : 'Bank Transfer';
+                  : 'Transfer';
               return (
                 <article
                   key={entry.id}
@@ -1001,21 +1277,25 @@ export function SubscriptionTabView({
                 >
                   <div className="space-y-1 min-w-0">
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                      <span className="text-sm font-semibold text-white">
-                        {entry.planName}
-                      </span>
-                      <span className="text-xs font-medium text-[#C4B5FD]">
-                        {typeLabel}
-                      </span>
+                      <span className="text-sm font-semibold text-white">{entry.planName}</span>
+                      <span className="text-xs font-medium text-[#C4B5FD]">{typeLabel}</span>
                       <span className="text-xs font-mono font-semibold text-emerald-400 tabular-nums">
                         {durationLabel}
                       </span>
                     </div>
                     <p className="text-[11px] text-zinc-400 tabular-nums">
-                      {entry.previousExpiresAt
-                        ? `Stacked from ${formatDateTime(entry.previousExpiresAt)} → `
-                        : 'Activated until '}
-                      <span className="text-zinc-200">{formatDateTime(entry.newExpiresAt)}</span>
+                      {isLifetimeEntry ? (
+                        <span className="text-[#C4B5FD]">Active forever (no expiration)</span>
+                      ) : (
+                        <>
+                          {entry.previousExpiresAt
+                            ? `Stacked from ${formatDateTime(entry.previousExpiresAt)} → `
+                            : 'Activated until '}
+                          <span className="text-zinc-200">
+                            {formatDateTime(entry.newExpiresAt)}
+                          </span>
+                        </>
+                      )}
                     </p>
                   </div>
                   <div className="sm:text-right shrink-0 space-y-0.5">

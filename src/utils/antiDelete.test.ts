@@ -148,9 +148,9 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
     statusAutoViewEnabled: true,
     statusAutoLikeEnabled: true,
     statusLikeEmoji: '💚',
-    deviceProfileLabel: 'Chrome · CipherBot',
+    deviceProfileLabel: 'Chrome · PHANTOM',
   });
-  assert.match(menu, /CIPHERBOT MENU/);
+  assert.match(menu, /PHANTOM MENU/);
   assert.match(menu, /\.menu/);
   assert.match(menu, /\.send/);
   assert.match(menu, /\.sticker/);

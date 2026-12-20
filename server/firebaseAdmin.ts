@@ -23,11 +23,22 @@ function sanitizeProjectId(raw?: string | null): string {
 
 const FIREBASE_PROJECT_ID = sanitizeProjectId(process.env.FIREBASE_PROJECT_ID);
 
+/** Exclusive official Super Admin identity enforced server-side. */
+export const SUPER_ADMIN_EMAIL = 'solvatechofficial@gmail.com';
+
+export function isSuperAdminEmail(email: string | null | undefined): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === SUPER_ADMIN_EMAIL;
+}
+
 export interface VerifiedRequestUser {
   uid: string;
   email: string | null;
   emailVerified: boolean;
   name: string | null;
+}
+
+export function isSuperAdminUser(user: VerifiedRequestUser | null | undefined): boolean {
+  return Boolean(user && user.emailVerified && isSuperAdminEmail(user.email));
 }
 
 declare global {
@@ -60,6 +71,51 @@ function getVerifierApp(): App {
   return verifierApp;
 }
 
+export type ParsedServiceAccount = ServiceAccount & {
+  project_id?: string;
+  private_key?: string;
+  client_email?: string;
+};
+
+/**
+ * Safely parses FIREBASE_SERVICE_ACCOUNT_JSON, tolerating accidental outer quotes,
+ * double-encoded JSON strings, and escaped private_key newline sequences.
+ */
+export function parseServiceAccountEnv(raw: string): ParsedServiceAccount {
+  let candidate = String(raw ?? '').trim();
+  if (
+    (candidate.startsWith("'") && candidate.endsWith("'")) ||
+    (candidate.startsWith('"') && candidate.endsWith('"') && !candidate.startsWith('"{'))
+  ) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+
+  let parsed: unknown = JSON.parse(candidate);
+  if (typeof parsed === 'string') {
+    parsed = JSON.parse(parsed);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Service account value must be a JSON object.');
+  }
+
+  const record = parsed as ParsedServiceAccount;
+  if (typeof record.private_key === 'string') {
+    record.private_key = record.private_key
+      .replace(/\\+n/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .trim();
+  }
+
+  const hasProject = Boolean(record.project_id || record.projectId);
+  const hasEmail = Boolean(record.client_email || record.clientEmail);
+  const hasKey = Boolean(record.private_key || record.privateKey);
+  if (!hasProject || !hasEmail || !hasKey) {
+    throw new Error('Service account JSON is missing project_id, client_email, or private_key.');
+  }
+
+  return record;
+}
+
 function initAdminResources(): void {
   if (adminInitialized) return;
   adminInitialized = true;
@@ -76,14 +132,7 @@ function initAdminResources(): void {
 
   if (rawServiceAccount) {
     try {
-      const rawParsed = JSON.parse(rawServiceAccount) as ServiceAccount & {
-        project_id?: string;
-        private_key?: string;
-        client_email?: string;
-      };
-      if (typeof rawParsed.private_key === 'string' && rawParsed.private_key.includes('\\n')) {
-        rawParsed.private_key = rawParsed.private_key.replace(/\\n/g, '\n');
-      }
+      const rawParsed = parseServiceAccountEnv(rawServiceAccount);
       const effectiveProjectId = sanitizeProjectId(
         rawParsed.project_id || rawParsed.projectId || FIREBASE_PROJECT_ID
       );
@@ -95,10 +144,13 @@ function initAdminResources(): void {
         'phantom-admin-sdk'
       );
       adminDb = getFirestore(adminApp);
-      adminConfigError = null;
+      adminConfigError =
+        effectiveProjectId !== FIREBASE_PROJECT_ID
+          ? `Service account project_id (${effectiveProjectId}) does not match FIREBASE_PROJECT_ID (${FIREBASE_PROJECT_ID}).`
+          : null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid JSON';
-      adminConfigError = `FIREBASE_SERVICE_ACCOUNT_JSON could not initialize Firebase Admin (${msg.slice(0, 120)}).`;
+      adminConfigError = `FIREBASE_SERVICE_ACCOUNT_JSON could not initialize Firebase Admin (${msg.slice(0, 160)}).`;
     }
     return;
   }
@@ -140,7 +192,41 @@ export function getAdminFirestore(): Firestore | null {
   return adminDb;
 }
 
-export async function isUserAdmin(uid: string): Promise<boolean> {
+async function ensureSuperAdminAnchorIfEligible(
+  authUser: VerifiedRequestUser | null | undefined
+): Promise<boolean> {
+  if (!authUser || !isSuperAdminUser(authUser)) return false;
+  const db = getAdminFirestore();
+  if (!db) return true;
+  try {
+    const adminRef = db.collection('admins').doc(authUser.uid);
+    const snap = await adminRef.get();
+    if (!snap.exists) {
+      await adminRef.set(
+        {
+          uid: authUser.uid,
+          email: SUPER_ADMIN_EMAIL,
+          role: 'super_admin',
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+  } catch {
+    // Non-fatal: verified Firebase ID token still satisfies backend Super Admin check
+  }
+  return true;
+}
+
+export async function isUserAdmin(
+  uid: string,
+  authUser?: VerifiedRequestUser | null
+): Promise<boolean> {
+  if (authUser && authUser.uid === uid && isSuperAdminUser(authUser)) {
+    await ensureSuperAdminAnchorIfEligible(authUser);
+    return true;
+  }
   const db = getAdminFirestore();
   if (!db || !uid) return false;
   try {
@@ -169,7 +255,7 @@ export async function requireAdminUser(
     });
     return;
   }
-  const admin = await isUserAdmin(req.authUser.uid);
+  const admin = await isUserAdmin(req.authUser.uid, req.authUser);
   if (!admin) {
     res.status(403).json({
       error: 'Administrator authorization required.',
@@ -177,6 +263,35 @@ export async function requireAdminUser(
     });
     return;
   }
+  next();
+}
+
+export async function requireSuperAdminUser(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (!req.authUser || !req.authUser.emailVerified) {
+    res.status(401).json({ error: 'Verified authentication required.', code: 'AUTH_REQUIRED' });
+    return;
+  }
+  const db = getAdminFirestore();
+  if (!db) {
+    res.status(503).json({
+      error:
+        'Firebase Admin credentials are not configured on the server. Configure FIREBASE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS.',
+      code: 'ADMIN_NOT_CONFIGURED',
+    });
+    return;
+  }
+  if (!isSuperAdminUser(req.authUser)) {
+    res.status(403).json({
+      error: 'Super Admin authorization required.',
+      code: 'SUPER_ADMIN_REQUIRED',
+    });
+    return;
+  }
+  await ensureSuperAdminAnchorIfEligible(req.authUser);
   next();
 }
 
@@ -294,7 +409,9 @@ export interface RegisteredCustomerProfile {
   phoneNumber: string;
   phoneNumberNormalized: string;
   role: 'customer' | 'admin';
+  isSuperAdmin?: boolean;
   accountStatus: 'active' | 'pending_verification' | 'suspended';
+  suspensionReason?: string | null;
 }
 
 /**
@@ -305,6 +422,178 @@ export interface RegisteredCustomerProfile {
  * 4. Creates the Firebase Auth account and Firestore user profile in one flow,
  *    rolling back the Auth account if the Firestore transaction fails.
  */
+export type RegistrationStage =
+  | 'firestore_phone_check'
+  | 'auth_create_user'
+  | 'firestore_transaction';
+
+export function classifyRegistrationError(
+  err: unknown,
+  stage: RegistrationStage
+): { status: number; code: string; message: string; logCode: string; logMessage: string } {
+  const logCode =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '').trim()
+      : '';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const logMessage = rawMessage.replace(/\s+/g, ' ').trim().slice(0, 240);
+  const combined = `${logCode} ${logMessage}`;
+
+  if (logCode === 'auth/email-already-exists' || logCode === 'auth/email-already-in-use') {
+    return {
+      status: 409,
+      code: 'EMAIL_ALREADY_IN_USE',
+      message: 'An account with this email address already exists.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/phone-number-already-exists') {
+    return {
+      status: 409,
+      code: 'PHONE_ALREADY_IN_USE',
+      message: 'This phone number is already registered with another PHANTOM account.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/invalid-password') {
+    return {
+      status: 400,
+      code: 'INVALID_PASSWORD',
+      message: 'Password must be at least 8 characters and include letters and numbers.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/invalid-email') {
+    return {
+      status: 400,
+      code: 'INVALID_EMAIL',
+      message: 'Enter a valid email address.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/operation-not-allowed') {
+    return {
+      status: 503,
+      code: 'EMAIL_PROVIDER_DISABLED',
+      message:
+        'Email/Password sign-in is disabled in Firebase Console. Enable it under Authentication → Sign-in method.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/configuration-not-found') {
+    return {
+      status: 503,
+      code: 'AUTH_NOT_INITIALIZED',
+      message:
+        'Firebase Authentication is not initialized for this project. Open Firebase Console → Authentication → Get started and enable Email/Password.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/insufficient-permission') {
+    return {
+      status: 503,
+      code: 'AUTH_PERMISSION_DENIED',
+      message:
+        'Server service account lacks Firebase Auth Admin permission (roles/firebaseauth.admin) to create customer accounts.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === 'auth/project-not-found') {
+    return {
+      status: 503,
+      code: 'PROJECT_NOT_FOUND',
+      message:
+        'Firebase project could not be found. Check FIREBASE_PROJECT_ID and your service account project_id.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === '7' || /PERMISSION_DENIED|insufficient permissions/i.test(combined)) {
+    return {
+      status: 503,
+      code: 'ADMIN_PERMISSION_DENIED',
+      message:
+        stage === 'auth_create_user'
+          ? 'Service account lacks Firebase Auth permission (roles/firebaseauth.admin) on phantom-platform-2026.'
+          : 'Service account lacks Firestore permission (roles/datastore.user) on phantom-platform-2026.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === '5' || /NOT_FOUND/i.test(logMessage)) {
+    return {
+      status: 503,
+      code: 'FIRESTORE_NOT_FOUND',
+      message:
+        'Default Firestore database "(default)" was not found in phantom-platform-2026. Create it in Firebase Console → Firestore Database.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (logCode === '6' || /ALREADY_EXISTS/i.test(combined)) {
+    return {
+      status: 409,
+      code: 'ACCOUNT_ALREADY_EXISTS',
+      message: 'This phone number or account is already registered.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (/DECODER|PEM|ERR_OSSL|private_key/i.test(combined)) {
+    return {
+      status: 503,
+      code: 'INVALID_PRIVATE_KEY',
+      message:
+        'FIREBASE_SERVICE_ACCOUNT_JSON private_key is malformed. Re-paste the full JSON key preserving newline escapes.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (
+    logCode === '16' ||
+    /invalid_grant|invalid_rapt|credential|UNAUTHENTICATED/i.test(combined)
+  ) {
+    return {
+      status: 503,
+      code: 'INVALID_ADMIN_CREDENTIALS',
+      message:
+        'Firebase Admin credentials were rejected. Re-check FIREBASE_SERVICE_ACCOUNT_JSON and make sure the key is active.',
+      logCode,
+      logMessage,
+    };
+  }
+  if (
+    logCode === '14' ||
+    logCode === '4' ||
+    logCode === 'auth/internal-error' ||
+    /UNAVAILABLE|DEADLINE_EXCEEDED|ECONNRESET|ETIMEDOUT/i.test(combined)
+  ) {
+    return {
+      status: 503,
+      code: 'FIREBASE_UNAVAILABLE',
+      message:
+        'Firebase service is temporarily unavailable. Please wait a moment and try again.',
+      logCode,
+      logMessage,
+    };
+  }
+
+  return {
+    status: 500,
+    code: 'REGISTRATION_FAILED',
+    message: `Could not complete account registration (${stage}${logCode ? `: ${logCode}` : ''}). Please check server logs and try again.`,
+    logCode,
+    logMessage,
+  };
+}
+
 export async function registerCustomerAccount(
   input: RegistrationInput
 ): Promise<RegisteredCustomerProfile> {
@@ -327,6 +616,7 @@ export async function registerCustomerAccount(
 
   const adminAuth = getAuth(adminApp);
   let createdUid: string | null = null;
+  let stage: RegistrationStage = 'firestore_phone_check';
 
   try {
     // Fast pre-check to avoid creating an Auth user when the phone is clearly taken
@@ -339,6 +629,7 @@ export async function registerCustomerAccount(
       );
     }
 
+    stage = 'auth_create_user';
     const userRecord = await adminAuth.createUser({
       email,
       password,
@@ -348,6 +639,7 @@ export async function registerCustomerAccount(
     });
     createdUid = userRecord.uid;
 
+    stage = 'firestore_transaction';
     const userDocRef = adminDb.collection('users').doc(createdUid);
 
     await adminDb.runTransaction(async (tx) => {
@@ -399,68 +691,13 @@ export async function registerCustomerAccount(
       throw err;
     }
 
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err
-        ? String((err as { code?: unknown }).code ?? '')
-        : '';
-    const errMsg = err instanceof Error ? err.message : '';
-    console.error('[auth/register] failed:', { code, message: errMsg.slice(0, 200) });
-
-    if (code === 'auth/email-already-exists' || code === 'auth/email-already-in-use') {
-      throw new RegistrationHttpError(
-        409,
-        'EMAIL_ALREADY_IN_USE',
-        'An account with this email address already exists.'
-      );
-    }
-    if (code === 'auth/invalid-password') {
-      throw new RegistrationHttpError(
-        400,
-        'INVALID_PASSWORD',
-        'Password must be at least 8 characters and include letters and numbers.'
-      );
-    }
-    if (code === 'auth/invalid-email') {
-      throw new RegistrationHttpError(
-        400,
-        'INVALID_EMAIL',
-        'Enter a valid email address.'
-      );
-    }
-    if (code === 'auth/operation-not-allowed') {
-      throw new RegistrationHttpError(
-        503,
-        'EMAIL_PROVIDER_DISABLED',
-        'Email/Password sign-in is disabled in Firebase Console. Enable it under Authentication → Sign-in method.'
-      );
-    }
-    if (code === '7' || /PERMISSION_DENIED/i.test(code + errMsg)) {
-      throw new RegistrationHttpError(
-        503,
-        'ADMIN_PERMISSION_DENIED',
-        'Service account lacks Firestore or Auth permissions. Verify it belongs to phantom-platform-2026 and has Firebase Admin access.'
-      );
-    }
-    if (code === '5' || /NOT_FOUND/i.test(errMsg)) {
-      throw new RegistrationHttpError(
-        503,
-        'FIRESTORE_NOT_FOUND',
-        'Default Firestore database "(default)" was not found in phantom-platform-2026. Create it in Firebase Console → Firestore Database.'
-      );
-    }
-    if (/invalid_grant|credential|UNAUTHENTICATED/i.test(code + errMsg)) {
-      throw new RegistrationHttpError(
-        503,
-        'INVALID_ADMIN_CREDENTIALS',
-        'Firebase Admin credentials were rejected. Re-check FIREBASE_SERVICE_ACCOUNT_JSON and make sure the key is active.'
-      );
-    }
-
-    throw new RegistrationHttpError(
-      500,
-      'REGISTRATION_FAILED',
-      'Could not complete account registration. Please check server logs and try again.'
+    const classified = classifyRegistrationError(err, stage);
+    // Log as a single line so log collectors never truncate the diagnostic at "{"
+    console.error(
+      `[auth/register] failed: stage=${stage} code=${classified.logCode || 'unknown'} message=${classified.logMessage || 'none'}`
     );
+
+    throw new RegistrationHttpError(classified.status, classified.code, classified.message);
   }
 }
 
@@ -476,9 +713,30 @@ export async function syncAndGetServerProfile(
     return { profile: null, adminConfigured: false };
   }
 
+  const isVerifiedSuperAdmin = isSuperAdminUser(authUser);
+  if (isVerifiedSuperAdmin) {
+    await ensureSuperAdminAnchorIfEligible(authUser);
+  }
+
   const userRef = adminDb.collection('users').doc(authUser.uid);
   const snap = await userRef.get();
   if (!snap.exists) {
+    if (isVerifiedSuperAdmin) {
+      return {
+        adminConfigured: true,
+        profile: {
+          uid: authUser.uid,
+          fullName: authUser.name || 'PHANTOM Super Admin',
+          email: authUser.email || SUPER_ADMIN_EMAIL,
+          phoneNumber: '',
+          phoneNumberNormalized: '',
+          role: 'admin',
+          isSuperAdmin: true,
+          accountStatus: 'active',
+          suspensionReason: null,
+        },
+      };
+    }
     return { profile: null, adminConfigured: true };
   }
 
@@ -493,9 +751,12 @@ export async function syncAndGetServerProfile(
     accountStatus = 'active';
   }
 
-  // Re-verify trusted admin anchor doc instead of trusting profile role alone
-  const adminSnap = await adminDb.collection('admins').doc(authUser.uid).get();
-  const effectiveRole: 'customer' | 'admin' = adminSnap.exists ? 'admin' : 'customer';
+  // Re-verify trusted admin anchor doc OR cryptographically verified Super Admin email
+  const adminSnap = isVerifiedSuperAdmin
+    ? null
+    : await adminDb.collection('admins').doc(authUser.uid).get();
+  const effectiveRole: 'customer' | 'admin' =
+    isVerifiedSuperAdmin || adminSnap?.exists ? 'admin' : 'customer';
 
   return {
     adminConfigured: true,
@@ -507,7 +768,57 @@ export async function syncAndGetServerProfile(
       phoneNumberNormalized:
         typeof data.phoneNumberNormalized === 'string' ? data.phoneNumberNormalized : '',
       role: effectiveRole,
-      accountStatus,
+      isSuperAdmin: isVerifiedSuperAdmin,
+      accountStatus: isVerifiedSuperAdmin ? 'active' : accountStatus,
+      suspensionReason:
+        !isVerifiedSuperAdmin &&
+        accountStatus === 'suspended' &&
+        typeof data.suspensionReason === 'string'
+          ? data.suspensionReason
+          : !isVerifiedSuperAdmin && accountStatus === 'suspended'
+          ? 'Account suspended by administrator.'
+          : null,
     },
+  };
+}
+
+/**
+ * Fetches a customer's permanent, immutable registered phone number strictly from
+ * the trusted Firestore users/{uid} record.
+ */
+export async function getCustomerPermanentPhone(uid: string): Promise<{
+  adminConfigured: boolean;
+  phoneNumber: string | null;
+  phoneNumberNormalized: string | null;
+}> {
+  initAdminResources();
+  if (!adminApp || !adminDb) {
+    return {
+      adminConfigured: false,
+      phoneNumber: null,
+      phoneNumberNormalized: null,
+    };
+  }
+  const snap = await adminDb.collection('users').doc(uid).get();
+  if (!snap.exists) {
+    return {
+      adminConfigured: true,
+      phoneNumber: null,
+      phoneNumberNormalized: null,
+    };
+  }
+  const data = snap.data() as Record<string, unknown>;
+  const phoneNumber =
+    typeof data.phoneNumber === 'string' && data.phoneNumber.trim()
+      ? data.phoneNumber.trim()
+      : null;
+  const phoneNumberNormalized =
+    typeof data.phoneNumberNormalized === 'string' && data.phoneNumberNormalized.trim()
+      ? data.phoneNumberNormalized.trim()
+      : null;
+  return {
+    adminConfigured: true,
+    phoneNumber,
+    phoneNumberNormalized,
   };
 }

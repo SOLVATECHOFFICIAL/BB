@@ -12,6 +12,9 @@
         "phoneNumberNormalized": { "type": "string", "minLength": 8, "maxLength": 16, "pattern": "^\\+[1-9][0-9]{6,14}$" },
         "role": { "type": "string", "enum": ["customer", "admin"] },
         "accountStatus": { "type": "string", "enum": ["active", "pending_verification", "suspended"] },
+        "suspensionReason": { "type": "string", "maxLength": 500 },
+        "suspendedAt": { "type": "string", "format": "date-time" },
+        "suspendedBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -66,6 +69,8 @@
         "accountName": { "type": "string", "maxLength": 120 },
         "accountNumber": { "type": "string", "maxLength": 40 },
         "instructions": { "type": "string", "maxLength": 500 },
+        "whatsappSupportNumber": { "type": "string", "maxLength": 32 },
+        "manualPaymentInstructions": { "type": "string", "maxLength": 500 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["configured", "bankName", "accountName", "accountNumber"]
@@ -88,6 +93,9 @@
         "trialExpiresAt": { "type": "string", "format": "date-time" },
         "lastPaymentId": { "type": "string" },
         "lastLicenseId": { "type": "string" },
+        "suspendedReason": { "type": "string", "maxLength": 500 },
+        "suspendedAt": { "type": "string", "format": "date-time" },
+        "suspendedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "status", "updatedAt"]
@@ -191,6 +199,9 @@
         "lastError": { "type": "string" },
         "leaseWorkerId": { "type": "string" },
         "leaseExpiresAt": { "type": "string", "format": "date-time" },
+        "sessionRevoked": { "type": "boolean" },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "revokedReason": { "type": "string", "maxLength": 300 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "sessionId", "provider", "backupVersion", "backupStatus", "encryptionFormatVersion"]
@@ -211,6 +222,68 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "type", "planId", "planName", "durationMs", "newExpiresAt", "sourceRef", "createdAt"]
+    },
+    "PaymentOrder": {
+      "title": "PaymentOrder",
+      "description": "Server-controlled OPay transfer payment order with a 5-minute countdown window. Written exclusively by the trusted backend.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string" },
+        "customerEmail": { "type": "string" },
+        "planId": { "type": "string" },
+        "planName": { "type": "string" },
+        "planDurationDays": { "type": "integer" },
+        "expectedAmount": { "type": "number" },
+        "currency": { "type": "string" },
+        "status": { "type": "string", "enum": ["awaiting_transfer", "pending", "approved", "rejected", "window_expired"] },
+        "windowStartedAt": { "type": "string", "format": "date-time" },
+        "windowExpiresAt": { "type": "string", "format": "date-time" },
+        "senderAccountName": { "type": "string" },
+        "senderName": { "type": "string" },
+        "transactionReference": { "type": "string" },
+        "referenceHash": { "type": "string" },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "adminNote": { "type": "string" },
+        "rejectionReason": { "type": "string" },
+        "reviewedBy": { "type": "string" },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "appliedToSubscription": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "planId", "planName", "planDurationDays", "expectedAmount", "currency", "status", "windowStartedAt", "windowExpiresAt", "appliedToSubscription"]
+    },
+    "SuspensionHistoryEntry": {
+      "title": "SuspensionHistoryEntry",
+      "description": "Immutable admin account suspension and reinstatement audit entry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "action": { "type": "string", "enum": ["suspended", "reinstated"] },
+        "reason": { "type": "string", "maxLength": 500 },
+        "actorUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "action", "reason", "createdAt"]
+    },
+    "NotificationRecord": {
+      "title": "NotificationRecord",
+      "description": "Persistent customer and administrator notification record written exclusively by the trusted backend.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string" },
+        "recipientRole": { "type": "string", "enum": ["customer", "admin"] },
+        "type": { "type": "string" },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 500 },
+        "severity": { "type": "string", "enum": ["info", "important"] },
+        "read": { "type": "boolean" },
+        "linkTab": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientRole", "type", "title", "message", "severity", "read", "createdAt"]
     }
   },
   "firestore": {
@@ -220,11 +293,14 @@
     "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Central subscription plans readable by verified users; writable only by trusted admin backend." },
     "/appConfig/paymentDetails": { "schema": { "$ref": "#/entities/PaymentDetailsConfig" }, "description": "Central manual bank transfer details readable by verified users; writable only by trusted admin backend." },
     "/subscriptions/{uid}": { "schema": { "$ref": "#/entities/CustomerSubscription" }, "description": "Customer subscription state readable by owner/admin; writable only by trusted backend." },
-    "/paymentSubmissions/{paymentId}": { "schema": { "$ref": "#/entities/PaymentSubmission" }, "description": "Manual bank transfer submissions readable by owner/admin; writable only by trusted backend." },
+    "/paymentSubmissions/{paymentId}": { "schema": { "$ref": "#/entities/PaymentSubmission" }, "description": "Legacy manual bank transfer submissions readable by owner/admin; writable only by trusted backend." },
+    "/paymentOrders/{orderId}": { "schema": { "$ref": "#/entities/PaymentOrder" }, "description": "OPay transfer payment orders with 5-minute windows readable by owner/admin; writable only by trusted backend." },
     "/paymentReferences/{referenceHash}": { "schema": { "$ref": "#/entities/PaymentReferenceLock" }, "description": "Server-only duplicate transaction reference locks." },
     "/paymentAuditLogs/{auditId}": { "schema": { "$ref": "#/entities/PaymentAuditLog" }, "description": "Server-only immutable payment/subscription audit trail." },
     "/licenseCodes/{codeHash}": { "schema": { "$ref": "#/entities/LicenseCode" }, "description": "Server-only hashed single-use licence codes." },
     "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
-    "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." }
+    "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." },
+    "/suspensionHistory/{entryId}": { "schema": { "$ref": "#/entities/SuspensionHistoryEntry" }, "description": "Immutable suspension and reinstatement history readable by owner/admin; writable only by trusted backend." },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." }
   }
 }

@@ -49,7 +49,7 @@ export interface WarningHistoryEntry {
 }
 
 export interface GroupSecurityConfig {
-  /** Single unified moderation policy shared across the entire CipherBot system */
+  /** Single unified moderation policy shared across the entire PHANTOM system */
   policy: UnifiedModerationPolicy;
   groups: Record<string, GroupSecuritySettings>;
   /** Shared warning count: groupJid -> memberNormalizedJid -> count */

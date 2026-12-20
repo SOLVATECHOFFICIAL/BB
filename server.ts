@@ -2,13 +2,16 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { BaileysManager } from './server/baileysManager.ts';
+import type { BaileysManager } from './server/baileysManager.ts';
 import {
   RegistrationHttpError,
   getAuthHealth,
+  getCustomerPermanentPhone,
+  isUserAdmin,
   registerCustomerAccount,
   requireAdminUser,
   requireAuthenticatedUser,
+  requireSuperAdminUser,
   requireVerifiedUser,
   syncAndGetServerProfile,
   verifyIdTokenString,
@@ -16,21 +19,49 @@ import {
 import {
   SubscriptionHttpError,
   approvePaymentByAdmin,
+  checkCodeGenerationAccess,
   checkPaidBotAccess,
   generateLicenseCodeByAdmin,
   getAdminOverview,
   getBankPaymentDetails,
   getCustomerSubscriptionDashboard,
   getPlans,
+  grantTimeToUserByAdmin,
   redeemLicenseCode,
   rejectPaymentByAdmin,
   revokeLicenseCodeByAdmin,
   runSubscriptionExpirySweep,
   submitBankTransferPayment,
-  suspendUserByAdmin,
   updateBankDetailsByAdmin,
   upsertPlanByAdmin,
 } from './server/subscriptionService.ts';
+import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
+import {
+  PaymentOrderHttpError,
+  approvePaymentOrderByAdmin,
+  createPaymentOrder,
+  expireStalePaymentOrders,
+  getAdminPaymentOrdersAndSuspensions,
+  getCustomerPaymentOrders,
+  isAccountSuspended,
+  reinstateAccountByAdmin,
+  rejectPaymentOrderByAdmin,
+  submitPaymentOrderTransfer,
+  suspendAccountByAdmin,
+  type CustomerSessionHooks,
+} from './server/paymentOrdersService.ts';
+import {
+  createGlobalNotification,
+  dismissNotification,
+  listGlobalBroadcasts,
+  listNotificationsForUser,
+  markAllNotificationsRead,
+  markNotificationRead,
+} from './server/notificationService.ts';
+import {
+  MultiCustomerSessionManager,
+  WorkerManagerError,
+} from './server/sessionManager.ts';
 import {
   SessionStorageHttpError,
   getSessionBackupService,
@@ -40,41 +71,74 @@ import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-// Lightweight per-IP rate limiter for account registration (max 10 requests / 10 minutes)
-const registerRateBuckets = new Map<string, { count: number; resetAt: number }>();
-function checkRegisterRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const windowMs = 10 * 60 * 1000;
-  const maxAttempts = 10;
-  const bucket = registerRateBuckets.get(ip);
-  if (!bucket || now > bucket.resetAt) {
-    registerRateBuckets.set(ip, { count: 1, resetAt: now + windowMs });
+// Lightweight in-memory sliding-window rate limiter factory
+function createRateLimiter(maxAttempts: number, windowMs: number) {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (key: string): boolean => {
+    const now = Date.now();
+    const bucket = buckets.get(key);
+    if (!bucket || now > bucket.resetAt) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (bucket.count >= maxAttempts) {
+      return false;
+    }
+    bucket.count += 1;
     return true;
+  };
+}
+
+const checkRegisterRateLimit = createRateLimiter(10, 10 * 60 * 1000);
+const checkPairingRateLimit = createRateLimiter(12, 5 * 60 * 1000);
+const checkPaymentOrderRateLimit = createRateLimiter(15, 10 * 60 * 1000);
+const checkLicenseRateLimit = createRateLimiter(10, 10 * 60 * 1000);
+
+function sendKnownError(res: express.Response, err: unknown, fallback: string, code = 'SERVER_ERROR') {
+  if (
+    err instanceof SubscriptionHttpError ||
+    err instanceof PaymentOrderHttpError ||
+    err instanceof SessionStorageHttpError ||
+    err instanceof WorkerManagerError ||
+    err instanceof RegistrationHttpError
+  ) {
+    res.status(err.status).json({ error: err.message, code: err.code });
+    return;
   }
-  if (bucket.count >= maxAttempts) {
-    return false;
-  }
-  bucket.count += 1;
-  return true;
+  const status =
+    typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+      ? (err as { statusCode: number }).statusCode
+      : 500;
+  res.status(status).json({
+    error: err instanceof Error ? err.message : fallback,
+    code,
+  });
 }
 
 async function bootstrap() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '128kb' }));
 
-  const baileys = new BaileysManager();
   const sessionBackups = getSessionBackupService();
-  let activeSessionOwnerUid: string | null = null;
-
-  // Coalesce Baileys creds.update writes into debounced encrypted backups (only when key is configured)
-  baileys.setAuthStateUpdateListener(() => {
-    if (!activeSessionOwnerUid || !isEncryptionConfigured()) return;
-    sessionBackups.scheduleBackup({
-      uid: activeSessionOwnerUid,
-      sessionId: 'primary',
-      authDir: baileys.getAuthDir(),
-    });
+  const sessionManager = new MultiCustomerSessionManager({
+    sessionBackups,
   });
+
+  const sessionHooks: CustomerSessionHooks = {
+    disconnectCustomerNonDestructive: (uid) =>
+      sessionManager.disconnectCustomerNonDestructive(uid),
+    updateCustomerLicenseIfLoaded: (uid, config) =>
+      sessionManager.updateCustomerLicenseIfLoaded(uid, config),
+    reconnectCustomerIfLoaded: (uid) =>
+      sessionManager.reconnectCustomerIfLoaded(uid),
+  };
 
   // --- Public Auth Health & Backend-Controlled Customer Registration ---
   app.get('/api/auth/health', (_req, res) => {
@@ -104,14 +168,7 @@ async function bootstrap() {
       });
       res.status(201).json({ profile });
     } catch (err) {
-      if (err instanceof RegistrationHttpError) {
-        res.status(err.status).json({ error: err.message, code: err.code });
-        return;
-      }
-      res.status(500).json({
-        error: 'Failed to create account. Please try again.',
-        code: 'REGISTRATION_FAILED',
-      });
+      sendKnownError(res, err, 'Failed to create account. Please try again.', 'REGISTRATION_FAILED');
     }
   });
 
@@ -136,21 +193,76 @@ async function bootstrap() {
     }
   });
 
-  // --- Phase 3: Customer Subscription, Payment & Licence Endpoints ---
-  const sendSubError = (res: express.Response, err: unknown, fallback: string) => {
-    if (err instanceof SubscriptionHttpError) {
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
+  // --- Phase 5: Persistent Customer & Admin Notification Center ---
+  app.get('/api/notifications', requireVerifiedUser, async (req, res) => {
+    try {
+      const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
+      const data = await listNotificationsForUser({
+        uid: req.authUser!.uid,
+        isAdmin: admin,
+      });
+      res.json(data);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load notifications.', 'NOTIFICATIONS_ERROR');
     }
-    res.status(500).json({ error: fallback, code: 'SUBSCRIPTION_ERROR' });
-  };
+  });
 
+  app.post('/api/notifications/:id/read', requireVerifiedUser, async (req, res) => {
+    try {
+      const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
+      const ok = await markNotificationRead({
+        notificationId: req.params.id,
+        uid: req.authUser!.uid,
+        isAdmin: admin,
+      });
+      if (!ok) {
+        res.status(404).json({ error: 'Notification not found.', code: 'NOT_FOUND' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to mark notification as read.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  app.post('/api/notifications/read-all', requireVerifiedUser, async (req, res) => {
+    try {
+      const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
+      const updated = await markAllNotificationsRead({
+        uid: req.authUser!.uid,
+        isAdmin: admin,
+      });
+      res.json({ ok: true, updated });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to mark notifications as read.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  app.post('/api/notifications/:id/dismiss', requireVerifiedUser, async (req, res) => {
+    try {
+      const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
+      const ok = await dismissNotification({
+        notificationId: req.params.id,
+        uid: req.authUser!.uid,
+        isAdmin: admin,
+      });
+      if (!ok) {
+        res.status(404).json({ error: 'Notification not found.', code: 'NOT_FOUND' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to dismiss notification.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  // --- Phase 3 & 5: Customer Subscription, OPay Payment Orders & Licence Endpoints ---
   app.get('/api/subscriptions/plans', requireVerifiedUser, async (_req, res) => {
     try {
       const result = await getPlans(false);
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to load subscription plans.');
+      sendKnownError(res, err, 'Failed to load subscription plans.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -159,21 +271,87 @@ async function bootstrap() {
       const result = await getBankPaymentDetails();
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to load bank payment details.');
+      sendKnownError(res, err, 'Failed to load bank payment details.', 'SUBSCRIPTION_ERROR');
     }
   });
 
   app.get('/api/subscriptions/me', requireVerifiedUser, async (req, res) => {
     try {
-      const dashboard = await getCustomerSubscriptionDashboard(req.authUser!, baileys);
+      const dashboard = await getCustomerSubscriptionDashboard(req.authUser!, sessionHooks);
       res.json(dashboard);
     } catch (err) {
-      sendSubError(res, err, 'Failed to load subscription dashboard.');
+      sendKnownError(res, err, 'Failed to load subscription dashboard.', 'SUBSCRIPTION_ERROR');
     }
   });
 
+  app.get('/api/subscriptions/payment-orders', requireVerifiedUser, async (req, res) => {
+    try {
+      const result = await getCustomerPaymentOrders(req.authUser!);
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load payment orders.', 'PAYMENT_ORDER_ERROR');
+    }
+  });
+
+  app.post('/api/subscriptions/payment-orders', requireVerifiedUser, async (req, res) => {
+    if (!checkPaymentOrderRateLimit(`create:${req.authUser!.uid}`)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many payment orders created. Please wait a few minutes and try again.',
+      });
+      return;
+    }
+    try {
+      // Only planId is accepted — amount and window expiry are always computed server-side
+      const planId = typeof req.body?.planId === 'string' ? req.body.planId : '';
+      const result = await createPaymentOrder(req.authUser!, planId);
+      res.status(201).json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to create OPay payment order.', 'PAYMENT_ORDER_ERROR');
+    }
+  });
+
+  app.post(
+    '/api/subscriptions/payment-orders/:orderId/submit',
+    requireVerifiedUser,
+    async (req, res) => {
+      if (!checkPaymentOrderRateLimit(`submit:${req.authUser!.uid}`)) {
+        res.status(429).json({
+          code: 'RATE_LIMITED',
+          error: 'Too many payment submissions. Please wait a moment and try again.',
+        });
+        return;
+      }
+      try {
+        const order = await submitPaymentOrderTransfer(req.authUser!, req.params.orderId, {
+          senderAccountName:
+            typeof req.body?.senderAccountName === 'string' ? req.body.senderAccountName : '',
+          senderName:
+            typeof req.body?.senderName === 'string' ? req.body.senderName : undefined,
+          senderBank:
+            typeof req.body?.senderBank === 'string' ? req.body.senderBank : undefined,
+          transactionReference:
+            typeof req.body?.transactionReference === 'string'
+              ? req.body.transactionReference
+              : undefined,
+        });
+        res.json({ order });
+      } catch (err) {
+        sendKnownError(res, err, 'Failed to submit OPay transfer details.', 'PAYMENT_ORDER_ERROR');
+      }
+    }
+  );
+
   app.post('/api/subscriptions/payments', requireVerifiedUser, async (req, res) => {
     try {
+      const suspended = await isAccountSuspended(req.authUser!.uid);
+      if (suspended.suspended) {
+        res.status(403).json({
+          error: `Your account is suspended: ${suspended.reason}`,
+          code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+      }
       const payment = await submitBankTransferPayment(req.authUser!, {
         planId: typeof req.body?.planId === 'string' ? req.body.planId : '',
         senderAccountName:
@@ -188,21 +366,67 @@ async function bootstrap() {
       });
       res.status(201).json({ payment });
     } catch (err) {
-      sendSubError(res, err, 'Failed to submit payment verification request.');
+      sendKnownError(
+        res,
+        err,
+        'Failed to submit payment verification request.',
+        'SUBSCRIPTION_ERROR'
+      );
     }
   });
 
   app.post('/api/subscriptions/redeem-license', requireVerifiedUser, async (req, res) => {
+    if (!checkLicenseRateLimit(req.authUser!.uid)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many licence redemption attempts. Please wait a few minutes.',
+      });
+      return;
+    }
     const code = typeof req.body?.code === 'string' ? req.body.code : '';
     try {
-      const result = await redeemLicenseCode(req.authUser!, code, baileys);
+      const suspended = await isAccountSuspended(req.authUser!.uid);
+      if (suspended.suspended) {
+        res.status(403).json({
+          error: `Your account is suspended: ${suspended.reason}`,
+          code: 'ACCOUNT_SUSPENDED',
+        });
+        return;
+      }
+      const customerBaileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid);
+      const result = await redeemLicenseCode(req.authUser!, code, customerBaileys);
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to redeem licence code.');
+      sendKnownError(res, err, 'Failed to redeem licence code.', 'SUBSCRIPTION_ERROR');
     }
   });
 
-  // --- Phase 3: Admin Verification, Plans, Bank Config & Licence Endpoints ---
+  app.get('/api/licenses/can-generate', requireVerifiedUser, async (req, res) => {
+    try {
+      const check = await checkCodeGenerationAccess(req.authUser!, sessionHooks);
+      if (check.allowed) {
+        res.json({
+          allowed: true,
+          code: 'OK',
+          reason: null,
+          isAdmin: check.isAdmin,
+          licenseActive: check.licenseActive,
+        });
+        return;
+      }
+      res.json({
+        allowed: false,
+        code: check.code,
+        reason: check.error,
+        isAdmin: check.isAdmin,
+        licenseActive: check.licenseActive,
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to check code generation eligibility.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  // --- Phase 3 & 5: Admin Verification, Plans, OPay Config, Suspension & Workers ---
   app.use('/api/admin', requireVerifiedUser, requireAdminUser);
 
   app.get('/api/admin/overview', async (_req, res) => {
@@ -210,7 +434,38 @@ async function bootstrap() {
       const overview = await getAdminOverview();
       res.json(overview);
     } catch (err) {
-      sendSubError(res, err, 'Failed to load admin overview.');
+      sendKnownError(res, err, 'Failed to load admin overview.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  app.get('/api/admin/workers', async (_req, res) => {
+    res.json(sessionManager.getAdminWorkersOverview());
+  });
+
+  app.get('/api/admin/notifications/broadcasts', async (_req, res) => {
+    try {
+      const broadcasts = await listGlobalBroadcasts(30);
+      res.json({ broadcasts });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load global broadcasts.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/notifications/broadcast', async (req, res) => {
+    try {
+      const notification = await createGlobalNotification({
+        adminUid: req.authUser!.uid,
+        title: typeof req.body?.title === 'string' ? req.body.title : '',
+        message: typeof req.body?.message === 'string' ? req.body.message : '',
+        severity: req.body?.severity === 'important' ? 'important' : 'info',
+        linkTab: typeof req.body?.linkTab === 'string' ? (req.body.linkTab as never) : null,
+      });
+      res.status(201).json({ notification });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to send global notification.',
+        code: 'BROADCAST_FAILED',
+      });
     }
   });
 
@@ -219,7 +474,7 @@ async function bootstrap() {
       const result = await getPlans(true);
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to load plans.');
+      sendKnownError(res, err, 'Failed to load plans.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -228,7 +483,7 @@ async function bootstrap() {
       const plan = await upsertPlanByAdmin(req.authUser!, req.body ?? {});
       res.status(201).json({ plan });
     } catch (err) {
-      sendSubError(res, err, 'Failed to create subscription plan.');
+      sendKnownError(res, err, 'Failed to create subscription plan.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -240,7 +495,7 @@ async function bootstrap() {
       });
       res.json({ plan });
     } catch (err) {
-      sendSubError(res, err, 'Failed to update subscription plan.');
+      sendKnownError(res, err, 'Failed to update subscription plan.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -249,7 +504,7 @@ async function bootstrap() {
       const details = await updateBankDetailsByAdmin(req.authUser!, req.body ?? {});
       res.json({ details });
     } catch (err) {
-      sendSubError(res, err, 'Failed to update bank payment details.');
+      sendKnownError(res, err, 'Failed to update bank payment details.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -263,22 +518,28 @@ async function bootstrap() {
           : overview.payments;
       res.json({ payments });
     } catch (err) {
-      sendSubError(res, err, 'Failed to load payment submissions.');
+      sendKnownError(res, err, 'Failed to load payment submissions.', 'SUBSCRIPTION_ERROR');
     }
   });
 
   app.post('/api/admin/payments/:paymentId/approve', async (req, res) => {
     const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
     try {
+      // Locate target customer UID safely before invoking approvePaymentByAdmin
+      const overview = await getAdminOverview();
+      const target = overview.payments.find((p) => p.id === req.params.paymentId);
+      const targetBaileys = target?.uid
+        ? await sessionManager.getOrCreateBaileys(target.uid)
+        : await sessionManager.getOrCreateBaileys(req.authUser!.uid);
       const result = await approvePaymentByAdmin({
         adminUser: req.authUser!,
         paymentId: req.params.paymentId,
         note,
-        baileys,
+        baileys: targetBaileys,
       });
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to approve payment.');
+      sendKnownError(res, err, 'Failed to approve payment.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -292,17 +553,85 @@ async function bootstrap() {
       });
       res.json(result);
     } catch (err) {
-      sendSubError(res, err, 'Failed to reject payment.');
+      sendKnownError(res, err, 'Failed to reject payment.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  app.get('/api/admin/payment-orders', async (_req, res) => {
+    try {
+      const result = await getAdminPaymentOrdersAndSuspensions();
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load OPay payment orders.', 'PAYMENT_ORDER_ERROR');
+    }
+  });
+
+  app.post('/api/admin/payment-orders/:orderId/approve', async (req, res) => {
+    const note = typeof req.body?.note === 'string' ? req.body.note : undefined;
+    try {
+      const result = await approvePaymentOrderByAdmin({
+        adminUser: req.authUser!,
+        orderId: req.params.orderId,
+        note,
+        hooks: sessionHooks,
+      });
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to approve OPay payment order.', 'PAYMENT_ORDER_ERROR');
+    }
+  });
+
+  app.post('/api/admin/payment-orders/:orderId/reject', async (req, res) => {
+    const rejectionReason =
+      typeof req.body?.rejectionReason === 'string'
+        ? req.body.rejectionReason
+        : typeof req.body?.note === 'string'
+        ? req.body.note
+        : '';
+    try {
+      const result = await rejectPaymentOrderByAdmin({
+        adminUser: req.authUser!,
+        orderId: req.params.orderId,
+        rejectionReason,
+      });
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to reject OPay payment order.', 'PAYMENT_ORDER_ERROR');
     }
   });
 
   app.post('/api/admin/users/:uid/suspend', async (req, res) => {
-    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+    const reason =
+      typeof req.body?.reason === 'string'
+        ? req.body.reason.trim()
+        : typeof req.body?.note === 'string'
+        ? req.body.note.trim()
+        : '';
     try {
-      await suspendUserByAdmin(req.authUser!, req.params.uid, note, baileys);
+      await suspendAccountByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+        reason,
+        hooks: sessionHooks,
+      });
       res.json({ ok: true });
     } catch (err) {
-      sendSubError(res, err, 'Failed to suspend account.');
+      sendKnownError(res, err, 'Failed to suspend account.', 'SUSPENSION_ERROR');
+    }
+  });
+
+  app.post('/api/admin/users/:uid/reinstate', async (req, res) => {
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+    try {
+      const result = await reinstateAccountByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+        note,
+        hooks: sessionHooks,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to reinstate account.', 'REINSTATE_ERROR');
     }
   });
 
@@ -311,24 +640,83 @@ async function bootstrap() {
       const overview = await getAdminOverview();
       res.json({ licenses: overview.licenses });
     } catch (err) {
-      sendSubError(res, err, 'Failed to load licence codes.');
+      sendKnownError(res, err, 'Failed to load licence codes.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  app.get('/api/admin/users', async (_req, res) => {
+    try {
+      const [data, workersOverview] = await Promise.all([
+        getAdminPaymentOrdersAndSuspensions(),
+        Promise.resolve(sessionManager.getAdminWorkersOverview()),
+      ]);
+      const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
+      const users = data.customers.map((c) => {
+        const w = workerByUid.get(c.uid);
+        let botStatus: 'connected' | 'connecting' | 'offline' | 'revoked' | 'no_session' =
+          'no_session';
+        if (w?.socketLive || w?.status === 'connected') {
+          botStatus = 'connected';
+        } else if (w?.status === 'connecting' || w?.status === 'qr' || w?.status === 'pairing') {
+          botStatus = 'connecting';
+        } else if (c.sessionRevoked) {
+          botStatus = 'revoked';
+        } else if (w?.hasSavedSession || c.hasSavedSession) {
+          botStatus = 'offline';
+        }
+        return {
+          ...c,
+          botStatus,
+          socketLive: Boolean(w?.socketLive),
+          workerStatus: w?.status ?? null,
+        };
+      });
+      res.json({ users, serverTime: new Date().toISOString() });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load registered users.', 'ADMIN_USERS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/users/:uid/add-time', async (req, res) => {
+    const lifetime = Boolean(req.body?.lifetime);
+    const days = req.body?.days !== undefined ? Number(req.body.days) : undefined;
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+    try {
+      const result = await grantTimeToUserByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+        days,
+        lifetime,
+        note,
+        hooks: sessionHooks,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to add time to user account.', 'ADD_TIME_ERROR');
     }
   });
 
   app.post('/api/admin/licenses', async (req, res) => {
     const planId = typeof req.body?.planId === 'string' ? req.body.planId : '';
+    const isLifetime = Boolean(req.body?.isLifetime);
     const customDurationDays =
       req.body?.customDurationDays !== undefined
         ? Number(req.body.customDurationDays)
         : undefined;
     try {
+      const access = await checkCodeGenerationAccess(req.authUser!, sessionHooks);
+      if (!access.allowed) {
+        res.status(access.status).json({ error: access.error, code: access.code });
+        return;
+      }
       const generated = await generateLicenseCodeByAdmin(req.authUser!, {
         planId,
         customDurationDays,
+        isLifetime,
       });
       res.status(201).json(generated);
     } catch (err) {
-      sendSubError(res, err, 'Failed to generate licence code.');
+      sendKnownError(res, err, 'Failed to generate licence code.', 'SUBSCRIPTION_ERROR');
     }
   });
 
@@ -337,68 +725,60 @@ async function bootstrap() {
       await revokeLicenseCodeByAdmin(req.authUser!, req.params.codeHash);
       res.json({ ok: true });
     } catch (err) {
-      sendSubError(res, err, 'Failed to revoke licence code.');
+      sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
     }
   });
 
-  // --- Phase 4: Encrypted Session Backup & Restoration Endpoints ---
-  const sendStorageError = (res: express.Response, err: unknown, fallback: string) => {
-    if (err instanceof SessionStorageHttpError) {
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
-    }
-    res.status(500).json({ error: fallback, code: 'SESSION_STORAGE_ERROR' });
-  };
-
+  // --- Phase 4 & 5: Encrypted R2 Session Backup & Restoration (Isolated Per Customer) ---
   app.get('/api/session-backups/status', requireVerifiedUser, async (req, res) => {
     try {
       const status = await sessionBackups.getCustomerBackupStatus(req.authUser!.uid);
       res.json(status);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to load session backup status.');
+      sendKnownError(res, err, 'Failed to load session backup status.', 'SESSION_STORAGE_ERROR');
     }
   });
 
   app.post('/api/session-backups/backup', requireVerifiedUser, async (req, res) => {
     try {
-      const access = await checkPaidBotAccess(req.authUser!, baileys);
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
       if (!access.allowed) {
         res.status(access.status).json({ error: access.error, code: access.code });
         return;
       }
-      activeSessionOwnerUid = req.authUser!.uid;
+      const authDir = sessionManager.getCustomerAuthDir(req.authUser!.uid);
       const result = await sessionBackups.backupSessionFromDir({
         uid: req.authUser!.uid,
         sessionId: 'primary',
-        authDir: baileys.getAuthDir(),
+        authDir,
         force: Boolean(req.body?.force),
       });
       res.json(result);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to back up WhatsApp session.');
+      sendKnownError(res, err, 'Failed to back up WhatsApp session.', 'SESSION_STORAGE_ERROR');
     }
   });
 
   app.post('/api/session-backups/restore', requireVerifiedUser, async (req, res) => {
     try {
-      const access = await checkPaidBotAccess(req.authUser!, baileys);
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
       if (!access.allowed) {
         res.status(access.status).json({ error: access.error, code: access.code });
         return;
       }
+      const customerBaileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid);
       const restored = await sessionBackups.restoreSessionToDir({
         actorUid: req.authUser!.uid,
         targetUid: req.authUser!.uid,
         sessionId: 'primary',
-        targetDir: baileys.getAuthDir(),
+        targetDir: customerBaileys.getAuthDir(),
       });
       if (restored.restored) {
-        activeSessionOwnerUid = req.authUser!.uid;
-        await baileys.reconnect().catch(() => undefined);
+        await customerBaileys.reconnect().catch(() => undefined);
       }
       res.json(restored);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to restore WhatsApp session.');
+      sendKnownError(res, err, 'Failed to restore WhatsApp session.', 'SESSION_STORAGE_ERROR');
     }
   });
 
@@ -417,7 +797,7 @@ async function bootstrap() {
       });
       res.json(deleted);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to delete session backups.');
+      sendKnownError(res, err, 'Failed to delete session backups.', 'SESSION_STORAGE_ERROR');
     }
   });
 
@@ -426,11 +806,11 @@ async function bootstrap() {
       const overview = await sessionBackups.getAdminStorageOverview();
       res.json(overview);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to load storage usage metrics.');
+      sendKnownError(res, err, 'Failed to load storage usage metrics.', 'SESSION_STORAGE_ERROR');
     }
   });
 
-  app.delete('/api/admin/session-backups/:uid', async (req, res) => {
+  app.delete('/api/admin/session-backups/:uid', requireSuperAdminUser, async (req, res) => {
     try {
       const deleted = await sessionBackups.deleteCustomerSessionBackups({
         actorUid: req.authUser!.uid,
@@ -439,22 +819,26 @@ async function bootstrap() {
       });
       res.json(deleted);
     } catch (err) {
-      sendStorageError(res, err, 'Failed to delete customer session backups.');
+      sendKnownError(
+        res,
+        err,
+        'Failed to delete customer session backups.',
+        'SESSION_STORAGE_ERROR'
+      );
     }
   });
 
-  // Require a valid, email-verified Firebase ID token on ALL WhatsApp backend endpoints
+  // --- Phase 5: Strictly Isolated Multi-Customer WhatsApp Endpoints ---
   app.use('/api/whatsapp', requireVerifiedUser);
 
-  // Enforce active subscription for mutating WhatsApp bot actions when Admin SDK is configured;
-  // read-only status/media endpoints remain accessible so customers can inspect state and renew.
+  // Enforce suspension & active licence/trial on all mutating WhatsApp routes
   app.use('/api/whatsapp', async (req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       next();
       return;
     }
     try {
-      const access = await checkPaidBotAccess(req.authUser!, baileys);
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
       if (!access.allowed) {
         res.status(access.status).json({ error: access.error, code: access.code });
         return;
@@ -468,11 +852,47 @@ async function bootstrap() {
     }
   });
 
-  app.get('/api/whatsapp/status', (_req, res) => {
-    res.json(baileys.getSnapshot());
+  // Helper returning strictly THIS authenticated customer's Baileys worker
+  const getCustomerWorker = (req: express.Request): Promise<BaileysManager> =>
+    sessionManager.getOrCreateBaileys(req.authUser!.uid);
+
+  app.get('/api/whatsapp/status', async (req, res) => {
+    try {
+      const existing = sessionManager.getExistingWorker(req.authUser!.uid);
+      if (existing) {
+        res.json(existing.getSnapshot());
+        return;
+      }
+      const suspended = await isAccountSuspended(req.authUser!.uid);
+      if (suspended.suspended) {
+        res.json({
+          status: 'disconnected',
+          socketLive: false,
+          hasSavedSession: false,
+          removedFromPhone: false,
+          lastError: `Account suspended: ${suspended.reason}`,
+          qrDataUrl: null,
+          pairingCode: null,
+          groups: [],
+          mediaItems: [],
+        });
+        return;
+      }
+      const baileys = await getCustomerWorker(req);
+      res.json(baileys.getSnapshot());
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load WhatsApp status.', 'WORKER_ERROR');
+    }
   });
 
   app.post('/api/whatsapp/connect/qr', async (req, res) => {
+    if (!checkPairingRateLimit(req.authUser!.uid)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many pairing requests. Please wait a minute and try again.',
+      });
+      return;
+    }
     const profile =
       req.body?.deviceProfile === 'ubuntu'
         ? 'ubuntu'
@@ -480,22 +900,72 @@ async function bootstrap() {
         ? 'android'
         : undefined;
     try {
+      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid);
+      if (!freshCheck.allowed) {
+        res.status(freshCheck.status).json({ code: freshCheck.code, error: freshCheck.error });
+        return;
+      }
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.connectWithQr(profile);
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to start WhatsApp QR session.',
-      });
+      sendKnownError(res, err, 'Failed to start WhatsApp QR session.');
     }
   });
 
   app.post('/api/whatsapp/connect/pairing', async (req, res) => {
-    const phone = typeof req.body?.phone === 'string' ? req.body.phone : '';
-    const countryCode =
-      typeof req.body?.countryCode === 'string' ? req.body.countryCode : undefined;
+    if (!checkPairingRateLimit(req.authUser!.uid)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        error: 'Too many pairing requests. Please wait a minute and try again.',
+      });
+      return;
+    }
     const profile = req.body?.deviceProfile === 'android' ? 'android' : 'ubuntu';
     try {
-      const state = await baileys.connectWithPairingCode(phone, profile, countryCode);
+      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid);
+      if (!freshCheck.allowed) {
+        res.status(freshCheck.status).json({ code: freshCheck.code, error: freshCheck.error });
+        return;
+      }
+
+      const permanent = await getCustomerPermanentPhone(req.authUser!.uid);
+      if (!permanent.adminConfigured) {
+        res.status(503).json({
+          code: 'ADMIN_NOT_CONFIGURED',
+          error:
+            'Permanent phone verification requires Firebase Admin credentials on the server. Use QR Code pairing or configure FIREBASE_SERVICE_ACCOUNT_JSON.',
+        });
+        return;
+      }
+      if (!permanent.phoneNumberNormalized) {
+        res.status(400).json({
+          code: 'PHONE_NOT_REGISTERED',
+          error:
+            'No permanent registered phone number was found for this account. Contact support.',
+        });
+        return;
+      }
+
+      // Reject any attempt to supply a different phone number than the permanent registered identity
+      const suppliedPhone = typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+      if (suppliedPhone) {
+        const suppliedCountry =
+          typeof req.body?.countryCode === 'string' ? req.body.countryCode : undefined;
+        const parsedSupplied = sanitizePhoneForPairing(suppliedPhone, suppliedCountry);
+        const expectedDigits = permanent.phoneNumberNormalized.replace(/^\+/, '');
+        if (!parsedSupplied.ok || parsedSupplied.digits !== expectedDigits) {
+          res.status(403).json({
+            code: 'PHONE_CHANGE_FORBIDDEN',
+            error:
+              'Your registered phone number is permanent and cannot be changed. Pairing codes can only be sent to your registered account number.',
+          });
+          return;
+        }
+      }
+
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.connectWithPairingCode(permanent.phoneNumberNormalized, profile);
       res.json(state);
     } catch (err) {
       res.status(400).json({
@@ -504,28 +974,32 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/whatsapp/reconnect', async (_req, res) => {
+  app.post('/api/whatsapp/profile-picture/brand', async (req, res) => {
     try {
-      const state = await baileys.reconnect();
-      res.json(state);
+      const baileys = await getCustomerWorker(req);
+      const result = await baileys.updateBotProfilePicture();
+      res.json(result);
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to reconnect WhatsApp session.',
-      });
+      sendKnownError(res, err, 'Failed to update WhatsApp bot profile picture.');
     }
   });
 
-  app.post('/api/whatsapp/sessions/discover', async (_req, res) => {
+  app.post('/api/whatsapp/reconnect', async (req, res) => {
     try {
+      const state = await sessionManager.reconnectWithR2Restore(req.authUser!.uid);
+      res.json(state);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to reconnect WhatsApp session.', 'RECONNECT_FAILED');
+    }
+  });
+
+  app.post('/api/whatsapp/sessions/discover', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.discoverSavedSessions();
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to scan saved WhatsApp connections.',
-      });
+      sendKnownError(res, err, 'Failed to scan saved WhatsApp connections.');
     }
   });
 
@@ -536,6 +1010,17 @@ async function bootstrap() {
       return;
     }
     try {
+      const meta = await sessionBackups.getSessionMetadata(req.authUser!.uid).catch(() => null);
+      if (meta?.sessionRevoked) {
+        res.status(409).json({
+          code: 'SESSION_REVOKED',
+          error:
+            meta.revokedReason ||
+            'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
+        });
+        return;
+      }
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.restoreAndReconnectSession(sessionId);
       res.json(state);
     } catch (err) {
@@ -551,49 +1036,51 @@ async function bootstrap() {
   app.post('/api/whatsapp/disconnect', async (req, res) => {
     const resetAuth = Boolean(req.body?.resetAuth);
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.disconnect(resetAuth);
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to disconnect WhatsApp session.',
-      });
+      sendKnownError(res, err, 'Failed to disconnect WhatsApp session.');
     }
   });
 
   app.get('/api/whatsapp/media/:id', async (req, res) => {
-    const info = await baileys.getMediaFile(req.params.id);
-    if (!info) {
-      res.status(404).json({ error: 'Decrypted media file not found.' });
-      return;
+    try {
+      const baileys = await getCustomerWorker(req);
+      const info = await baileys.getMediaFile(req.params.id);
+      if (!info) {
+        res.status(404).json({ error: 'Decrypted media file not found.' });
+        return;
+      }
+      res.setHeader('Content-Type', info.mimetype || 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${info.filename.replace(/"/g, '')}"`
+      );
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      res.sendFile(info.filePath);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to fetch media file.');
     }
-    res.setHeader('Content-Type', info.mimetype || 'application/octet-stream');
-    res.setHeader(
-      'Content-Disposition',
-      `inline; filename="${info.filename.replace(/"/g, '')}"`
-    );
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.sendFile(info.filePath);
   });
 
   app.delete('/api/whatsapp/media/:id', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.deleteMediaItem(req.params.id);
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to delete media item.',
-      });
+      sendKnownError(res, err, 'Failed to delete media item.');
     }
   });
 
-  app.post('/api/whatsapp/groups/refresh', async (_req, res) => {
+  app.post('/api/whatsapp/groups/refresh', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.refreshGroups();
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to refresh WhatsApp groups.',
-      });
+      sendKnownError(res, err, 'Failed to refresh WhatsApp groups.');
     }
   });
 
@@ -605,6 +1092,7 @@ async function bootstrap() {
     }
     const force = req.query?.refresh === 'true';
     try {
+      const baileys = await getCustomerWorker(req);
       const details = await baileys.getGroupDetails(jid, force);
       if (!details) {
         res.status(404).json({ error: 'Group details unavailable.' });
@@ -612,14 +1100,13 @@ async function bootstrap() {
       }
       res.json(details);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to fetch group details.',
-      });
+      sendKnownError(res, err, 'Failed to fetch group details.');
     }
   });
 
   app.post('/api/whatsapp/pending-statuses/process', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const autoLike = Boolean(req.body?.autoLike);
       const state = await baileys.processPendingStatuses({ autoLike });
       res.json(state);
@@ -631,16 +1118,27 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/whatsapp/pending-statuses/stop', (_req, res) => {
-    res.json(baileys.stopPendingStatusProcessing());
+  app.post('/api/whatsapp/pending-statuses/stop', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      res.json(baileys.stopPendingStatusProcessing());
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to stop pending status processing.');
+    }
   });
 
-  app.post('/api/whatsapp/pending-statuses/clear', (_req, res) => {
-    res.json(baileys.clearPendingStatuses());
+  app.post('/api/whatsapp/pending-statuses/clear', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      res.json(baileys.clearPendingStatuses());
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to clear pending statuses.');
+    }
   });
 
   app.put('/api/whatsapp/moderation/policy', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateUnifiedModerationPolicy(req.body ?? {});
       res.json(state);
     } catch (err) {
@@ -658,6 +1156,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAutoReactEmojis(
         Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : raw
       );
@@ -682,6 +1181,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAutoReactGroup(jid, { enabled, mode });
       res.json(state);
     } catch (err) {
@@ -707,6 +1207,7 @@ async function bootstrap() {
         ? req.body.mode
         : undefined;
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.bulkUpdateAutoReactGroups({ jids, enabled, mode });
       res.json(state);
     } catch (err) {
@@ -722,6 +1223,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAntiDeleteDirect(req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -739,6 +1241,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAntiDeleteGroup(jid, req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -752,13 +1255,16 @@ async function bootstrap() {
   app.put('/api/whatsapp/anti-delete/bulk', async (req, res) => {
     const rawJids = req.body?.jids;
     if (!Array.isArray(rawJids) || typeof req.body?.enabled !== 'boolean') {
-      res.status(400).json({ error: 'Provide an array of group JIDs and a boolean enabled flag.' });
+      res.status(400).json({
+        error: 'Provide an array of group JIDs and a boolean enabled flag.',
+      });
       return;
     }
     const jids = rawJids.filter(
       (v): v is string => typeof v === 'string' && v.endsWith('@g.us')
     );
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.bulkUpdateAntiDeleteGroups({
         jids,
         enabled: req.body.enabled,
@@ -771,14 +1277,13 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/whatsapp/update', async (_req, res) => {
+  app.post('/api/whatsapp/update', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const result = await baileys.applyLiveUpdate();
       res.json(result);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to apply live bot update.',
-      });
+      sendKnownError(res, err, 'Failed to apply live bot update.');
     }
   });
 
@@ -788,6 +1293,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAntiEditDirect(req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -805,6 +1311,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAntiEditGroup(jid, req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -818,13 +1325,16 @@ async function bootstrap() {
   app.put('/api/whatsapp/anti-edit/bulk', async (req, res) => {
     const rawJids = req.body?.jids;
     if (!Array.isArray(rawJids) || typeof req.body?.enabled !== 'boolean') {
-      res.status(400).json({ error: 'Provide an array of group JIDs and a boolean enabled flag.' });
+      res.status(400).json({
+        error: 'Provide an array of group JIDs and a boolean enabled flag.',
+      });
       return;
     }
     const jids = rawJids.filter(
       (v): v is string => typeof v === 'string' && v.endsWith('@g.us')
     );
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.bulkUpdateAntiEditGroups({
         jids,
         enabled: req.body.enabled,
@@ -850,6 +1360,7 @@ async function bootstrap() {
       patch.autoLikeEnabled = req.body.autoLikeEnabled;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateStatusAutomation(patch);
       res.json(state);
     } catch (err) {
@@ -866,6 +1377,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAutoReplyEnabled(req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -877,6 +1389,7 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/auto-reply/rules', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.addAutoReplyRule(req.body ?? {});
       res.json(state);
     } catch (err) {
@@ -890,6 +1403,7 @@ async function bootstrap() {
 
   app.put('/api/whatsapp/auto-reply/rules/:id', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateAutoReplyRule(req.params.id, req.body ?? {});
       res.json(state);
     } catch (err) {
@@ -903,6 +1417,7 @@ async function bootstrap() {
 
   app.delete('/api/whatsapp/auto-reply/rules/:id', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.deleteAutoReplyRule(req.params.id);
       res.json(state);
     } catch (err) {
@@ -918,6 +1433,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateGroupGreetingsMaster(req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -934,6 +1450,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateGroupGreetingSettings(jid, req.body ?? {});
       res.json(state);
     } catch (err) {
@@ -948,6 +1465,7 @@ async function bootstrap() {
 
   app.delete('/api/whatsapp/greetings/claim/:jid', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.releaseGroupGreetingClaim(decodeURIComponent(req.params.jid));
       res.json(state);
     } catch (err) {
@@ -964,6 +1482,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateOfflineBackupEnabled(req.body.enabled);
       res.json(state);
     } catch (err) {
@@ -973,14 +1492,13 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/whatsapp/backup/catchup', async (_req, res) => {
+  app.post('/api/whatsapp/backup/catchup', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.runOfflineBackupCatchUpNow();
       res.json(state);
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to run 24h catch-up.',
-      });
+      sendKnownError(res, err, 'Failed to run 24h catch-up.');
     }
   });
 
@@ -1019,19 +1537,11 @@ async function bootstrap() {
       );
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateGroupSecurity(jid, patch);
       res.json(state);
     } catch (err) {
-      const status =
-        typeof (err as { statusCode?: unknown })?.statusCode === 'number'
-          ? (err as { statusCode: number }).statusCode
-          : 400;
-      res.status(status).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to update group security settings.',
-      });
+      sendKnownError(res, err, 'Failed to update group security settings.');
     }
   });
 
@@ -1046,12 +1556,12 @@ async function bootstrap() {
         ? req.query.member.trim()
         : undefined;
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.clearGroupWarnings(jid, member);
       res.json(state);
     } catch (err) {
       res.status(400).json({
-        error:
-          err instanceof Error ? err.message : 'Failed to clear group warnings.',
+        error: err instanceof Error ? err.message : 'Failed to clear group warnings.',
       });
     }
   });
@@ -1063,29 +1573,33 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateSpamSettings({ delayMs });
       res.json(state);
     } catch (err) {
       res.status(400).json({
-        error:
-          err instanceof Error ? err.message : 'Failed to update burst spam speed.',
+        error: err instanceof Error ? err.message : 'Failed to update burst spam speed.',
       });
     }
   });
 
-  app.post('/api/whatsapp/spam/stop', (_req, res) => {
-    const state = baileys.stopActiveSpam();
-    res.json(state);
+  app.post('/api/whatsapp/spam/stop', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      res.json(baileys.stopActiveSpam());
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to stop burst spam.');
+    }
   });
 
   app.put('/api/whatsapp/license', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.updateLicenseConfig(req.body ?? {});
       res.json(state);
     } catch (err) {
       res.status(400).json({
-        error:
-          err instanceof Error ? err.message : 'Failed to update license settings.',
+        error: err instanceof Error ? err.message : 'Failed to update license settings.',
       });
     }
   });
@@ -1098,6 +1612,7 @@ async function bootstrap() {
       return;
     }
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.setScheduledStatusTime(req.params.id, scheduledFor);
       res.json(state);
     } catch (err) {
@@ -1112,6 +1627,7 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/schedules/:id/post-now', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.triggerScheduledStatusNow(req.params.id);
       res.json(state);
     } catch (err) {
@@ -1126,6 +1642,7 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/schedules/:id/cancel', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.cancelScheduledStatus(req.params.id);
       res.json(state);
     } catch (err) {
@@ -1140,6 +1657,7 @@ async function bootstrap() {
 
   app.delete('/api/whatsapp/schedules/:id', async (req, res) => {
     try {
+      const baileys = await getCustomerWorker(req);
       const state = await baileys.deleteScheduledStatus(req.params.id);
       res.json(state);
     } catch (err) {
@@ -1246,29 +1764,47 @@ async function bootstrap() {
               emailVerified: true,
               name: typeof decoded.name === 'string' ? decoded.name : null,
             },
-            baileys
+            sessionHooks
           );
           if (!wsAccess.allowed) {
+            const isSuspended = wsAccess.code === 'ACCOUNT_SUSPENDED';
             ws.send(
               JSON.stringify({
-                type: 'license_required',
+                type: isSuspended ? 'account_suspended' : 'license_required',
                 code: wsAccess.code,
                 error: wsAccess.error,
               })
             );
-            ws.close(4402, 'Active licence or trial required');
+            ws.close(isSuspended ? 4403 : 4402, isSuspended ? 'Account suspended' : 'Active licence or trial required');
+            return;
+          }
+
+          try {
+            unsubscribe = await sessionManager.subscribeCustomer(decoded.uid, (snapshot) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'state', payload: snapshot }));
+              }
+            });
+          } catch (err) {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'worker_error',
+                  code: err instanceof WorkerManagerError ? err.code : 'WORKER_ERROR',
+                  error:
+                    err instanceof Error
+                      ? err.message
+                      : 'Failed to attach to your isolated WhatsApp worker.',
+                })
+              );
+              ws.close(4503, 'Worker unavailable');
+            }
             return;
           }
 
           authenticated = true;
           clearTimeout(authTimeout);
           ws.send(JSON.stringify({ type: 'auth_ok', uid: decoded.uid }));
-
-          unsubscribe = baileys.subscribe((snapshot) => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'state', payload: snapshot }));
-            }
-          });
 
           pingInterval = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -1291,16 +1827,41 @@ async function bootstrap() {
     });
   });
 
-  // Background server-side expiry sweep (every 60s; preserves WhatsApp credentials on expiry)
-  const expiryTimer = setInterval(() => {
-    void runSubscriptionExpirySweep(baileys);
+  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows
+  const sweepTimer = setInterval(() => {
+    void runSubscriptionExpirySweep(sessionHooks);
+    void expireStalePaymentOrders();
   }, 60_000);
-  if (typeof expiryTimer.unref === 'function') {
-    expiryTimer.unref();
+  if (typeof sweepTimer.unref === 'function') {
+    sweepTimer.unref();
   }
 
+  // Graceful controlled shutdown preserving customer credentials & R2 backup state
+  let shuttingDown = false;
+  const handleShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
+    clearInterval(sweepTimer);
+    void sessionManager
+      .shutdownAll()
+      .catch(() => undefined)
+      .finally(() => {
+        server.close(() => {
+          process.exit(0);
+        });
+        setTimeout(() => process.exit(0), 5000).unref();
+      });
+  };
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`PHANTOM server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `PHANTOM server listening on http://0.0.0.0:${PORT} (encryption=${
+        isEncryptionConfigured() ? 'configured' : 'unset'
+      })`
+    );
   });
 }
 

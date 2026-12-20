@@ -1,19 +1,17 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   Check,
   Copy,
   KeyRound,
+  Lock,
   QrCode,
   RefreshCw,
   RotateCw,
   Search,
   ShieldCheck,
   WifiOff,
-  Wrench,
 } from 'lucide-react';
-import { sanitizePhoneForPairing } from '../utils/vivParser';
-import { ALL_COUNTRIES, detectDefaultCountryIso } from '../utils/countries';
 import {
   type AppTabId,
   type DeviceProfile,
@@ -31,12 +29,10 @@ interface PairTabViewProps {
   updatingBot: boolean;
   updateNotice: { tone: 'ok' | 'warn'; text: string } | null;
   actionError: string | null;
+  registeredPhone?: string | null;
+  accountSuspended?: boolean;
   onConnectQr: (deviceProfile: DeviceProfile) => void;
-  onConnectPairing: (
-    phone: string,
-    deviceProfile: DeviceProfile,
-    countryCode?: string
-  ) => void;
+  onConnectPairing: (deviceProfile: DeviceProfile) => void;
   onReconnect: () => void;
   onDiscoverSessions: () => void;
   onRestoreSession: (sessionId: string) => void;
@@ -72,7 +68,7 @@ function getSessionStatusStyle(status: SavedSessionSummary['status']): {
     };
   }
   return {
-    label: 'Code Needed',
+    label: 'Revoked / Code Needed',
     textClass: 'text-rose-400',
     dotClass: 'bg-rose-400',
   };
@@ -85,6 +81,8 @@ export function PairTabView({
   updatingBot,
   updateNotice,
   actionError,
+  registeredPhone,
+  accountSuspended = false,
   onConnectQr,
   onConnectPairing,
   onReconnect,
@@ -94,52 +92,44 @@ export function PairTabView({
   onUpdateBot,
 }: PairTabViewProps) {
   const [authMode, setAuthMode] = useState<'pairing' | 'qr'>('pairing');
-  const [countryIso, setCountryIso] = useState<string>(detectDefaultCountryIso);
-  const [phoneInput, setPhoneInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [manualPairView, setManualPairView] = useState(false);
   const [showDiscoveryPanel, setShowDiscoveryPanel] = useState(false);
 
-  const selectedCountry = useMemo(
-    () => ALL_COUNTRIES.find((c) => c.iso === countryIso) ?? ALL_COUNTRIES[0],
-    [countryIso]
-  );
-
-  const normalizedPhonePreview = useMemo(() => {
-    if (!phoneInput.trim()) return null;
-    return sanitizePhoneForPairing(phoneInput, selectedCountry.dialCode);
-  }, [phoneInput, selectedCountry.dialCode]);
-
+  const controlsDisabled = busyAction || accountSuspended;
   const isReallyConnected =
     serverOnline && state.status === 'connected' && state.socketLive;
   const connection = getConnectionSummary(state, serverOnline);
   const displayError = actionError || state.lastError;
   const isUpdating = updatingBot || state.botUpdating;
 
+  const hasValidReconnectableSession =
+    !state.removedFromPhone &&
+    (Boolean(state.hasSavedSession) ||
+      state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired'));
+
   const canShowSavedRecovery =
-    Boolean(state.hasEverConnected) ||
-    Boolean(state.hasSavedSession) ||
-    state.savedSessions.length > 0;
+    !state.removedFromPhone &&
+    (Boolean(state.hasEverConnected) ||
+      Boolean(state.hasSavedSession) ||
+      state.savedSessions.some((s) => s.canReconnectWithoutCode && s.status !== 'expired'));
 
-  const hasReconnectableFallback =
-    Boolean(state.hasSavedSession) ||
-    state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired');
-
-  const showRepairPanel =
-    (!isReallyConnected &&
-      (!state.hasSavedSession ||
-        state.removedFromPhone ||
-        state.status === 'qr' ||
-        state.status === 'pairing' ||
-        manualPairView)) ||
-    manualPairView;
+  // First-time pair (or fresh pair after revocation on WhatsApp Linked Devices)
+  // is strictly separated from Reconnect so valid saved sessions are never overwritten.
+  const showFirstTimePairing =
+    !isReallyConnected &&
+    (state.removedFromPhone ||
+      !hasValidReconnectableSession ||
+      state.status === 'qr' ||
+      state.status === 'pairing');
 
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
-    onConnectPairing(phoneInput, 'ubuntu', selectedCountry.dialCode);
+    if (controlsDisabled || !registeredPhone) return;
+    onConnectPairing('ubuntu');
   };
 
   const handleFindAndReconnect = () => {
+    if (controlsDisabled) return;
     setShowDiscoveryPanel(true);
     onDiscoverSessions();
   };
@@ -170,7 +160,7 @@ export function PairTabView({
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold tracking-tight text-white">
-            WhatsApp Pairing
+            {showFirstTimePairing ? 'First-Time WhatsApp Pairing' : 'WhatsApp Connection'}
           </h1>
           <p className={`text-xs font-mono ${statusColor} truncate`}>
             {connection.label}
@@ -180,7 +170,7 @@ export function PairTabView({
 
         <button
           type="button"
-          disabled={busyAction}
+          disabled={controlsDisabled}
           onClick={onRefreshStatus}
           className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-xl phantom-panel hover:border-[#8B5CF6]/45 disabled:opacity-50 text-zinc-200 whitespace-nowrap shrink-0 transition-colors"
         >
@@ -190,6 +180,27 @@ export function PairTabView({
           />
           Refresh
         </button>
+      </div>
+
+      {/* Permanent Read-Only Registered Phone Identity */}
+      <div
+        data-testid="permanent-registered-phone"
+        className="rounded-xl phantom-panel px-4 py-3 flex items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Lock className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+          <div className="min-w-0">
+            <p className="text-[11px] uppercase tracking-wider text-zinc-400 font-medium">
+              Registered Account Phone (Permanent)
+            </p>
+            <p className="text-sm font-mono text-white tabular-nums truncate">
+              {registeredPhone || 'Not registered on account'}
+            </p>
+          </div>
+        </div>
+        <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-1 rounded-md bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 text-[#C4B5FD] shrink-0">
+          Read-Only
+        </span>
       </div>
 
       {/* Main Connection Card */}
@@ -202,17 +213,17 @@ export function PairTabView({
             </div>
             <button
               type="button"
-              disabled={busyAction}
+              disabled={controlsDisabled}
               onClick={onRefreshStatus}
-              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 text-[#1F1402] transition-colors"
+              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors"
             >
               Wake
             </button>
           </div>
         )}
 
-        {/* Connected View */}
-        {isReallyConnected && state.connectedUser && !manualPairView && (
+        {/* Flow 1: Live Connected */}
+        {isReallyConnected && state.connectedUser && (
           <div className="space-y-4">
             <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25 p-4 sm:p-5 flex items-center justify-between gap-4">
               <div className="min-w-0">
@@ -234,32 +245,53 @@ export function PairTabView({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={busyAction || !serverOnline}
-                onClick={onReconnect}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
-              >
-                <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-                Reconnect
-              </button>
-              <button
-                type="button"
-                disabled={busyAction}
-                onClick={() => setManualPairView(true)}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-200 border border-zinc-700/80 transition-colors"
-              >
-                <Wrench className="w-3.5 h-3.5 text-zinc-400" aria-hidden="true" />
-                Repair Link
-              </button>
+            <button
+              type="button"
+              disabled={controlsDisabled || !serverOnline}
+              onClick={onReconnect}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
+            >
+              <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+              Reconnect Session
+            </button>
+          </div>
+        )}
+
+        {/* Flow 2: Reconnect Existing Valid Session (R2 Restore — No Phone Input / No QR) */}
+        {!isReallyConnected && !showFirstTimePairing && (
+          <div className="space-y-4" data-testid="reconnect-flow-panel">
+            <div className="rounded-xl phantom-inset p-4 space-y-1.5">
+              <p className="text-sm font-semibold text-white">
+                {state.status === 'connecting'
+                  ? 'Reconnecting to WhatsApp...'
+                  : 'Saved Session Ready to Reconnect'}
+              </p>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Your encrypted WhatsApp credentials are preserved in cloud storage. Tap
+                Reconnect to restore your session without entering your phone number or
+                scanning a new QR code.
+              </p>
             </div>
+
+            <button
+              type="button"
+              data-testid="reconnect-button"
+              disabled={controlsDisabled || !serverOnline}
+              onClick={onReconnect}
+              className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
+            >
+              <RotateCw
+                className={`w-4 h-4 ${busyAction ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {busyAction ? 'Restoring & Reconnecting...' : 'Reconnect'}
+            </button>
 
             {canShowSavedRecovery && (
               <button
                 type="button"
                 data-testid="find-reconnect-button"
-                disabled={state.sessionsDiscovering || !serverOnline}
+                disabled={controlsDisabled || state.sessionsDiscovering || !serverOnline}
                 onClick={handleFindAndReconnect}
                 className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-[#8B5CF6]/45 disabled:opacity-50 text-[#C4B5FD] transition-colors"
               >
@@ -268,118 +300,31 @@ export function PairTabView({
                 ) : (
                   <Search className="w-3.5 h-3.5" aria-hidden="true" />
                 )}
-                {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
+                {state.sessionsDiscovering ? 'Scanning saved links...' : 'Check Saved Backups'}
               </button>
             )}
           </div>
         )}
 
-        {/* Saved Session Disconnected */}
-        {!isReallyConnected && !showRepairPanel && (
-          <div className="space-y-3.5">
-            <p className="text-sm text-zinc-300">
-              {state.status === 'connecting' ? 'Reconnecting to WhatsApp...' : 'Saved session is ready to reconnect.'}
-            </p>
-            <div className="grid grid-cols-2 gap-2.5">
-              <button
-                type="button"
-                disabled={busyAction || !serverOnline}
-                onClick={() => {
-                  setManualPairView(false);
-                  onReconnect();
-                }}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
-              >
-                <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-                Reconnect
-              </button>
-              <button
-                type="button"
-                disabled={busyAction}
-                onClick={() => setManualPairView(true)}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 transition-colors"
-              >
-                <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
-                Repair Link
-              </button>
-            </div>
-
-            {canShowSavedRecovery && (
-              <button
-                type="button"
-                data-testid="find-reconnect-button"
-                disabled={state.sessionsDiscovering || !serverOnline}
-                onClick={handleFindAndReconnect}
-                className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-xl phantom-inset hover:border-[#8B5CF6]/45 disabled:opacity-50 text-[#C4B5FD] transition-colors"
-              >
-                {state.sessionsDiscovering ? (
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                {state.sessionsDiscovering ? 'Scanning saved links...' : 'Find & Reconnect'}
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Pairing / Repair Flow */}
-        {showRepairPanel && (
-          <div className="space-y-4">
+        {/* Flow 3: First-Time Pairing (New Customers or After Revocation Only) */}
+        {showFirstTimePairing && (
+          <div className="space-y-4" data-testid="first-time-pair-panel">
             {state.removedFromPhone && (
-              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 flex items-center gap-2 text-xs text-rose-200">
-                <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                Removed on phone — pair again or check saved links.
-              </div>
-            )}
-
-            {canShowSavedRecovery && (
-              <div className="rounded-xl phantom-inset p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-zinc-300 font-medium">
-                    Tapped Repair by mistake?
-                  </span>
-                  {(state.hasSavedSession || isReallyConnected) && !state.removedFromPhone && (
-                    <button
-                      type="button"
-                      onClick={() => setManualPairView(false)}
-                      className="text-zinc-400 hover:text-white font-medium"
-                    >
-                      Cancel
-                    </button>
-                  )}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {hasReconnectableFallback && (
-                    <button
-                      type="button"
-                      disabled={busyAction || !serverOnline}
-                      onClick={() => {
-                        setManualPairView(false);
-                        onReconnect();
-                      }}
-                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/30"
-                    >
-                      <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-                      Reconnect
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="find-reconnect-button"
-                    disabled={state.sessionsDiscovering || !serverOnline}
-                    onClick={handleFindAndReconnect}
-                    className={`min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/35 ${
-                      !hasReconnectableFallback ? 'sm:col-span-2' : ''
-                    }`}
-                  >
-                    {state.sessionsDiscovering ? (
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    {state.sessionsDiscovering ? 'Scanning...' : 'Find & Reconnect'}
-                  </button>
+              <div
+                role="alert"
+                data-testid="session-revoked-notice"
+                className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-100 leading-relaxed"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold text-rose-200">
+                    Previous Session Cannot Be Restored
+                  </p>
+                  <p className="text-rose-100/85 mt-0.5">
+                    PHANTOM was logged out or removed from WhatsApp Linked Devices. Your
+                    account history is preserved — start a fresh pairing below using your
+                    permanent registered phone number or QR code.
+                  </p>
                 </div>
               </div>
             )}
@@ -388,20 +333,22 @@ export function PairTabView({
             <div className="grid grid-cols-2 gap-1 p-1 rounded-xl phantom-inset">
               <button
                 type="button"
+                disabled={controlsDisabled}
                 onClick={() => setAuthMode('pairing')}
-                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors ${
+                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
                   authMode === 'pairing'
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
                 <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                Phone Code
+                Registered Phone Code
               </button>
               <button
                 type="button"
+                disabled={controlsDisabled}
                 onClick={() => setAuthMode('qr')}
-                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors ${
+                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
                   authMode === 'qr'
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-100'
@@ -414,48 +361,15 @@ export function PairTabView({
 
             {authMode === 'pairing' ? (
               <form onSubmit={handlePairingSubmit} className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <select
-                    id="wa-pairing-country"
-                    value={countryIso}
-                    onChange={(e) => setCountryIso(e.target.value)}
-                    aria-label="Country"
-                    className="min-h-[44px] px-3 py-2 text-xs rounded-xl phantom-inset text-zinc-100 focus:border-[#8B5CF6]"
-                  >
-                    {ALL_COUNTRIES.map((country) => (
-                      <option key={country.iso} value={country.iso}>
-                        {country.name} (+{country.dialCode})
-                      </option>
-                    ))}
-                  </select>
-                  <div className="sm:col-span-2 flex items-center gap-2">
-                    <span className="min-h-[44px] inline-flex items-center px-3 text-xs font-mono rounded-xl phantom-inset text-[#A78BFA] tabular-nums shrink-0">
-                      +{selectedCountry.dialCode}
-                    </span>
-                    <input
-                      id="wa-pairing-phone"
-                      type="tel"
-                      inputMode="tel"
-                      value={phoneInput}
-                      onChange={(e) => setPhoneInput(e.target.value)}
-                      placeholder="Phone number"
-                      aria-label="Phone number"
-                      className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2 text-sm font-mono rounded-xl phantom-inset text-white placeholder:text-zinc-600 focus:border-[#8B5CF6]"
-                    />
-                  </div>
-                </div>
-
-                {normalizedPhonePreview && (
-                  <p
-                    className={`text-xs font-mono ${
-                      normalizedPhonePreview.ok ? 'text-[#A78BFA]' : 'text-amber-300'
-                    }`}
-                  >
-                    {normalizedPhonePreview.ok
-                      ? `+${normalizedPhonePreview.digits}`
-                      : normalizedPhonePreview.error}
+                <div className="rounded-xl phantom-inset p-4 space-y-1.5">
+                  <p className="text-xs text-zinc-400">
+                    A WhatsApp pairing code will be sent strictly to your permanent
+                    registered number:
                   </p>
-                )}
+                  <p className="text-base font-mono font-semibold text-white tabular-nums">
+                    {registeredPhone || 'Unavailable — register a phone number first'}
+                  </p>
+                </div>
 
                 {state.pairingCode && (
                   <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
@@ -467,8 +381,9 @@ export function PairTabView({
                     </span>
                     <button
                       type="button"
+                      disabled={accountSuspended}
                       onClick={handleCopyCode}
-                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-white border border-zinc-700"
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-white border border-zinc-700"
                     >
                       {copiedCode ? (
                         <>
@@ -487,11 +402,11 @@ export function PairTabView({
 
                 <button
                   type="submit"
-                  disabled={busyAction || !serverOnline}
+                  disabled={controlsDisabled || !serverOnline || !registeredPhone}
                   className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
                 >
                   <KeyRound className="w-4 h-4" aria-hidden="true" />
-                  {busyAction ? 'Requesting...' : 'Get Pairing Code'}
+                  {busyAction ? 'Requesting Pairing Code...' : 'Get Pairing Code'}
                 </button>
               </form>
             ) : (
@@ -514,14 +429,14 @@ export function PairTabView({
                   <div className="flex flex-col items-center justify-center gap-2 py-10 px-4 rounded-2xl phantom-inset text-center">
                     <QrCode className="w-8 h-8 text-[#A78BFA]/80" aria-hidden="true" />
                     <p className="text-xs text-zinc-400">
-                      Generate a Web or Android QR code below to link WhatsApp.
+                      Generate a Web or Android QR code below to link WhatsApp for the first time.
                     </p>
                   </div>
                 )}
                 <div className="grid grid-cols-2 gap-2.5">
                   <button
                     type="button"
-                    disabled={busyAction || !serverOnline}
+                    disabled={controlsDisabled || !serverOnline}
                     onClick={() => onConnectQr('ubuntu')}
                     className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-50 transition-colors"
                   >
@@ -530,7 +445,7 @@ export function PairTabView({
                   </button>
                   <button
                     type="button"
-                    disabled={busyAction || !serverOnline}
+                    disabled={controlsDisabled || !serverOnline}
                     onClick={() => onConnectQr('android')}
                     className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 disabled:opacity-50 transition-colors"
                   >
@@ -640,15 +555,12 @@ export function PairTabView({
                     {canConnect && (
                       <button
                         type="button"
-                        disabled={busyAction || state.sessionsDiscovering || !serverOnline}
-                        onClick={() => {
-                          setManualPairView(false);
-                          onRestoreSession(session.id);
-                        }}
+                        disabled={controlsDisabled || state.sessionsDiscovering || !serverOnline}
+                        onClick={() => onRestoreSession(session.id)}
                         className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white whitespace-nowrap shrink-0 transition-colors"
                       >
                         <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
-                        {session.status === 'active' ? 'Check Backup' : 'Connect'}
+                        {session.status === 'active' ? 'Check Backup' : 'Reconnect'}
                       </button>
                     )}
                   </div>
@@ -672,7 +584,7 @@ export function PairTabView({
           </div>
           <button
             type="button"
-            disabled={isUpdating || !serverOnline}
+            disabled={isUpdating || accountSuspended || !serverOnline}
             onClick={onUpdateBot}
             className="min-h-[40px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-55 text-white whitespace-nowrap shrink-0 transition-colors"
           >

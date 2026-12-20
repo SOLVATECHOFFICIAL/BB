@@ -13,7 +13,7 @@ import {
 import { DEFAULT_MATRIX_CONFIG } from './matrixEngine';
 
 test('Base64 round-trip preserves UTF-8 text', () => {
-  const sample = 'cipherbot://matrix-rain?mode=katakana_ｱｲｳ';
+  const sample = 'phantom://matrix-rain?mode=katakana_ｱｲｳ';
   const encoded = toBase64(sample);
   const decoded = fromBase64(encoded);
   assert.equal(decoded.ok, true);

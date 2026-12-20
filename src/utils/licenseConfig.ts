@@ -13,6 +13,7 @@ export interface LicenseConfig {
   planName: string;
   licenseKey: string;
   expiresAt: string | null;
+  isLifetime?: boolean;
   ownerName: string;
   ownerContact: string;
   ownerWebsite: string;
@@ -53,10 +54,10 @@ export const DEFAULT_LICENSE_CONFIG: LicenseConfig = {
   planName: 'Owner Preview',
   licenseKey: '',
   expiresAt: null,
-  ownerName: 'CipherBot Admin',
+  ownerName: 'PSYCHO',
   ownerContact: '',
   ownerWebsite: '',
-  paymentNote: 'Cloud licensing activates automatically once Firebase is connected.',
+  paymentNote: 'Manage plans and OPay transfer payments inside the PHANTOM Subscription tab.',
   plans: [
     {
       id: 'starter_30d',
@@ -107,6 +108,7 @@ export function sanitizeLicenseConfig(
         : DEFAULT_LICENSE_CONFIG.planName,
     licenseKey: typeof raw?.licenseKey === 'string' ? raw.licenseKey.trim() : '',
     expiresAt: typeof raw?.expiresAt === 'string' && raw.expiresAt.trim() ? raw.expiresAt.trim() : null,
+    ...(typeof raw?.isLifetime === 'boolean' ? { isLifetime: raw.isLifetime } : {}),
     ownerName:
       typeof raw?.ownerName === 'string' && raw.ownerName.trim()
         ? raw.ownerName.trim()

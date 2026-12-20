@@ -45,6 +45,8 @@ export type AppTabId =
   | 'dashboard'
   | 'pair'
   | 'groups'
+  | 'notifications'
+  | 'settings'
   | 'automation'
   | 'security'
   | 'vault'

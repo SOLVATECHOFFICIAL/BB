@@ -1,0 +1,593 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { BaileysManager } from './baileysManager.ts';
+import type { SessionBackupService } from './sessionBackupService.ts';
+import { isEncryptionConfigured } from './sessionEncryption.ts';
+import { assertValidUid } from '../src/utils/sessionStorage.ts';
+import type { WhatsAppStateSnapshot } from '../src/types/whatsapp.ts';
+
+export interface WorkerFactoryParams {
+  uid: string;
+  baseDir: string;
+  authDir: string;
+}
+
+export interface ManagedWorkerHandle {
+  readonly ownerUid: string;
+  getAuthDir(): string;
+  getSnapshot(): WhatsAppStateSnapshot;
+  subscribe(listener: (snapshot: WhatsAppStateSnapshot) => void): () => void;
+  setAuthStateUpdateListener(listener: (() => void) | null): void;
+  setSessionLifecycleListener?(
+    listener: { onRevoked?: (reason: string) => void; onConnected?: () => void } | null
+  ): void;
+  hasLocalRegisteredCreds?(): Promise<boolean>;
+  markRevokedFromMetadata?(reason?: string | null): void;
+  disconnect(resetAuth?: boolean): Promise<WhatsAppStateSnapshot>;
+  reconnect(): Promise<WhatsAppStateSnapshot>;
+  updateLicenseConfig(config: Record<string, unknown>): Promise<unknown>;
+  shutdown(): Promise<void>;
+}
+
+export interface CustomerWorkerSummary {
+  uid: string;
+  status: string;
+  socketLive: boolean;
+  hasSavedSession: boolean;
+  lastActiveAt: string;
+  createdAt: string;
+  leaseHeld: boolean;
+}
+
+export interface MultiCustomerSessionManagerOptions {
+  baseRootDir?: string;
+  maxConcurrentWorkers?: number;
+  idleTimeoutMs?: number;
+  leaseRenewIntervalMs?: number;
+  sessionBackups?: SessionBackupService;
+  workerFactory?: (params: WorkerFactoryParams) => ManagedWorkerHandle;
+}
+
+export class WorkerManagerError extends Error {
+  status: number;
+  code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+interface WorkerEntry {
+  uid: string;
+  worker: ManagedWorkerHandle;
+  baseDir: string;
+  createdAtMs: number;
+  lastActiveAtMs: number;
+  leaseHeld: boolean;
+}
+
+/**
+ * Multi-customer WhatsApp session worker manager.
+ * Guarantees:
+ * - Strictly 1 isolated Baileys worker & filesystem namespace per Firebase UID.
+ * - Per-UID mutex + distributed Firestore lease lock to prevent duplicate workers.
+ * - Automatic encrypted R2 session restore on ephemeral disk startup.
+ * - Concurrency limits & idle eviction without disrupting active connected customers.
+ * - Zero cross-customer event, storage, or credential leakage.
+ */
+export class MultiCustomerSessionManager {
+  private readonly baseRootDir: string;
+  private readonly maxConcurrentWorkers: number;
+  private readonly idleTimeoutMs: number;
+  private readonly leaseRenewIntervalMs: number;
+  private readonly sessionBackups: SessionBackupService | null;
+  private readonly workerFactory: (params: WorkerFactoryParams) => ManagedWorkerHandle;
+
+  private readonly workers = new Map<string, WorkerEntry>();
+  private readonly spawnMutexes = new Map<string, Promise<unknown>>();
+  private leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private shuttingDown = false;
+
+  constructor(options: MultiCustomerSessionManagerOptions = {}) {
+    this.baseRootDir = path.resolve(
+      options.baseRootDir ?? path.join(process.cwd(), '.baileys_customers')
+    );
+    const envLimit = Number(process.env.MAX_CONCURRENT_WORKERS);
+    this.maxConcurrentWorkers = Math.max(
+      1,
+      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 50)
+    );
+    this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
+    this.leaseRenewIntervalMs = Math.max(15_000, options.leaseRenewIntervalMs ?? 45_000);
+    this.sessionBackups = options.sessionBackups ?? null;
+    this.workerFactory =
+      options.workerFactory ??
+      (({ uid, baseDir }) =>
+        new BaileysManager({ ownerUid: uid, baseDir, autoInit: true }) as unknown as ManagedWorkerHandle);
+
+    this.startBackgroundMaintenance();
+  }
+
+  private startBackgroundMaintenance(): void {
+    this.leaseRenewTimer = setInterval(() => {
+      if (this.shuttingDown || !this.sessionBackups) return;
+      for (const entry of this.workers.values()) {
+        if (!entry.leaseHeld) continue;
+        void this.sessionBackups
+          .acquireWorkerLease(entry.uid, 'primary')
+          .catch((err) => {
+            entry.leaseHeld = false;
+            console.warn('[session-manager] lease renewal lost for customer:', {
+              uid: entry.uid,
+              error: err instanceof Error ? err.message : 'Lease conflict',
+            });
+          });
+      }
+    }, this.leaseRenewIntervalMs);
+    if (typeof this.leaseRenewTimer.unref === 'function') this.leaseRenewTimer.unref();
+
+    this.idleSweepTimer = setInterval(() => {
+      if (this.shuttingDown) return;
+      void this.evictIdleWorkers();
+    }, 60_000);
+    if (typeof this.idleSweepTimer.unref === 'function') this.idleSweepTimer.unref();
+  }
+
+  public getCustomerBaseDir(uid: string): string {
+    const safeUid = assertValidUid(uid);
+    const resolved = path.resolve(this.baseRootDir, safeUid);
+    if (!resolved.startsWith(this.baseRootDir + path.sep)) {
+      throw new WorkerManagerError(400, 'INVALID_UID_PATH', 'Invalid customer session namespace.');
+    }
+    return resolved;
+  }
+
+  public getCustomerAuthDir(uid: string): string {
+    return path.resolve(this.getCustomerBaseDir(uid), 'auth');
+  }
+
+  private withUidMutex<T>(uid: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.spawnMutexes.get(uid) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const tail = next.catch(() => undefined).finally(() => {
+      if (this.spawnMutexes.get(uid) === tail) {
+        this.spawnMutexes.delete(uid);
+      }
+    });
+    this.spawnMutexes.set(uid, tail);
+    return next;
+  }
+
+  private async hasLocalCreds(authDir: string): Promise<boolean> {
+    try {
+      await fs.access(path.join(authDir, 'creds.json'));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async hasLocalRegisteredCredsFile(authDir: string): Promise<boolean> {
+    try {
+      const raw = await fs.readFile(path.join(authDir, 'creds.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { registered?: boolean };
+      return Boolean(parsed.registered);
+    } catch {
+      return false;
+    }
+  }
+
+  private async tryRestoreFromR2(
+    uid: string,
+    authDir: string
+  ): Promise<{ outcome: 'restored' | 'revoked' | 'skipped' | 'none'; reason?: string | null }> {
+    if (!this.sessionBackups) return { outcome: 'skipped' };
+
+    const meta = await this.sessionBackups.getSessionMetadata(uid).catch(() => null);
+    if (meta?.sessionRevoked) {
+      return {
+        outcome: 'revoked',
+        reason:
+          meta.revokedReason ||
+          'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
+      };
+    }
+
+    if (await this.hasLocalCreds(authDir)) return { outcome: 'skipped' };
+    if (!isEncryptionConfigured() && this.sessionBackups.getProviderKind() !== 'mock') {
+      return { outcome: 'skipped' };
+    }
+    try {
+      const result = await this.sessionBackups.restoreSessionToDir({
+        actorUid: uid,
+        targetUid: uid,
+        sessionId: 'primary',
+        targetDir: authDir,
+      });
+      if (result.restored) return { outcome: 'restored' };
+      if (result.reason === 'SESSION_REVOKED') {
+        return {
+          outcome: 'revoked',
+          reason:
+            'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
+        };
+      }
+      return { outcome: 'none' };
+    } catch {
+      return { outcome: 'none' };
+    }
+  }
+
+  private async evictIdleWorkers(): Promise<number> {
+    const now = Date.now();
+    let evicted = 0;
+    for (const [uid, entry] of Array.from(this.workers.entries())) {
+      const snap = entry.worker.getSnapshot();
+      const idleFor = now - entry.lastActiveAtMs;
+      const isBusy =
+        snap.socketLive ||
+        snap.status === 'connected' ||
+        snap.status === 'connecting' ||
+        snap.status === 'qr' ||
+        snap.status === 'pairing';
+      if (!isBusy && idleFor >= this.idleTimeoutMs) {
+        await this.stopWorker(uid);
+        evicted += 1;
+      }
+    }
+    return evicted;
+  }
+
+  public getExistingWorker(uid: string): ManagedWorkerHandle | null {
+    const safeUid = assertValidUid(uid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return null;
+    entry.lastActiveAtMs = Date.now();
+    return entry.worker;
+  }
+
+  public async getOrCreateWorker(uid: string): Promise<ManagedWorkerHandle> {
+    if (this.shuttingDown) {
+      throw new WorkerManagerError(503, 'SERVER_SHUTTING_DOWN', 'Server is shutting down. Try again shortly.');
+    }
+    const safeUid = assertValidUid(uid);
+
+    const existingFast = this.workers.get(safeUid);
+    if (existingFast) {
+      existingFast.lastActiveAtMs = Date.now();
+      return existingFast.worker;
+    }
+
+    return this.withUidMutex(safeUid, async () => {
+      const existing = this.workers.get(safeUid);
+      if (existing) {
+        existing.lastActiveAtMs = Date.now();
+        return existing.worker;
+      }
+
+      if (this.workers.size >= this.maxConcurrentWorkers) {
+        await this.evictIdleWorkers();
+        if (this.workers.size >= this.maxConcurrentWorkers) {
+          throw new WorkerManagerError(
+            503,
+            'WORKER_LIMIT_REACHED',
+            'Active WhatsApp worker capacity is temporarily full. Please retry shortly.'
+          );
+        }
+      }
+
+      const baseDir = this.getCustomerBaseDir(safeUid);
+      const authDir = path.resolve(baseDir, 'auth');
+      let leaseHeld = false;
+
+      if (this.sessionBackups) {
+        try {
+          await this.sessionBackups.acquireWorkerLease(safeUid, 'primary');
+          leaseHeld = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Session lease held by another worker.';
+          throw new WorkerManagerError(409, 'LEASE_HELD_BY_ANOTHER_WORKER', msg);
+        }
+      }
+
+      try {
+        await fs.mkdir(authDir, { recursive: true });
+        const restoreOutcome = await this.tryRestoreFromR2(safeUid, authDir);
+
+        const worker = this.workerFactory({ uid: safeUid, baseDir, authDir });
+
+        if (restoreOutcome.outcome === 'revoked') {
+          worker.markRevokedFromMetadata?.(restoreOutcome.reason);
+        }
+
+        // Coalesce creds.update strictly under this customer's UID namespace
+        worker.setAuthStateUpdateListener(() => {
+          if (!this.sessionBackups) return;
+          if (!isEncryptionConfigured() && this.sessionBackups.getProviderKind() !== 'mock') return;
+          this.sessionBackups.scheduleBackup({
+            uid: safeUid,
+            sessionId: 'primary',
+            authDir: worker.getAuthDir(),
+          });
+        });
+
+        // Persist revocation / clear revocation strictly scoped to this customer UID
+        worker.setSessionLifecycleListener?.({
+          onRevoked: (reason) => {
+            if (!this.sessionBackups) return;
+            void this.sessionBackups.markSessionRevoked(safeUid, reason).catch((err) => {
+              console.warn('[session-manager] failed to persist session revocation:', {
+                uid: safeUid,
+                error: err instanceof Error ? err.message : 'Unknown error',
+              });
+            });
+          },
+          onConnected: () => {
+            if (!this.sessionBackups) return;
+            void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+          },
+        });
+
+        const nowMs = Date.now();
+        this.workers.set(safeUid, {
+          uid: safeUid,
+          worker,
+          baseDir,
+          createdAtMs: nowMs,
+          lastActiveAtMs: nowMs,
+          leaseHeld,
+        });
+        return worker;
+      } catch (err) {
+        if (leaseHeld && this.sessionBackups) {
+          await this.sessionBackups.releaseWorkerLease(safeUid).catch(() => undefined);
+        }
+        throw err;
+      }
+    });
+  }
+
+  public async getOrCreateBaileys(uid: string): Promise<BaileysManager> {
+    const worker = await this.getOrCreateWorker(uid);
+    return worker as unknown as BaileysManager;
+  }
+
+  public async subscribeCustomer(
+    uid: string,
+    listener: (snapshot: WhatsAppStateSnapshot) => void
+  ): Promise<() => void> {
+    const worker = await this.getOrCreateWorker(uid);
+    return worker.subscribe(listener);
+  }
+
+  public async disconnectCustomerNonDestructive(uid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return;
+    await entry.worker.disconnect(false).catch(() => undefined);
+  }
+
+  public async updateCustomerLicenseIfLoaded(
+    uid: string,
+    config: Record<string, unknown>
+  ): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return;
+    await entry.worker.updateLicenseConfig(config).catch(() => undefined);
+  }
+
+  public async reconnectCustomerIfLoaded(uid: string): Promise<boolean> {
+    const safeUid = assertValidUid(uid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return false;
+    const snap = entry.worker.getSnapshot();
+    if (!snap.socketLive && snap.hasSavedSession && !snap.removedFromPhone) {
+      try {
+        await entry.worker.reconnect();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Checks whether this customer is genuinely eligible for first-time pairing.
+   * Only new customers without a valid non-revoked session (or customers whose
+   * previous session was revoked/logged out on WhatsApp Linked Devices) may
+   * start a fresh pairing.
+   */
+  public async canStartFreshPairing(uid: string): Promise<
+    | { allowed: true; reason: 'no_session' | 'session_revoked' }
+    | { allowed: false; status: number; code: string; error: string }
+  > {
+    const safeUid = assertValidUid(uid);
+    const meta = this.sessionBackups
+      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      : null;
+
+    if (meta?.sessionRevoked) {
+      return { allowed: true, reason: 'session_revoked' };
+    }
+
+    const existingEntry = this.workers.get(safeUid);
+    if (existingEntry) {
+      const snap = existingEntry.worker.getSnapshot();
+      if (snap.removedFromPhone) {
+        return { allowed: true, reason: 'session_revoked' };
+      }
+      if (snap.socketLive || snap.status === 'connected') {
+        return {
+          allowed: false,
+          status: 409,
+          code: 'SESSION_ALREADY_EXISTS',
+          error:
+            'Your WhatsApp session is already connected. Use Reconnect instead of starting a new pairing.',
+        };
+      }
+      const hasLocalReg = existingEntry.worker.hasLocalRegisteredCreds
+        ? await existingEntry.worker.hasLocalRegisteredCreds()
+        : snap.hasSavedSession;
+      if (hasLocalReg) {
+        return {
+          allowed: false,
+          status: 409,
+          code: 'SESSION_ALREADY_EXISTS',
+          error:
+            'An existing WhatsApp session is already saved for this account. Use Reconnect to restore it without pairing again.',
+        };
+      }
+    } else {
+      const authDir = this.getCustomerAuthDir(safeUid);
+      if (await this.hasLocalRegisteredCredsFile(authDir)) {
+        return {
+          allowed: false,
+          status: 409,
+          code: 'SESSION_ALREADY_EXISTS',
+          error:
+            'An existing WhatsApp session is already saved for this account. Use Reconnect to restore it without pairing again.',
+        };
+      }
+    }
+
+    if (
+      meta &&
+      meta.backupVersion > 0 &&
+      !meta.sessionRevoked &&
+      (meta.backupStatus === 'verified' || meta.backupStatus === 'restored')
+    ) {
+      return {
+        allowed: false,
+        status: 409,
+        code: 'SESSION_ALREADY_EXISTS',
+        error:
+          'A valid WhatsApp backup already exists in cloud storage for this account. Use Reconnect to restore it without pairing again.',
+      };
+    }
+
+    return { allowed: true, reason: 'no_session' };
+  }
+
+  /**
+   * Reconnects an existing customer using their saved session credentials,
+   * automatically restoring from Cloudflare R2 if local storage is missing
+   * (e.g., after a Railway redeploy or restart). Never restores revoked sessions
+   * and never deletes valid R2 backups on temporary disconnect.
+   */
+  public async reconnectWithR2Restore(uid: string): Promise<WhatsAppStateSnapshot> {
+    const safeUid = assertValidUid(uid);
+
+    const meta = this.sessionBackups
+      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      : null;
+
+    if (meta?.sessionRevoked) {
+      const worker = await this.getOrCreateWorker(safeUid);
+      const reason =
+        meta.revokedReason ||
+        'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing using your registered phone number or QR code.';
+      worker.markRevokedFromMetadata?.(reason);
+      throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
+    }
+
+    const worker = await this.getOrCreateWorker(safeUid);
+    const snap = worker.getSnapshot();
+    if (snap.removedFromPhone) {
+      throw new WorkerManagerError(
+        409,
+        'SESSION_REVOKED',
+        snap.lastError ||
+          'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing using your registered phone number or QR code.'
+      );
+    }
+
+    const authDir = worker.getAuthDir();
+    const hasLocalReg = worker.hasLocalRegisteredCreds
+      ? await worker.hasLocalRegisteredCreds()
+      : await this.hasLocalRegisteredCredsFile(authDir);
+
+    if (!hasLocalReg && this.sessionBackups) {
+      if (isEncryptionConfigured() || this.sessionBackups.getProviderKind() === 'mock') {
+        const restored = await this.sessionBackups.restoreSessionToDir({
+          actorUid: safeUid,
+          targetUid: safeUid,
+          sessionId: 'primary',
+          targetDir: authDir,
+        });
+        if (!restored.restored && restored.reason === 'SESSION_REVOKED') {
+          const reason =
+            'PHANTOM was logged out or removed from WhatsApp Linked Devices. Your previous session cannot be restored. Start a fresh pairing using your registered phone number or QR code.';
+          worker.markRevokedFromMetadata?.(reason);
+          throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
+        }
+      }
+    }
+
+    return worker.reconnect();
+  }
+
+  public async stopWorker(uid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return;
+    this.workers.delete(safeUid);
+    await entry.worker.shutdown().catch(() => undefined);
+    if (entry.leaseHeld && this.sessionBackups) {
+      await this.sessionBackups.releaseWorkerLease(safeUid).catch(() => undefined);
+    }
+  }
+
+  public getWorkerCount(): number {
+    return this.workers.size;
+  }
+
+  public getAdminWorkersOverview(): {
+    activeWorkers: number;
+    connectedWorkers: number;
+    maxConcurrentWorkers: number;
+    workers: CustomerWorkerSummary[];
+  } {
+    const workers: CustomerWorkerSummary[] = [];
+    let connectedWorkers = 0;
+    for (const entry of this.workers.values()) {
+      const snap = entry.worker.getSnapshot();
+      if (snap.socketLive || snap.status === 'connected') {
+        connectedWorkers += 1;
+      }
+      workers.push({
+        uid: entry.uid,
+        status: snap.status,
+        socketLive: Boolean(snap.socketLive),
+        hasSavedSession: Boolean(snap.hasSavedSession),
+        createdAt: new Date(entry.createdAtMs).toISOString(),
+        lastActiveAt: new Date(entry.lastActiveAtMs).toISOString(),
+        leaseHeld: entry.leaseHeld,
+      });
+    }
+    return {
+      activeWorkers: workers.length,
+      connectedWorkers,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      workers,
+    };
+  }
+
+  public async shutdownAll(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.leaseRenewTimer) {
+      clearInterval(this.leaseRenewTimer);
+      this.leaseRenewTimer = null;
+    }
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
+    const uids = Array.from(this.workers.keys());
+    await Promise.all(uids.map((uid) => this.stopWorker(uid)));
+  }
+}

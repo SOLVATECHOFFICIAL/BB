@@ -381,11 +381,11 @@ export function buildBotMenuText(params: {
   } rule${(params.autoReplyRuleCount ?? 0) === 1 ? '' : 's'}`;
 
   const lines: string[] = [
-    '╭━━━〔 ⚡ *CIPHERBOT MENU* 〕━━━╮',
+    '╭━━━〔 ⚡ *PHANTOM MENU* 〕━━━╮',
     '',
-    '┃ _Private Owner-Only Engine_',
+    '┃ _PHANTOM by PSYCHO_',
     '┃ _Auto-React · Auto-Delete Commands_',
-    '┃ _24h Offline Backup Active_',
+    '┃ _Encrypted Cloud Backup Ready_',
     '',
     '╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯',
     '',
@@ -545,7 +545,7 @@ export function buildBotMenuText(params: {
     '  _Developer contact & website_',
     '',
     '• *.share*',
-    '  _Share CipherBot feature summary_',
+    '  _Share PHANTOM by PSYCHO feature summary_',
     '',
     '• *.signature*',
     '  _Verified edition details_',

@@ -1,9 +1,8 @@
-// Cross-browser IndexedDB local-first cache for CipherBot.
+// Cross-browser IndexedDB local-first cache for PHANTOM by PSYCHO.
 // Stores larger structured user data (groups cache, pending status metadata,
-// moderation snapshots) strictly on the user's device without creating any
-// runtime JSON files in the repository or uploading large caches to Firebase.
+// moderation snapshots) strictly scoped per customer UID on the user's device.
 
-const DB_NAME = 'cipherbot_local_db_v1';
+const DB_NAME = 'phantom_local_db_v1';
 const DB_VERSION = 1;
 const STORE_NAME = 'kv';
 

@@ -1,18 +1,30 @@
 import { type AppTabId } from '../types/whatsapp';
-import { PHANTOM_NAV_ITEMS } from './DesktopSidebar';
+import { PHANTOM_PRIMARY_TABS } from './DesktopSidebar';
 
 interface BottomTabBarProps {
   activeTab: AppTabId;
   onChangeTab: (tab: AppTabId) => void;
   connected: boolean;
   groupsCount: number;
+  unreadNotificationCount?: number;
 }
+
+const SETTINGS_SUB_TABS = new Set<AppTabId>([
+  'settings',
+  'automation',
+  'security',
+  'vault',
+  'subscription',
+  'admin',
+  'dashboard',
+]);
 
 export function BottomTabBar({
   activeTab,
   onChangeTab,
   connected,
   groupsCount,
+  unreadNotificationCount = 0,
 }: BottomTabBarProps) {
   return (
     <nav
@@ -20,10 +32,13 @@ export function BottomTabBar({
       data-testid="bottom-tab-bar"
       className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0D0D14]/96 backdrop-blur-md border-t border-zinc-800/85 pb-safe"
     >
-      <div className="max-w-3xl mx-auto grid grid-cols-7 h-16 px-0.5">
-        {PHANTOM_NAV_ITEMS.map((tab) => {
+      <div className="max-w-lg mx-auto grid grid-cols-4 h-16 px-1">
+        {PHANTOM_PRIMARY_TABS.map((tab) => {
           const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
+          const isActive =
+            tab.id === 'settings'
+              ? SETTINGS_SUB_TABS.has(activeTab)
+              : activeTab === tab.id;
           const meta =
             tab.id === 'groups' && groupsCount > 0 ? String(groupsCount) : undefined;
           return (
@@ -40,13 +55,13 @@ export function BottomTabBar({
               {isActive && (
                 <span
                   aria-hidden="true"
-                  className="absolute top-0 left-1/2 -translate-x-1/2 w-7 h-0.5 rounded-full bg-[#8B5CF6]"
+                  className="absolute top-0 left-1/2 -translate-x-1/2 w-10 h-0.5 rounded-full bg-[#8B5CF6]"
                 />
               )}
 
               <span className="relative inline-flex items-center justify-center">
                 <Icon
-                  className={`w-[19px] h-[19px] ${
+                  className={`w-[20px] h-[20px] ${
                     isActive ? 'stroke-[2.25]' : 'stroke-[1.75]'
                   }`}
                   aria-hidden="true"
@@ -59,10 +74,18 @@ export function BottomTabBar({
                     }`}
                   />
                 )}
+                {tab.id === 'notifications' && unreadNotificationCount > 0 && (
+                  <span
+                    aria-label={`${unreadNotificationCount} unread`}
+                    className="absolute -top-1.5 -right-2.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#8B5CF6] text-[9px] font-bold text-white flex items-center justify-center tabular-nums ring-2 ring-[#0D0D14]"
+                  >
+                    {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+                  </span>
+                )}
               </span>
 
-              <span className="flex items-center gap-0.5 text-[10px] sm:text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
-                <span>{tab.id === 'security' ? 'Shield' : tab.shortLabel}</span>
+              <span className="flex items-center gap-1 text-[11px] font-medium leading-none tracking-tight whitespace-nowrap">
+                <span>{tab.label}</span>
                 {meta && (
                   <span
                     className={`hidden sm:inline font-mono text-[10px] tabular-nums ${

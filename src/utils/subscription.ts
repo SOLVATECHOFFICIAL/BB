@@ -11,7 +11,16 @@ export type SubscriptionStatus =
 
 export type PaymentSubmissionStatus = 'pending' | 'approved' | 'rejected';
 
+export type PaymentOrderStatus =
+  | 'awaiting_transfer'
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'window_expired';
+
 export type LicenseCodeStatus = 'unused' | 'redeemed' | 'revoked';
+
+export type NotificationSeverity = 'important' | 'info';
 
 export interface SubscriptionPlan {
   id: string;
@@ -33,7 +42,60 @@ export interface BankPaymentDetails {
   accountName: string;
   accountNumber: string;
   instructions: string;
+  whatsappSupportNumber?: string;
+  manualPaymentInstructions?: string;
   updatedAt?: string | null;
+}
+
+export interface PaymentOrder {
+  id: string;
+  uid: string;
+  customerName: string;
+  customerEmail: string;
+  planId: string;
+  planName: string;
+  planDurationDays: number;
+  expectedAmount: number;
+  currency: string;
+  status: PaymentOrderStatus;
+  windowStartedAt: string;
+  windowExpiresAt: string;
+  senderAccountName: string | null;
+  senderName: string | null;
+  senderBank?: string | null;
+  transactionReference: string | null;
+  submittedAt: string | null;
+  adminNote: string | null;
+  rejectionReason: string | null;
+  reviewedBy: string | null;
+  reviewedAt: string | null;
+  appliedToSubscription: boolean;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface SuspensionHistoryEntry {
+  id: string;
+  uid: string;
+  action: 'suspended' | 'reinstated';
+  reason: string;
+  actorUid: string | null;
+  createdAt: string | null;
+}
+
+export interface CustomerNotification {
+  id: string;
+  recipientUid: string | null;
+  recipientRole: 'customer' | 'admin' | 'all';
+  isGlobal?: boolean;
+  type: string;
+  title: string;
+  message: string;
+  severity: NotificationSeverity;
+  read: boolean;
+  dismissed?: boolean;
+  linkTab: string | null;
+  createdAt: string | null;
 }
 
 export interface CustomerSubscription {
@@ -42,6 +104,7 @@ export interface CustomerSubscription {
   planName: string | null;
   status: SubscriptionStatus;
   durationDays: number | null;
+  isLifetime?: boolean;
   activatedAt: string | null;
   expiresAt: string | null;
   trialEligible?: boolean;
@@ -50,6 +113,9 @@ export interface CustomerSubscription {
   trialExpiresAt?: string | null;
   lastPaymentId: string | null;
   lastLicenseId: string | null;
+  suspendedReason?: string | null;
+  suspendedAt?: string | null;
+  suspendedBy?: string | null;
   updatedAt: string | null;
 }
 
@@ -98,6 +164,8 @@ export interface PaymentAuditEntry {
     | 'rejected'
     | 'expired'
     | 'suspended'
+    | 'reinstated'
+    | 'window_expired'
     | 'license_redeemed'
     | 'plan_updated'
     | 'bank_updated'
@@ -116,6 +184,7 @@ export interface LicenseCodeRecord {
   planId: string;
   planName: string;
   durationDays: number;
+  isLifetime?: boolean;
   status: LicenseCodeStatus;
   createdBy: string | null;
   createdAt: string | null;
@@ -127,6 +196,7 @@ export interface LicenseCodeRecord {
 
 export const DAY_MS = 86_400_000;
 export const FREE_TRIAL_DURATION_MS = 30 * 60 * 1000; // One-time 30-minute free trial
+export const PAYMENT_WINDOW_DURATION_MS = 5 * 60 * 1000; // 5-minute OPay transfer window
 export const PLAN_ID_REGEX = /^[a-zA-Z0-9_-]{2,64}$/;
 export const TX_REF_REGEX = /^[A-Z0-9][A-Z0-9\-_/]{3,79}$/;
 export const LICENSE_CODE_REGEX = /^PHM-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
@@ -153,14 +223,160 @@ export const EXISTING_BASE_PLANS: SubscriptionPlan[] = DEFAULT_LICENSE_CONFIG.pl
   })
 );
 
+export const OFFICIAL_SUPPORT_WHATSAPP = '09063285877';
+export const LIFETIME_PLAN_ID = 'lifetime_unlimited';
+export const LIFETIME_PLAN_NAME = 'Unlimited (Lifetime)';
+
+/**
+ * Official customer-facing compact PHANTOM Naira pricing plans.
+ * Unlimited / Lifetime is intentionally excluded — admins generate it privately.
+ */
+export const PHANTOM_PRICING_PLANS: SubscriptionPlan[] = [
+  {
+    id: 'plan_1d',
+    name: '1 Day',
+    price: 200,
+    currency: 'NGN',
+    durationDays: 1,
+    description: '24-hour full PHANTOM bot access',
+    features: ['All bot commands', 'Anti-protections & Vault'],
+    active: true,
+    sortOrder: 1,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_3d',
+    name: '3 Days',
+    price: 500,
+    currency: 'NGN',
+    durationDays: 3,
+    description: '3-day full PHANTOM bot access',
+    features: ['All bot commands', 'Anti-protections & Vault'],
+    active: true,
+    sortOrder: 2,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_7d',
+    name: '1 Week',
+    price: 1000,
+    currency: 'NGN',
+    durationDays: 7,
+    description: '7-day full PHANTOM bot access',
+    features: ['All bot commands', 'Cloud R2 backup'],
+    active: true,
+    sortOrder: 3,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_14d',
+    name: '2 Weeks',
+    price: 1500,
+    currency: 'NGN',
+    durationDays: 14,
+    description: '14-day full PHANTOM bot access',
+    features: ['All bot commands', 'Cloud R2 backup'],
+    active: true,
+    sortOrder: 4,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_30d',
+    name: '1 Month',
+    price: 3000,
+    currency: 'NGN',
+    durationDays: 30,
+    description: '30-day full PHANTOM bot access',
+    features: ['All bot commands', 'Status Scheduler & AI'],
+    active: true,
+    sortOrder: 5,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_60d',
+    name: '2 Months',
+    price: 5000,
+    currency: 'NGN',
+    durationDays: 60,
+    description: '60-day full PHANTOM bot access',
+    features: ['All bot commands', 'Status Scheduler & AI'],
+    active: true,
+    sortOrder: 6,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_150d',
+    name: '5 Months',
+    price: 10000,
+    currency: 'NGN',
+    durationDays: 150,
+    description: '150-day full PHANTOM bot access',
+    features: ['All bot commands', 'Priority reconnect'],
+    active: true,
+    sortOrder: 7,
+    updatedAt: null,
+  },
+  {
+    id: 'plan_365d',
+    name: '12 Months',
+    price: 20000,
+    currency: 'NGN',
+    durationDays: 365,
+    description: 'Full year PHANTOM bot access',
+    features: ['All bot commands', 'Full year access & upgrades'],
+    active: true,
+    sortOrder: 8,
+    updatedAt: null,
+  },
+];
+
 export const EMPTY_BANK_DETAILS: BankPaymentDetails = {
   configured: false,
   bankName: '',
   accountName: '',
   accountNumber: '',
   instructions: '',
+  whatsappSupportNumber: OFFICIAL_SUPPORT_WHATSAPP,
+  manualPaymentInstructions: '',
   updatedAt: null,
 };
+
+export function sanitizeWhatsAppSupportDigits(raw: string | undefined | null): string {
+  const digits = String(raw ?? '').replace(/[^0-9]/g, '').slice(0, 16);
+  // Auto-normalize local Nigerian 11-digit mobile numbers (e.g. 09063285877 -> 2349063285877)
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return `234${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+export function buildManualPaymentWhatsAppUrl(params: {
+  supportNumber: string | undefined | null;
+  customerName?: string | null;
+  customerEmail?: string | null;
+  planName?: string | null;
+  amountLabel?: string | null;
+  orderId?: string | null;
+}): string | null {
+  const digits = sanitizeWhatsAppSupportDigits(params.supportNumber);
+  if (digits.length < 7) return null;
+  const lines = [
+    'Hello PHANTOM Support, I need manual payment assistance.',
+    params.planName ? `Plan: ${params.planName}` : null,
+    params.amountLabel ? `Amount: ${params.amountLabel}` : null,
+    params.orderId ? `Order ID: ${params.orderId}` : null,
+    params.customerName ? `Name: ${params.customerName}` : null,
+    params.customerEmail ? `Email: ${params.customerEmail}` : null,
+  ].filter(Boolean);
+  return `https://wa.me/${digits}?text=${encodeURIComponent(lines.join('\n'))}`;
+}
+
+export function isPaymentWindowExpired(windowExpiresAtIso: string | null, nowMs: number): boolean {
+  if (!windowExpiresAtIso) return true;
+  const expMs = Date.parse(windowExpiresAtIso);
+  if (!Number.isFinite(expMs)) return true;
+  return expMs <= nowMs;
+}
 
 export function formatPlanPrice(plan: Pick<SubscriptionPlan, 'price' | 'currency'>): string {
   if (typeof plan.price !== 'number' || !Number.isFinite(plan.price) || plan.price <= 0) {
@@ -248,10 +464,14 @@ export function calculateNextExpiryMs(params: {
 }
 
 export function isSubscriptionExpired(
-  sub: Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt'> | null | undefined,
+  sub:
+    | Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt' | 'isLifetime'>
+    | null
+    | undefined,
   nowMs: number
 ): boolean {
   if (!sub) return false;
+  if (sub.isLifetime && sub.status === 'active') return false;
   if (sub.status === 'active' && sub.expiresAt) {
     const expiresMs = Date.parse(sub.expiresAt);
     return Number.isFinite(expiresMs) && expiresMs <= nowMs;
@@ -311,10 +531,14 @@ export function getSubscriptionStatusLabel(status: SubscriptionStatus): string {
 }
 
 export function hasActiveAccessStatus(
-  sub: Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt'> | null | undefined,
+  sub:
+    | Pick<CustomerSubscription, 'status' | 'expiresAt' | 'trialExpiresAt' | 'isLifetime'>
+    | null
+    | undefined,
   nowMs: number
 ): boolean {
   if (!sub) return false;
+  if (sub.isLifetime && sub.status === 'active') return true;
   if (sub.status === 'active' && sub.expiresAt) {
     return Date.parse(sub.expiresAt) > nowMs;
   }
@@ -450,6 +674,88 @@ export function validatePlanInput(input: PlanInput):
   };
 }
 
+export interface PaymentOrderSubmitInput {
+  senderAccountName: string;
+  senderName?: string;
+  senderBank?: string;
+  transactionReference?: string;
+}
+
+export function validatePaymentOrderSubmitInput(input: PaymentOrderSubmitInput):
+  | {
+      valid: true;
+      data: {
+        senderAccountName: string;
+        senderName: string;
+        senderBank: string | null;
+        transactionReference: string | null;
+      };
+    }
+  | { valid: false; error: string } {
+  const senderAccountName = String(input.senderAccountName ?? '').trim().replace(/\s+/g, ' ');
+  if (senderAccountName.length < 2 || senderAccountName.length > 120) {
+    return {
+      valid: false,
+      error: 'Enter the name registered on the sending bank account (2–120 characters).',
+    };
+  }
+  const rawBank = String(input.senderBank ?? '').trim().replace(/\s+/g, ' ');
+  if (rawBank.length > 0 && (rawBank.length < 2 || rawBank.length > 100)) {
+    return { valid: false, error: "Enter the sender's bank name (2–100 characters)." };
+  }
+  const rawSenderName = String(input.senderName ?? '').trim().replace(/\s+/g, ' ');
+  const senderName = rawSenderName || rawBank || senderAccountName;
+  if (senderName.length < 2 || senderName.length > 120) {
+    return { valid: false, error: "Enter the sender's name or bank (2–120 characters)." };
+  }
+  const rawRef = String(input.transactionReference ?? '').trim();
+  let transactionReference: string | null = null;
+  if (rawRef.length > 0) {
+    const check = normalizeTransactionReference(rawRef);
+    if (!check.valid) return { valid: false, error: check.error };
+    transactionReference = check.normalized;
+  }
+  return {
+    valid: true,
+    data: {
+      senderAccountName,
+      senderName,
+      senderBank: rawBank || null,
+      transactionReference,
+    },
+  };
+}
+
+/**
+ * Recomputes a customer's real subscription status from server timestamps on reinstatement
+ * without resetting, extending, or freezing any licence countdown.
+ */
+export function resolveReinstatedSubscriptionStatus(
+  sub: Pick<
+    CustomerSubscription,
+    'planId' | 'expiresAt' | 'trialUsed' | 'trialExpiresAt' | 'isLifetime'
+  >,
+  nowMs: number
+): SubscriptionStatus {
+  if (sub.isLifetime) return 'active';
+  if (sub.expiresAt) {
+    const expMs = Date.parse(sub.expiresAt);
+    if (Number.isFinite(expMs)) {
+      if (expMs > nowMs) {
+        return sub.planId === 'free_trial_30m' ? 'trial_active' : 'active';
+      }
+      return sub.planId === 'free_trial_30m' ? 'trial_expired' : 'expired';
+    }
+  }
+  if (sub.trialExpiresAt) {
+    const trialExpMs = Date.parse(sub.trialExpiresAt);
+    if (Number.isFinite(trialExpMs)) {
+      return trialExpMs > nowMs ? 'trial_active' : 'trial_expired';
+    }
+  }
+  return sub.trialUsed ? 'expired' : 'none';
+}
+
 export function validateBankDetailsInput(input: Partial<BankPaymentDetails>):
   | { valid: true; data: Omit<BankPaymentDetails, 'updatedAt'> }
   | { valid: false; error: string } {
@@ -457,11 +763,15 @@ export function validateBankDetailsInput(input: Partial<BankPaymentDetails>):
   const accountName = String(input.accountName ?? '').trim().slice(0, 120);
   const accountNumber = String(input.accountNumber ?? '').trim().slice(0, 40);
   const instructions = String(input.instructions ?? '').trim().slice(0, 500);
+  const whatsappSupportNumber = String(input.whatsappSupportNumber ?? '').trim().slice(0, 32);
+  const manualPaymentInstructions = String(input.manualPaymentInstructions ?? '')
+    .trim()
+    .slice(0, 500);
 
   if (bankName.length < 2 || accountName.length < 2 || accountNumber.length < 4) {
     return {
       valid: false,
-      error: 'Bank name, account name, and account number are all required.',
+      error: 'OPay bank/account label, account name, and account number are all required.',
     };
   }
 
@@ -473,6 +783,8 @@ export function validateBankDetailsInput(input: Partial<BankPaymentDetails>):
       accountName,
       accountNumber,
       instructions,
+      whatsappSupportNumber,
+      manualPaymentInstructions,
     },
   };
 }

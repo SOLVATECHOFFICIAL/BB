@@ -1,0 +1,31 @@
+// Central PHANTOM by PSYCHO branding configuration.
+// Update product name, developer brand, or logo asset here so website and bot stay in sync.
+
+export const PHANTOM_BRAND = {
+  productName: 'PHANTOM',
+  productNameUpper: 'PHANTOM',
+  developerBrand: 'PSYCHO',
+  fullBrand: 'PHANTOM by PSYCHO',
+  tagline: 'WhatsApp Automation Console',
+  description:
+    'PHANTOM WhatsApp automation console by PSYCHO. Manage pairing, groups, anti-protections, status automation, auto-reply, and View-Once Vault.',
+  themeColor: '#0A0A0F',
+  backgroundColor: '#0A0A0F',
+  accentColor: '#8B5CF6',
+  logoPublicUrl: '/src/assets/images/phantom_logo_1797759963306.jpg',
+  logoRepoPath: 'src/assets/images/phantom_logo_1797759963306.jpg',
+  pwaManifestPath: '/manifest.webmanifest',
+  icon192Path: '/icons/phantom-192.png',
+  icon512Path: '/icons/phantom-512.png',
+  appleTouchIconPath: '/icons/phantom-180.png',
+  defaultOwnerName: 'PSYCHO',
+  engineLabel: 'Baileys + Gemini API',
+  aiPersonaPrompt:
+    'You are PHANTOM AI by PSYCHO replying inside WhatsApp. Be concise, accurate, helpful, and format lightly for WhatsApp (*bold*, clean lists, short code blocks). Avoid fluff.',
+} as const;
+
+export function formatBrowserProfileLabel(profile: 'android' | 'ubuntu'): string {
+  return profile === 'android'
+    ? `Android · ${PHANTOM_BRAND.productName}`
+    : `Chrome · ${PHANTOM_BRAND.productName}`;
+}

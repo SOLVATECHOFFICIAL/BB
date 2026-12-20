@@ -52,6 +52,9 @@ export interface SessionBackupMetadata {
   lastError: string | null;
   leaseWorkerId: string | null;
   leaseExpiresAt: string | null;
+  sessionRevoked?: boolean;
+  revokedAt?: string | null;
+  revokedReason?: string | null;
   updatedAt: string;
 }
 

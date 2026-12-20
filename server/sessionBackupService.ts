@@ -85,6 +85,9 @@ function createEmptyMetadata(
     lastError: null,
     leaseWorkerId: null,
     leaseExpiresAt: null,
+    sessionRevoked: false,
+    revokedAt: null,
+    revokedReason: null,
     updatedAt: nowIso,
   };
 }
@@ -214,6 +217,9 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
       lastError: typeof data.lastError === 'string' ? data.lastError : null,
       leaseWorkerId: typeof data.leaseWorkerId === 'string' ? data.leaseWorkerId : null,
       leaseExpiresAt: toIso(data.leaseExpiresAt),
+      sessionRevoked: Boolean(data.sessionRevoked),
+      revokedAt: toIso(data.revokedAt),
+      revokedReason: typeof data.revokedReason === 'string' ? data.revokedReason : null,
       updatedAt: toIso(data.updatedAt) || nowIso,
     };
   }
@@ -257,6 +263,13 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
           leaseWorkerId: metadata.leaseWorkerId,
           leaseExpiresAt: metadata.leaseExpiresAt
             ? Timestamp.fromDate(new Date(metadata.leaseExpiresAt))
+            : null,
+          sessionRevoked: Boolean(metadata.sessionRevoked),
+          revokedAt: metadata.revokedAt
+            ? Timestamp.fromDate(new Date(metadata.revokedAt))
+            : null,
+          revokedReason: metadata.revokedReason
+            ? metadata.revokedReason.slice(0, 300)
             : null,
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -537,6 +550,47 @@ export class SessionBackupService {
   public async releaseWorkerLease(uid: string): Promise<void> {
     const safeUid = assertValidUid(uid);
     await this.metadataStore.releaseLease(safeUid, this.workerId);
+  }
+
+  public async getSessionMetadata(uid: string): Promise<SessionBackupMetadata | null> {
+    const safeUid = assertValidUid(uid);
+    return this.metadataStore.get(safeUid);
+  }
+
+  /**
+   * Marks a customer's saved session metadata as revoked (e.g., manual logout
+   * or removal from WhatsApp Linked Devices) while preserving historical records
+   * and backups for auditability.
+   */
+  public async markSessionRevoked(uid: string, reason: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    const nowIso = new Date().toISOString();
+    const existing =
+      (await this.metadataStore.get(safeUid)) ??
+      createEmptyMetadata(safeUid, 'primary', this.provider.kind, nowIso);
+    await this.metadataStore.save({
+      ...existing,
+      sessionRevoked: true,
+      revokedAt: nowIso,
+      revokedReason: reason.slice(0, 300),
+      updatedAt: nowIso,
+    });
+  }
+
+  /**
+   * Clears the revoked marker once a fresh WhatsApp session successfully connects.
+   */
+  public async clearSessionRevoked(uid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    const existing = await this.metadataStore.get(safeUid);
+    if (!existing || !existing.sessionRevoked) return;
+    await this.metadataStore.save({
+      ...existing,
+      sessionRevoked: false,
+      revokedAt: null,
+      revokedReason: null,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   public async getCustomerBackupStatus(uid: string) {
@@ -959,6 +1013,14 @@ export class SessionBackupService {
     }
 
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
+    const preMeta = await this.metadataStore.get(safeTarget);
+    if (preMeta?.sessionRevoked) {
+      return {
+        restored: false,
+        reason: 'SESSION_REVOKED',
+      };
+    }
+
     await this.acquireWorkerLease(safeTarget, safeSession);
 
     const retrieved = await this.retrieveAndDecryptBackup({

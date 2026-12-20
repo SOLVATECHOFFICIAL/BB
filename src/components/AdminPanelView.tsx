@@ -1,31 +1,80 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Ban,
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Clock3,
   Copy,
+  Infinity as InfinityIcon,
   KeyRound,
+  Megaphone,
+  Plus,
   RefreshCw,
+  Search,
+  Send,
   ShieldCheck,
+  UserCheck,
+  Users,
+  Wifi,
+  WifiOff,
   XCircle,
 } from 'lucide-react';
 import {
   EMPTY_BANK_DETAILS,
+  LIFETIME_PLAN_ID,
+  LIFETIME_PLAN_NAME,
+  OFFICIAL_SUPPORT_WHATSAPP,
+  PHANTOM_PRICING_PLANS,
   formatPlanPrice,
   type BankPaymentDetails,
   type LicenseCodeRecord,
   type PaymentAuditEntry,
+  type PaymentOrder,
   type PaymentSubmission,
   type SubscriptionPlan,
+  type SuspensionHistoryEntry,
 } from '../utils/subscription';
+
+export type AdminSectionTab = 'users' | 'orders' | 'licenses' | 'plans' | 'notify' | 'audit';
 
 interface AdminPanelViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  currentUid?: string;
+  initialSection?: AdminSectionTab;
 }
 
-type AdminSectionTab = 'payments' | 'plans' | 'licenses' | 'audit';
+type UserFilter = 'all' | 'connected' | 'active' | 'expired' | 'suspended';
+
+interface GlobalBroadcastItem {
+  id: string;
+  title: string;
+  message: string;
+  severity: 'info' | 'important';
+  linkTab: string | null;
+  createdAt: string | null;
+}
+
+interface AdminUserRow {
+  uid: string;
+  fullName: string;
+  email: string;
+  phoneNumberNormalized: string;
+  role: string;
+  accountStatus: string;
+  suspensionReason: string | null;
+  subscriptionStatus: string;
+  planName: string | null;
+  isLifetime: boolean;
+  expiresAt: string | null;
+  trialExpiresAt: string | null;
+  hasSavedSession: boolean;
+  sessionRevoked: boolean;
+  createdAt: string | null;
+  botStatus: 'connected' | 'connecting' | 'offline' | 'revoked' | 'no_session';
+  socketLive: boolean;
+}
 
 interface OverviewCounts {
   pendingPayments: number;
@@ -47,8 +96,51 @@ function formatDateTime(iso: string | null): string {
   });
 }
 
-export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
-  const [section, setSection] = useState<AdminSectionTab>('payments');
+function renderBotStatusLabel(status: AdminUserRow['botStatus']) {
+  switch (status) {
+    case 'connected':
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-400">
+          <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
+          Connected
+        </span>
+      );
+    case 'connecting':
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300">
+          <Clock3 className="w-3.5 h-3.5" aria-hidden="true" />
+          Connecting
+        </span>
+      );
+    case 'revoked':
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-400">
+          <WifiOff className="w-3.5 h-3.5" aria-hidden="true" />
+          Revoked
+        </span>
+      );
+    case 'offline':
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
+          <WifiOff className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
+          Offline
+        </span>
+      );
+    default:
+      return <span className="text-xs text-zinc-500">No Session</span>;
+  }
+}
+
+export function AdminPanelView({
+  authFetch,
+  currentUid,
+  initialSection = 'users',
+}: AdminPanelViewProps) {
+  const [section, setSection] = useState<AdminSectionTab>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,11 +152,26 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     expiredSubscriptions: 0,
     unusedLicenses: 0,
   });
-  const [payments, setPayments] = useState<PaymentSubmission[]>([]);
-  const [paymentFilter, setPaymentFilter] = useState<'pending' | 'all'>('pending');
-  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
-  const [processingPaymentId, setProcessingPaymentId] = useState<string | null>(null);
 
+  // Users tab state
+  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [userSearch, setUserSearch] = useState('');
+  const [userFilter, setUserFilter] = useState<UserFilter>('all');
+  const [busyUserUid, setBusyUserUid] = useState<string | null>(null);
+  const [customTimeUid, setCustomTimeUid] = useState<string | null>(null);
+  const [customDaysInput, setCustomDaysInput] = useState('14');
+  const [customNoteInput, setCustomNoteInput] = useState('');
+  const [suspendTargetUid, setSuspendTargetUid] = useState<string | null>(null);
+  const [suspendReasonInput, setSuspendReasonInput] = useState('');
+
+  // Orders & legacy payments state
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
+  const [payments, setPayments] = useState<PaymentSubmission[]>([]);
+  const [orderFilter, setOrderFilter] = useState<'pending' | 'all'>('pending');
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
+  const [processingId, setProcessingId] = useState<string | null>(null);
+
+  // Plans & Bank state
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [editingPlanId, setEditingPlanId] = useState('');
   const [planName, setPlanName] = useState('');
@@ -79,17 +186,32 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
   const [bankForm, setBankForm] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
   const [savingBank, setSavingBank] = useState(false);
 
+  // Licences state (includes admin-only Unlimited / Lifetime option)
   const [licenses, setLicenses] = useState<LicenseCodeRecord[]>([]);
-  const [licensePlanId, setLicensePlanId] = useState('');
+  const [licensePlanId, setLicensePlanId] = useState('plan_1d');
   const [licenseDurationOverride, setLicenseDurationOverride] = useState('');
   const [generatingLicense, setGeneratingLicense] = useState(false);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
+  const [lastGeneratedLabel, setLastGeneratedLabel] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [codeGenStatus, setCodeGenStatus] = useState<{
+    allowed: boolean;
+    reason: string | null;
+    isAdmin: boolean;
+    licenseActive: boolean;
+  } | null>(null);
 
+  // Audit & Suspension history state
   const [auditLogs, setAuditLogs] = useState<PaymentAuditEntry[]>([]);
-  const [suspendUid, setSuspendUid] = useState('');
-  const [suspendNote, setSuspendNote] = useState('');
-  const [suspending, setSuspending] = useState(false);
+  const [suspensionHistory, setSuspensionHistory] = useState<SuspensionHistoryEntry[]>([]);
+
+  // Global notification broadcast state
+  const [broadcasts, setBroadcasts] = useState<GlobalBroadcastItem[]>([]);
+  const [broadcastTitle, setBroadcastTitle] = useState('');
+  const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [broadcastSeverity, setBroadcastSeverity] = useState<'info' | 'important'>('important');
+  const [broadcastLinkTab, setBroadcastLinkTab] = useState('');
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
 
   const loadAdminData = useCallback(
     async (silent = false) => {
@@ -98,11 +220,16 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
       setError(null);
 
       try {
-        const [overviewRes, plansRes, bankRes] = await Promise.all([
-          authFetch('/api/admin/overview', { cache: 'no-store' }),
-          authFetch('/api/admin/plans', { cache: 'no-store' }),
-          authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
-        ]);
+        const [overviewRes, plansRes, bankRes, codeGenRes, ordersRes, usersRes, broadcastsRes] =
+          await Promise.all([
+            authFetch('/api/admin/overview', { cache: 'no-store' }),
+            authFetch('/api/admin/plans', { cache: 'no-store' }),
+            authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
+            authFetch('/api/licenses/can-generate', { cache: 'no-store' }),
+            authFetch('/api/admin/payment-orders', { cache: 'no-store' }).catch(() => null),
+            authFetch('/api/admin/users', { cache: 'no-store' }).catch(() => null),
+            authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
+          ]);
 
         if (!overviewRes.ok) {
           const errBody = await overviewRes.json().catch(() => ({}));
@@ -121,19 +248,55 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
         const bankData = bankRes.ok
           ? ((await bankRes.json()) as { details: BankPaymentDetails })
           : { details: EMPTY_BANK_DETAILS };
+        const ordersData =
+          ordersRes && ordersRes.ok
+            ? ((await ordersRes.json()) as {
+                paymentOrders?: PaymentOrder[];
+                suspensionHistory?: SuspensionHistoryEntry[];
+              })
+            : {};
+        const usersData =
+          usersRes && usersRes.ok ? ((await usersRes.json()) as { users?: AdminUserRow[] }) : {};
+
+        if (codeGenRes.ok) {
+          const genData = (await codeGenRes.json()) as {
+            allowed: boolean;
+            reason: string | null;
+            isAdmin: boolean;
+            licenseActive: boolean;
+          };
+          setCodeGenStatus(genData);
+        }
+        if (broadcastsRes && broadcastsRes.ok) {
+          const bData = (await broadcastsRes.json()) as { broadcasts?: GlobalBroadcastItem[] };
+          setBroadcasts(Array.isArray(bData.broadcasts) ? bData.broadcasts : []);
+        }
+
+        const resolvedPlans =
+          Array.isArray(plansData.plans) && plansData.plans.length > 0
+            ? plansData.plans
+            : PHANTOM_PRICING_PLANS;
 
         setCounts(overview.counts);
         setPayments(overview.payments || []);
+        setPaymentOrders(ordersData.paymentOrders || []);
+        setSuspensionHistory(ordersData.suspensionHistory || []);
+        setUsers(usersData.users || []);
         setLicenses(overview.licenses || []);
         setAuditLogs(overview.auditLogs || []);
-        setPlans(plansData.plans || []);
-        setBankForm(bankData.details || EMPTY_BANK_DETAILS);
+        setPlans(resolvedPlans);
+        setBankForm({
+          ...EMPTY_BANK_DETAILS,
+          ...(bankData.details || {}),
+          whatsappSupportNumber:
+            bankData.details?.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP,
+        });
 
-        if (plansData.plans?.length > 0) {
-          setLicensePlanId((prev) =>
-            prev && plansData.plans.some((p) => p.id === prev) ? prev : plansData.plans[0].id
-          );
-        }
+        setLicensePlanId((prev) => {
+          if (prev === LIFETIME_PLAN_ID) return prev;
+          if (prev && resolvedPlans.some((p) => p.id === prev)) return prev;
+          return resolvedPlans[0]?.id || 'plan_1d';
+        });
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to load admin console.');
       } finally {
@@ -148,11 +311,183 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     void loadAdminData(false);
   }, [loadAdminData]);
 
-  const handleReviewPayment = async (
+  // Preset plans for code generation (always includes official 8 Naira plans + any admin custom ones)
+  const licensePlanOptions = useMemo(() => {
+    const byId = new Map<string, SubscriptionPlan>();
+    for (const p of PHANTOM_PRICING_PLANS) byId.set(p.id, p);
+    for (const p of plans) {
+      if (p.id !== LIFETIME_PLAN_ID) byId.set(p.id, p);
+    }
+    return Array.from(byId.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+  }, [plans]);
+
+  const pendingOrdersCount = useMemo(
+    () =>
+      paymentOrders.filter((o) => o.status === 'pending').length +
+      payments.filter((p) => p.status === 'pending').length,
+    [paymentOrders, payments]
+  );
+
+  const connectedBotCount = useMemo(
+    () => users.filter((u) => u.botStatus === 'connected').length,
+    [users]
+  );
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userFilter === 'connected' && u.botStatus !== 'connected') return false;
+      if (userFilter === 'suspended' && u.accountStatus !== 'suspended') return false;
+      if (
+        userFilter === 'active' &&
+        u.subscriptionStatus !== 'active' &&
+        u.subscriptionStatus !== 'trial_active'
+      ) {
+        return false;
+      }
+      if (
+        userFilter === 'expired' &&
+        u.subscriptionStatus !== 'expired' &&
+        u.subscriptionStatus !== 'trial_expired'
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        u.fullName.toLowerCase().includes(q) ||
+        u.email.toLowerCase().includes(q) ||
+        u.phoneNumberNormalized.toLowerCase().includes(q) ||
+        u.uid.toLowerCase().includes(q)
+      );
+    });
+  }, [users, userSearch, userFilter]);
+
+  const handleGrantTime = async (
+    uid: string,
+    opts: { days?: number; lifetime?: boolean; note?: string }
+  ) => {
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/add-time`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(opts),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not update user licence time.' });
+        return;
+      }
+      setCustomTimeUid(null);
+      setCustomNoteInput('');
+      setNotice({
+        tone: 'ok',
+        text: opts.lifetime
+          ? '∞ Lifetime access granted and synced immediately.'
+          : `+${opts.days} day${opts.days === 1 ? '' : 's'} added — expires ${formatDateTime(
+              data.expiresAtIso ?? null
+            )}.`,
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while updating user licence.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleSuspendUser = async (uid: string) => {
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/suspend`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: suspendReasonInput.trim(), reason: suspendReasonInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not suspend account.' });
+        return;
+      }
+      setSuspendTargetUid(null);
+      setSuspendReasonInput('');
+      setNotice({
+        tone: 'ok',
+        text: 'Account suspended and bot socket paused (credentials preserved).',
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while suspending account.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleReinstateUser = async (uid: string) => {
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/reinstate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: 'Reinstated by admin' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not reinstate account.' });
+        return;
+      }
+      setNotice({ tone: 'ok', text: 'Account reinstated successfully.' });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while reinstating account.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleReviewOrder = async (orderId: string, decision: 'approve' | 'reject') => {
+    setProcessingId(`order:${orderId}`);
+    setNotice(null);
+    try {
+      const note = reviewNotes[orderId] || '';
+      const res = await authFetch(
+        `/api/admin/payment-orders/${encodeURIComponent(orderId)}/${decision}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(decision === 'reject' ? { rejectionReason: note, note } : { note }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || `Failed to ${decision} order.` });
+        return;
+      }
+      setNotice({
+        tone: 'ok',
+        text:
+          decision === 'approve'
+            ? data.isLifetime
+              ? 'Order approved (existing ∞ Lifetime access preserved).'
+              : `Order approved — licence active until ${formatDateTime(data.expiresAtIso)}.`
+            : 'Order marked as rejected.',
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while reviewing order.' });
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
+  const handleReviewLegacyPayment = async (
     paymentId: string,
     decision: 'approve' | 'reject'
   ) => {
-    setProcessingPaymentId(paymentId);
+    setProcessingId(`pay:${paymentId}`);
     setNotice(null);
     try {
       const res = await authFetch(
@@ -172,16 +507,14 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
         tone: 'ok',
         text:
           decision === 'approve'
-            ? `Payment approved and subscription activated until ${formatDateTime(
-                data.expiresAtIso
-              )}.`
+            ? `Payment approved — active until ${formatDateTime(data.expiresAtIso)}.`
             : 'Payment marked as rejected.',
       });
       await loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while updating payment.' });
     } finally {
-      setProcessingPaymentId(null);
+      setProcessingId(null);
     }
   };
 
@@ -245,7 +578,7 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
         return;
       }
       setBankForm(data.details as BankPaymentDetails);
-      setNotice({ tone: 'ok', text: 'Official bank transfer details saved.' });
+      setNotice({ tone: 'ok', text: 'Official receiving account & WhatsApp number saved.' });
     } catch {
       setNotice({ tone: 'error', text: 'Network error while saving bank details.' });
     } finally {
@@ -258,11 +591,14 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     setGeneratingLicense(true);
     setNotice(null);
     setLastGeneratedCode(null);
+    setLastGeneratedLabel(null);
     try {
-      const body: { planId: string; customDurationDays?: number } = {
+      const isLifetime = licensePlanId === LIFETIME_PLAN_ID;
+      const body: { planId: string; customDurationDays?: number; isLifetime?: boolean } = {
         planId: licensePlanId,
+        isLifetime,
       };
-      if (licenseDurationOverride.trim()) {
+      if (!isLifetime && licenseDurationOverride.trim()) {
         body.customDurationDays = Number(licenseDurationOverride);
       }
       const res = await authFetch('/api/admin/licenses', {
@@ -272,14 +608,31 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 403) {
+          setCodeGenStatus((prev) => ({
+            allowed: false,
+            reason: data.error || 'Code generation is currently unavailable.',
+            isAdmin: prev?.isAdmin ?? false,
+            licenseActive: false,
+          }));
+        }
         setNotice({ tone: 'error', text: data.error || 'Could not generate licence code.' });
         return;
       }
       setLastGeneratedCode(data.plainCode as string);
+      setLastGeneratedLabel(
+        isLifetime
+          ? '∞ Unlimited (Lifetime)'
+          : data.record?.planName ||
+              licensePlanOptions.find((p) => p.id === licensePlanId)?.name ||
+              licensePlanId
+      );
       setLicenseDurationOverride('');
       setNotice({
         tone: 'ok',
-        text: 'Single-use licence generated. Copy it now — only the SHA-256 hash is stored.',
+        text: isLifetime
+          ? '∞ Unlimited (Lifetime) code generated. Copy it now — shown once.'
+          : 'Single-use licence generated. Copy it now — only the SHA-256 hash is stored.',
       });
       await loadAdminData(true);
     } catch {
@@ -308,39 +661,6 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     }
   };
 
-  const handleSuspendUser = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!suspendUid.trim()) return;
-    setSuspending(true);
-    setNotice(null);
-    try {
-      const res = await authFetch(
-        `/api/admin/users/${encodeURIComponent(suspendUid.trim())}/suspend`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ note: suspendNote.trim() }),
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) {
-        setNotice({ tone: 'error', text: data.error || 'Could not suspend account.' });
-        return;
-      }
-      setSuspendUid('');
-      setSuspendNote('');
-      setNotice({
-        tone: 'ok',
-        text: 'Account suspended and bot socket paused (credentials preserved).',
-      });
-      await loadAdminData(true);
-    } catch {
-      setNotice({ tone: 'error', text: 'Network error while suspending account.' });
-    } finally {
-      setSuspending(false);
-    }
-  };
-
   const handleCopyLicense = async () => {
     if (!lastGeneratedCode) return;
     try {
@@ -352,8 +672,49 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     }
   };
 
-  const visiblePayments =
-    paymentFilter === 'pending' ? payments.filter((p) => p.status === 'pending') : payments;
+  const handleSendBroadcast = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (broadcastTitle.trim().length < 2 || broadcastMessage.trim().length < 2) {
+      setNotice({ tone: 'error', text: 'Enter both a title and message for the broadcast.' });
+      return;
+    }
+    setSendingBroadcast(true);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/admin/notifications/broadcast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: broadcastTitle.trim(),
+          message: broadcastMessage.trim(),
+          severity: broadcastSeverity,
+          linkTab: broadcastLinkTab || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not send global notification.' });
+        return;
+      }
+      setBroadcastTitle('');
+      setBroadcastMessage('');
+      setBroadcastLinkTab('');
+      setNotice({
+        tone: 'ok',
+        text: 'Global notification sent to every user.',
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while sending global notification.' });
+    } finally {
+      setSendingBroadcast(false);
+    }
+  };
+
+  const visibleOrders =
+    orderFilter === 'pending' ? paymentOrders.filter((o) => o.status === 'pending') : paymentOrders;
+  const visibleLegacyPayments =
+    orderFilter === 'pending' ? payments.filter((p) => p.status === 'pending') : payments;
 
   if (loading) {
     return (
@@ -380,6 +741,8 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
     );
   }
 
+  const isLifetimeSelected = licensePlanId === LIFETIME_PLAN_ID;
+
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="admin-panel-view">
       {/* Header */}
@@ -390,10 +753,10 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
           </div>
           <div>
             <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-              Admin Billing Console
+              Admin Console
             </h1>
             <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
-              Verify bank transfers, manage plans & bank config, issue single-use licences.
+              Manage users, live bots, 5-minute orders, pricing plans, and private lifetime codes.
             </p>
           </div>
         </div>
@@ -414,9 +777,9 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[
-          { label: 'Pending Payments', value: counts.pendingPayments, tone: 'text-amber-300' },
-          { label: 'Active Plans', value: counts.activeSubscriptions, tone: 'text-emerald-400' },
-          { label: 'Expired Plans', value: counts.expiredSubscriptions, tone: 'text-rose-400' },
+          { label: 'Registered Users', value: users.length, tone: 'text-white' },
+          { label: 'Connected Bots', value: connectedBotCount, tone: 'text-emerald-400' },
+          { label: 'Pending Orders', value: pendingOrdersCount, tone: 'text-amber-300' },
           { label: 'Unused Licences', value: counts.unusedLicenses, tone: 'text-[#C4B5FD]' },
         ].map((kpi) => (
           <div
@@ -447,13 +810,15 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
       )}
 
       {/* Segmented Section Tabs */}
-      <div className="grid grid-cols-2 sm:inline-grid sm:grid-cols-4 gap-1.5 p-1 rounded-xl bg-[#0D0D14] border border-zinc-800/85">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-xl bg-[#0D0D14] border border-zinc-800/85">
         {(
           [
-            { id: 'payments', label: 'Payments' },
-            { id: 'plans', label: 'Plans & Bank' },
+            { id: 'users', label: `Users (${users.length})` },
+            { id: 'orders', label: `Orders (${pendingOrdersCount})` },
             { id: 'licenses', label: 'Licences' },
-            { id: 'audit', label: 'Audit & Users' },
+            { id: 'notify', label: 'Broadcast' },
+            { id: 'plans', label: 'Plans & Bank' },
+            { id: 'audit', label: 'Audit' },
           ] as const
         ).map((tab) => {
           const active = section === tab.id;
@@ -462,7 +827,7 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
               key={tab.id}
               type="button"
               onClick={() => setSection(tab.id)}
-              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 active
                   ? 'bg-[#8B5CF6] text-white'
                   : 'text-zinc-400 hover:text-white hover:bg-[#181824]'
@@ -474,19 +839,302 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
         })}
       </div>
 
-      {/* PAYMENTS QUEUE */}
-      {section === 'payments' && (
+      {/* USERS TAB */}
+      {section === 'users' && (
         <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+              All Registered Customers
+            </h2>
+            <div className="relative w-full md:w-72">
+              <Search
+                className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2"
+                aria-hidden="true"
+              />
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search name, email, phone, UID"
+                className="w-full min-h-[38px] pl-9 pr-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-xs text-white placeholder:text-zinc-500"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'connected', label: 'Connected Bots' },
+                { id: 'active', label: 'Active Licence' },
+                { id: 'expired', label: 'Expired' },
+                { id: 'suspended', label: 'Suspended' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setUserFilter(f.id)}
+                className={`min-h-[32px] px-3 rounded-lg text-xs font-medium border transition-colors ${
+                  userFilter === f.id
+                    ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/50 text-[#C4B5FD]'
+                    : 'bg-[#181824] border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          {filteredUsers.length === 0 ? (
+            <div className="rounded-xl bg-[#181824] border border-zinc-800/70 p-6 text-center text-sm text-zinc-400">
+              No matching users found.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {filteredUsers.map((u) => {
+                const isProtectedAdmin = u.role === 'admin' || (Boolean(currentUid) && u.uid === currentUid);
+                const isSuspended = !isProtectedAdmin && u.accountStatus === 'suspended';
+                const busy = busyUserUid === u.uid;
+                const licenceSummary = isProtectedAdmin
+                  ? '∞ Admin Unlimited'
+                  : u.isLifetime && u.subscriptionStatus === 'active'
+                  ? '∞ Lifetime'
+                  : u.subscriptionStatus === 'active'
+                  ? `${u.planName || 'Active'} · exp ${formatDateTime(u.expiresAt)}`
+                  : u.subscriptionStatus === 'trial_active'
+                  ? `Trial · exp ${formatDateTime(u.trialExpiresAt || u.expiresAt)}`
+                  : u.subscriptionStatus === 'trial_expired'
+                  ? 'Trial Expired'
+                  : u.subscriptionStatus === 'expired'
+                  ? 'Expired'
+                  : u.subscriptionStatus === 'suspended'
+                  ? 'Paused (Suspended)'
+                  : 'No Licence';
+
+                return (
+                  <article
+                    key={u.uid}
+                    data-testid={`admin-user-row-${u.uid}`}
+                    className="rounded-xl bg-[#181824] border border-zinc-800 p-4 space-y-3"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                          <span className="text-sm font-bold text-white truncate">
+                            {u.fullName || 'Unnamed User'}
+                          </span>
+                          {u.role === 'admin' && (
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#C4B5FD] bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 px-2 py-0.5 rounded-md">
+                              Admin
+                            </span>
+                          )}
+                          <span
+                            className={`text-xs font-semibold ${
+                              isSuspended ? 'text-rose-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {isSuspended ? 'Suspended' : 'Account Active'}
+                          </span>
+                          <span className="text-zinc-700">·</span>
+                          {renderBotStatusLabel(u.botStatus)}
+                        </div>
+
+                        <p className="text-xs text-zinc-300 break-all">
+                          {u.email || '—'}{' '}
+                          <span className="text-zinc-600 mx-1">·</span>
+                          <span className="font-mono text-zinc-400">
+                            {u.phoneNumberNormalized || 'No phone'}
+                          </span>
+                        </p>
+
+                        <p className="text-xs text-zinc-400">
+                          Licence:{' '}
+                          <span
+                            className={
+                              u.isLifetime
+                                ? 'font-semibold text-[#C4B5FD]'
+                                : u.subscriptionStatus === 'active' ||
+                                  u.subscriptionStatus === 'trial_active'
+                                ? 'text-emerald-300 font-medium'
+                                : 'text-zinc-300'
+                            }
+                          >
+                            {licenceSummary}
+                          </span>
+                          {isSuspended && u.suspensionReason ? (
+                            <span className="text-rose-300"> · {u.suspensionReason}</span>
+                          ) : null}
+                        </p>
+                      </div>
+
+                      {/* Quick Row Controls — Admin / Self accounts are protected */}
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {isProtectedAdmin ? (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 text-[11px] font-semibold text-[#C4B5FD]">
+                            <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                            Protected · ∞ Unlimited
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleGrantTime(u.uid, { days: 7, note: 'Quick +7d' })
+                              }
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#0D0D14] hover:bg-[#8B5CF6]/20 border border-zinc-700 hover:border-[#8B5CF6]/50 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+                            >
+                              +7d
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                void handleGrantTime(u.uid, { days: 30, note: 'Quick +30d' })
+                              }
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#0D0D14] hover:bg-[#8B5CF6]/20 border border-zinc-700 hover:border-[#8B5CF6]/50 text-xs font-semibold text-zinc-200 disabled:opacity-50"
+                            >
+                              +30d
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                setCustomTimeUid((prev) => (prev === u.uid ? null : u.uid))
+                              }
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-xs font-semibold text-[#C4B5FD] inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                              Custom / ∞
+                            </button>
+
+                            {isSuspended ? (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleReinstateUser(u.uid)}
+                                className="min-h-[34px] px-3 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <UserCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                                Unsuspend
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  setSuspendTargetUid((prev) => (prev === u.uid ? null : u.uid))
+                                }
+                                className="min-h-[34px] px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-300 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                                Suspend
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Inline Custom Days / Lifetime Grant Panel */}
+                    {customTimeUid === u.uid && (
+                      <div className="pt-3 border-t border-zinc-800 flex flex-col sm:flex-row sm:items-center gap-2">
+                        <input
+                          type="number"
+                          min="1"
+                          max="3650"
+                          value={customDaysInput}
+                          onChange={(e) => setCustomDaysInput(e.target.value)}
+                          placeholder="Days"
+                          className="sm:w-28 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-white tabular-nums"
+                        />
+                        <input
+                          type="text"
+                          value={customNoteInput}
+                          onChange={(e) => setCustomNoteInput(e.target.value)}
+                          placeholder="Optional audit note"
+                          className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy || !Number(customDaysInput)}
+                          onClick={() =>
+                            void handleGrantTime(u.uid, {
+                              days: Number(customDaysInput),
+                              note: customNoteInput.trim() || undefined,
+                            })
+                          }
+                          className="min-h-[36px] px-3.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          Add Days
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleGrantTime(u.uid, {
+                              lifetime: true,
+                              note: customNoteInput.trim() || 'Granted ∞ Lifetime by admin',
+                            })
+                          }
+                          className="min-h-[36px] px-3.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                        >
+                          <InfinityIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                          Grant Lifetime
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Inline Suspend Confirmation */}
+                    {suspendTargetUid === u.uid && !isSuspended && (
+                      <div className="pt-3 border-t border-zinc-800 flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={suspendReasonInput}
+                          onChange={(e) => setSuspendReasonInput(e.target.value)}
+                          placeholder="Reason for suspension (optional)"
+                          className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-rose-500/40 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleSuspendUser(u.uid)}
+                          className="min-h-[36px] px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          Confirm Suspend
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSuspendTargetUid(null)}
+                          className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ORDERS & PAYMENTS TAB */}
+      {section === 'orders' && (
+        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-white">Payment Verification Queue</h2>
+            <h2 className="text-base font-semibold text-white">5-Minute OPay Orders</h2>
             <div className="flex items-center gap-1.5">
               {(['pending', 'all'] as const).map((f) => (
                 <button
                   key={f}
                   type="button"
-                  onClick={() => setPaymentFilter(f)}
+                  onClick={() => setOrderFilter(f)}
                   className={`min-h-[34px] px-3 rounded-lg text-xs font-medium capitalize border transition-colors ${
-                    paymentFilter === f
+                    orderFilter === f
                       ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/50 text-[#C4B5FD]'
                       : 'bg-[#181824] border-zinc-800 text-zinc-400 hover:text-zinc-200'
                   }`}
@@ -497,15 +1145,113 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
             </div>
           </div>
 
-          {visiblePayments.length === 0 ? (
+          {visibleOrders.length === 0 ? (
             <div className="rounded-xl bg-[#181824] border border-zinc-800/70 p-6 text-center text-sm text-zinc-400">
-              No {paymentFilter === 'pending' ? 'pending ' : ''}payments found.
+              No {orderFilter === 'pending' ? 'pending ' : ''}OPay orders found.
             </div>
           ) : (
             <div className="space-y-3">
-              {visiblePayments.map((payment) => {
+              {visibleOrders.map((order) => {
+                const isPending = order.status === 'pending';
+                const busy = processingId === `order:${order.id}`;
+                return (
+                  <article
+                    key={order.id}
+                    className="rounded-xl bg-[#181824] border border-zinc-800 p-4 space-y-3"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span className="text-sm font-bold text-white">
+                            {order.customerName || order.customerEmail || order.uid}
+                          </span>
+                          <span
+                            className={`text-xs font-semibold capitalize ${
+                              order.status === 'approved'
+                                ? 'text-emerald-400'
+                                : order.status === 'rejected' || order.status === 'window_expired'
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {order.status.replace('_', ' ')}
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-400">
+                          {order.customerEmail} · Plan: {order.planName} ({order.planDurationDays}d)
+                        </p>
+                        <p className="text-xs text-zinc-300 font-mono break-all">
+                          Sender: {order.senderAccountName || '—'} · Bank:{' '}
+                          {order.senderBank || '—'} · Ref: {order.transactionReference || '—'}
+                        </p>
+                      </div>
+                      <div className="sm:text-right shrink-0">
+                        <p className="text-base font-bold text-white tabular-nums">
+                          {formatPlanPrice({
+                            price: order.expectedAmount,
+                            currency: order.currency,
+                          })}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 tabular-nums">
+                          {formatDateTime(order.createdAt)}
+                        </p>
+                      </div>
+                    </div>
+
+                    {isPending ? (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-zinc-800">
+                        <input
+                          type="text"
+                          value={reviewNotes[order.id] ?? ''}
+                          onChange={(e) =>
+                            setReviewNotes((prev) => ({ ...prev, [order.id]: e.target.value }))
+                          }
+                          placeholder="Review note / rejection reason (optional)"
+                          maxLength={500}
+                          className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-xs text-white placeholder:text-zinc-500"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleReviewOrder(order.id, 'approve')}
+                            className="flex-1 sm:flex-none min-h-[40px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleReviewOrder(order.id, 'reject')}
+                            className="flex-1 sm:flex-none min-h-[40px] px-4 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      (order.rejectionReason || order.adminNote) && (
+                        <p className="text-xs text-zinc-400 pt-2 border-t border-zinc-800">
+                          Note: {order.rejectionReason || order.adminNote} (
+                          {formatDateTime(order.reviewedAt)})
+                        </p>
+                      )
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Legacy Bank Transfer Submissions (kept for full history) */}
+          {visibleLegacyPayments.length > 0 && (
+            <div className="space-y-3 pt-4 border-t border-zinc-800">
+              <h3 className="text-sm font-semibold text-zinc-300">Legacy Bank Transfers</h3>
+              {visibleLegacyPayments.map((payment) => {
                 const isPending = payment.status === 'pending';
-                const busy = processingPaymentId === payment.id;
+                const busy = processingId === `pay:${payment.id}`;
                 return (
                   <article
                     key={payment.id}
@@ -530,24 +1276,18 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
                           </span>
                         </div>
                         <p className="text-xs text-zinc-400">
-                          {payment.customerEmail} · Plan: {payment.planName} ({payment.planDurationDays}d)
+                          {payment.customerEmail} · {payment.planName} ({payment.planDurationDays}d)
                         </p>
                         <p className="text-xs text-zinc-300 font-mono break-all">
-                          Ref: {payment.transactionReference} · From {payment.senderAccountName} (
+                          Ref: {payment.transactionReference} · {payment.senderAccountName} (
                           {payment.senderBank})
                         </p>
                       </div>
-                      <div className="sm:text-right shrink-0">
-                        <p className="text-base font-bold text-white tabular-nums">
-                          {payment.currency} {payment.amountTransferred.toLocaleString('en-US')}
-                        </p>
-                        <p className="text-[11px] text-zinc-400 tabular-nums">
-                          Expected: {payment.expectedAmount ?? '—'} · Paid {payment.paymentDate}
-                        </p>
-                      </div>
+                      <p className="text-sm font-bold text-white tabular-nums shrink-0">
+                        {payment.currency} {payment.amountTransferred.toLocaleString('en-US')}
+                      </p>
                     </div>
-
-                    {isPending ? (
+                    {isPending && (
                       <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-zinc-800">
                         <input
                           type="text"
@@ -556,36 +1296,25 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
                             setReviewNotes((prev) => ({ ...prev, [payment.id]: e.target.value }))
                           }
                           placeholder="Internal review note (optional)"
-                          maxLength={500}
-                          className="flex-1 min-h-[40px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-xs text-white placeholder:text-zinc-500"
+                          className="flex-1 min-h-[38px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-800 text-xs text-white"
                         />
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleReviewPayment(payment.id, 'approve')}
-                            className="flex-1 sm:flex-none min-h-[40px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-                          >
-                            <ClipboardCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleReviewPayment(payment.id, 'reject')}
-                            className="flex-1 sm:flex-none min-h-[40px] px-4 rounded-lg bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
-                          >
-                            <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                            Reject
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleReviewLegacyPayment(payment.id, 'approve')}
+                          className="min-h-[38px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleReviewLegacyPayment(payment.id, 'reject')}
+                          className="min-h-[38px] px-4 rounded-lg bg-rose-600/90 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
                       </div>
-                    ) : (
-                      payment.adminNote && (
-                        <p className="text-xs text-zinc-400 pt-2 border-t border-zinc-800">
-                          Review note: {payment.adminNote} ({formatDateTime(payment.reviewedAt)})
-                        </p>
-                      )
                     )}
                   </article>
                 );
@@ -595,12 +1324,292 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
         </section>
       )}
 
-      {/* PLANS & BANK DETAILS */}
+      {/* LICENCES TAB (includes private admin-only Unlimited / Lifetime generator) */}
+      {section === 'licenses' && (
+        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-5">
+          <div className="space-y-3">
+            <div>
+              <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+                Single-Use Licence Generator
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Includes all preset plans, custom duration days, and private ∞ Unlimited (Lifetime)
+                codes (never shown on customer dashboards).
+              </p>
+            </div>
+
+            {codeGenStatus && !codeGenStatus.allowed && (
+              <div
+                role="alert"
+                className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-3 text-xs text-rose-200 leading-relaxed"
+              >
+                <p className="font-semibold">Code generation unavailable</p>
+                <p className="text-rose-100/85 mt-0.5">
+                  {codeGenStatus.reason ||
+                    'An active, non-expired PHANTOM license is required to generate license codes.'}
+                </p>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => void handleGenerateLicense(e)}
+              className="flex flex-col sm:flex-row gap-3"
+            >
+              <select
+                value={licensePlanId}
+                onChange={(e) => {
+                  setLicensePlanId(e.target.value);
+                  if (e.target.value === LIFETIME_PLAN_ID) setLicenseDurationOverride('');
+                }}
+                disabled={codeGenStatus?.allowed === false}
+                className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white disabled:opacity-50"
+              >
+                {licensePlanOptions.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} — {formatPlanPrice(p)} ({p.durationDays}d)
+                  </option>
+                ))}
+                <option value={LIFETIME_PLAN_ID}>∞ {LIFETIME_PLAN_NAME} — Admin Only</option>
+              </select>
+
+              {!isLifetimeSelected && (
+                <input
+                  type="number"
+                  min="1"
+                  max="3650"
+                  value={licenseDurationOverride}
+                  onChange={(e) => setLicenseDurationOverride(e.target.value)}
+                  disabled={codeGenStatus?.allowed === false}
+                  placeholder="Custom days (optional)"
+                  className="sm:w-48 min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white tabular-nums disabled:opacity-50"
+                />
+              )}
+
+              <button
+                type="submit"
+                disabled={generatingLicense || !licensePlanId || codeGenStatus?.allowed === false}
+                className="min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold"
+              >
+                {generatingLicense
+                  ? 'Generating...'
+                  : isLifetimeSelected
+                  ? 'Generate ∞ Lifetime Code'
+                  : 'Generate Code'}
+              </button>
+            </form>
+
+            {lastGeneratedCode && (
+              <div className="rounded-xl bg-[#151324] border border-[#8B5CF6]/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-medium text-[#A78BFA]">
+                    Shown Once — {lastGeneratedLabel || 'Copy & Deliver Securely'}
+                  </p>
+                  <p className="text-lg font-mono font-bold text-white tracking-widest mt-0.5">
+                    {lastGeneratedCode}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyLicense()}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-[#8B5CF6] text-white text-xs font-semibold"
+                >
+                  {copiedCode ? (
+                    <>
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      Copy Code
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-2 pt-3 border-t border-zinc-800">
+            <h3 className="text-sm font-semibold text-white">Issued Codes (Hashed Storage)</h3>
+            {licenses.length === 0 ? (
+              <p className="text-xs text-zinc-400">No licence codes issued yet.</p>
+            ) : (
+              licenses.map((lic) => (
+                <div
+                  key={lic.id}
+                  className="rounded-xl bg-[#181824] border border-zinc-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div>
+                    <p className="text-sm font-mono font-semibold text-zinc-100">
+                      {lic.maskedCode}{' '}
+                      <span
+                        className={`ml-2 font-sans text-xs font-semibold capitalize ${
+                          lic.status === 'unused'
+                            ? 'text-[#C4B5FD]'
+                            : lic.status === 'redeemed'
+                            ? 'text-emerald-400'
+                            : 'text-rose-400'
+                        }`}
+                      >
+                        {lic.status}
+                      </span>
+                    </p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {lic.isLifetime ? (
+                        <span className="text-[#C4B5FD] font-semibold">∞ {LIFETIME_PLAN_NAME}</span>
+                      ) : (
+                        <>
+                          {lic.planName} ({lic.durationDays}d)
+                        </>
+                      )}{' '}
+                      · Created {formatDateTime(lic.createdAt)}
+                      {lic.redeemedBy ? ` · Redeemed by ${lic.redeemedBy}` : ''}
+                    </p>
+                  </div>
+                  {lic.status === 'unused' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRevokeLicense(lic.id)}
+                      className="self-start sm:self-auto min-h-[34px] px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-medium text-rose-300"
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* GLOBAL BROADCAST NOTIFICATIONS TAB */}
+      {section === 'notify' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4 h-fit">
+            <div>
+              <h2 className="text-base font-semibold text-white flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+                Send Global Notification
+              </h2>
+              <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                Reaches every user&apos;s Notifications feed just like a normal notification. Users
+                can read, open, or swipe it away individually.
+              </p>
+            </div>
+
+            <form onSubmit={(e) => void handleSendBroadcast(e)} className="space-y-3">
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Title</span>
+                <input
+                  type="text"
+                  value={broadcastTitle}
+                  onChange={(e) => setBroadcastTitle(e.target.value)}
+                  placeholder="e.g. Scheduled update tonight"
+                  maxLength={120}
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Message</span>
+                <textarea
+                  rows={4}
+                  value={broadcastMessage}
+                  onChange={(e) => setBroadcastMessage(e.target.value)}
+                  placeholder="Write the message everyone should receive..."
+                  maxLength={500}
+                  required
+                  className="w-full px-3 py-2.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white placeholder:text-zinc-500"
+                />
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Priority</span>
+                  <select
+                    value={broadcastSeverity}
+                    onChange={(e) =>
+                      setBroadcastSeverity(e.target.value === 'important' ? 'important' : 'info')
+                    }
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
+                  >
+                    <option value="important">Important</option>
+                    <option value="info">Standard</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Open Tab on Tap (Optional)</span>
+                  <select
+                    value={broadcastLinkTab}
+                    onChange={(e) => setBroadcastLinkTab(e.target.value)}
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
+                  >
+                    <option value="">None</option>
+                    <option value="groups">Groups</option>
+                    <option value="pair">Connect</option>
+                    <option value="subscription">Subscription</option>
+                    <option value="settings">Settings</option>
+                    <option value="automation">Automation</option>
+                    <option value="security">Security</option>
+                    <option value="vault">Vault</option>
+                  </select>
+                </label>
+              </div>
+
+              <button
+                type="submit"
+                disabled={sendingBroadcast}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                {sendingBroadcast ? 'Sending...' : 'Send to Everyone'}
+              </button>
+            </form>
+          </section>
+
+          <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-3">
+            <h2 className="text-base font-semibold text-white">Recent Broadcasts</h2>
+            {broadcasts.length === 0 ? (
+              <p className="text-xs text-zinc-400 py-4">No global notifications sent yet.</p>
+            ) : (
+              <div className="space-y-2.5 max-h-[460px] overflow-y-auto terminal-scroll pr-1">
+                {broadcasts.map((b) => (
+                  <div
+                    key={b.id}
+                    className="rounded-xl bg-[#181824] border border-zinc-800 p-3.5 space-y-1"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-semibold text-white">{b.title}</p>
+                      <span
+                        className={`text-[10px] font-semibold uppercase shrink-0 ${
+                          b.severity === 'important' ? 'text-amber-300' : 'text-zinc-400'
+                        }`}
+                      >
+                        {b.severity}
+                      </span>
+                    </div>
+                    <p className="text-xs text-zinc-300 leading-relaxed">{b.message}</p>
+                    <p className="text-[11px] text-zinc-500 tabular-nums">
+                      {formatDateTime(b.createdAt)}
+                      {b.linkTab ? ` · opens ${b.linkTab}` : ''}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* PLANS & BANK DETAILS TAB */}
       {section === 'plans' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4">
-            <h2 className="text-base font-semibold text-white">Subscription Plans</h2>
-            <div className="space-y-2">
+            <h2 className="text-base font-semibold text-white">Customer Plans</h2>
+            <div className="space-y-2 max-h-[380px] overflow-y-auto terminal-scroll pr-1">
               {plans.map((p) => (
                 <div
                   key={p.id}
@@ -610,7 +1619,7 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
                     <p className="text-sm font-semibold text-white truncate">
                       {p.name}{' '}
                       <span className="text-xs font-normal text-zinc-400">
-                        ({p.durationDays}d · {p.active ? 'active' : 'inactive'})
+                        ({p.durationDays}d · {p.active ? 'active' : 'hidden'})
                       </span>
                     </p>
                     <p className="text-xs text-[#A78BFA] tabular-nums">{formatPlanPrice(p)}</p>
@@ -626,13 +1635,16 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
               ))}
             </div>
 
-            <form onSubmit={(e) => void handleSavePlan(e)} className="space-y-3 pt-3 border-t border-zinc-800">
+            <form
+              onSubmit={(e) => void handleSavePlan(e)}
+              className="space-y-3 pt-3 border-t border-zinc-800"
+            >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
                   type="text"
                   value={editingPlanId}
                   onChange={(e) => setEditingPlanId(e.target.value)}
-                  placeholder="Plan ID (e.g. starter_30d)"
+                  placeholder="Plan ID (e.g. plan_1d)"
                   required
                   className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
                 />
@@ -650,7 +1662,7 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
                   step="0.01"
                   value={planPrice}
                   onChange={(e) => setPlanPrice(e.target.value)}
-                  placeholder="Price (leave blank if unset)"
+                  placeholder="Price in NGN"
                   className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white tabular-nums"
                 />
                 <div className="grid grid-cols-2 gap-2">
@@ -711,182 +1723,90 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
 
           <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4 h-fit">
             <div>
-              <h2 className="text-base font-semibold text-white">Bank Transfer Account</h2>
+              <h2 className="text-base font-semibold text-white">Receiving Account & WhatsApp</h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Displayed to customers on the subscription page. Leave blank until verified.
+                Shown to customers only AFTER they tap a plan box and start the 5-minute timer.
               </p>
             </div>
             <form onSubmit={(e) => void handleSaveBank(e)} className="space-y-3">
-              <input
-                type="text"
-                value={bankForm.bankName}
-                onChange={(e) => setBankForm((p) => ({ ...p, bankName: e.target.value }))}
-                placeholder="Bank name"
-                required
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white"
-              />
-              <input
-                type="text"
-                value={bankForm.accountName}
-                onChange={(e) => setBankForm((p) => ({ ...p, accountName: e.target.value }))}
-                placeholder="Account name"
-                required
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white"
-              />
-              <input
-                type="text"
-                value={bankForm.accountNumber}
-                onChange={(e) => setBankForm((p) => ({ ...p, accountNumber: e.target.value }))}
-                placeholder="Account number"
-                required
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm font-mono text-white tabular-nums"
-              />
-              <textarea
-                rows={3}
-                value={bankForm.instructions}
-                onChange={(e) => setBankForm((p) => ({ ...p, instructions: e.target.value }))}
-                placeholder="Optional transfer instructions"
-                className="w-full px-3 py-2 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-              />
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Bank / OPay Label</span>
+                <input
+                  type="text"
+                  value={bankForm.bankName}
+                  onChange={(e) => setBankForm((p) => ({ ...p, bankName: e.target.value }))}
+                  placeholder="e.g. OPay"
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Account Name</span>
+                <input
+                  type="text"
+                  value={bankForm.accountName}
+                  onChange={(e) => setBankForm((p) => ({ ...p, accountName: e.target.value }))}
+                  placeholder="Account holder name"
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Account Number</span>
+                <input
+                  type="text"
+                  value={bankForm.accountNumber}
+                  onChange={(e) => setBankForm((p) => ({ ...p, accountNumber: e.target.value }))}
+                  placeholder="OPay / bank account number"
+                  required
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm font-mono text-white tabular-nums"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">
+                  Internal WhatsApp Link Number (never shown on website)
+                </span>
+                <input
+                  type="text"
+                  value={bankForm.whatsappSupportNumber || OFFICIAL_SUPPORT_WHATSAPP}
+                  onChange={(e) =>
+                    setBankForm((p) => ({ ...p, whatsappSupportNumber: e.target.value }))
+                  }
+                  placeholder="WhatsApp destination for Manual Transfer button"
+                  className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm font-mono text-white tabular-nums"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-[11px] text-zinc-400">Transfer Instructions (Optional)</span>
+                <textarea
+                  rows={2}
+                  value={bankForm.instructions}
+                  onChange={(e) => setBankForm((p) => ({ ...p, instructions: e.target.value }))}
+                  placeholder="Optional instructions shown with the 5-minute account"
+                  className="w-full px-3 py-2 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
+                />
+              </label>
               <button
                 type="submit"
                 disabled={savingBank}
                 className="min-h-[42px] px-5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-xs font-semibold"
               >
-                {savingBank ? 'Saving Details...' : 'Save Bank Details'}
+                {savingBank ? 'Saving Details...' : 'Save Account Details'}
               </button>
             </form>
           </section>
         </div>
       )}
 
-      {/* LICENCES */}
-      {section === 'licenses' && (
-        <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-5">
-          <div className="space-y-3">
-            <h2 className="text-base font-semibold text-white flex items-center gap-2">
-              <KeyRound className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
-              Single-Use Licence Generator
-            </h2>
-            <form
-              onSubmit={(e) => void handleGenerateLicense(e)}
-              className="flex flex-col sm:flex-row gap-3"
-            >
-              <select
-                value={licensePlanId}
-                onChange={(e) => setLicensePlanId(e.target.value)}
-                className="flex-1 min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white"
-              >
-                {plans.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.durationDays}d)
-                  </option>
-                ))}
-              </select>
-              <input
-                type="number"
-                min="1"
-                max="3650"
-                value={licenseDurationOverride}
-                onChange={(e) => setLicenseDurationOverride(e.target.value)}
-                placeholder="Custom days (optional)"
-                className="sm:w-48 min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white tabular-nums"
-              />
-              <button
-                type="submit"
-                disabled={generatingLicense || !licensePlanId}
-                className="min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold"
-              >
-                {generatingLicense ? 'Generating...' : 'Generate Code'}
-              </button>
-            </form>
-
-            {lastGeneratedCode && (
-              <div className="rounded-xl bg-[#151324] border border-[#8B5CF6]/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <p className="text-[11px] font-medium text-[#A78BFA]">
-                    Shown Once — Copy & Deliver Securely
-                  </p>
-                  <p className="text-lg font-mono font-bold text-white tracking-widest mt-0.5">
-                    {lastGeneratedCode}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyLicense()}
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[38px] px-4 rounded-lg bg-[#8B5CF6] text-white text-xs font-semibold"
-                >
-                  {copiedCode ? (
-                    <>
-                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                      Copy Code
-                    </>
-                  )}
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="space-y-2 pt-3 border-t border-zinc-800">
-            <h3 className="text-sm font-semibold text-white">Issued Codes (Hashed Storage)</h3>
-            {licenses.length === 0 ? (
-              <p className="text-xs text-zinc-400">No licence codes issued yet.</p>
-            ) : (
-              licenses.map((lic) => (
-                <div
-                  key={lic.id}
-                  className="rounded-xl bg-[#181824] border border-zinc-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                >
-                  <div>
-                    <p className="text-sm font-mono font-semibold text-zinc-100">
-                      {lic.maskedCode}{' '}
-                      <span
-                        className={`ml-2 font-sans text-xs font-semibold capitalize ${
-                          lic.status === 'unused'
-                            ? 'text-[#C4B5FD]'
-                            : lic.status === 'redeemed'
-                            ? 'text-emerald-400'
-                            : 'text-rose-400'
-                        }`}
-                      >
-                        {lic.status}
-                      </span>
-                    </p>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      {lic.planName} ({lic.durationDays}d) · Created {formatDateTime(lic.createdAt)}
-                      {lic.redeemedBy ? ` · Redeemed by ${lic.redeemedBy}` : ''}
-                    </p>
-                  </div>
-                  {lic.status === 'unused' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleRevokeLicense(lic.id)}
-                      className="self-start sm:self-auto min-h-[34px] px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-medium text-rose-300"
-                    >
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* AUDIT & USER SUSPENSION */}
+      {/* AUDIT TAB */}
       {section === 'audit' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <section className="lg:col-span-2 rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-3">
             <h2 className="text-base font-semibold text-white">Payment & Licence Audit Log</h2>
             {auditLogs.length === 0 ? (
               <p className="text-xs text-zinc-400">No audit entries yet.</p>
             ) : (
-              <div className="space-y-2 max-h-[500px] overflow-y-auto terminal-scroll pr-1">
+              <div className="space-y-2 max-h-[520px] overflow-y-auto terminal-scroll pr-1">
                 {auditLogs.map((entry) => (
                   <div
                     key={entry.id}
@@ -910,40 +1830,35 @@ export function AdminPanelView({ authFetch }: AdminPanelViewProps) {
             )}
           </section>
 
-          <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4 h-fit">
-            <div className="flex items-start gap-2.5">
-              <Ban className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-              <div>
-                <h2 className="text-base font-semibold text-white">Suspend Customer</h2>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Pauses bot access without deleting WhatsApp credentials.
-                </p>
+          <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-3">
+            <h2 className="text-base font-semibold text-white">Suspension History</h2>
+            {suspensionHistory.length === 0 ? (
+              <p className="text-xs text-zinc-400">No suspension events recorded.</p>
+            ) : (
+              <div className="space-y-2 max-h-[520px] overflow-y-auto terminal-scroll pr-1">
+                {suspensionHistory.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-xl bg-[#181824] border border-zinc-800/80 p-3 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`font-semibold uppercase ${
+                          item.action === 'suspended' ? 'text-rose-400' : 'text-emerald-400'
+                        }`}
+                      >
+                        {item.action}
+                      </span>
+                      <span className="text-zinc-500 tabular-nums">
+                        {formatDateTime(item.createdAt)}
+                      </span>
+                    </div>
+                    {item.reason && <p className="text-zinc-300">{item.reason}</p>}
+                    <p className="text-zinc-500 font-mono truncate">Target: {item.uid}</p>
+                  </div>
+                ))}
               </div>
-            </div>
-            <form onSubmit={(e) => void handleSuspendUser(e)} className="space-y-3">
-              <input
-                type="text"
-                value={suspendUid}
-                onChange={(e) => setSuspendUid(e.target.value)}
-                placeholder="Customer Firebase UID"
-                required
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs font-mono text-white"
-              />
-              <input
-                type="text"
-                value={suspendNote}
-                onChange={(e) => setSuspendNote(e.target.value)}
-                placeholder="Reason / audit note"
-                className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-              />
-              <button
-                type="submit"
-                disabled={suspending}
-                className="w-full min-h-[42px] px-4 rounded-xl bg-rose-600/90 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-semibold"
-              >
-                {suspending ? 'Suspending...' : 'Suspend Account'}
-              </button>
-            </form>
+            )}
           </section>
         </div>
       )}

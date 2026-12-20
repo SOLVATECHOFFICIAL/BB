@@ -11,12 +11,17 @@ import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
-import { AdminPanelView } from './components/AdminPanelView';
+import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
+import { NotificationsView } from './components/NotificationsView';
+import { SettingsHubView } from './components/SettingsHubView';
+import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { PhantomLogo } from './components/PhantomBrand';
 import { useAuth } from './contexts/AuthContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
+import { showDeviceNotification } from './utils/pwa';
 import {
   formatCountdownMMSS,
+  type CustomerNotification,
   type CustomerSubscription,
   type SubscriptionStatus,
 } from './utils/subscription';
@@ -46,7 +51,7 @@ import {
   DEFAULT_SPAM_SETTINGS,
   type LicenseConfig,
 } from './utils/licenseConfig';
-const STORAGE_TAB_KEY = 'cipherbot_active_tab_v1';
+const STORAGE_TAB_KEY = 'phantom_active_tab_v1';
 
 const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   status: 'disconnected',
@@ -110,13 +115,39 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   lastBotUpdateSummary: null,
 };
 
+const SEEN_PUSH_IDS_KEY = 'phantom_seen_push_notif_ids_v1';
+
+function loadSeenPushIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(SEEN_PUSH_IDS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? new Set(parsed.filter((v): v is string => typeof v === 'string'))
+      : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function saveSeenPushIds(ids: Set<string>): void {
+  try {
+    const arr = Array.from(ids);
+    const bounded = arr.length > 150 ? arr.slice(arr.length - 150) : arr;
+    localStorage.setItem(SEEN_PUSH_IDS_KEY, JSON.stringify(bounded));
+  } catch {
+    // Ignore storage issues
+  }
+}
+
 function loadSavedTab(): AppTabId {
   try {
     const saved = localStorage.getItem(STORAGE_TAB_KEY);
     if (
-      saved === 'dashboard' ||
-      saved === 'pair' ||
       saved === 'groups' ||
+      saved === 'pair' ||
+      saved === 'notifications' ||
+      saved === 'settings' ||
       saved === 'automation' ||
       saved === 'security' ||
       saved === 'vault' ||
@@ -128,7 +159,7 @@ function loadSavedTab(): AppTabId {
   } catch {
     // Ignore storage issues
   }
-  return 'dashboard';
+  return 'groups';
 }
 
 export default function App() {
@@ -168,8 +199,19 @@ export default function App() {
   const [serverTickNow, setServerTickNow] = useState(() => Date.now());
   const [licenseNotice, setLicenseNotice] = useState<string | null>(null);
   const [adminStatusChecked, setAdminStatusChecked] = useState(false);
+  const [accountSuspended, setAccountSuspended] = useState(false);
+  const [suspensionReason, setSuspensionReason] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<CustomerNotification[]>([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
+  const [dismissedBannerNotifIds, setDismissedBannerNotifIds] = useState<string[]>([]);
+  const [adminInitialSection, setAdminInitialSection] = useState<AdminSectionTab>('users');
+  const [showInstallPromptManual, setShowInstallPromptManual] = useState(false);
 
   const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
+  const effectivelySuspended =
+    !isAdmin && Boolean(accountSuspended || profile?.accountStatus === 'suspended');
+  const effectiveSuspensionReason =
+    suspensionReason || profile?.suspensionReason || 'Account suspended by administrator.';
 
   const handleSubscriptionSync = useCallback(
     (info: {
@@ -205,6 +247,11 @@ export default function App() {
       setServerOffsetMs(0);
       setLicenseNotice(null);
       setAdminStatusChecked(false);
+      setAccountSuspended(false);
+      setSuspensionReason(null);
+      setNotifications([]);
+      setUnreadNotificationCount(0);
+      setDismissedBannerNotifIds([]);
     }
   }, [user]);
 
@@ -216,6 +263,8 @@ export default function App() {
       const data = (await res.json()) as {
         isAdmin?: boolean;
         serverTime?: string;
+        accountSuspended?: boolean;
+        suspensionReason?: string | null;
         subscription?: CustomerSubscription;
       };
       const serverMs = data.serverTime ? Date.parse(data.serverTime) : NaN;
@@ -224,6 +273,8 @@ export default function App() {
         setServerTickNow(serverMs);
       }
       setServerIsAdmin(Boolean(data.isAdmin));
+      setAccountSuspended(Boolean(data.accountSuspended));
+      setSuspensionReason(data.suspensionReason ?? null);
       if (data.subscription) {
         setSubscription(data.subscription);
         setSubscriptionStatus(data.subscription.status);
@@ -241,17 +292,119 @@ export default function App() {
     }
   }, [isVerifiedSession, apiFetch]);
 
-  // Fetch authoritative subscription status & admin flag once verified
+  const fetchNotifications = useCallback(async () => {
+    if (!isVerifiedSession) return;
+    try {
+      const res = await apiFetch('/api/notifications', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        notifications?: CustomerNotification[];
+        unreadCount?: number;
+      };
+      const list = Array.isArray(data.notifications) ? data.notifications : [];
+      setNotifications(list);
+      setUnreadNotificationCount(
+        typeof data.unreadCount === 'number' ? data.unreadCount : 0
+      );
+
+      // Fire a local device alert once per unseen unread notification when permitted
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        const seen = loadSeenPushIds();
+        const isFirstHydration = seen.size === 0;
+        let changed = false;
+        for (const item of list) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          changed = true;
+          if (!isFirstHydration && !item.read) {
+            void showDeviceNotification(item.title, item.message, {
+              tag: `phantom-${item.id}`,
+              url: '/',
+            });
+          }
+        }
+        if (changed) saveSeenPushIds(seen);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [isVerifiedSession, apiFetch]);
+
+  const handleMarkNotificationRead = useCallback(
+    async (id: string) => {
+      try {
+        const res = await apiFetch(`/api/notifications/${encodeURIComponent(id)}/read`, {
+          method: 'POST',
+        });
+        if (res.ok) {
+          setNotifications((prev) =>
+            prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+          );
+          setUnreadNotificationCount((c) => Math.max(0, c - 1));
+        }
+      } catch {
+        // Ignore transient failure
+      }
+    },
+    [apiFetch]
+  );
+
+  const handleMarkAllNotificationsRead = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/notifications/read-all', { method: 'POST' });
+      if (res.ok) {
+        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+        setUnreadNotificationCount(0);
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  }, [apiFetch]);
+
+  const handleDismissNotification = useCallback(
+    async (id: string) => {
+      const target = notifications.find((n) => n.id === id);
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
+      if (target && !target.read) {
+        setUnreadNotificationCount((c) => Math.max(0, c - 1));
+      }
+      try {
+        await apiFetch(`/api/notifications/${encodeURIComponent(id)}/dismiss`, {
+          method: 'POST',
+        });
+      } catch {
+        // Non-fatal; will reconcile on next poll
+      }
+    },
+    [apiFetch, notifications]
+  );
+
+  // Fetch authoritative subscription status, admin flag & persistent notifications once verified
   useEffect(() => {
     if (!isVerifiedSession) return;
     void fetchSubscriptionSummary();
-  }, [isVerifiedSession, fetchSubscriptionSummary]);
+    void fetchNotifications();
+    const id = window.setInterval(() => void fetchNotifications(), 60_000);
+    return () => window.clearInterval(id);
+  }, [isVerifiedSession, fetchSubscriptionSummary, fetchNotifications]);
 
-  // Tick a 1-second server-authoritative clock while the 30-minute free trial is active
+  // Tick a 1-second server-authoritative clock for trial and active licences (never pauses on disconnect)
   const trialSyncedExpiryRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!isVerifiedSession || subscriptionStatus !== 'trial_active') return;
-    const expiryIso = subscription?.trialExpiresAt || subscription?.expiresAt || null;
+    if (
+      !isVerifiedSession ||
+      (subscriptionStatus !== 'trial_active' && subscriptionStatus !== 'active')
+    ) {
+      return;
+    }
+    const expiryIso =
+      subscriptionStatus === 'trial_active'
+        ? subscription?.trialExpiresAt || subscription?.expiresAt || null
+        : subscription?.expiresAt || null;
     const expiryMs = expiryIso ? Date.parse(expiryIso) : null;
     const id = window.setInterval(() => {
       const now = Date.now() + serverOffsetMs;
@@ -271,10 +424,10 @@ export default function App() {
     fetchSubscriptionSummary,
   ]);
 
-  // Redirect back to dashboard if a non-admin had 'admin' persisted from an earlier session
+  // Redirect back to groups if a non-admin had 'admin' persisted from an earlier session
   useEffect(() => {
     if (isVerifiedSession && adminStatusChecked && activeTab === 'admin' && !isAdmin) {
-      setActiveTab('dashboard');
+      setActiveTab('groups');
     }
   }, [isVerifiedSession, adminStatusChecked, activeTab, isAdmin]);
 
@@ -286,13 +439,17 @@ export default function App() {
     }
   }, [activeTab]);
 
-  // Hydrate lightweight local-first caches from browser IndexedDB on boot
+  // Hydrate lightweight per-customer local caches from browser IndexedDB on login
   useEffect(() => {
+    if (!user?.uid) return;
+    const uid = user.uid;
     let active = true;
     void (async () => {
       const [cachedGroups, cachedPending] = await Promise.all([
-        idbGet<WhatsAppStateSnapshot['groups']>(LOCAL_CACHE_KEYS.GROUPS_CACHE),
-        idbGet<WhatsAppStateSnapshot['pendingStatuses']>(LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE),
+        idbGet<WhatsAppStateSnapshot['groups']>(`${LOCAL_CACHE_KEYS.GROUPS_CACHE}_${uid}`),
+        idbGet<WhatsAppStateSnapshot['pendingStatuses']>(
+          `${LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE}_${uid}`
+        ),
       ]);
       if (!active) return;
       setWhatsappState((prev) => ({
@@ -307,18 +464,23 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [user?.uid]);
 
-  // Persist user-specific caches locally in browser IndexedDB (never JSON files in GitHub)
+  // Persist customer-scoped caches locally in browser IndexedDB (isolated per Firebase UID)
   useEffect(() => {
+    if (!user?.uid) return;
     if (whatsappState.groups.length > 0) {
-      void idbSet(LOCAL_CACHE_KEYS.GROUPS_CACHE, whatsappState.groups);
+      void idbSet(`${LOCAL_CACHE_KEYS.GROUPS_CACHE}_${user.uid}`, whatsappState.groups);
     }
-  }, [whatsappState.groups]);
+  }, [user?.uid, whatsappState.groups]);
 
   useEffect(() => {
-    void idbSet(LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE, whatsappState.pendingStatuses);
-  }, [whatsappState.pendingStatuses]);
+    if (!user?.uid) return;
+    void idbSet(
+      `${LOCAL_CACHE_KEYS.PENDING_STATUSES_CACHE}_${user.uid}`,
+      whatsappState.pendingStatuses
+    );
+  }, [user?.uid, whatsappState.pendingStatuses]);
 
   // Real-time Baileys state sync via authenticated WebSocket + REST status verification
   useEffect(() => {
@@ -398,6 +560,14 @@ export default function App() {
             }, 15000);
             return;
           }
+          if (parsed.type === 'account_suspended') {
+            licenseBlocked = true;
+            setAccountSuspended(true);
+            setSuspensionReason(parsed.error || 'Account suspended by administrator.');
+            void fetchSubscriptionSummary();
+            void fetchNotifications();
+            return;
+          }
           if (parsed.type === 'license_required') {
             licenseBlocked = true;
             setLicenseNotice(
@@ -432,7 +602,7 @@ export default function App() {
       };
       socket.onclose = (event) => {
         clearPingInterval();
-        if (event.code === 4402) {
+        if (event.code === 4402 || event.code === 4403) {
           licenseBlocked = true;
           return;
         }
@@ -543,14 +713,14 @@ export default function App() {
   }, []);
 
   const handleConnectPairing = useCallback(
-    async (phone: string, deviceProfile: 'android' | 'ubuntu', countryCode?: string) => {
+    async (deviceProfile: 'android' | 'ubuntu') => {
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
         const res = await apiFetch('/api/whatsapp/connect/pairing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone, deviceProfile, countryCode }),
+          body: JSON.stringify({ deviceProfile }),
         });
         const data = await res.json();
         if (!res.ok) {
@@ -1475,6 +1645,7 @@ export default function App() {
         groupsCount={whatsappState.groups.length}
         vaultCount={whatsappState.decryptedMedia.length}
         pendingCount={whatsappState.pendingStatuses.length}
+        unreadNotificationCount={unreadNotificationCount}
         isAdmin={isAdmin}
       />
 
@@ -1493,11 +1664,90 @@ export default function App() {
           serverNowMs={serverTickNow}
           onSignOut={() => void signOutUser()}
           onNavigateTab={setActiveTab}
+          notifications={notifications}
+          unreadNotificationCount={unreadNotificationCount}
+          onMarkNotificationRead={(id) => void handleMarkNotificationRead(id)}
+          onMarkAllNotificationsRead={() => void handleMarkAllNotificationsRead()}
         />
 
         <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10">
+          {effectivelySuspended && (
+            <div
+              role="alert"
+              data-testid="global-account-suspended-banner"
+              className="mb-4 rounded-2xl bg-rose-500/15 border border-rose-500/45 px-4 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            >
+              <div className="flex items-start gap-3 text-xs sm:text-sm text-rose-100 min-w-0">
+                <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-0.5">
+                  <p className="font-bold text-rose-200">Account Suspended</p>
+                  <p className="text-rose-100/90 leading-relaxed">
+                    {effectiveSuspensionReason}
+                  </p>
+                  <p className="text-[11px] text-rose-200/75">
+                    Your records, payment history, and encrypted WhatsApp credentials are preserved.
+                    Your licence time continues counting down on server time during suspension.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('subscription')}
+                className="self-start sm:self-center min-h-[36px] px-3.5 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-xs font-semibold text-white shrink-0"
+              >
+                View Support & History
+              </button>
+            </div>
+          )}
+
+          {(() => {
+            const importantNotif = notifications.find(
+              (n) =>
+                !n.read &&
+                n.severity === 'important' &&
+                !dismissedBannerNotifIds.includes(n.id) &&
+                n.type !== 'account_suspended'
+            );
+            if (!importantNotif) return null;
+            return (
+              <div
+                role="status"
+                className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-100"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-white">{importantNotif.title}</p>
+                  <p className="text-zinc-300 mt-0.5">{importantNotif.message}</p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {importantNotif.linkTab && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleMarkNotificationRead(importantNotif.id);
+                        setActiveTab(importantNotif.linkTab! as AppTabId);
+                      }}
+                      className="min-h-[32px] px-3 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white font-semibold"
+                    >
+                      Open
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDismissedBannerNotifIds((prev) => [...prev, importantNotif.id]);
+                      void handleMarkNotificationRead(importantNotif.id);
+                    }}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
           {activeTab !== 'subscription' &&
             activeTab !== 'admin' &&
+            !isAdmin &&
             subscriptionStatus === 'trial_active' && (
               <div
                 data-testid="global-trial-banner"
@@ -1556,6 +1806,15 @@ export default function App() {
               </div>
             )}
 
+          <fieldset
+            disabled={effectivelySuspended && activeTab !== 'admin'}
+            aria-disabled={effectivelySuspended && activeTab !== 'admin' ? true : undefined}
+            className={`min-w-0 w-full border-0 p-0 m-0 ${
+              effectivelySuspended && activeTab !== 'admin'
+                ? 'pointer-events-none opacity-45 grayscale-[45%] select-none'
+                : ''
+            }`}
+          >
           {activeTab === 'dashboard' && (
             <DashboardView
               state={whatsappState}
@@ -1576,6 +1835,8 @@ export default function App() {
               updatingBot={updatingBot}
               updateNotice={updateNotice}
               actionError={whatsappActionError}
+              registeredPhone={profile?.phoneNumberNormalized || profile?.phoneNumber || null}
+              accountSuspended={effectivelySuspended}
               onConnectQr={handleConnectQr}
               onConnectPairing={handleConnectPairing}
               onReconnect={handleReconnectWhatsApp}
@@ -1689,25 +1950,72 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'subscription' && (
-            <SubscriptionTabView
-              authFetch={apiFetch}
-              onDashboardSync={handleSubscriptionSync}
+          {activeTab === 'notifications' && (
+            <NotificationsView
+              notifications={notifications}
+              unreadCount={unreadNotificationCount}
+              onMarkRead={(id) => void handleMarkNotificationRead(id)}
+              onMarkAllRead={() => void handleMarkAllNotificationsRead()}
+              onDismiss={(id) => void handleDismissNotification(id)}
+              onNavigateTab={setActiveTab}
             />
           )}
 
+          {activeTab === 'settings' && (
+            <SettingsHubView
+              userName={profile?.fullName || user.displayName}
+              userEmail={profile?.email || user.email}
+              emailVerified={emailVerified}
+              permanentPhone={profile?.phoneNumberNormalized || profile?.phoneNumber || null}
+              isAdmin={isAdmin}
+              subscription={subscription}
+              unreadNotificationCount={unreadNotificationCount}
+              onNavigateTab={setActiveTab}
+              onOpenInstallPrompt={() => setShowInstallPromptManual(true)}
+              onOpenAdminLicenses={() => {
+                setAdminInitialSection('licenses');
+                setActiveTab('admin');
+              }}
+              onSignOut={() => void signOutUser()}
+            />
+          )}
+
+          {activeTab === 'subscription' && (
+            <SubscriptionTabView
+              authFetch={apiFetch}
+              isAdmin={isAdmin}
+              onOpenAdminLicenses={() => {
+                setAdminInitialSection('licenses');
+                setActiveTab('admin');
+              }}
+              onDashboardSync={handleSubscriptionSync}
+            />
+          )}
+          </fieldset>
+
           {activeTab === 'admin' && isAdmin && (
-            <AdminPanelView authFetch={apiFetch} />
+            <AdminPanelView
+              authFetch={apiFetch}
+              currentUid={user.uid}
+              initialSection={adminInitialSection}
+            />
           )}
         </main>
       </div>
 
-      {/* Fixed Bottom Tab Navigation Bar (Mobile & Tablet) */}
+      {/* Swipeable PWA Install Prompt Banner */}
+      <InstallPromptBanner
+        forceVisible={showInstallPromptManual}
+        onForceClose={() => setShowInstallPromptManual(false)}
+      />
+
+      {/* Fixed 4-Tab Bottom Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar
         activeTab={activeTab}
         onChangeTab={setActiveTab}
         connected={isReallyConnected}
         groupsCount={whatsappState.groups.length}
+        unreadNotificationCount={unreadNotificationCount}
       />
     </div>
   );
