@@ -239,3 +239,109 @@ test('canStartFreshPairing unblocks pairing when migrating from old B2 metadata 
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('safe cleanup deletes only duplicate versions, revoked backups, sample_* DBs, and stale temp files while protecting active users', async () => {
+  const { adapter, docs } = createInMemoryMongoAdapter();
+  const droppedDbs: string[] = [];
+  const fakeDbs = new Map<string, number>([
+    ['sample_mflix', 120 * 1024 * 1024],
+    ['sample_airbnb', 22 * 1024 * 1024],
+    ['phantom_sessions', 5 * 1024 * 1024],
+    ['admin', 1024],
+  ]);
+  adapter.listDatabases = async () =>
+    Array.from(fakeDbs.entries()).map(([name, sizeOnDisk]) => ({ name, sizeOnDisk }));
+  adapter.dropDatabase = async (dbName: string) => {
+    droppedDbs.push(dbName);
+    return fakeDbs.delete(dbName);
+  };
+
+  const provider = new MongoSessionStorageProvider({
+    uri: 'mongodb+srv://local-test.invalid/',
+    dbName: 'phantom_sessions',
+    collectionName: 'session_objects',
+    collectionAdapter: adapter,
+  });
+  const metadataStore = new MemorySessionMetadataStore();
+  const keyRing = loadEncryptionKeyRing({
+    SESSION_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+    SESSION_ENCRYPTION_KEY_ID: 'v1',
+  });
+  const service = new SessionBackupService({
+    provider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+    workerId: 'cleanup-worker',
+  });
+
+  const makeBundle = (uid: string) => {
+    const buf = Buffer.from(
+      JSON.stringify({ registered: true, me: { id: `${uid}:1@s.whatsapp.net` } }),
+      'utf8'
+    );
+    return {
+      schemaVersion: 1 as const,
+      uid,
+      sessionId: 'primary',
+      capturedAt: new Date().toISOString(),
+      files: [{ relativePath: 'creds.json', contentBase64: buf.toString('base64'), bytes: buf.length }],
+    };
+  };
+
+  // Active user with latest + duplicate versioned copy
+  await service.backupSessionBundle({ uid: 'active_user', sessionId: 'primary', bundle: makeBundle('active_user') });
+  // Revoked user (real 401 logged out)
+  await service.backupSessionBundle({ uid: 'revoked_user', sessionId: 'primary', bundle: makeBundle('revoked_user') });
+  await service.markSessionRevoked('revoked_user', 'WhatsApp HTTP 401 logged out from phone.');
+  // Edge case: user whose latest.enc.json is missing — versioned backup MUST be protected!
+  await provider.putObject({
+    key: 'sessions/version_only_user/primary/v000001.enc.json',
+    body: Buffer.from('protected-version'),
+  });
+
+  const preview = await service.getSafeCleanupPreview({ count: 2, bytes: 4096 });
+  assert.equal(preview.duplicateVersions.count, 1);
+  assert.equal(preview.revokedBackups.users, 1);
+  assert.equal(preview.revokedBackups.count, 2);
+  assert.equal(preview.sampleDatabases.count, 2);
+  assert.equal(preview.localCacheFiles.count, 2);
+  assert.equal(preview.activeProtectedUsers, 1);
+  assert.ok(preview.sampleDatabases.names.includes('sample_mflix'));
+  assert.ok(!preview.sampleDatabases.names.includes('phantom_sessions'));
+
+  // Non-admin must be rejected
+  await assert.rejects(
+    () => service.runSafeCleanup({ actorUid: 'regular_user', actorIsAdmin: false }),
+    /administrator/i
+  );
+
+  const result = await service.runSafeCleanup({
+    actorUid: 'admin_uid',
+    actorIsAdmin: true,
+    cleanLocalTemp: async () => ({ deletedFiles: 2, freedBytes: 4096 }),
+  });
+
+  assert.equal(result.deletedDuplicates, 1);
+  assert.equal(result.deletedRevokedUsers, 1);
+  assert.equal(result.deletedTempFiles, 2);
+  assert.deepEqual(droppedDbs.sort(), ['sample_airbnb', 'sample_mflix']);
+  assert.equal(fakeDbs.has('phantom_sessions'), true);
+  assert.equal(docs.has('sessions/active_user/primary/latest.enc.json'), true);
+  assert.equal(docs.has('sessions/active_user/primary/v000001.enc.json'), false);
+  assert.equal(docs.has('sessions/version_only_user/primary/v000001.enc.json'), true);
+  assert.equal(docs.has('sessions/revoked_user/primary/latest.enc.json'), false);
+
+  // Active user can still restore seamlessly after cleanup
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-post-cleanup-'));
+  try {
+    const restored = await service.restoreSessionToDir({
+      actorUid: 'active_user',
+      targetUid: 'active_user',
+      sessionId: 'primary',
+      targetDir: tmpDir,
+    });
+    assert.equal(restored.restored, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

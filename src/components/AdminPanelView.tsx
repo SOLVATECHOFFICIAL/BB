@@ -17,6 +17,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserCheck,
   Users,
@@ -120,6 +121,40 @@ interface AdminMetricsSnapshot {
     };
   };
   encryptionConfigured: boolean;
+}
+
+interface SafeCleanupPreview {
+  provider: string;
+  configured: boolean;
+  duplicateVersions: { count: number; bytes: number };
+  revokedBackups: { users: number; count: number; bytes: number };
+  sampleDatabases: { count: number; bytes: number; names: string[]; supported: boolean };
+  localCacheFiles: { count: number; bytes: number };
+  totalReclaimableCount: number;
+  totalReclaimableBytes: number;
+  activeProtectedUsers: number;
+  clusterStorageBytes: number | null;
+  clusterLimitBytes: number | null;
+}
+
+interface SafeCleanupResult {
+  deletedDuplicates: number;
+  deletedRevokedUsers: number;
+  deletedRevokedObjects: number;
+  deletedSampleDatabases: string[];
+  sampleDatabaseError: string | null;
+  deletedTempFiles: number;
+  deletedObjects: number;
+  freedTotalBytes: number;
+  protectedActiveUsers: number;
+  ranAt: string;
+}
+
+function formatStorageSize(bytes: number): string {
+  const safe = Math.max(0, Number(bytes) || 0);
+  if (safe >= 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  if (safe >= 1024) return `${Math.round(safe / 1024)} KB`;
+  return `${safe} B`;
 }
 
 interface AdminUserRow {
@@ -295,6 +330,9 @@ export function AdminPanelView({
   const [broadcastLinkTab, setBroadcastLinkTab] = useState('');
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
   const [metrics, setMetrics] = useState<AdminMetricsSnapshot | null>(null);
+  const [cleanupPreview, setCleanupPreview] = useState<SafeCleanupPreview | null>(null);
+  const [cleanupResult, setCleanupResult] = useState<SafeCleanupResult | null>(null);
+  const [flushingStorage, setFlushingStorage] = useState(false);
 
   const loadAdminData = useCallback(
     async (silent = false) => {
@@ -312,6 +350,7 @@ export function AdminPanelView({
           usersRes,
           broadcastsRes,
           metricsRes,
+          cleanupRes,
         ] = await Promise.all([
           authFetch('/api/admin/overview', { cache: 'no-store' }),
           authFetch('/api/admin/plans', { cache: 'no-store' }),
@@ -321,6 +360,7 @@ export function AdminPanelView({
           authFetch('/api/admin/users', { cache: 'no-store' }).catch(() => null),
           authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
           authFetch('/api/admin/metrics', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/admin/storage-cleanup/preview', { cache: 'no-store' }).catch(() => null),
         ]);
 
         if (!overviewRes.ok) {
@@ -366,6 +406,10 @@ export function AdminPanelView({
         if (metricsRes && metricsRes.ok) {
           const mData = (await metricsRes.json()) as AdminMetricsSnapshot;
           setMetrics(mData);
+        }
+        if (cleanupRes && cleanupRes.ok) {
+          const cData = (await cleanupRes.json()) as SafeCleanupPreview;
+          setCleanupPreview(cData);
         }
 
         const resolvedPlans =
@@ -1070,6 +1114,148 @@ export function AdminPanelView({
               </p>
             </div>
           </div>
+        </section>
+      )}
+
+      {/* One-Tap Safe Storage Cleanup */}
+      {cleanupPreview && (
+        <section
+          className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4 space-y-3"
+          data-testid="admin-safe-cleanup"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                  Safe Storage Cleanup
+                </h2>
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                Removes only unneeded sample data, old duplicate copies, logged-out leftovers, and temp cache.{' '}
+                <span className="text-emerald-300 font-medium">
+                  {cleanupPreview.activeProtectedUsers}{' '}
+                  {cleanupPreview.activeProtectedUsers === 1 ? 'active user is' : 'active users are'} protected
+                </span>{' '}
+                and will stay connected.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={flushingStorage}
+              onClick={async () => {
+                setFlushingStorage(true);
+                setNotice(null);
+                setCleanupResult(null);
+                try {
+                  const res = await authFetch('/api/admin/storage-cleanup/run', {
+                    method: 'POST',
+                  });
+                  const body = (await res.json().catch(() => ({}))) as SafeCleanupResult & {
+                    error?: string;
+                  };
+                  if (!res.ok) {
+                    throw new Error(body.error || 'Could not clean unused storage.');
+                  }
+                  setCleanupResult(body);
+                  const previewRes = await authFetch('/api/admin/storage-cleanup/preview', {
+                    cache: 'no-store',
+                  }).catch(() => null);
+                  if (previewRes && previewRes.ok) {
+                    setCleanupPreview((await previewRes.json()) as SafeCleanupPreview);
+                  }
+                  setNotice({
+                    tone: 'ok',
+                    text:
+                      body.freedTotalBytes > 0
+                        ? `Cleaned ${formatStorageSize(body.freedTotalBytes)} of unused storage. All ${body.protectedActiveUsers} active users remain protected.`
+                        : 'Storage is already clean. Nothing unneeded was found.',
+                  });
+                } catch (err) {
+                  const msg = err instanceof Error ? err.message : 'Could not clean unused storage.';
+                  setNotice({ tone: 'error', text: msg });
+                  showErrorPopup('Cleanup Failed', msg);
+                } finally {
+                  setFlushingStorage(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 disabled:cursor-not-allowed transition shrink-0"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${flushingStorage ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {flushingStorage
+                ? 'Cleaning...'
+                : cleanupPreview.totalReclaimableCount > 0
+                  ? `Flush Unused (${formatStorageSize(cleanupPreview.totalReclaimableBytes)})`
+                  : 'Flush Unused Storage'}
+            </button>
+          </div>
+
+          {cleanupPreview.clusterLimitBytes && cleanupPreview.clusterStorageBytes !== null && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>Cluster space used</span>
+                <span className="font-mono text-zinc-200 tabular-nums">
+                  {formatStorageSize(cleanupPreview.clusterStorageBytes)} /{' '}
+                  {formatStorageSize(cleanupPreview.clusterLimitBytes)}
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-zinc-900 overflow-hidden border border-zinc-800/80">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    cleanupPreview.clusterStorageBytes / cleanupPreview.clusterLimitBytes > 0.7
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(
+                        1,
+                        Math.round(
+                          (cleanupPreview.clusterStorageBytes / cleanupPreview.clusterLimitBytes) *
+                            100
+                        )
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-[11px]">
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-2.5">
+              <p className="text-zinc-400">Sample Data</p>
+              <p className="font-mono text-zinc-100 mt-0.5 tabular-nums">
+                {cleanupPreview.sampleDatabases.count} ({formatStorageSize(cleanupPreview.sampleDatabases.bytes)})
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-2.5">
+              <p className="text-zinc-400">Old Duplicate Copies</p>
+              <p className="font-mono text-zinc-100 mt-0.5 tabular-nums">
+                {cleanupPreview.duplicateVersions.count} ({formatStorageSize(cleanupPreview.duplicateVersions.bytes)})
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-2.5">
+              <p className="text-zinc-400">Logged-Out Leftovers</p>
+              <p className="font-mono text-zinc-100 mt-0.5 tabular-nums">
+                {cleanupPreview.revokedBackups.count} ({formatStorageSize(cleanupPreview.revokedBackups.bytes)})
+              </p>
+            </div>
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-2.5">
+              <p className="text-zinc-400">Temp Cache</p>
+              <p className="font-mono text-zinc-100 mt-0.5 tabular-nums">
+                {cleanupPreview.localCacheFiles.count} ({formatStorageSize(cleanupPreview.localCacheFiles.bytes)})
+              </p>
+            </div>
+          </div>
+
+          {cleanupResult?.sampleDatabaseError && (
+            <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
+              {cleanupResult.sampleDatabaseError}
+            </p>
+          )}
         </section>
       )}
 

@@ -230,7 +230,14 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     return {
       uid,
       sessionId: typeof data.sessionId === 'string' ? data.sessionId : 'primary',
-      provider: data.provider === 'b2' ? 'b2' : data.provider === 'r2' ? 'r2' : 'mock',
+      provider:
+        data.provider === 'mongodb'
+          ? 'mongodb'
+          : data.provider === 'b2'
+            ? 'b2'
+            : data.provider === 'r2'
+              ? 'r2'
+              : 'mock',
       objectKey: typeof data.objectKey === 'string' ? data.objectKey : null,
       latestObjectKey: typeof data.latestObjectKey === 'string' ? data.latestObjectKey : null,
       backupVersion: typeof data.backupVersion === 'number' ? data.backupVersion : 0,
@@ -1411,6 +1418,231 @@ export class SessionBackupService {
         backupsPerCustomerPerDay: 4,
         retainedVersionsPerCustomer: this.maxRetainedVersions,
       }),
+    };
+  }
+
+  private async classifySafeCleanupObjects(): Promise<{
+    duplicateObjects: Array<{ key: string; size: number }>;
+    revokedUserUids: string[];
+    revokedObjects: Array<{ key: string; size: number }>;
+    activeProtectedUsers: number;
+  }> {
+    if (!this.provider.configured) {
+      return {
+        duplicateObjects: [],
+        revokedUserUids: [],
+        revokedObjects: [],
+        activeProtectedUsers: 0,
+      };
+    }
+
+    const [objects, allMeta] = await Promise.all([
+      this.provider.listObjects('sessions/'),
+      this.metadataStore.listAll ? this.metadataStore.listAll() : Promise.resolve([]),
+    ]);
+
+    const revokedMetaUids = new Set<string>();
+    for (const meta of allMeta) {
+      if (isSessionEffectivelyRevoked(meta)) {
+        revokedMetaUids.add(meta.uid);
+      }
+    }
+
+    // Group objects by uid -> sessionId
+    const bySession = new Map<
+      string,
+      {
+        uid: string;
+        hasValidLatest: boolean;
+        versions: Array<{ key: string; size: number }>;
+        all: Array<{ key: string; size: number }>;
+      }
+    >();
+    const activeLatestUids = new Set<string>();
+    const revokedUsersFound = new Set<string>();
+    const revokedObjects: Array<{ key: string; size: number }> = [];
+
+    for (const obj of objects) {
+      const parts = obj.key.split('/');
+      if (parts.length < 4 || parts[0] !== 'sessions') continue;
+      const uid = parts[1];
+      const sessionId = parts[2];
+      const filename = parts.slice(3).join('/');
+      if (!uid || !sessionId || !filename) continue;
+
+      if (revokedMetaUids.has(uid)) {
+        revokedUsersFound.add(uid);
+        revokedObjects.push({ key: obj.key, size: Math.max(0, obj.size || 0) });
+        continue;
+      }
+
+      const sessionKey = `${uid}/${sessionId}`;
+      let group = bySession.get(sessionKey);
+      if (!group) {
+        group = { uid, hasValidLatest: false, versions: [], all: [] };
+        bySession.set(sessionKey, group);
+      }
+      const size = Math.max(0, obj.size || 0);
+      group.all.push({ key: obj.key, size });
+
+      if (filename === 'latest.enc.json' && size > 0) {
+        group.hasValidLatest = true;
+        activeLatestUids.add(uid);
+      } else if (/^v\d+\.enc\.json$/i.test(filename)) {
+        group.versions.push({ key: obj.key, size });
+      }
+    }
+
+    // ONLY mark versioned copies as safe-to-delete when a valid latest.enc.json exists for that exact session
+    const duplicateObjects: Array<{ key: string; size: number }> = [];
+    for (const group of bySession.values()) {
+      if (!group.hasValidLatest) continue;
+      for (const ver of group.versions) {
+        duplicateObjects.push(ver);
+      }
+    }
+
+    return {
+      duplicateObjects,
+      revokedUserUids: Array.from(revokedUsersFound),
+      revokedObjects,
+      activeProtectedUsers: activeLatestUids.size,
+    };
+  }
+
+  public async getSafeCleanupPreview(localTemp?: { count: number; bytes: number }) {
+    const [classified, dbInspect] = await Promise.all([
+      this.classifySafeCleanupObjects(),
+      this.provider.inspectSafeCleanup
+        ? this.provider.inspectSafeCleanup()
+        : Promise.resolve({ sampleDatabases: [], totalStorageBytes: null }),
+    ]);
+
+    const duplicateBytes = classified.duplicateObjects.reduce((sum, o) => sum + o.size, 0);
+    const revokedBytes = classified.revokedObjects.reduce((sum, o) => sum + o.size, 0);
+    const sampleBytes = dbInspect.sampleDatabases.reduce((sum, d) => sum + d.sizeBytes, 0);
+    const tempCount = Math.max(0, Math.round(localTemp?.count ?? 0));
+    const tempBytes = Math.max(0, Math.round(localTemp?.bytes ?? 0));
+
+    return {
+      provider: this.provider.kind,
+      configured: this.provider.configured,
+      duplicateVersions: {
+        count: classified.duplicateObjects.length,
+        bytes: duplicateBytes,
+      },
+      revokedBackups: {
+        users: classified.revokedUserUids.length,
+        count: classified.revokedObjects.length,
+        bytes: revokedBytes,
+      },
+      sampleDatabases: {
+        count: dbInspect.sampleDatabases.length,
+        bytes: sampleBytes,
+        names: dbInspect.sampleDatabases.map((d) => d.name),
+        supported: Boolean(this.provider.dropSampleDatabases),
+      },
+      localCacheFiles: {
+        count: tempCount,
+        bytes: tempBytes,
+      },
+      totalReclaimableCount:
+        classified.duplicateObjects.length +
+        classified.revokedObjects.length +
+        dbInspect.sampleDatabases.length +
+        tempCount,
+      totalReclaimableBytes: duplicateBytes + revokedBytes + sampleBytes + tempBytes,
+      activeProtectedUsers: classified.activeProtectedUsers,
+      clusterStorageBytes: dbInspect.totalStorageBytes,
+      clusterLimitBytes: this.provider.kind === 'mongodb' ? 512 * 1024 * 1024 : null,
+    };
+  }
+
+  public async runSafeCleanup(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    cleanLocalTemp?: () => Promise<{ deletedFiles: number; freedBytes: number }>;
+  }) {
+    if (!params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'ADMIN_REQUIRED',
+        'Only an administrator can run storage cleanup.'
+      );
+    }
+
+    const classified = await this.classifySafeCleanupObjects();
+
+    let deletedDuplicates = 0;
+    let freedDuplicateBytes = 0;
+    for (const obj of classified.duplicateObjects) {
+      try {
+        const uid = obj.key.split('/')[1];
+        if (!uid) continue;
+        assertKeyOwnedByUid(obj.key, uid);
+        const deleted = await this.provider.deleteObject(obj.key);
+        if (deleted) {
+          deletedDuplicates += 1;
+          freedDuplicateBytes += obj.size;
+        }
+      } catch {
+        // Keep moving; never abort safe cleanup on one missing key
+      }
+    }
+
+    let deletedRevokedUsers = 0;
+    let deletedRevokedObjects = 0;
+    let freedRevokedBytes = 0;
+    for (const uid of classified.revokedUserUids) {
+      try {
+        const safeUid = assertValidUid(uid);
+        const meta = await this.metadataStore.get(safeUid);
+        if (!isSessionEffectivelyRevoked(meta)) continue;
+        const prefix = getCustomerNamespacePrefix(safeUid);
+        const removedCount = await this.provider.deletePrefix(prefix);
+        if (removedCount > 0) {
+          deletedRevokedUsers += 1;
+          deletedRevokedObjects += removedCount;
+          freedRevokedBytes += classified.revokedObjects
+            .filter((o) => o.key.startsWith(prefix))
+            .reduce((sum, o) => sum + o.size, 0);
+        }
+        if (meta) {
+          await this.metadataStore.save({
+            ...meta,
+            objectKey: null,
+            latestObjectKey: null,
+            encryptedBytes: 0,
+            plaintextBytes: 0,
+            fileCount: 0,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      } catch {
+        // Skip invalid entries safely
+      }
+    }
+
+    const sampleRes = this.provider.dropSampleDatabases
+      ? await this.provider.dropSampleDatabases()
+      : { droppedDatabases: [], freedBytes: 0, error: null };
+
+    const tempRes = params.cleanLocalTemp
+      ? await params.cleanLocalTemp().catch(() => ({ deletedFiles: 0, freedBytes: 0 }))
+      : { deletedFiles: 0, freedBytes: 0 };
+
+    return {
+      deletedDuplicates,
+      deletedRevokedUsers,
+      deletedRevokedObjects,
+      deletedSampleDatabases: sampleRes.droppedDatabases,
+      sampleDatabaseError: sampleRes.error,
+      deletedTempFiles: tempRes.deletedFiles,
+      deletedObjects: deletedDuplicates + deletedRevokedObjects,
+      freedTotalBytes:
+        freedDuplicateBytes + freedRevokedBytes + sampleRes.freedBytes + tempRes.freedBytes,
+      protectedActiveUsers: classified.activeProtectedUsers,
+      ranAt: new Date().toISOString(),
     };
   }
 }

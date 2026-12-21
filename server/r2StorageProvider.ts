@@ -45,6 +45,15 @@ export interface SessionStorageProvider {
   listObjects(prefix: string): Promise<StoredObjectInfo[]>;
   deleteObject(key: string): Promise<boolean>;
   deletePrefix(prefix: string): Promise<number>;
+  inspectSafeCleanup?(): Promise<{
+    sampleDatabases: Array<{ name: string; sizeBytes: number }>;
+    totalStorageBytes: number | null;
+  }>;
+  dropSampleDatabases?(): Promise<{
+    droppedDatabases: string[];
+    freedBytes: number;
+    error: string | null;
+  }>;
 }
 
 export interface StorageConfigStatus {

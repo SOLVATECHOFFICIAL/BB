@@ -1452,6 +1452,72 @@ export class MultiCustomerSessionManager {
     };
   }
 
+  private async walkStaleRestoreTmpFiles(
+    minAgeMs = 5 * 60_000
+  ): Promise<Array<{ fullPath: string; size: number }>> {
+    const found: Array<{ fullPath: string; size: number }> = [];
+    const nowMs = Date.now();
+    let userDirs;
+    try {
+      userDirs = await fs.readdir(this.baseRootDir, { withFileTypes: true });
+    } catch {
+      return found;
+    }
+
+    for (const dirEntry of userDirs) {
+      if (!dirEntry.isDirectory()) continue;
+      const userDir = path.resolve(this.baseRootDir, dirEntry.name);
+      if (!userDir.startsWith(this.baseRootDir + path.sep)) continue;
+      let files;
+      try {
+        files = await fs.readdir(userDir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.isFile()) continue;
+        // Strictly match abandoned restore temp files only — NEVER active creds.json or auth keys
+        if (!/\.restore-[a-f0-9]+\.tmp$/i.test(file.name)) continue;
+        const fullPath = path.resolve(userDir, file.name);
+        if (!fullPath.startsWith(userDir + path.sep)) continue;
+        const stat = await fs.stat(fullPath).catch(() => null);
+        if (!stat) continue;
+        if (nowMs - stat.mtimeMs >= minAgeMs) {
+          found.push({ fullPath, size: stat.size });
+        }
+      }
+    }
+    return found;
+  }
+
+  public async inspectStaleTempFiles(minAgeMs = 5 * 60_000): Promise<{ count: number; bytes: number }> {
+    const files = await this.walkStaleRestoreTmpFiles(minAgeMs);
+    return {
+      count: files.length,
+      bytes: files.reduce((sum, f) => sum + f.size, 0),
+    };
+  }
+
+  public async cleanStaleTempFiles(
+    minAgeMs = 5 * 60_000
+  ): Promise<{ deletedFiles: number; freedBytes: number }> {
+    const files = await this.walkStaleRestoreTmpFiles(minAgeMs);
+    let deletedFiles = 0;
+    let freedBytes = 0;
+    for (const file of files) {
+      if (!file.fullPath.startsWith(this.baseRootDir + path.sep)) continue;
+      const ok = await fs
+        .unlink(file.fullPath)
+        .then(() => true)
+        .catch(() => false);
+      if (ok) {
+        deletedFiles += 1;
+        freedBytes += file.size;
+      }
+    }
+    return { deletedFiles, freedBytes };
+  }
+
   public async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
     if (this.leaseRenewTimer) {

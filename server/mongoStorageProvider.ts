@@ -37,7 +37,12 @@ export interface MongoSessionCollectionAdapter {
   findByPrefix(prefix: string): Promise<Array<Omit<MongoSessionObjectDoc, 'body'>>>;
   deleteOne(filter: { _id: string }): Promise<{ deletedCount?: number }>;
   deleteByPrefix(prefix: string): Promise<{ deletedCount?: number }>;
+  listDatabases?(): Promise<Array<{ name: string; sizeOnDisk?: number }>>;
+  dropDatabase?(dbName: string): Promise<boolean>;
 }
+
+const SAMPLE_DB_PATTERN = /^sample_[a-z0-9_]+$/i;
+const PROTECTED_SYSTEM_DBS = new Set(['admin', 'local', 'config']);
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -124,6 +129,29 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
       deleteByPrefix: (prefix) => {
         const regex = new RegExp(`^${escapeRegex(prefix)}`);
         return col.deleteMany({ _id: { $regex: regex } });
+      },
+      listDatabases: async () => {
+        const connected = await this.clientPromise;
+        if (!connected) return [];
+        const res = await connected.db('admin').admin().listDatabases();
+        return (res.databases || []).map((d) => ({
+          name: String(d.name || ''),
+          sizeOnDisk: typeof d.sizeOnDisk === 'number' ? d.sizeOnDisk : 0,
+        }));
+      },
+      dropDatabase: async (targetDbName: string) => {
+        const normalized = String(targetDbName || '').trim();
+        if (
+          !SAMPLE_DB_PATTERN.test(normalized) ||
+          PROTECTED_SYSTEM_DBS.has(normalized.toLowerCase()) ||
+          normalized.toLowerCase() === this.dbName.toLowerCase()
+        ) {
+          throw new Error('Refused to drop non-sample database.');
+        }
+        const connected = await this.clientPromise;
+        if (!connected) return false;
+        const result = await connected.db(normalized).dropDatabase();
+        return Boolean(result);
       },
     };
   }
@@ -239,6 +267,97 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
     const adapter = await this.getAdapter();
     const res = await adapter.deleteByPrefix(prefix);
     return Number(res.deletedCount ?? 0);
+  }
+
+  public async inspectSafeCleanup(): Promise<{
+    sampleDatabases: Array<{ name: string; sizeBytes: number }>;
+    totalStorageBytes: number | null;
+  }> {
+    try {
+      const adapter = await this.getAdapter();
+      if (!adapter.listDatabases) {
+        return { sampleDatabases: [], totalStorageBytes: null };
+      }
+      const dbs = await adapter.listDatabases();
+      const protectedLower = this.dbName.toLowerCase();
+      const sampleDatabases: Array<{ name: string; sizeBytes: number }> = [];
+      let totalStorageBytes = 0;
+
+      for (const db of dbs) {
+        const name = String(db.name || '').trim();
+        const sizeBytes = Math.max(0, Math.round(Number(db.sizeOnDisk ?? 0)));
+        if (!PROTECTED_SYSTEM_DBS.has(name.toLowerCase())) {
+          totalStorageBytes += sizeBytes;
+        }
+        if (
+          SAMPLE_DB_PATTERN.test(name) &&
+          !PROTECTED_SYSTEM_DBS.has(name.toLowerCase()) &&
+          name.toLowerCase() !== protectedLower
+        ) {
+          sampleDatabases.push({ name, sizeBytes });
+        }
+      }
+      return { sampleDatabases, totalStorageBytes };
+    } catch {
+      return { sampleDatabases: [], totalStorageBytes: null };
+    }
+  }
+
+  public async dropSampleDatabases(): Promise<{
+    droppedDatabases: string[];
+    freedBytes: number;
+    error: string | null;
+  }> {
+    try {
+      const adapter = await this.getAdapter();
+      if (!adapter.listDatabases || !adapter.dropDatabase) {
+        return { droppedDatabases: [], freedBytes: 0, error: null };
+      }
+      const protectedLower = this.dbName.toLowerCase();
+      const dbs = await adapter.listDatabases();
+      const targets = dbs.filter((db) => {
+        const name = String(db.name || '').trim();
+        return (
+          SAMPLE_DB_PATTERN.test(name) &&
+          !PROTECTED_SYSTEM_DBS.has(name.toLowerCase()) &&
+          name.toLowerCase() !== protectedLower
+        );
+      });
+
+      const droppedDatabases: string[] = [];
+      let freedBytes = 0;
+      const errors: string[] = [];
+
+      for (const target of targets) {
+        const name = String(target.name).trim();
+        const sizeBytes = Math.max(0, Math.round(Number(target.sizeOnDisk ?? 0)));
+        try {
+          const ok = await adapter.dropDatabase(name);
+          if (ok) {
+            droppedDatabases.push(name);
+            freedBytes += sizeBytes;
+          }
+        } catch (err) {
+          errors.push(err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      return {
+        droppedDatabases,
+        freedBytes,
+        error:
+          errors.length > 0
+            ? 'Your MongoDB database user does not have permission to drop Atlas sample_* databases automatically. Remove them once from Atlas Data Explorer.'
+            : null,
+      };
+    } catch {
+      return {
+        droppedDatabases: [],
+        freedBytes: 0,
+        error:
+          'Unable to check Atlas sample_* databases automatically with this MongoDB user.',
+      };
+    }
   }
 
   public async close(): Promise<void> {

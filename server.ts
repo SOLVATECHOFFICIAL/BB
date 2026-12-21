@@ -1262,6 +1262,30 @@ async function bootstrap() {
     }
   });
 
+  app.get('/api/admin/storage-cleanup/preview', async (_req, res) => {
+    try {
+      const localTemp = await sessionManager.inspectStaleTempFiles();
+      const preview = await sessionBackups.getSafeCleanupPreview(localTemp);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(preview);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to scan unused storage.', 'STORAGE_CLEANUP_ERROR');
+    }
+  });
+
+  app.post('/api/admin/storage-cleanup/run', requireSuperAdminUser, async (req, res) => {
+    try {
+      const result = await sessionBackups.runSafeCleanup({
+        actorUid: req.authUser!.uid,
+        actorIsAdmin: true,
+        cleanLocalTemp: () => sessionManager.cleanStaleTempFiles(),
+      });
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to clean unused storage.', 'STORAGE_CLEANUP_ERROR');
+    }
+  });
+
   app.delete('/api/admin/session-backups/:uid', requireSuperAdminUser, async (req, res) => {
     try {
       const deleted = await sessionBackups.deleteCustomerSessionBackups({
