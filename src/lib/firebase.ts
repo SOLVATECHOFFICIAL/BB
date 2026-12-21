@@ -1,11 +1,32 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { browserLocalPersistence, getAuth, setPersistence } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId || '(default)');
+function createFirestoreClient(): Firestore {
+  try {
+    // Use HTTPS long-polling so Firestore does not stall for 10s and drop offline
+    // behind proxied networks, mobile firewalls, or sandboxed preview iframes.
+    return initializeFirestore(
+      app,
+      { experimentalForceLongPolling: true },
+      databaseId
+    );
+  } catch {
+    return getFirestore(app, databaseId);
+  }
+}
+
+export const db = createFirestoreClient();
 export const auth = getAuth(app);
 
 // Keep sessions persistent across reloads without manually storing tokens or passwords
@@ -70,19 +91,42 @@ let connectionTested = false;
 export async function testFirestoreConnection(): Promise<boolean> {
   if (connectionTested) return true;
   connectionTested = true;
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error(
-        'Firestore client is offline. Verify Firebase configuration and Cloud Firestore setup for phantom-platform-2026.'
-      );
-      return false;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      return true;
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code ?? '')
+          : '';
+      const message = error instanceof Error ? error.message : String(error ?? '');
+
+      // Permission denied on default-deny test path proves live Firestore reachability.
+      if (code === 'permission-denied' || /Missing or insufficient permissions/i.test(message)) {
+        return true;
+      }
+
+      const isOfflineLike =
+        code === 'unavailable' || /the client is offline|Could not reach Cloud Firestore/i.test(message);
+
+      if (isOfflineLike && attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+
+      if (isOfflineLike) {
+        console.warn(
+          'Firestore temporarily unreachable; continuing with server API fallback.'
+        );
+        return false;
+      }
+
+      return true;
     }
-    // Permission denied on default-deny test path still proves live network reachability
-    return true;
   }
+  return false;
 }
 
 export { app };
