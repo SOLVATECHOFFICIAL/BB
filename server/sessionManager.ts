@@ -237,6 +237,7 @@ export class MultiCustomerSessionManager {
   private hasRecoverableMeta(
     meta:
       | {
+          provider?: string | null;
           sessionRevoked?: boolean;
           revokedReason?: string | null;
           backupVersion?: number;
@@ -247,6 +248,10 @@ export class MultiCustomerSessionManager {
       | undefined
   ): boolean {
     if (!meta || isSessionEffectivelyRevoked(meta)) return false;
+    const currentProvider = this.sessionBackups?.getProviderKind();
+    if (meta.provider && currentProvider && meta.provider !== currentProvider) {
+      return false;
+    }
     return Boolean(
       (meta.backupVersion ?? 0) > 0 || meta.latestObjectKey || meta.objectKey
     );
@@ -745,6 +750,24 @@ export class MultiCustomerSessionManager {
       !meta.sessionRevoked &&
       (meta.backupStatus === 'verified' || meta.backupStatus === 'restored')
     ) {
+      const currentProvider = this.sessionBackups?.getProviderKind();
+      // If storage was migrated (e.g. old B2 metadata while server is now on MongoDB), don't deadlock pairing
+      if (meta.provider && currentProvider && meta.provider !== currentProvider) {
+        return { allowed: true, reason: 'no_session' };
+      }
+      // On MongoDB, verify with a fast body-less prefix check that a backup doc actually exists before blocking pairing
+      if (
+        currentProvider === 'mongodb' &&
+        this.sessionBackups &&
+        typeof this.sessionBackups.listCustomerBackups === 'function'
+      ) {
+        const objects = await this.sessionBackups
+          .listCustomerBackups({ actorUid: safeUid, targetUid: safeUid })
+          .catch(() => null);
+        if (objects && objects.length === 0) {
+          return { allowed: true, reason: 'no_session' };
+        }
+      }
       return {
         allowed: false,
         status: 409,
@@ -918,11 +941,25 @@ export class MultiCustomerSessionManager {
             `Could not restore your saved session (${restoreError.code}): ${restoreError.message}`
           );
         }
+        const currentProvider = this.sessionBackups?.getProviderKind() ?? 'unknown';
+        if (
+          meta &&
+          meta.backupVersion > 0 &&
+          meta.provider &&
+          meta.provider !== currentProvider &&
+          restoreReason === 'NO_BACKUP_FOUND'
+        ) {
+          throw new WorkerManagerError(
+            503,
+            'NO_BACKUP_FOUND',
+            `Your old backup (v${meta.backupVersion}) is on ${meta.provider.toUpperCase()}, not ${currentProvider.toUpperCase()}. Pair once to save your session permanently in ${currentProvider.toUpperCase()}.`
+          );
+        }
         if (isBackupExpected && restoreReason === 'NO_BACKUP_FOUND') {
           throw new WorkerManagerError(
             503,
             'NO_BACKUP_FOUND',
-            `Cloud metadata shows backup v${meta?.backupVersion ?? 0} (${this.sessionBackups?.getProviderKind() ?? 'unknown'}), but no readable backup object was found in storage.`
+            `Cloud metadata shows backup v${meta?.backupVersion ?? 0} (${currentProvider}), but no readable backup object was found in storage.`
           );
         }
         if (restoreReason && restoreReason !== 'NO_BACKUP_FOUND') {

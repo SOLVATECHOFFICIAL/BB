@@ -198,3 +198,44 @@ test('MongoSessionStorageProvider enforces prefix isolation, omits body on list,
   const custBStillThere = await provider.listObjects('sessions/cust_b/');
   assert.equal(custBStillThere.length, 2);
 });
+
+test('canStartFreshPairing unblocks pairing when migrating from old B2 metadata to empty MongoDB', async () => {
+  const { MultiCustomerSessionManager } = await import('../../server/sessionManager.ts');
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-migrate-pair-'));
+  const uid = 'cust-migrated-1';
+
+  const mockBackups = {
+    getProviderKind: () => 'mongodb',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => ({
+      uid,
+      provider: 'b2',
+      backupVersion: 11,
+      backupStatus: 'verified',
+      sessionRevoked: false,
+    }),
+    listCustomerBackups: async () => [],
+    listAllSessionMetadata: async () => [],
+    restoreSessionToDir: async () => ({ restored: false, reason: 'NO_BACKUP_FOUND' }),
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+  });
+
+  try {
+    const decision = await manager.canStartFreshPairing(uid);
+    assert.equal(decision.allowed, true);
+    assert.equal(await manager.hasRecoverableCloudBackup(uid), false);
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
