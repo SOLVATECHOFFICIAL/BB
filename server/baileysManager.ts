@@ -45,7 +45,13 @@ import {
   loadUserBotConfig,
   saveSharedGroupPatch,
   saveUserBotConfigPatch,
+  subscribeSharedGroupUpdates,
 } from './groupSharedStateService.ts';
+import {
+  type ConnectionFailureCategory,
+  classifyDisconnectReason,
+  computeReconnectBackoffMs,
+} from '../src/utils/connectionRecovery.ts';
 import {
   type UnwrappedViewOnceMedia,
   type VivMediaType,
@@ -126,7 +132,9 @@ import {
   type AutoReplyLogEntry,
   type AutoReplyRule,
   findAutoReplyRuleConflict,
+  isBotMentionedInJids,
   matchAutoReplyRule,
+  normalizeParticipantId,
   sanitizeAutoReplyConfig,
   sanitizeAutoReplyRule,
 } from '../src/utils/autoReply.ts';
@@ -321,6 +329,13 @@ export interface WhatsAppStateSnapshot {
   storedMessageCount: number;
   vaultCount: number;
   lastError: string | null;
+  failureCategory?: ConnectionFailureCategory;
+  disconnectReason?: string | null;
+  retryAttempts?: number;
+  nextRetryAt?: string | null;
+  lastMessageProcessedAt?: string | null;
+  lastRecoveryAt?: string | null;
+  recoveryInProgress?: boolean;
   vivLogs: VivLogEntry[];
   decryptedMedia: DecryptedMediaRecord[];
   autoReactConfig: AutoReactConfig;
@@ -619,6 +634,10 @@ export class BaileysManager {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.sharedGroupUnsubscribe) {
+      this.sharedGroupUnsubscribe();
+      this.sharedGroupUnsubscribe = null;
+    }
     if (this.storePersistTimer) {
       clearTimeout(this.storePersistTimer);
       this.storePersistTimer = null;
@@ -722,6 +741,8 @@ export class BaileysManager {
   private autoReplyLogs: AutoReplyLogEntry[] = [];
   private autoReplyCooldowns = new Map<string, number>();
   private autoReplySentIds = new Set<string>();
+  private autoReplyHandledMsgIds = new Set<string>();
+  private sharedGroupUnsubscribe: (() => void) | null = null;
   private groupGreetingsConfig: GroupGreetingsConfig = {
     ...DEFAULT_GROUP_GREETINGS_CONFIG,
     groups: {},
@@ -785,6 +806,12 @@ export class BaileysManager {
   private botUpdating = false;
   private lastBotUpdateAt: string | null = null;
   private lastBotUpdateSummary: string | null = null;
+  private failureCategory: ConnectionFailureCategory = 'none';
+  private disconnectReason: string | null = null;
+  private nextRetryAt: string | null = null;
+  private lastMessageProcessedAt: string | null = null;
+  private lastRecoveryAt: string | null = null;
+  private recoveryInProgress = false;
   private readonly loadedAtMs = Date.now();
 
   // Stores original incoming & synced messages so older or already-opened view-once
@@ -800,6 +827,60 @@ export class BaileysManager {
       void this.initExistingSession();
       this.startStatusScheduler();
     }
+    this.sharedGroupUnsubscribe = subscribeSharedGroupUpdates((groupJid, shared) => {
+      if (this.disposed) return;
+      const tracksGroup =
+        this.groups.some((g) => g.jid === groupJid) ||
+        Boolean(this.groupSecurityConfig.groups[groupJid]) ||
+        Boolean(this.groupGreetingsConfig.groups[groupJid]) ||
+        Boolean(this.autoReactConfig.groups[groupJid]);
+      if (!tracksGroup) return;
+
+      this.groupSecurityConfig = {
+        ...this.groupSecurityConfig,
+        groups: {
+          ...this.groupSecurityConfig.groups,
+          [groupJid]: shared.security,
+        },
+        warnings: {
+          ...this.groupSecurityConfig.warnings,
+          [groupJid]: shared.warnings,
+        },
+        warningHistory: {
+          ...this.groupSecurityConfig.warningHistory,
+          [groupJid]: shared.warningHistory,
+        },
+      };
+      this.groupGreetingsConfig = {
+        ...this.groupGreetingsConfig,
+        groups: {
+          ...this.groupGreetingsConfig.groups,
+          [groupJid]: shared.greetings,
+        },
+      };
+      this.antiDeleteConfig = {
+        ...this.antiDeleteConfig,
+        groups: {
+          ...this.antiDeleteConfig.groups,
+          [groupJid]: shared.antiDeleteEnabled,
+        },
+      };
+      this.antiEditConfig = {
+        ...this.antiEditConfig,
+        groups: {
+          ...this.antiEditConfig.groups,
+          [groupJid]: shared.antiEditEnabled,
+        },
+      };
+      this.autoReactConfig = {
+        ...this.autoReactConfig,
+        groups: {
+          ...this.autoReactConfig.groups,
+          [groupJid]: { ...shared.autoReact },
+        },
+      };
+      this.emitState();
+    });
   }
 
   private hasMessageMediaKey(msg: WAMessage | undefined | null): boolean {
@@ -1985,6 +2066,13 @@ export class BaileysManager {
       storedMessageCount: this.msgStore.size,
       vaultCount: this.voVault.size,
       lastError: this.lastError,
+      failureCategory: this.failureCategory,
+      disconnectReason: this.disconnectReason,
+      retryAttempts: this.reconnectAttempts,
+      nextRetryAt: this.nextRetryAt,
+      lastMessageProcessedAt: this.lastMessageProcessedAt,
+      lastRecoveryAt: this.lastRecoveryAt,
+      recoveryInProgress: this.recoveryInProgress,
       vivLogs: this.vivLogs,
       decryptedMedia: this.decryptedMedia,
       autoReactConfig: this.autoReactConfig,
@@ -2954,14 +3042,23 @@ export class BaileysManager {
         this.pairingCode = null;
         this.pairingTargetPhone = null;
         this.pairingConfirmedByServer = false;
+        const wasRecovering = this.reconnectAttempts > 0 || this.recoveryInProgress;
         this.lastError = null;
+        this.failureCategory = 'none';
+        this.disconnectReason = null;
+        this.nextRetryAt = null;
+        this.recoveryInProgress = false;
         this.hasSavedSession = true;
         this.hasEverConnected = true;
         this.removedFromPhone = false;
         this.reconnectAttempts = 0;
         this.groupFetchAuthFailCount = 0;
         this.failedArchiveIds.clear();
-        this.lastConnectedAt = new Date().toISOString();
+        const nowIso = new Date().toISOString();
+        this.lastConnectedAt = nowIso;
+        if (wasRecovering) {
+          this.lastRecoveryAt = nowIso;
+        }
         this.connectedUser = {
           jid: ownerJid,
           name: sock.user?.name || ownerJid.split('@')[0] || 'WhatsApp User',
@@ -2977,20 +3074,47 @@ export class BaileysManager {
           }
         });
 
-        // Keep-alive check so real socket drops are reflected immediately and recovered
+        // Keep-alive check: detect silent drops without spawning overlapping sockets
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
         this.keepAliveTimer = setInterval(() => {
-          if (mySeq !== this.sessionSeq || this.manualDisconnect) return;
-          if (!this.isSocketLive()) {
-            this.status = 'disconnected';
-            this.connectedUser = null;
-            this.emitState();
-            void this.startSocket({ mode: 'qr' });
+          if (
+            mySeq !== this.sessionSeq ||
+            this.manualDisconnect ||
+            this.disposed ||
+            this.reconnectTimer ||
+            this.status === 'connecting' ||
+            this.recoveryInProgress
+          ) {
+            return;
           }
-        }, 10000);
+          if (!this.isSocketLive()) {
+            const delayMs = computeReconnectBackoffMs(this.reconnectAttempts, {
+              baseMs: 2000,
+              maxMs: 45_000,
+            });
+            this.reconnectAttempts += 1;
+            this.status = 'connecting';
+            this.connectedUser = null;
+            this.recoveryInProgress = true;
+            this.failureCategory = 'network_interruption';
+            this.disconnectReason = 'Socket heartbeat dropped unexpectedly';
+            this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+            this.lastError = 'Connection heartbeat lost. Reconnecting automatically...';
+            this.emitState();
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
+              if (!this.disposed && mySeq === this.sessionSeq && !this.manualDisconnect) {
+                void this.startSocket({ mode: 'qr' });
+              }
+            }, delayMs);
+          }
+        }, 15000);
       } else if (connection === 'close') {
         const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)
           ?.output?.statusCode;
+        const classification = classifyDisconnectReason(statusCode, {
+          manualDisconnect: this.manualDisconnect,
+        });
         const unlinkedFromPhone =
           statusCode === DisconnectReason.loggedOut ||
           statusCode === DisconnectReason.badSession ||
@@ -2998,10 +3122,12 @@ export class BaileysManager {
         const shouldReconnect =
           !this.manualDisconnect &&
           !unlinkedFromPhone &&
-          statusCode !== DisconnectReason.forbidden;
+          classification.shouldReconnect;
 
         this.connectedUser = null;
         this.qrDataUrl = null;
+        this.failureCategory = classification.category;
+        this.disconnectReason = classification.technicalReason;
         this.offlineBackupConfig = {
           ...this.offlineBackupConfig,
           lastOfflineAt: new Date().toISOString(),
@@ -3010,7 +3136,7 @@ export class BaileysManager {
 
         if (unlinkedFromPhone) {
           // For badSession/multideviceMismatch, attempt any remaining valid saved archive first
-          if (statusCode !== DisconnectReason.loggedOut) {
+          if (classification.canRestoreBackup && statusCode !== DisconnectReason.loggedOut) {
             await this.loadSessionsIndex();
             const fallbackCandidate = this.savedSessions.find(
               (s) =>
@@ -3021,16 +3147,23 @@ export class BaileysManager {
             if (fallbackCandidate) {
               this.failedArchiveIds.add(fallbackCandidate.id);
               this.status = 'connecting';
-              this.lastError = 'Reconnecting using saved session...';
+              this.recoveryInProgress = true;
+              this.failureCategory = 'recovery_in_progress';
+              this.lastError = classification.userMessage;
               this.emitState();
               this.clearTimers();
               this.reconnectTimer = setTimeout(() => {
+                this.reconnectTimer = null;
                 if (this.disposed || this.manualDisconnect) return;
                 void this.restoreAndReconnectSession(fallbackCandidate.id).catch(() => {
                   this.removedFromPhone = true;
                   this.hasSavedSession = false;
+                  this.recoveryInProgress = false;
                   this.status = 'disconnected';
-                  this.lastError = 'WhatsApp disconnected. Please pair again.';
+                  this.failureCategory = 'auth_revoked';
+                  this.disconnectReason = `${classification.technicalReason} (backup restore failed)`;
+                  this.lastError =
+                    'Session could not be restored from backup and WhatsApp requires a fresh link. Pair again to reconnect.';
                   this.emitState();
                   this.sessionLifecycleListener?.onRevoked?.(this.lastError);
                 });
@@ -3041,15 +3174,17 @@ export class BaileysManager {
 
           await this.backupCurrentSession({
             markExpired: true,
-            reason: 'Removed from WhatsApp on phone — code needed',
+            reason: classification.technicalReason,
           });
           await this.wipeAuthDir();
           this.status = 'disconnected';
+          this.recoveryInProgress = false;
+          this.nextRetryAt = null;
           this.removedFromPhone = true;
           this.pairingCode = null;
           this.pairingTargetPhone = null;
           this.pairingConfirmedByServer = false;
-          this.lastError = 'WhatsApp disconnected. Please pair again.';
+          this.lastError = classification.userMessage;
           this.hasSavedSession = false;
           this.emitState();
           this.sessionLifecycleListener?.onRevoked?.(this.lastError);
@@ -3058,19 +3193,26 @@ export class BaileysManager {
         }
 
         if (shouldReconnect) {
-          const delayMs = Math.min(30_000, 1500 * Math.pow(2, Math.min(this.reconnectAttempts, 5)));
+          const delayMs = computeReconnectBackoffMs(this.reconnectAttempts, {
+            baseMs: 1500,
+            maxMs: 60_000,
+            jitterRatio: 0.25,
+          });
           this.reconnectAttempts += 1;
           this.status = 'connecting';
+          this.recoveryInProgress = true;
+          this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
           this.lastError =
             statusCode === DisconnectReason.restartRequired
               ? null
-              : 'Reconnecting to WhatsApp...';
+              : classification.userMessage;
           this.emitState();
           this.clearTimers();
           const stillWaitingForPairingQr = Boolean(
             options.mode === 'pairing' && this.pendingPairingPhone && this.pendingPairingReject
           );
           this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
             if (this.disposed) return;
             if (mySeq === this.sessionSeq && !this.manualDisconnect) {
               void this.startSocket(
@@ -3082,7 +3224,9 @@ export class BaileysManager {
           }, delayMs);
         } else if (!this.manualDisconnect) {
           this.status = 'disconnected';
-          this.lastError = 'WhatsApp connection paused. Tap Reconnect.';
+          this.recoveryInProgress = false;
+          this.nextRetryAt = null;
+          this.lastError = classification.userMessage;
           this.emitState();
           this.settlePendingPairingError(new Error(this.lastError));
         }
@@ -3093,6 +3237,9 @@ export class BaileysManager {
       if (mySeq !== this.sessionSeq) return;
 
       // Index all incoming/appended messages & sender display names
+      if (type === 'notify' && messages.length > 0) {
+        this.lastMessageProcessedAt = new Date().toISOString();
+      }
       for (const m of messages) {
         this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, false);
@@ -6819,24 +6966,24 @@ export class BaileysManager {
     text: string
   ): Promise<void> {
     const chatJid = msg.key?.remoteJid || '';
+    const msgId = msg.key?.id || '';
     if (!chatJid) return;
+    if (msgId && this.autoReplyHandledMsgIds.has(msgId)) return;
+
     const isGroupChat = chatJid.endsWith('@g.us');
     let isOwnerTagged = false;
     let isReplyToOwner = false;
 
     if (isGroupChat && !msg.key?.fromMe) {
       const ownerJids = new Set<string>();
-      const ownerUsers = new Set<string>();
       for (const raw of [
         sock.user?.id,
         (sock.user as { lid?: string } | undefined)?.lid,
       ]) {
-        const norm = normalizeOwnerDmJid(raw);
-        if (norm) {
-          ownerJids.add(norm);
-          const user = norm.split('@')[0];
-          if (user) ownerUsers.add(user);
-        }
+        const norm = normalizeParticipantId(normalizeOwnerDmJid(raw) || raw);
+        if (norm) ownerJids.add(norm);
+        const dmNorm = normalizeOwnerDmJid(raw);
+        if (dmNorm) ownerJids.add(dmNorm);
       }
 
       const quotedCtx = extractQuotedContext(msg.message);
@@ -6846,29 +6993,17 @@ export class BaileysManager {
       if (storedOriginal?.key?.fromMe) {
         isReplyToOwner = true;
       } else {
-        const quotedParticipant = normalizeOwnerDmJid(quotedCtx.participant ?? undefined);
-        if (quotedParticipant && ownerJids.has(quotedParticipant)) {
+        const quotedRaw = quotedCtx.participant ?? undefined;
+        const quotedNorm = normalizeParticipantId(normalizeOwnerDmJid(quotedRaw) || quotedRaw);
+        const quotedDm = normalizeOwnerDmJid(quotedRaw);
+        if ((quotedNorm && ownerJids.has(quotedNorm)) || (quotedDm && ownerJids.has(quotedDm))) {
           isReplyToOwner = true;
         }
       }
 
+      // Strictly use WhatsApp's actual mentionedJid participant IDs — NEVER text-only @ matching
       const mentionedJids = extractMentionedJids(msg.message);
-      for (const rawMention of mentionedJids) {
-        const norm = normalizeOwnerDmJid(rawMention);
-        if (norm && ownerJids.has(norm)) {
-          isOwnerTagged = true;
-          break;
-        }
-      }
-      if (!isOwnerTagged && text && ownerUsers.size > 0) {
-        for (const user of ownerUsers) {
-          const escaped = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          if (new RegExp(`@${escaped}(?!\\d)`).test(text)) {
-            isOwnerTagged = true;
-            break;
-          }
-        }
-      }
+      isOwnerTagged = isBotMentionedInJids(mentionedJids, ownerJids);
     }
 
     const hit = matchAutoReplyRule({
@@ -6881,6 +7016,25 @@ export class BaileysManager {
       cooldownMap: this.autoReplyCooldowns,
     });
     if (!hit) return;
+
+    // Prevent duplicate auto-replies in the same message (including across multiple admin bots)
+    if (msgId) {
+      this.autoReplyHandledMsgIds.add(msgId);
+      if (this.autoReplyHandledMsgIds.size > 1500) {
+        const oldest = this.autoReplyHandledMsgIds.values().next().value;
+        if (oldest) this.autoReplyHandledMsgIds.delete(oldest);
+      }
+      if (isGroupChat) {
+        const elected = await claimRandomGroupAction({
+          groupJid: chatJid,
+          kind: 'autoreply',
+          eventKey: `${msgId}:${hit.rule.id}`,
+          ownerUid: this.ownerUid,
+          maxJitterMs: 250,
+        });
+        if (!elected) return;
+      }
+    }
 
     this.autoReplyCooldowns.set(hit.cooldownKey, Date.now());
     if (this.autoReplyCooldowns.size > 2000) {

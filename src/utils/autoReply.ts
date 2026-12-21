@@ -1,5 +1,6 @@
 export type AutoReplyMatchMode = 'contains' | 'exact' | 'starts_with' | 'similar';
 export type AutoReplyScope = 'all' | 'direct' | 'groups';
+export type AutoReplyGroupMode = 'everyone' | 'mentioned_only' | 'both';
 
 export interface AutoReplyRule {
   id: string;
@@ -9,6 +10,13 @@ export interface AutoReplyRule {
   similarityPercent: number;
   reply: string;
   scope: AutoReplyScope;
+  /**
+   * Explicit group reply mode:
+   * - 'everyone': reply to ordinary group messages matching the trigger (even if someone else is @mentioned)
+   * - 'mentioned_only': reply in groups ONLY when the bot account JID/LID is genuinely in mentionedJid
+   * - 'both': reply to ordinary group messages AND when the bot is mentioned
+   */
+  groupReplyMode?: AutoReplyGroupMode;
   /** Group filter: only reply in groups when the owner is @tagged (can combine with groupOnlyWhenReplied) */
   groupOnlyWhenTagged?: boolean;
   /** Group filter: only reply in groups when someone replies to the owner's message */
@@ -63,7 +71,66 @@ export const DEFAULT_AUTO_REPLY_CONFIG: AutoReplyConfig = {
   rules: [],
 };
 
-const BOT_COMMAND_RE = /^(?:\.(?:menu|send|sticker|antisticker|tagall|tag\s+all|open)|open)(?:\s|$)/i;
+const BOT_COMMAND_RE =
+  /^(?:\.(?:menu|ping|uptime|owner|signature|share|plans|expire|ai|read|send|sticker|antisticker|tagall|tag\s+all|open|link|groupinfo|profile|pin|del|admins|schedules|cancel_schedule|kick|add|promote|demote|lock|unlock|warnlimit|warn|warns|clearwarns|resetwarns|spam|stop_spam|anti_status)|open)(?:\s|$)/i;
+
+/**
+ * Normalizes a WhatsApp JID or LID to its canonical `user@server` form (stripping device suffix `:N`).
+ */
+export function normalizeParticipantId(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || !trimmed.includes('@')) return null;
+  const [userPart, serverPart] = trimmed.split('@');
+  const bareUser = userPart.split(':')[0]?.trim();
+  const bareServer = serverPart?.trim();
+  if (!bareUser || !bareServer) return null;
+  return `${bareUser}@${bareServer}`;
+}
+
+/**
+ * Strict participant-ID check against WhatsApp's actual `mentionedJid` array.
+ * NEVER falls back to plain-text `@name` or `@all` matching so messages like
+ * "Wassup @Awoyinfa Solomon" or "Wassup @all" never falsely match the bot.
+ */
+export function isBotMentionedInJids(
+  mentionedJids: readonly string[] | null | undefined,
+  botIdentityJids: Iterable<string>
+): boolean {
+  if (!mentionedJids || mentionedJids.length === 0) return false;
+  const normalizedBotSet = new Set<string>();
+  for (const id of botIdentityJids) {
+    const norm = normalizeParticipantId(id);
+    if (norm) normalizedBotSet.add(norm);
+  }
+  if (normalizedBotSet.size === 0) return false;
+
+  for (const rawMention of mentionedJids) {
+    const norm = normalizeParticipantId(rawMention);
+    if (norm && normalizedBotSet.has(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves the effective group reply mode while preserving backward compatibility
+ * with rules that only specify `groupOnlyWhenTagged` / `groupOnlyWhenReplied`.
+ */
+export function resolveGroupReplyMode(rule: Pick<AutoReplyRule, 'groupReplyMode' | 'groupOnlyWhenTagged' | 'groupOnlyWhenReplied'>): AutoReplyGroupMode {
+  if (
+    rule.groupReplyMode === 'everyone' ||
+    rule.groupReplyMode === 'mentioned_only' ||
+    rule.groupReplyMode === 'both'
+  ) {
+    return rule.groupReplyMode;
+  }
+  if (rule.groupOnlyWhenTagged) {
+    return 'mentioned_only';
+  }
+  return 'everyone';
+}
 
 // Lightweight WhatsApp shorthand / intent families for smarter "touch of AI" matching
 const SYNONYM_FAMILIES: string[][] = [
@@ -289,6 +356,25 @@ export function sanitizeAutoReplyRule(
       : fallbackId || `ar-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   const applyGroupFilters = scope !== 'direct';
+  let groupReplyMode: AutoReplyGroupMode | undefined;
+  let groupOnlyWhenTagged = applyGroupFilters ? Boolean(raw.groupOnlyWhenTagged) : false;
+  const groupOnlyWhenReplied = applyGroupFilters ? Boolean(raw.groupOnlyWhenReplied) : false;
+
+  if (applyGroupFilters) {
+    if (
+      raw.groupReplyMode === 'everyone' ||
+      raw.groupReplyMode === 'mentioned_only' ||
+      raw.groupReplyMode === 'both'
+    ) {
+      groupReplyMode = raw.groupReplyMode;
+      // Keep legacy flag aligned with explicit mode
+      groupOnlyWhenTagged = groupReplyMode === 'mentioned_only';
+    } else if (groupOnlyWhenTagged) {
+      groupReplyMode = 'mentioned_only';
+    } else {
+      groupReplyMode = 'everyone';
+    }
+  }
 
   return {
     id,
@@ -298,8 +384,9 @@ export function sanitizeAutoReplyRule(
     similarityPercent: clampSimilarityPercent(raw.similarityPercent),
     reply,
     scope,
-    groupOnlyWhenTagged: applyGroupFilters ? Boolean(raw.groupOnlyWhenTagged) : false,
-    groupOnlyWhenReplied: applyGroupFilters ? Boolean(raw.groupOnlyWhenReplied) : false,
+    ...(applyGroupFilters && groupReplyMode ? { groupReplyMode } : {}),
+    groupOnlyWhenTagged,
+    groupOnlyWhenReplied,
     cooldownSeconds: clampCooldownSeconds(raw.cooldownSeconds),
     caseSensitive: Boolean(raw.caseSensitive),
   };
@@ -534,11 +621,20 @@ export function matchAutoReplyRule(params: {
     if (rule.scope === 'direct' && isGroup) continue;
     if (rule.scope === 'groups' && !isGroup) continue;
 
-    // Optional group-only filter: only reply when tagged and/or replying to owner's message
-    if (isGroup && (rule.groupOnlyWhenTagged || rule.groupOnlyWhenReplied)) {
-      const taggedMatch = Boolean(rule.groupOnlyWhenTagged && params.isOwnerTagged);
-      const replyMatch = Boolean(rule.groupOnlyWhenReplied && params.isReplyToOwner);
-      if (!taggedMatch && !replyMatch) continue;
+    // Group reply filtering:
+    // - 'everyone' / 'both': allow ordinary group messages (even when someone else is mentioned)
+    // - 'mentioned_only': require genuine bot mention in mentionedJid (or reply-to-owner if enabled)
+    // - 'groupOnlyWhenReplied' alone: require reply to owner
+    if (isGroup) {
+      const groupMode = resolveGroupReplyMode(rule);
+      const taggedRequired = groupMode === 'mentioned_only';
+      const repliedRequired = Boolean(rule.groupOnlyWhenReplied);
+
+      if (taggedRequired || repliedRequired) {
+        const taggedMatch = Boolean(taggedRequired && params.isOwnerTagged);
+        const replyMatch = Boolean(repliedRequired && params.isReplyToOwner);
+        if (!taggedMatch && !replyMatch) continue;
+      }
     }
 
     const cooldownKey = `${chatJid}::${rule.id}`;

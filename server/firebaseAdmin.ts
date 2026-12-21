@@ -218,7 +218,11 @@ function initAdminResources(): void {
     return;
   }
 
-  const rawServiceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
+  const rawServiceAccount = (
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_SERVICE_ACCOUNT ||
+    ''
+  ).trim();
   const gacPath = process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim();
 
   if (rawServiceAccount) {
@@ -301,6 +305,31 @@ export function getAuthHealth() {
   const expectedProjectId = getEffectiveProjectId();
   const activeProjectId =
     (adminApp?.options?.projectId as string | undefined) || expectedProjectId;
+  const rawEnv = (
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.FIREBASE_SERVICE_ACCOUNT ||
+    ''
+  ).trim();
+  const gacEnvPresent = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
+  let keyPresence = {
+    projectIdPresent: false,
+    clientEmailPresent: false,
+    privateKeyPemValid: false,
+  };
+  if (rawEnv) {
+    try {
+      const parsed = parseServiceAccountEnv(rawEnv);
+      keyPresence = {
+        projectIdPresent: Boolean(parsed.project_id || parsed.projectId),
+        clientEmailPresent: Boolean(parsed.client_email || parsed.clientEmail),
+        privateKeyPemValid: Boolean(
+          (parsed.private_key || parsed.privateKey || '').includes('BEGIN PRIVATE KEY')
+        ),
+      };
+    } catch {
+      // Safe: never log or return raw credential strings
+    }
+  }
   return {
     projectId: activeProjectId,
     expectedProjectId,
@@ -311,6 +340,11 @@ export function getAuthHealth() {
     credentialsSource: adminCredentialsSource,
     errorStage: adminInitErrorStage,
     adminStatusMessage: adminConfigError,
+    diagnostics: {
+      serviceAccountEnvPresent: Boolean(rawEnv),
+      gacEnvPresent,
+      ...keyPresence,
+    },
   };
 }
 

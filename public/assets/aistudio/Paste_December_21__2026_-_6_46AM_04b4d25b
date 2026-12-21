@@ -1,0 +1,1043 @@
+PHANTOM – MASTER IMPLEMENTATION PROMPT
+
+Complete System Improvements, Reliability, Storage, Synchronization, Scalability & User Experience
+
+You are working on the existing PHANTOM project in Google AI Studio.
+
+Your responsibility is to inspect the entire existing codebase, understand how every feature currently works, and implement the following requirements without destroying, replacing or simplifying existing working features.
+
+This is an existing project, NOT a request to build a new application.
+
+IMPORTANT IMPLEMENTATION RULES
+
+- Inspect existing files before modifying anything.
+- Preserve all existing commands, UI, branding, security, database structures and working features.
+- Do not create duplicate systems where existing modules can be extended.
+- Do not remove existing functionality to make implementation easier.
+- Do not claim a feature works without testing it.
+- Make complete, compatible changes across frontend, backend, database and WhatsApp workers.
+- Run builds, TypeScript checks and relevant tests after implementation.
+- Report every modified file, test result and unfinished task.
+
+---
+
+1. WHATSAPP CONNECTION MUST BE RELIABLE
+
+This is one of the highest-priority requirements.
+
+Currently, a user's WhatsApp can suddenly stop working even when the user has not disconnected it manually.
+
+For example, a user may still see their WhatsApp showing recent activity on their phone, while PHANTOM reports that the bot has stopped.
+
+This must be investigated and corrected.
+
+Required behaviour
+
+1. A WhatsApp bot must not be deliberately disconnected because of an ordinary Railway restart, redeployment, temporary internet failure or worker crash.
+2. Only an explicit user disconnect, licence termination, or genuine WhatsApp authentication revocation should end the connection permanently.
+3. Temporary failures must trigger automatic recovery.
+4. Every licensed user's bot must have independent reconnection management.
+5. The reconnection process must continue even when the user's phone is switched off, provided WhatsApp's linked-device session remains valid.
+6. Restore the previous session from encrypted backups when necessary.
+7. Do not request a new QR code unnecessarily.
+8. Do not create duplicate workers for one WhatsApp account.
+
+Automatic recovery system
+
+Implement:
+
+- Persistent worker supervision.
+- Exponential backoff with jitter.
+- Connection health monitoring.
+- Stale worker lease detection.
+- Automatic worker takeover.
+- Session backup verification.
+- Automatic session restoration.
+- Reconnection queues.
+- Recovery after server restarts.
+- Periodic health checks.
+- Connection failure classification.
+
+Do not repeatedly reconnect aggressively when WhatsApp has explicitly revoked authentication.
+
+Connection monitoring
+
+Monitor every licensed session independently.
+
+If a session becomes disconnected:
+
+- Record the actual reason.
+- Attempt recovery.
+- Track retry attempts.
+- Track the last successful connection.
+- Track the last successful message-processing event.
+- Alert the user if recovery fails.
+
+User-facing explanation
+
+When a user returns to PHANTOM, show the actual reason their bot stopped.
+
+Examples:
+
+- Temporary network interruption.
+- WhatsApp authentication revoked.
+- Session backup unavailable.
+- Worker restart.
+- Licence expired.
+- WhatsApp service unavailable.
+- Recovery currently in progress.
+
+Never simply display "Bot stopped" without an explanation.
+
+Important: Do not promise impossible 100% uptime. Design for automatic recovery and explain failures that require user intervention.
+
+---
+
+2. GROUP SETTINGS – CLEAR ON/OFF SWITCHES
+
+All group protection settings must use visible switches.
+
+Currently, it is difficult to identify which settings are enabled.
+
+Replace unclear bulk ON/OFF controls with proper switches.
+
+Appearance
+
+- Green = ON.
+- Red = OFF.
+- Switch moves left and right.
+- Current state must always be visible.
+- Update the interface immediately when a setting changes.
+
+Apply this to:
+
+- Anti-link.
+- Anti-spam.
+- Anti-bot.
+- Anti-status.
+- Anti-delete.
+- Anti-edit.
+- Auto-react.
+- Welcome messages.
+- Goodbye messages.
+- Other existing group protections.
+
+Bulk actions must also have clear visual states.
+
+Do not remove individual controls.
+
+Every switch must save its state to Firestore and synchronize across all administrators.
+
+---
+
+3. AUTO-REPLY – CORRECT GROUP AND PRIVATE REPLY LOGIC
+
+The existing auto-reply system is not reliably responding in groups according to the selected settings.
+
+Fix the actual backend matching and message-processing logic, not just the interface.
+
+Private chat
+
+Preserve existing 1-to-1 auto-reply behaviour.
+
+Group chat
+
+Allow configuration for:
+
+- Everyone.
+- Mentioned users only.
+- Both everyone and mentioned users.
+
+The selected configuration must actually control the bot's responses.
+
+Mention detection
+
+Use WhatsApp's actual mention participant IDs ("mentionedJid"), not text-only matching.
+
+Examples:
+
+Case A: Everyone
+
+If the setting is Everyone, respond to ordinary group messages whether or not somebody is mentioned.
+
+Case B: Mentioned users only
+
+Respond only when the bot's actual WhatsApp JID appears in the message's mention participant IDs.
+
+Case C: Both
+
+Respond to ordinary group messages and messages mentioning the bot.
+
+Important mention examples
+
+These messages must be interpreted correctly:
+
+- "Wassup @Awoyinfa Solomon"
+- "Wassup @all"
+- "Wassup @someone"
+
+Do not assume that seeing an @ symbol means the bot was mentioned.
+
+Check the actual participant IDs.
+
+If another person is mentioned, do not treat that as a mention of the bot.
+
+If the bot is mentioned, the mention-only mode must recognize it.
+
+If Everyone mode is selected, the bot must still respond even when somebody else is mentioned.
+
+Additional requirements
+
+- Respect existing auto-reply rules.
+- Preserve conflict detection.
+- Prevent duplicate responses.
+- Ensure group and private configurations remain separate.
+- Ensure settings survive restarts.
+- Test all three group modes using real message-event fixtures.
+
+---
+
+4. SHOW GROUP SETTINGS BEFORE OPENING A GROUP
+
+The Groups page should show the current configuration of every group directly on its group card.
+
+Users should not have to open groups individually to discover which protections are active.
+
+Group cards
+
+Display:
+
+- Group name.
+- Connection status.
+- Anti-link status.
+- Anti-spam status.
+- Anti-edit status.
+- Anti-delete status.
+- Anti-bot status.
+- Welcome status.
+- Auto-reply status.
+- Other important existing settings.
+
+Use green ON and red OFF indicators.
+
+The indicators must update when any administrator changes a setting.
+
+Allow users to open the group for its full configuration.
+
+Ensure this remains efficient when a user manages many groups.
+
+Use pagination or lazy loading where appropriate.
+
+---
+
+5. FIRESTORE PERSISTENCE AND MULTI-ADMIN SYNCHRONIZATION
+
+This requirement applies to the entire PHANTOM application.
+
+Every important user setting must be permanently stored in Firestore.
+
+It must not matter whether the setting was changed through:
+
+- The website.
+- A WhatsApp command.
+- An administrator action.
+- An automation.
+- Another connected administrator's dashboard.
+
+The change must be persisted and synchronized.
+
+Store the following
+
+User configuration
+
+- Account preferences.
+- Bot settings.
+- User-specific automation.
+- Notification preferences.
+- Other existing account configurations.
+
+Group configuration
+
+- Anti-link.
+- Anti-spam.
+- Anti-edit.
+- Anti-delete.
+- Anti-bot.
+- Auto-react.
+- Welcome and goodbye.
+- Auto-replies.
+- Warning limits.
+- Group-specific rules.
+
+Moderation
+
+- Actual warnings.
+- Violation history.
+- Punishment history.
+- Admin actions.
+- Member moderation records.
+
+System records
+
+- Licences.
+- Subscriptions.
+- Session metadata.
+- Recovery state.
+- Notifications.
+- Automation configurations.
+
+Important warning rules
+
+Never create artificial warnings.
+
+Never assign warnings to users who have not violated any rule.
+
+Each warning must belong to:
+
+- The correct account.
+- The correct group.
+- The actual offending member.
+- The actual violation.
+- The administrator or automated system responsible.
+
+Multi-admin operation
+
+Example:
+
+1. Admin A warns a member.
+2. The warning is saved to Firestore.
+3. Admin B immediately sees the updated warning.
+4. Admin B cannot accidentally duplicate the same warning event.
+5. Every dashboard displays consistent information.
+
+Single administrator execution
+
+When several administrators are connected, elect only one administrator/worker to execute each group event.
+
+Use atomic Firestore transactions, unique event IDs and distributed claims.
+
+Prevent duplicate:
+
+- Welcome messages.
+- Goodbye messages.
+- Warnings.
+- Kicks.
+- Auto-replies.
+- Auto-reactions.
+- Anti-edit actions.
+- Anti-delete actions.
+
+Warning-limit enforcement
+
+If the group administrator sets the warning limit to 3:
+
+- Warning 1: 1/3.
+- Warning 2: 2/3.
+- Warning 3: Apply the configured punishment.
+
+If the limit is 4, use 4.
+
+Never hardcode a warning limit.
+
+Ensure every administrator sees the same warning history and current count.
+
+Security
+
+Enforce authorization on the backend.
+
+A normal user must never be able to modify another customer's settings.
+
+Only authorized administrators may change group configurations.
+
+Preserve PHANTOM's existing Super Admin identity:
+
+"solvatechofficial@gmail.com"
+
+Super Admin privileges must be checked server-side, never through frontend email checks alone.
+
+---
+
+6. STORAGE ARCHITECTURE – RAILWAY MUST BE REPLACEABLE
+
+This is a critical architectural requirement.
+
+PHANTOM must never depend on Railway's local filesystem for permanent information.
+
+We may move away from Railway at any time.
+
+Therefore, all important data must remain accessible independently of Railway.
+
+Do not make Railway the permanent database or permanent file-storage location.
+
+A. Firebase Firestore
+
+Use Firestore for structured information:
+
+- User accounts and profiles.
+- Group configurations.
+- User settings.
+- Warnings.
+- Moderation history.
+- Subscriptions.
+- Licences.
+- Automation configurations.
+- Admin synchronization.
+- Session metadata.
+- Notification records.
+- Recovery references.
+
+B. Backblaze B2
+
+Use the existing Backblaze B2 integration for large files and persistent object storage.
+
+Bucket:
+
+"phantom-sessions"
+
+Use B2 for:
+
+- Encrypted Baileys authentication backups.
+- Session archives.
+- Recovery snapshots.
+- Media files.
+- Persistent attachments.
+- Large Vault objects, subject to the application's retention and privacy policies.
+
+Use the existing S3-compatible storage provider.
+
+Do not create an unnecessary second storage architecture.
+
+Keep encryption enabled for sensitive WhatsApp session backups.
+
+C. Railway
+
+Railway is currently the hosting and processing environment.
+
+It must only handle:
+
+- Running the Express application.
+- Running Baileys workers.
+- Processing messages.
+- Executing commands.
+- Running scheduled jobs.
+- Handling WebSockets.
+- Temporary runtime operations.
+
+Temporary local files may exist during processing, but they must never be the only copy of important information.
+
+D. Portability
+
+Build the application so another hosting provider can replace Railway.
+
+Requirements:
+
+- Configurable public application URL.
+- Configurable server port.
+- Environment-based configuration.
+- No Railway-specific permanent storage dependency.
+- No hardcoded Railway hostname.
+- No reliance on Railway internal networking.
+- No local-only session ownership.
+- Portable worker supervision.
+- Portable job scheduling.
+- External database and object-storage access.
+
+The current Railway address may be used as the current deployment URL, but it must not be hardcoded throughout the codebase.
+
+Changing hosting providers must not require changing the database or losing user information.
+
+If a permanent custom domain is configured later, allow APP_URL to be updated without rewriting application logic.
+
+---
+
+7. SCALABILITY AND FIRESTORE COST OPTIMIZATION – 300+ USERS
+
+PHANTOM must be designed for more than 300 registered users and must be capable of growing beyond that.
+
+Do not assume that Firestore can store unlimited activity without cost.
+
+The objective is to minimize unnecessary reads, writes, storage and network operations.
+
+What should NOT be saved repeatedly
+
+Do not permanently save every:
+
+- Incoming WhatsApp message.
+- Outgoing WhatsApp message.
+- Connection heartbeat.
+- Repeated online-status update.
+- Unchanged group setting.
+- Repeated worker health check.
+- Temporary processing event.
+
+Unless a specific feature genuinely requires it.
+
+What must be saved
+
+Save important state changes, such as:
+
+- User setting changes.
+- Actual warnings.
+- Actual moderation actions.
+- Licence changes.
+- Subscription changes.
+- Automation configuration changes.
+- Session backup metadata.
+- Recovery results.
+- Important security events.
+
+Firestore optimization
+
+Implement:
+
+1. Write only when data actually changes.
+2. Update individual fields rather than rewriting entire documents.
+3. Batch suitable database writes.
+4. Use pagination.
+5. Avoid unnecessary real-time listeners.
+6. Avoid repeated reads for identical settings.
+7. Cache frequently accessed group settings.
+8. Invalidate or refresh caches when settings change.
+9. Use appropriate indexes.
+10. Set retention policies for temporary records.
+11. Monitor Firestore reads, writes and storage.
+12. Avoid creating thousands of unnecessary documents for repetitive activity.
+
+Caching
+
+Load settings when a worker starts.
+
+Keep frequently accessed settings in memory or a suitable distributed cache.
+
+When an administrator changes a setting:
+
+- Persist it.
+- Publish an update.
+- Refresh affected workers.
+- Synchronize other administrator dashboards.
+
+Never allow a stale cache to override a newer Firestore configuration.
+
+Redis or equivalent
+
+Evaluate a suitable external queue/cache service for:
+
+- Job queues.
+- Temporary locks.
+- Worker coordination.
+- Rate limiting.
+- Reconnection scheduling.
+- High-frequency temporary state.
+
+Do not make Redis the permanent source of truth for user settings or warnings.
+
+Worker capacity
+
+Do not blindly set MAX_CONCURRENT_WORKERS to 300 or 500.
+
+Measure actual memory and CPU consumption.
+
+Use:
+
+- Bounded concurrency.
+- Worker queues.
+- Per-session isolation.
+- Backpressure.
+- Fair scheduling.
+- Automatic recovery.
+- Resource monitoring.
+
+The system must remain stable when many users reconnect simultaneously.
+
+Cost monitoring
+
+Provide an administrative overview of:
+
+- Firestore reads.
+- Firestore writes.
+- Firestore storage.
+- B2 storage usage.
+- B2 operation usage.
+- Active WhatsApp sessions.
+- Worker memory and CPU.
+- Queue depth.
+- Failed jobs.
+
+Never sacrifice critical persistence merely to reduce database costs.
+
+---
+
+8. RAILWAY RELIABILITY AND DEPLOYMENT
+
+Although Railway must be replaceable, it must work reliably while it remains the hosting provider.
+
+Inspect existing Railway configuration.
+
+Preserve:
+
+- Node.js 22 compatibility.
+- Existing build process.
+- Existing start process.
+- ffmpeg.
+- ffprobe.
+- ImageMagick.
+- WebSocket support.
+- Correct PORT binding.
+- HTTPS proxy handling.
+- Health checks.
+
+Important
+
+Do not allow:
+
+- A deployment to erase session backups.
+- A restart to erase user settings.
+- A worker crash to erase schedules.
+- An application restart to reset warnings.
+- A temporary outage to permanently disconnect licensed users.
+
+Implement graceful shutdown:
+
+- Stop accepting new jobs.
+- Finish or safely release current jobs.
+- Persist important state.
+- Release worker leases.
+- Close connections appropriately.
+
+Implement startup recovery:
+
+- Validate external storage.
+- Load session metadata.
+- Recover eligible active sessions.
+- Resume pending jobs safely.
+- Reconcile expired worker leases.
+
+Add a health endpoint that reports service readiness without exposing secrets.
+
+Do not confuse an HTTP health check with proof that every WhatsApp bot is connected.
+
+---
+
+9. NOTIFICATIONS – REAL DEVICE NOTIFICATIONS
+
+Implement genuine browser and device notifications.
+
+Do not create notification buttons that merely display instructions.
+
+Android and Chrome
+
+Use the actual browser notification permission flow.
+
+- Request permission following a user action.
+- Register a service worker.
+- Support Web Push.
+- Save push subscriptions securely.
+- Send notifications from the backend.
+- Handle notification clicks.
+- Navigate to the appropriate PHANTOM page.
+
+The user should tap Enable Notifications and receive the actual browser permission prompt.
+
+iOS
+
+Support compatible iOS Home Screen web-app push notifications.
+
+Where supported:
+
+- Guide the user through the necessary Home Screen installation step.
+- Request permission from an eligible installed web app.
+- Register the push subscription.
+- Send real notifications.
+
+Do not pretend that iOS supports an API that it does not support.
+
+Notification preferences
+
+Allow users to control:
+
+- Bot disconnection.
+- Bot reconnection.
+- Licence expiry.
+- Payment status.
+- Important group events.
+- Admin announcements.
+- Security alerts.
+
+Do not send unnecessary duplicate notifications.
+
+---
+
+10. INSTALL PHANTOM – REAL ADD-TO-HOME-SCREEN EXPERIENCE
+
+The existing install experience must be improved.
+
+Do not merely tell users to install PHANTOM.
+
+Android and Chrome
+
+Use the actual "beforeinstallprompt" browser event where supported.
+
+Requirements:
+
+1. Capture the install event.
+2. Show an actual Install PHANTOM button.
+3. Trigger the browser's native installation prompt when tapped.
+4. Handle acceptance and dismissal.
+5. Detect when installation succeeds.
+6. Hide the installation button when already installed.
+
+Do not fabricate an installation event.
+
+iOS
+
+Because iOS Safari does not expose the same installation prompt API:
+
+- Detect iOS.
+- Provide a clear installation guide.
+- Explain the Share menu and Add to Home Screen process.
+- Do not display a fake install button.
+
+Other browsers
+
+Detect installation capability and provide an appropriate fallback.
+
+The installation feature must work on the actual production Railway URL and future custom domains.
+
+---
+
+11. SEO, META SEARCH AND SOCIAL PREVIEWS
+
+PHANTOM must display properly when its public URL is shared.
+
+Support:
+
+- WhatsApp.
+- Telegram.
+- Facebook.
+- X/Twitter.
+- Other Open Graph-compatible platforms.
+
+Metadata
+
+Implement:
+
+- Dynamic canonical URL.
+- Dynamic og:url.
+- og:title.
+- og:description.
+- og:site_name.
+- og:image.
+- og:image:width.
+- og:image:height.
+- og:image:type.
+- og:image:alt.
+- Twitter card metadata.
+- Twitter image.
+- JSON-LD WebApplication schema.
+
+Use a proper 1200 × 630 branded preview image.
+
+Search engine support
+
+Provide:
+
+- robots.txt.
+- sitemap.xml.
+- Canonical URLs.
+- Appropriate page titles.
+- Search-friendly descriptions.
+- Correct social preview image URLs.
+
+Do not expose private dashboard pages, account information, private groups, or user data to search engines.
+
+Hosting portability
+
+All public URLs must use the configured APP_URL or PUBLIC_SITE_URL.
+
+Never hardcode a Railway URL into metadata.
+
+The same implementation must work after moving to another hosting provider.
+
+---
+
+12. FIREBASE SERVICE ACCOUNT AND BACKBLAZE CONFIGURATION VALIDATION
+
+There is an existing problem where the service account variable has been added to Railway but the application still reports that Firebase Admin is not configured.
+
+Investigate the actual code.
+
+Do not simply tell the user to add the variable again.
+
+Check:
+
+- Whether FIREBASE_SERVICE_ACCOUNT_JSON is being read.
+- Whether the complete JSON object is supplied.
+- Whether quotation marks and newline characters are handled correctly.
+- Whether the JSON is parsed successfully.
+- Whether the private key is normalized correctly.
+- Whether the project ID matches phantom-platform-2026.
+- Whether Firebase Admin initializes only once.
+- Whether the service account has the required IAM permissions.
+- Whether the backend is accidentally using client Firebase configuration instead of Admin SDK credentials.
+
+Provide a safe diagnostic without printing private keys or secrets.
+
+Backblaze B2
+
+Validate:
+
+- Bucket name.
+- Endpoint.
+- Region.
+- Application Key ID.
+- Application Key.
+- Read/write permissions.
+- Backup upload.
+- Backup download.
+- Encryption and decryption.
+
+Ensure the existing B2 environment-variable naming is consistent.
+
+Support the project's existing variable names and any documented aliases needed for compatibility.
+
+Never silently fall back to mock storage in production.
+
+If storage is unavailable, display a clear administrative error and prevent operations that would lose session data.
+
+---
+
+13. EXISTING PHANTOM FEATURES MUST REMAIN WORKING
+
+Preserve the entire existing feature set.
+
+This includes:
+
+Authentication
+
+- Firebase Email/Password authentication.
+- Email verification.
+- Phone binding.
+- Unique full names.
+- Account suspension and reinstatement.
+- Super Admin and Admin authorization.
+
+WhatsApp
+
+- Baileys v7.
+- QR linking.
+- Pairing-code linking.
+- Multiple customer sessions.
+- Session backups.
+- Reconnection.
+- Live WebSocket updates.
+
+Commands
+
+Preserve all existing commands, including:
+
+.menu, .ping, .uptime, .owner, .signature, .share, .plans, .expire, .ai, .read, .tagall, .send, .sticker, .link, .groupinfo, .profile, .pin, .del, .admins, .schedules and .cancel_schedule.
+
+Group moderation
+
+Preserve:
+
+- .kick
+- .add
+- .promote
+- .demote
+- .lock
+- .unlock
+- .warnlimit
+- .warn
+- .warns
+- .clearwarns
+- .resetwarns
+- .spam
+- .stop_spam
+- .anti_status
+- Anti-link.
+- Anti-spam.
+- Anti-bot.
+- Anti-delete.
+- Anti-edit.
+- Welcome/goodbye.
+- Auto-react.
+
+Other existing features
+
+- Auto-reply.
+- Scheduling.
+- Status automation.
+- Vault.
+- Subscriptions.
+- Trials.
+- Payment orders.
+- Licence activation.
+- Admin panel.
+- Notifications.
+- Broadcasts.
+- PWA installation.
+
+Do not remove or rename existing commands unless a compatibility-preserving migration is necessary.
+
+---
+
+14. ADMIN DASHBOARD IMPROVEMENTS
+
+Ensure the Admin Panel provides accurate, synchronized information.
+
+Display:
+
+- Registered users.
+- Active licences.
+- Expired licences.
+- Active WhatsApp sessions.
+- Disconnected sessions.
+- Reconnecting sessions.
+- Failed recovery attempts.
+- Group moderation activity.
+- Actual warning counts.
+- Worker health.
+- Storage health.
+- Firestore usage.
+- B2 usage.
+- Notification delivery status.
+
+Every displayed number must come from real data.
+
+Do not generate artificial warning totals or fake active sessions.
+
+All administrators must see consistent information according to their permissions.
+
+---
+
+15. TESTING AND ACCEPTANCE REQUIREMENTS
+
+Do not declare completion because the application compiles.
+
+Run actual tests.
+
+WhatsApp recovery tests
+
+- Simulate a worker crash.
+- Simulate a Railway restart.
+- Simulate temporary network failure.
+- Restore a session from B2.
+- Verify that valid sessions reconnect.
+- Verify that revoked sessions are reported correctly.
+- Verify that duplicate workers cannot control one account.
+
+Group tests
+
+- Verify all ON/OFF switches.
+- Verify group cards display settings.
+- Verify settings synchronize.
+- Verify all auto-reply modes.
+- Verify actual mention JID detection.
+- Verify warning limits.
+- Verify one administrator executes each event.
+
+Persistence tests
+
+- Change a setting through the website.
+- Verify Firestore persistence.
+- Change the same setting through a WhatsApp command.
+- Verify synchronization.
+- Restart the application.
+- Verify the configuration remains unchanged.
+
+Scalability tests
+
+Simulate at least 300 user records and realistic concurrent workloads.
+
+Test:
+
+- Firestore read/write volume.
+- Cache invalidation.
+- Worker scheduling.
+- Concurrent reconnections.
+- Queue processing.
+- Memory consumption.
+- Duplicate event prevention.
+
+Do not claim that 300 simultaneous live WhatsApp connections are supported merely because 300 test accounts exist. Test the actual connection capacity separately.
+
+Storage tests
+
+- Upload an encrypted backup to B2.
+- Download it.
+- Decrypt it.
+- Restore a session.
+- Verify production fail-closed behaviour.
+- Verify no permanent data depends on Railway local disk.
+
+PWA tests
+
+- Android Chrome installation prompt.
+- Installed-state detection.
+- iOS installation guidance.
+- Android notification permission.
+- Supported iOS web-push permission.
+- Actual notification delivery.
+- Notification click navigation.
+
+SEO tests
+
+- Verify canonical URL.
+- Verify Open Graph metadata.
+- Verify 1200 × 630 preview image.
+- Verify robots.txt.
+- Verify sitemap.xml.
+- Verify Railway and alternative-host URL configuration.
+
+---
+
+16. FINAL IMPLEMENTATION REPORT
+
+After implementation, provide:
+
+1. All files inspected.
+2. All files modified.
+3. All new files created.
+4. Database changes.
+5. Firestore rules changes.
+6. Backblaze B2 changes.
+7. Railway configuration changes.
+8. New environment variables, if any.
+9. Security improvements.
+10. Build results.
+11. TypeScript results.
+12. Unit-test results.
+13. Integration-test results.
+14. Failed tests and their actual causes.
+15. Features that still need manual setup.
+16. Remaining deployment requirements.
+
+Never claim something was tested if it was only inspected.
+
+Never claim that a feature was deployed if it was only implemented in the repository.
+
+FINAL INSTRUCTION
+
+Implement all requirements as one coherent PHANTOM system.
+
+Prioritize:
+
+1. WhatsApp connection reliability.
+2. Permanent storage and recovery.
+3. Firestore synchronization.
+4. Correct group moderation and auto-reply.
+5. Multi-admin consistency.
+6. Scalability and cost optimization.
+7. Device installation and notifications.
+8. SEO and social sharing.
+
+Keep the existing PHANTOM branding, purple theme, navigation and all existing working features.
+
+MOST IMPORTANT: PHANTOM MUST BE PORTABLE.
+
+Railway is only the current hosting provider. We may move away from Railway at any time. No important customer information, account configuration, WhatsApp backup, licence, warning history or automation must depend on Railway's local storage.
+
+Firebase Firestore and Backblaze B2 must remain independently accessible so changing hosting providers does not mean rebuilding PHANTOM or losing its data.
+
+Inspect first. Implement carefully. Test everything. Report honestly.

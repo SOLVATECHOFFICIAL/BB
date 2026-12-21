@@ -61,14 +61,26 @@ export interface StorageConfigStatus {
 
 export type R2ConfigStatus = StorageConfigStatus;
 
+const storageMetrics = {
+  uploads: 0,
+  downloads: 0,
+  failures: 0,
+  lastSuccessAt: null as string | null,
+  lastErrorAt: null as string | null,
+};
+
+export function getStorageMetrics() {
+  return { ...storageMetrics };
+}
+
 function resolveB2Credentials(env: NodeJS.ProcessEnv) {
   const explicitEndpoint = env.B2_ENDPOINT?.trim() || '';
   const explicitRegion = env.B2_REGION?.trim() || '';
   const region = explicitRegion || extractB2Region(explicitEndpoint);
   const endpoint = buildB2Endpoint(region, explicitEndpoint);
-  const accessKeyId = (env.B2_KEY_ID || env.B2_ACCESS_KEY_ID || '').trim();
+  const accessKeyId = (env.B2_KEY_ID || env.B2_APPLICATION_KEY_ID || env.B2_ACCESS_KEY_ID || '').trim();
   const secretAccessKey = (env.B2_APPLICATION_KEY || env.B2_SECRET_ACCESS_KEY || '').trim();
-  const bucketName = env.B2_BUCKET_NAME?.trim() || '';
+  const bucketName = (env.B2_BUCKET_NAME || env.B2_BUCKET || '').trim();
 
   const missing: string[] = [];
   if (!endpoint) missing.push('B2_ENDPOINT (or B2_REGION)');
@@ -444,24 +456,32 @@ export class S3SessionStorageProvider implements SessionStorageProvider {
   }): Promise<StoredObjectInfo> {
     const sha256 = crypto.createHash('sha256').update(params.body).digest('hex');
     const metadata = { ...(params.metadata ?? {}), 'x-phantom-sha256': sha256 };
-    const result = await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucketName,
-        Key: params.key,
-        Body: params.body,
-        ContentType: params.contentType || 'application/json',
-        Metadata: metadata,
-      })
-    );
-    return {
-      key: params.key,
-      size: params.body.length,
-      etag: result.ETag || '',
-      contentType: params.contentType || 'application/json',
-      sha256,
-      lastModified: new Date().toISOString(),
-      metadata,
-    };
+    try {
+      const result = await this.client.send(
+        new PutObjectCommand({
+          Bucket: this.bucketName,
+          Key: params.key,
+          Body: params.body,
+          ContentType: params.contentType || 'application/json',
+          Metadata: metadata,
+        })
+      );
+      storageMetrics.uploads += 1;
+      storageMetrics.lastSuccessAt = new Date().toISOString();
+      return {
+        key: params.key,
+        size: params.body.length,
+        etag: result.ETag || '',
+        contentType: params.contentType || 'application/json',
+        sha256,
+        lastModified: new Date().toISOString(),
+        metadata,
+      };
+    } catch (err) {
+      storageMetrics.failures += 1;
+      storageMetrics.lastErrorAt = new Date().toISOString();
+      throw err;
+    }
   }
 
   public async getObject(key: string): Promise<StoredObjectData | null> {
@@ -473,6 +493,8 @@ export class S3SessionStorageProvider implements SessionStorageProvider {
       const bytes = await result.Body.transformToByteArray();
       const body = Buffer.from(bytes);
       const sha256 = crypto.createHash('sha256').update(body).digest('hex');
+      storageMetrics.downloads += 1;
+      storageMetrics.lastSuccessAt = new Date().toISOString();
       return {
         body,
         info: {
@@ -488,6 +510,8 @@ export class S3SessionStorageProvider implements SessionStorageProvider {
     } catch (err) {
       const name = (err as { name?: string })?.name;
       if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      storageMetrics.failures += 1;
+      storageMetrics.lastErrorAt = new Date().toISOString();
       throw err;
     }
   }

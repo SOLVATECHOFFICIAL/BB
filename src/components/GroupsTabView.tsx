@@ -52,6 +52,7 @@ import {
   formatGroupAge,
 } from '../utils/groupSecurity';
 import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
+import { ToggleSwitch } from './ToggleSwitch';
 
 const STARTER_EMOJIS = [
   '🔥', '😂', '❤️', '👍', '😍',
@@ -75,6 +76,8 @@ interface GroupsTabViewProps {
   antiEditConfig: AntiEditConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
   groupSecurityConfig: GroupSecurityConfig;
+  autoReplyEnabled?: boolean;
+  autoReplyRuleCount?: number;
   actionError: string | null;
   onRefreshGroups: () => void;
   onFetchGroupDetails: (jid: string, forceRefresh?: boolean) => Promise<WhatsAppGroupSummary | null>;
@@ -172,6 +175,8 @@ export function GroupsTabView({
   antiEditConfig,
   groupGreetingsConfig,
   groupSecurityConfig,
+  autoReplyEnabled = false,
+  autoReplyRuleCount = 0,
   actionError,
   onRefreshGroups,
   onFetchGroupDetails,
@@ -198,6 +203,12 @@ export function GroupsTabView({
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
   const [showBulk, setShowBulk] = useState(false);
+  const GROUPS_PAGE_SIZE = 20;
+  const [visibleCount, setVisibleCount] = useState(GROUPS_PAGE_SIZE);
+
+  useEffect(() => {
+    setVisibleCount(GROUPS_PAGE_SIZE);
+  }, [searchQuery, groupFilter, groupSort]);
 
   const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
 
@@ -415,7 +426,7 @@ export function GroupsTabView({
         <div className="flex items-center gap-2">
           <div className="relative flex-1 min-w-0">
             <Search
-              className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -tranzinc-y-1/2 pointer-events-none"
+              className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
               aria-hidden="true"
             />
             <input
@@ -430,7 +441,7 @@ export function GroupsTabView({
 
           <div className="relative shrink-0">
             <ArrowUpDown
-              className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -tranzinc-y-1/2 pointer-events-none"
+              className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
               aria-hidden="true"
             />
             <select
@@ -492,42 +503,42 @@ export function GroupsTabView({
             <button
               type="button"
               onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#8B5CF6]/15 text-[#C4B5FD]"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
             >
               React ON
             </button>
             <button
               type="button"
               onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] text-zinc-400"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
             >
               React OFF
             </button>
             <button
               type="button"
               onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-medium rounded-lg bg-[#8B5CF6]/12 hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/25 transition-colors"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
             >
               Anti-Del ON
             </button>
             <button
               type="button"
               onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] text-zinc-400"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
             >
               Anti-Del OFF
             </button>
             <button
               type="button"
               onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-amber-500/15 text-amber-300"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
             >
               Anti-Edit ON
             </button>
             <button
               type="button"
               onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] text-zinc-400"
+              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
             >
               Anti-Edit OFF
             </button>
@@ -662,7 +673,7 @@ export function GroupsTabView({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3">
-          {sortedFilteredGroups.map((group) => {
+          {sortedFilteredGroups.slice(0, visibleCount).map((group) => {
             const sec =
               groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
             const reactOn = Boolean(config.groups[group.jid]?.enabled);
@@ -673,19 +684,22 @@ export function GroupsTabView({
                 groupGreetingsConfig.masterEnabled &&
                 groupGreetingsConfig.groups[group.jid]?.enabled
             );
+            const autoReplyOn = Boolean(autoReplyEnabled && autoReplyRuleCount > 0);
             const warnCount = Object.values(
               groupSecurityConfig.warnings[group.jid] ?? {}
             ).reduce((s, n) => s + n, 0);
 
-            const badges: Array<{ label: string; cls: string }> = [];
-            if (sec.antiLinkEnabled) badges.push({ label: 'Anti-Link', cls: 'text-rose-300' });
-            if (sec.antiSpamEnabled) badges.push({ label: 'Anti-Spam', cls: 'text-amber-300' });
-            if (sec.antiBotEnabled) badges.push({ label: 'Anti-Bot', cls: 'text-[#C4B5FD]' });
-            if (sec.antiStatusEnabled) badges.push({ label: 'Anti-Status', cls: 'text-[#C4B5FD]' });
-            if (delOn) badges.push({ label: 'Anti-Delete', cls: 'text-zinc-200' });
-            if (editOn) badges.push({ label: 'Anti-Edit', cls: 'text-zinc-200' });
-            if (greetingOn) badges.push({ label: 'Welcome', cls: 'text-[#A78BFA]' });
-            if (reactOn) badges.push({ label: 'Auto-React', cls: 'text-[#A78BFA]' });
+            const indicators: Array<{ label: string; on: boolean }> = [
+              { label: 'Anti-Link', on: Boolean(sec.antiLinkEnabled) },
+              { label: 'Anti-Spam', on: Boolean(sec.antiSpamEnabled) },
+              { label: 'Anti-Edit', on: editOn },
+              { label: 'Anti-Delete', on: delOn },
+              { label: 'Anti-Bot', on: Boolean(sec.antiBotEnabled) },
+              { label: 'Anti-Status', on: Boolean(sec.antiStatusEnabled) },
+              { label: 'Welcome', on: greetingOn },
+              { label: 'Auto-React', on: reactOn },
+              { label: 'Auto-Reply', on: autoReplyOn },
+            ];
 
             return (
               <button
@@ -693,11 +707,20 @@ export function GroupsTabView({
                 type="button"
                 data-testid={`group-card-${group.jid}`}
                 onClick={() => setSelectedJid(group.jid)}
-                className="w-full text-left rounded-2xl bg-[#12121A] hover:bg-[#181824] border border-white/[0.08]/75 hover:border-[#8B5CF6]/35 p-4 transition-all flex items-center gap-4 group"
+                className="w-full text-left rounded-2xl bg-[#12121A] hover:bg-[#181824] border border-white/[0.08]/75 hover:border-[#8B5CF6]/35 p-4 transition-all flex items-start gap-4 group"
               >
-                <GroupAvatar group={group} size="md" />
+                <div className="relative shrink-0">
+                  <GroupAvatar group={group} size="md" />
+                  <span
+                    aria-hidden="true"
+                    title={connected ? 'Live' : 'Offline'}
+                    className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#12121A] ${
+                      connected ? 'bg-emerald-400' : 'bg-rose-500'
+                    }`}
+                  />
+                </div>
 
-                <div className="min-w-0 flex-1 space-y-1.5">
+                <div className="min-w-0 flex-1 space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <h2 className="text-[15px] font-semibold text-zinc-100 truncate leading-snug">
                       {group.subject}
@@ -721,28 +744,40 @@ export function GroupsTabView({
                     )}
                   </div>
 
-                  {badges.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pt-0.5 text-[11px] font-mono">
-                      {badges.map((b, idx) => (
-                        <span key={b.label} className="inline-flex items-center gap-2">
-                          {idx > 0 && (
-                            <span aria-hidden="true" className="text-zinc-700">
-                              ·
-                            </span>
-                          )}
-                          <span className={b.cls}>{b.label}</span>
-                        </span>
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-zinc-500">
-                      Tap to view details, automation &amp; protections
-                    </p>
-                  )}
+                  <div
+                    className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 pt-1"
+                    data-testid={`group-card-indicators-${group.jid}`}
+                  >
+                    {indicators.map((item) => (
+                      <span
+                        key={item.label}
+                        className={`inline-flex items-center justify-between gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-tight ${
+                          item.on
+                            ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                            : 'bg-rose-500/10 border-rose-500/25 text-rose-300/90'
+                        }`}
+                      >
+                        <span className="truncate">{item.label}</span>
+                        <span className="font-bold shrink-0">{item.on ? 'ON' : 'OFF'}</span>
+                      </span>
+                    ))}
+                  </div>
                 </div>
               </button>
             );
           })}
+
+          {sortedFilteredGroups.length > visibleCount && (
+            <div className="pt-1 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((prev) => prev + GROUPS_PAGE_SIZE)}
+                className="min-h-[40px] px-5 py-2 text-xs font-semibold rounded-xl bg-[#12121A] hover:bg-[#181824] border border-white/[0.12] hover:border-[#8B5CF6]/45 text-[#C4B5FD] transition-colors tabular-nums"
+              >
+                Show more groups ({sortedFilteredGroups.length - visibleCount} remaining)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1024,18 +1059,13 @@ function GroupDetailsPage({
                 Reply/@
               </button>
             </div>
-            <button
-              type="button"
-              onClick={() => onUpdateAutoReact({ enabled: !autoReactConfig.enabled })}
-              aria-pressed={autoReactConfig.enabled}
-              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border ${
-                autoReactConfig.enabled
-                  ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                  : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-              }`}
-            >
-              {autoReactConfig.enabled ? 'ON' : 'OFF'}
-            </button>
+            <ToggleSwitch
+              checked={autoReactConfig.enabled}
+              onChange={(next) => onUpdateAutoReact({ enabled: next })}
+              label="Auto-React"
+              size="md"
+              testId="toggle-auto-react"
+            />
           </div>
         </div>
 
@@ -1054,19 +1084,14 @@ function GroupDetailsPage({
                 </p>
               </div>
             </div>
-            <button
-              type="button"
+            <ToggleSwitch
+              checked={greetingSettings.enabled && group.isAdmin && !claimedByOther}
               disabled={!group.isAdmin || claimedByOther || !groupGreetingsConfig.masterEnabled}
-              onClick={() => void onUpdateGreeting({ enabled: !greetingSettings.enabled })}
-              aria-pressed={greetingSettings.enabled}
-              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border disabled:opacity-45 disabled:cursor-not-allowed transition-colors ${
-                greetingSettings.enabled && group.isAdmin && !claimedByOther
-                  ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                  : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-              }`}
-            >
-              {greetingSettings.enabled ? 'ON' : 'OFF'}
-            </button>
+              onChange={(next) => void onUpdateGreeting({ enabled: next })}
+              label="Auto Welcome and Goodbye"
+              size="md"
+              testId="toggle-greetings-master"
+            />
           </div>
 
           {!groupGreetingsConfig.masterEnabled && (
@@ -1082,29 +1107,35 @@ function GroupDetailsPage({
 
           {group.isAdmin && !claimedByOther && (
             <div className="space-y-2.5 pt-1 border-t border-white/[0.07]">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setWelcomeOnDraft((v) => !v)}
-                  className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border transition-colors ${
-                    welcomeOnDraft
-                      ? 'bg-[#8B5CF6]/15 text-[#C4B5FD] border-[#8B5CF6]/35'
-                      : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-                  }`}
-                >
-                  Welcome {welcomeOnDraft ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setGoodbyeOnDraft((v) => !v)}
-                  className={`px-2.5 py-1 text-[11px] font-medium rounded-lg border transition-colors ${
-                    goodbyeOnDraft
-                      ? 'bg-[#8B5CF6]/15 text-[#C4B5FD] border-[#8B5CF6]/35'
-                      : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-                  }`}
-                >
-                  Goodbye {goodbyeOnDraft ? 'ON' : 'OFF'}
-                </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="inline-flex items-center gap-2 rounded-lg bg-[#12121A] border border-white/[0.08] px-2.5 py-1.5">
+                  <span className="text-[11px] font-medium text-zinc-300">Welcome</span>
+                  <ToggleSwitch
+                    checked={welcomeOnDraft}
+                    size="sm"
+                    disabled={!groupGreetingsConfig.masterEnabled}
+                    label="Welcome message"
+                    testId="toggle-welcome"
+                    onChange={(next) => {
+                      setWelcomeOnDraft(next);
+                      void onUpdateGreeting({ welcomeEnabled: next });
+                    }}
+                  />
+                </div>
+                <div className="inline-flex items-center gap-2 rounded-lg bg-[#12121A] border border-white/[0.08] px-2.5 py-1.5">
+                  <span className="text-[11px] font-medium text-zinc-300">Goodbye</span>
+                  <ToggleSwitch
+                    checked={goodbyeOnDraft}
+                    size="sm"
+                    disabled={!groupGreetingsConfig.masterEnabled}
+                    label="Goodbye message"
+                    testId="toggle-goodbye"
+                    onChange={(next) => {
+                      setGoodbyeOnDraft(next);
+                      void onUpdateGreeting({ goodbyeEnabled: next });
+                    }}
+                  />
+                </div>
                 <label className="ml-auto inline-flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
                   <span>Batch</span>
                   <input
@@ -1223,19 +1254,14 @@ function GroupDetailsPage({
                 <p className="text-xs font-semibold text-zinc-100">{item.title}</p>
                 <p className="text-[11px] text-zinc-400 leading-snug">{item.desc}</p>
               </div>
-              <button
-                type="button"
+              <ToggleSwitch
+                checked={item.on}
                 disabled={item.adminOnly && !group.isAdmin}
-                aria-pressed={item.on}
-                onClick={() => void onUpdateSecurity({ [item.key]: !item.on })}
-                className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
-                  item.on
-                    ? 'bg-rose-500 text-white border-rose-400'
-                    : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-                }`}
-              >
-                {item.on ? 'ON' : 'OFF'}
-              </button>
+                onChange={(next) => void onUpdateSecurity({ [item.key]: next })}
+                label={item.title}
+                size="md"
+                testId={`toggle-${item.key}`}
+              />
             </div>
           ))}
         </div>
@@ -1283,18 +1309,13 @@ function GroupDetailsPage({
                 Silently preserves deleted messages for your account only. Never warns or reposts.
               </p>
             </div>
-            <button
-              type="button"
-              aria-pressed={antiDeleteOn}
-              onClick={() => onUpdateAntiDelete(!antiDeleteOn)}
-              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 transition-colors ${
-                antiDeleteOn
-                  ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                  : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-              }`}
-            >
-              {antiDeleteOn ? 'ON' : 'OFF'}
-            </button>
+            <ToggleSwitch
+              checked={antiDeleteOn}
+              onChange={(next) => onUpdateAntiDelete(next)}
+              label="Anti-Delete"
+              size="md"
+              testId="toggle-anti-delete"
+            />
           </div>
 
           <div className="rounded-xl bg-[#0E0E15] border border-amber-500/20 p-3 flex items-start justify-between gap-3">
@@ -1307,18 +1328,13 @@ function GroupDetailsPage({
                 Silently saves original text before edits for owner inspection. Never warns or reposts.
               </p>
             </div>
-            <button
-              type="button"
-              aria-pressed={antiEditOn}
-              onClick={() => onUpdateAntiEdit(!antiEditOn)}
-              className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border shrink-0 ${
-                antiEditOn
-                  ? 'bg-amber-400 text-[#1F1402] border-amber-300'
-                  : 'bg-[#12121A] text-zinc-400 border-white/[0.08]'
-              }`}
-            >
-              {antiEditOn ? 'ON' : 'OFF'}
-            </button>
+            <ToggleSwitch
+              checked={antiEditOn}
+              onChange={(next) => onUpdateAntiEdit(next)}
+              label="Anti-Edit"
+              size="md"
+              testId="toggle-anti-edit"
+            />
           </div>
         </div>
       </section>

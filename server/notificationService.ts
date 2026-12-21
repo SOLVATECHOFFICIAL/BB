@@ -373,6 +373,114 @@ async function resolveTargetTokenDocs(params: {
   return Array.from(seen.entries()).map(([token, id]) => ({ id, token }));
 }
 
+export interface NotificationPreferences {
+  disconnects: boolean;
+  reconnects: boolean;
+  licenceExpiry: boolean;
+  payments: boolean;
+  groupEvents: boolean;
+  announcements: boolean;
+  securityAlerts: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  disconnects: true,
+  reconnects: true,
+  licenceExpiry: true,
+  payments: true,
+  groupEvents: true,
+  announcements: true,
+  securityAlerts: true,
+};
+
+const memoryNotificationPrefs = new Map<string, NotificationPreferences>();
+
+const pushDeliveryStats = {
+  attempted: 0,
+  sent: 0,
+  failed: 0,
+  removedInvalid: 0,
+  lastSentAt: null as string | null,
+  lastSkippedReason: null as string | null,
+};
+
+export function getPushDeliveryStats() {
+  return { ...pushDeliveryStats };
+}
+
+export function sanitizeNotificationPreferences(
+  raw: unknown,
+  fallback: NotificationPreferences = DEFAULT_NOTIFICATION_PREFERENCES
+): NotificationPreferences {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  return {
+    disconnects: typeof obj.disconnects === 'boolean' ? obj.disconnects : fallback.disconnects,
+    reconnects: typeof obj.reconnects === 'boolean' ? obj.reconnects : fallback.reconnects,
+    licenceExpiry: typeof obj.licenceExpiry === 'boolean' ? obj.licenceExpiry : fallback.licenceExpiry,
+    payments: typeof obj.payments === 'boolean' ? obj.payments : fallback.payments,
+    groupEvents: typeof obj.groupEvents === 'boolean' ? obj.groupEvents : fallback.groupEvents,
+    announcements: typeof obj.announcements === 'boolean' ? obj.announcements : fallback.announcements,
+    securityAlerts: typeof obj.securityAlerts === 'boolean' ? obj.securityAlerts : fallback.securityAlerts,
+  };
+}
+
+export function isNotificationTypeAllowedByPrefs(
+  type: string,
+  prefs: NotificationPreferences
+): boolean {
+  const t = String(type || '').toLowerCase();
+  if (t === 'push_test') return true;
+  if (t.includes('disconnect') || t.includes('revoked')) return prefs.disconnects;
+  if (t.includes('connect') || t.includes('reconnect')) return prefs.reconnects;
+  if (t.includes('license') || t.includes('licence') || t.includes('expir') || t.includes('trial')) return prefs.licenceExpiry;
+  if (t.includes('payment') || t.includes('order')) return prefs.payments;
+  if (t.includes('group') || t.includes('warn') || t.includes('moderat')) return prefs.groupEvents;
+  if (t.includes('broadcast') || t.includes('announcement')) return prefs.announcements;
+  if (t.includes('security') || t.includes('suspend')) return prefs.securityAlerts;
+  return true;
+}
+
+export async function getNotificationPreferences(uid: string): Promise<NotificationPreferences> {
+  if (!uid) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
+  const cached = memoryNotificationPrefs.get(uid);
+  const db = getAdminFirestore();
+  if (!db) return cached ? { ...cached } : { ...DEFAULT_NOTIFICATION_PREFERENCES };
+  try {
+    const snap = await db.collection('userBotConfigs').doc(uid).get();
+    const raw = snap.exists ? (snap.data()?.notificationPreferences as unknown) : undefined;
+    const prefs = sanitizeNotificationPreferences(raw, DEFAULT_NOTIFICATION_PREFERENCES);
+    memoryNotificationPrefs.set(uid, prefs);
+    return prefs;
+  } catch {
+    return cached ? { ...cached } : { ...DEFAULT_NOTIFICATION_PREFERENCES };
+  }
+}
+
+export async function saveNotificationPreferences(
+  uid: string,
+  patch: Partial<NotificationPreferences>
+): Promise<NotificationPreferences> {
+  const current = await getNotificationPreferences(uid);
+  const next = sanitizeNotificationPreferences({ ...current, ...patch }, current);
+  memoryNotificationPrefs.set(uid, next);
+  const db = getAdminFirestore();
+  if (db && uid) {
+    await db
+      .collection('userBotConfigs')
+      .doc(uid)
+      .set(
+        {
+          uid,
+          notificationPreferences: next,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+  }
+  return next;
+}
+
 export async function sendPushNotification(params: {
   recipientRole: 'customer' | 'admin' | 'all';
   recipientUid?: string | null;
@@ -382,9 +490,24 @@ export async function sendPushNotification(params: {
   severity?: NotificationSeverity;
   linkTab?: AppTabId | null;
 }): Promise<PushDeliveryResult> {
+  if (params.recipientRole === 'customer' && params.recipientUid) {
+    const prefs = await getNotificationPreferences(params.recipientUid);
+    if (!isNotificationTypeAllowedByPrefs(params.type, prefs)) {
+      pushDeliveryStats.lastSkippedReason = 'PREFERENCE_DISABLED';
+      return {
+        attempted: 0,
+        sent: 0,
+        failed: 0,
+        removedInvalid: 0,
+        skippedReason: 'PREFERENCE_DISABLED',
+      };
+    }
+  }
+
   const db = getAdminFirestore();
   const messaging = getAdminMessaging();
   if (!db || !messaging) {
+    pushDeliveryStats.lastSkippedReason = 'FCM_NOT_CONFIGURED';
     return {
       attempted: 0,
       sent: 0,
@@ -399,6 +522,7 @@ export async function sendPushNotification(params: {
     recipientUid: params.recipientUid,
   });
   if (targets.length === 0) {
+    pushDeliveryStats.lastSkippedReason = 'NO_REGISTERED_DEVICES';
     return {
       attempted: 0,
       sent: 0,
@@ -413,7 +537,7 @@ export async function sendPushNotification(params: {
   const body = String(params.message).slice(0, 500);
   const iconUrl = `${resolveSiteBaseUrl()}/icons/phantom-192.png`;
 
-  return dispatchPushMulticast({
+  const result = await dispatchPushMulticast({
     messaging: messaging as unknown as MulticastLikeMessaging,
     store: {
       deleteById: async (id) => {
@@ -441,6 +565,17 @@ export async function sendPushNotification(params: {
     clickUrl,
     iconUrl,
   });
+  pushDeliveryStats.attempted += result.attempted;
+  pushDeliveryStats.sent += result.sent;
+  pushDeliveryStats.failed += result.failed;
+  pushDeliveryStats.removedInvalid += result.removedInvalid;
+  if (result.sent > 0) {
+    pushDeliveryStats.lastSentAt = new Date().toISOString();
+    pushDeliveryStats.lastSkippedReason = null;
+  } else if (result.skippedReason) {
+    pushDeliveryStats.lastSkippedReason = result.skippedReason;
+  }
+  return result;
 }
 
 /**

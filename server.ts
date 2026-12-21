@@ -55,6 +55,8 @@ import {
 import {
   createGlobalNotification,
   dismissNotification,
+  getNotificationPreferences,
+  getPushDeliveryStats,
   getPushPublicConfig,
   listGlobalBroadcasts,
   listNotificationsForUser,
@@ -62,6 +64,7 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
   registerPushToken,
+  saveNotificationPreferences,
   sendPushNotification,
   unregisterPushToken,
   type PushPlatform,
@@ -74,7 +77,8 @@ import {
   SessionStorageHttpError,
   getSessionBackupService,
 } from './server/sessionBackupService.ts';
-import { getStorageConfigStatus } from './server/r2StorageProvider.ts';
+import { getStorageConfigStatus, getStorageMetrics } from './server/r2StorageProvider.ts';
+import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
 
@@ -235,14 +239,20 @@ async function bootstrap() {
       workers: {
         active: workersOverview.activeWorkers,
         connected: workersOverview.connectedWorkers,
+        reconnecting: workersOverview.reconnectingWorkers,
         maxConcurrent: workersOverview.maxConcurrentWorkers,
+        queuedRecoveries: workersOverview.reconnectionQueue.queuedCount,
+        failedRecoveries: workersOverview.reconnectionQueue.totalFailedRecoveries,
       },
+      firestoreMetrics: getFirestoreCostMetrics(),
+      storageMetrics: getStorageMetrics(),
       firebaseAdminConfigured: authHealth.adminConfigured,
       firebaseProjectId: authHealth.projectId,
       firebaseProjectMatches: authHealth.projectMatches,
       firebaseCredentialsSource: authHealth.credentialsSource,
       firebaseErrorStage: authHealth.errorStage,
       firebaseStatusMessage: authHealth.adminStatusMessage,
+      firebaseDiagnostics: authHealth.diagnostics,
       storageProvider: storageStatus.provider,
       storageConfigured: storageStatus.configured,
       b2Configured: storageStatus.b2Configured,
@@ -310,6 +320,7 @@ async function bootstrap() {
         firestoreLatencyMs: firestoreProbe.latencyMs,
         messagingReady: pushConfig.fcmConfigured,
         vapidKeyConfigured: pushConfig.vapidKeyConfigured,
+        safeEnvDiagnostics: authHealth.diagnostics,
       },
       storage: {
         provider: storageStatus.provider,
@@ -318,7 +329,9 @@ async function bootstrap() {
         r2Configured: storageStatus.r2Configured,
         usingLocalOrMockFallback,
         storageError: storageStatus.productionError,
+        metrics: getStorageMetrics(),
       },
+      firestoreMetrics: getFirestoreCostMetrics(),
       encryptionConfigured,
       missingRequiredEnvVars,
     };
@@ -469,6 +482,26 @@ async function bootstrap() {
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to dismiss notification.', 'NOTIFICATIONS_ERROR');
+    }
+  });
+
+  // --- Notification Preferences (Per-User, Persisted Server-Side) ---
+  app.get('/api/notifications/preferences', requireVerifiedUser, async (req, res) => {
+    try {
+      const preferences = await getNotificationPreferences(req.authUser!.uid);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ preferences });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load notification preferences.', 'PREFS_ERROR');
+    }
+  });
+
+  app.put('/api/notifications/preferences', requireVerifiedUser, async (req, res) => {
+    try {
+      const preferences = await saveNotificationPreferences(req.authUser!.uid, req.body ?? {});
+      res.json({ preferences });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to save notification preferences.', 'PREFS_ERROR');
     }
   });
 
@@ -753,6 +786,47 @@ async function bootstrap() {
 
   app.get('/api/admin/workers', async (_req, res) => {
     res.json(sessionManager.getAdminWorkersOverview());
+  });
+
+  app.get('/api/admin/metrics', async (_req, res) => {
+    const authHealth = getAuthHealth();
+    const storageStatus = getStorageConfigStatus();
+    const pushConfig = getPushPublicConfig();
+    const mem = process.memoryUsage();
+    const workersOverview = sessionManager.getAdminWorkersOverview();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      checkedAt: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      memory: {
+        rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+        heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+        heapTotalMb: Number((mem.heapTotal / (1024 * 1024)).toFixed(1)),
+      },
+      workers: workersOverview,
+      firestore: getFirestoreCostMetrics(),
+      storage: {
+        provider: storageStatus.provider,
+        configured: storageStatus.configured,
+        b2Configured: storageStatus.b2Configured,
+        r2Configured: storageStatus.r2Configured,
+        bucketName: storageStatus.bucketName,
+        error: storageStatus.productionError,
+        metrics: getStorageMetrics(),
+      },
+      firebase: {
+        adminConfigured: authHealth.adminConfigured,
+        projectMatches: authHealth.projectMatches,
+        errorStage: authHealth.errorStage,
+        diagnostics: authHealth.diagnostics,
+      },
+      push: {
+        fcmConfigured: pushConfig.fcmConfigured,
+        vapidKeyConfigured: pushConfig.vapidKeyConfigured,
+        delivery: getPushDeliveryStats(),
+      },
+      encryptionConfigured: isEncryptionConfigured(),
+    });
   });
 
   app.get('/api/admin/notifications/broadcasts', async (_req, res) => {

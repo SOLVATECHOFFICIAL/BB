@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Ban,
   Check,
@@ -54,6 +55,66 @@ interface GlobalBroadcastItem {
   severity: 'info' | 'important';
   linkTab: string | null;
   createdAt: string | null;
+}
+
+interface AdminMetricsSnapshot {
+  checkedAt: string;
+  uptimeSeconds: number;
+  memory: { rssMb: number; heapUsedMb: number; heapTotalMb: number };
+  workers: {
+    activeWorkers: number;
+    connectedWorkers: number;
+    reconnectingWorkers: number;
+    maxConcurrentWorkers: number;
+    reconnectionQueue: {
+      queuedCount: number;
+      inFlightCount: number;
+      totalFailedRecoveries: number;
+    };
+  };
+  firestore: {
+    firestoreReads: number;
+    firestoreWrites: number;
+    cacheHits: number;
+    cacheMisses: number;
+    cacheHitRatePct: number;
+    skippedNoOpWrites: number;
+    cachedGroups: number;
+    activeWarningsTotal: number;
+  };
+  storage: {
+    provider: string;
+    configured: boolean;
+    b2Configured: boolean;
+    r2Configured: boolean;
+    bucketName: string | null;
+    error: string | null;
+    metrics: {
+      uploads: number;
+      downloads: number;
+      failures: number;
+      lastSuccessAt: string | null;
+      lastErrorAt: string | null;
+    };
+  };
+  firebase: {
+    adminConfigured: boolean;
+    projectMatches: boolean;
+    errorStage: string | null;
+  };
+  push: {
+    fcmConfigured: boolean;
+    vapidKeyConfigured: boolean;
+    delivery: {
+      attempted: number;
+      sent: number;
+      failed: number;
+      removedInvalid: number;
+      lastSentAt: string | null;
+      lastSkippedReason: string | null;
+    };
+  };
+  encryptionConfigured: boolean;
 }
 
 interface AdminUserRow {
@@ -212,6 +273,7 @@ export function AdminPanelView({
   const [broadcastSeverity, setBroadcastSeverity] = useState<'info' | 'important'>('important');
   const [broadcastLinkTab, setBroadcastLinkTab] = useState('');
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [metrics, setMetrics] = useState<AdminMetricsSnapshot | null>(null);
 
   const loadAdminData = useCallback(
     async (silent = false) => {
@@ -220,16 +282,25 @@ export function AdminPanelView({
       setError(null);
 
       try {
-        const [overviewRes, plansRes, bankRes, codeGenRes, ordersRes, usersRes, broadcastsRes] =
-          await Promise.all([
-            authFetch('/api/admin/overview', { cache: 'no-store' }),
-            authFetch('/api/admin/plans', { cache: 'no-store' }),
-            authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
-            authFetch('/api/licenses/can-generate', { cache: 'no-store' }),
-            authFetch('/api/admin/payment-orders', { cache: 'no-store' }).catch(() => null),
-            authFetch('/api/admin/users', { cache: 'no-store' }).catch(() => null),
-            authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
-          ]);
+        const [
+          overviewRes,
+          plansRes,
+          bankRes,
+          codeGenRes,
+          ordersRes,
+          usersRes,
+          broadcastsRes,
+          metricsRes,
+        ] = await Promise.all([
+          authFetch('/api/admin/overview', { cache: 'no-store' }),
+          authFetch('/api/admin/plans', { cache: 'no-store' }),
+          authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
+          authFetch('/api/licenses/can-generate', { cache: 'no-store' }),
+          authFetch('/api/admin/payment-orders', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/admin/users', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/admin/metrics', { cache: 'no-store' }).catch(() => null),
+        ]);
 
         if (!overviewRes.ok) {
           const errBody = await overviewRes.json().catch(() => ({}));
@@ -270,6 +341,10 @@ export function AdminPanelView({
         if (broadcastsRes && broadcastsRes.ok) {
           const bData = (await broadcastsRes.json()) as { broadcasts?: GlobalBroadcastItem[] };
           setBroadcasts(Array.isArray(bData.broadcasts) ? bData.broadcasts : []);
+        }
+        if (metricsRes && metricsRes.ok) {
+          const mData = (await metricsRes.json()) as AdminMetricsSnapshot;
+          setMetrics(mData);
         }
 
         const resolvedPlans =
@@ -791,6 +866,90 @@ export function AdminPanelView({
           </div>
         ))}
       </div>
+
+      {/* System & Health Metrics (Real Server Telemetry) */}
+      {metrics && (
+        <section
+          className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4 space-y-3"
+          data-testid="admin-system-metrics"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Activity className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                System &amp; Health Metrics
+              </h2>
+            </div>
+            <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
+              Uptime {Math.floor(metrics.uptimeSeconds / 60)}m · RSS {metrics.memory.rssMb}MB · Heap{' '}
+              {metrics.memory.heapUsedMb}/{metrics.memory.heapTotalMb}MB
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-[11px]">
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
+              <p className="text-zinc-400 font-medium">WhatsApp Workers</p>
+              <p className="font-mono text-zinc-100 tabular-nums">
+                {metrics.workers.connectedWorkers} live / {metrics.workers.activeWorkers} active (max{' '}
+                {metrics.workers.maxConcurrentWorkers})
+              </p>
+              <p className="font-mono text-zinc-400 tabular-nums">
+                Reconnecting: <span className="text-amber-300">{metrics.workers.reconnectingWorkers}</span> · Queued:{' '}
+                {metrics.workers.reconnectionQueue.queuedCount} · Failed:{' '}
+                <span className={metrics.workers.reconnectionQueue.totalFailedRecoveries > 0 ? 'text-rose-300' : 'text-zinc-300'}>
+                  {metrics.workers.reconnectionQueue.totalFailedRecoveries}
+                </span>
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
+              <p className="text-zinc-400 font-medium">Firestore &amp; Cache</p>
+              <p className="font-mono text-zinc-100 tabular-nums">
+                Reads {metrics.firestore.firestoreReads} · Writes {metrics.firestore.firestoreWrites}
+              </p>
+              <p className="font-mono text-zinc-400 tabular-nums">
+                Hit rate {metrics.firestore.cacheHitRatePct}% · Skipped {metrics.firestore.skippedNoOpWrites} · Warns{' '}
+                <span className="text-amber-300">{metrics.firestore.activeWarningsTotal}</span>
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
+              <p className="text-zinc-400 font-medium">Storage &amp; Backend</p>
+              <p className="font-mono text-zinc-100">
+                {metrics.storage.provider.toUpperCase()}:{' '}
+                <span className={metrics.storage.configured ? 'text-emerald-400' : 'text-rose-400'}>
+                  {metrics.storage.configured ? 'Configured' : 'Missing'}
+                </span>
+              </p>
+              <p className="font-mono text-zinc-400 tabular-nums">
+                Up {metrics.storage.metrics.uploads} · Down {metrics.storage.metrics.downloads} · Err{' '}
+                {metrics.storage.metrics.failures}
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
+              <p className="text-zinc-400 font-medium">Firebase, Key &amp; Push</p>
+              <p className="font-mono text-zinc-100">
+                Admin:{' '}
+                <span className={metrics.firebase.adminConfigured ? 'text-emerald-400' : 'text-rose-400'}>
+                  {metrics.firebase.adminConfigured ? 'OK' : 'Off'}
+                </span>{' '}
+                · Enc:{' '}
+                <span className={metrics.encryptionConfigured ? 'text-emerald-400' : 'text-rose-400'}>
+                  {metrics.encryptionConfigured ? 'OK' : 'Off'}
+                </span>
+              </p>
+              <p className="font-mono text-zinc-400 tabular-nums">
+                Push: {metrics.push.delivery.sent}/{metrics.push.delivery.attempted} sent ·{' '}
+                {metrics.push.delivery.failed} fail
+                {metrics.push.delivery.lastSkippedReason
+                  ? ` (${metrics.push.delivery.lastSkippedReason})`
+                  : ''}
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {notice && (
         <div

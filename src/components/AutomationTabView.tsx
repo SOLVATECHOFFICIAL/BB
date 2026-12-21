@@ -38,6 +38,7 @@ import {
 import {
   DEFAULT_SIMILARITY_PERCENT,
   type AutoReplyConfig,
+  type AutoReplyGroupMode,
   type AutoReplyLogEntry,
   type AutoReplyMatchMode,
   type AutoReplyRule,
@@ -45,6 +46,7 @@ import {
   clampSimilarityPercent,
   findAutoReplyRuleConflict,
   previewAutoReplyMatch,
+  resolveGroupReplyMode,
   sanitizeAutoReplyRule,
 } from '../utils/autoReply';
 import { type SendStatusLogEntry } from '../utils/sendStatus';
@@ -234,7 +236,7 @@ export function AutomationTabView({
   const [matchMode, setMatchMode] = useState<AutoReplyMatchMode>('contains');
   const [similarityPercent, setSimilarityPercent] = useState(DEFAULT_SIMILARITY_PERCENT);
   const [scope, setScope] = useState<AutoReplyScope>('all');
-  const [groupOnlyWhenTagged, setGroupOnlyWhenTagged] = useState(false);
+  const [groupReplyMode, setGroupReplyMode] = useState<AutoReplyGroupMode>('everyone');
   const [groupOnlyWhenReplied, setGroupOnlyWhenReplied] = useState(false);
   const [cooldownSeconds, setCooldownSeconds] = useState(30);
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -330,7 +332,7 @@ export function AutomationTabView({
     setMatchMode('contains');
     setSimilarityPercent(DEFAULT_SIMILARITY_PERCENT);
     setScope('all');
-    setGroupOnlyWhenTagged(false);
+    setGroupReplyMode('everyone');
     setGroupOnlyWhenReplied(false);
     setCooldownSeconds(30);
     setCaseSensitive(false);
@@ -348,7 +350,7 @@ export function AutomationTabView({
     setMatchMode('contains');
     setSimilarityPercent(DEFAULT_SIMILARITY_PERCENT);
     setScope('all');
-    setGroupOnlyWhenTagged(false);
+    setGroupReplyMode('everyone');
     setGroupOnlyWhenReplied(false);
     setCooldownSeconds(30);
     setCaseSensitive(false);
@@ -362,7 +364,7 @@ export function AutomationTabView({
     setMatchMode(rule.matchMode);
     setSimilarityPercent(clampSimilarityPercent(rule.similarityPercent));
     setScope(rule.scope);
-    setGroupOnlyWhenTagged(Boolean(rule.groupOnlyWhenTagged));
+    setGroupReplyMode(resolveGroupReplyMode(rule));
     setGroupOnlyWhenReplied(Boolean(rule.groupOnlyWhenReplied));
     setCooldownSeconds(rule.cooldownSeconds);
     setCaseSensitive(rule.caseSensitive);
@@ -418,7 +420,8 @@ export function AutomationTabView({
         matchMode,
         similarityPercent: clampSimilarityPercent(similarityPercent),
         scope,
-        groupOnlyWhenTagged: scope === 'direct' ? false : groupOnlyWhenTagged,
+        groupReplyMode: scope === 'direct' ? undefined : groupReplyMode,
+        groupOnlyWhenTagged: scope === 'direct' ? false : groupReplyMode === 'mentioned_only',
         groupOnlyWhenReplied: scope === 'direct' ? false : groupOnlyWhenReplied,
         cooldownSeconds,
         caseSensitive,
@@ -1513,40 +1516,34 @@ export function AutomationTabView({
                       In groups, reply when:
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        aria-pressed={!groupOnlyWhenTagged && !groupOnlyWhenReplied}
-                        onClick={() => {
-                          setGroupOnlyWhenTagged(false);
-                          setGroupOnlyWhenReplied(false);
-                        }}
-                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
-                          !groupOnlyWhenTagged && !groupOnlyWhenReplied
-                            ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
-                            : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
-                        }`}
-                      >
-                        All
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={groupOnlyWhenTagged}
-                        onClick={() => setGroupOnlyWhenTagged((v) => !v)}
-                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
-                          groupOnlyWhenTagged
-                            ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
-                            : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
-                        }`}
-                      >
-                        Only Tagged
-                      </button>
+                      {(
+                        [
+                          { id: 'everyone' as const, label: 'Everyone' },
+                          { id: 'mentioned_only' as const, label: 'Mentioned Only' },
+                          { id: 'both' as const, label: 'Both' },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          aria-pressed={groupReplyMode === opt.id}
+                          onClick={() => setGroupReplyMode(opt.id)}
+                          className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                            groupReplyMode === opt.id
+                              ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
+                              : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                       <button
                         type="button"
                         aria-pressed={groupOnlyWhenReplied}
                         onClick={() => setGroupOnlyWhenReplied((v) => !v)}
                         className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
                           groupOnlyWhenReplied
-                            ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
+                            ? 'bg-emerald-600 text-white border-emerald-400 font-semibold'
                             : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
                         }`}
                       >
@@ -1555,13 +1552,17 @@ export function AutomationTabView({
                     </div>
                   </div>
                   <p className="text-[10px] text-zinc-500">
-                    {!groupOnlyWhenTagged && !groupOnlyWhenReplied
-                      ? 'Replies to anyone in the group who sends this trigger.'
-                      : groupOnlyWhenTagged && groupOnlyWhenReplied
-                      ? 'Replies in groups only when someone @tags you or replies to your message.'
-                      : groupOnlyWhenTagged
-                      ? 'Replies in groups only when someone @tags you.'
-                      : 'Replies in groups only when someone replies to your message.'}
+                    {groupReplyMode === 'mentioned_only'
+                      ? groupOnlyWhenReplied
+                        ? 'Replies in groups only when WhatsApp participant metadata mentions your account or someone replies to your message.'
+                        : 'Replies in groups only when WhatsApp participant metadata explicitly mentions your account (ignores plain @text or mentions of other users).'
+                      : groupReplyMode === 'both'
+                      ? groupOnlyWhenReplied
+                        ? 'Replies in groups when mentioned or replied to.'
+                        : 'Replies in groups whether mentioned or not.'
+                      : groupOnlyWhenReplied
+                      ? 'Replies in groups only when someone replies directly to your message.'
+                      : 'Replies to anyone in the group who sends this trigger.'}
                     {scope === 'all' ? ' Private 1v1 chats still reply normally.' : ''}
                   </p>
                 </div>
@@ -1733,17 +1734,22 @@ export function AutomationTabView({
                             : rule.scope === 'groups'
                             ? 'groups'
                             : 'everyone'}
-                          {rule.scope !== 'direct' &&
-                            (rule.groupOnlyWhenTagged || rule.groupOnlyWhenReplied) && (
-                              <>
-                                {' '}
-                                ({rule.groupOnlyWhenTagged && rule.groupOnlyWhenReplied
-                                  ? 'tagged/reply'
-                                  : rule.groupOnlyWhenTagged
-                                  ? 'tagged only'
-                                  : 'reply only'})
-                              </>
-                            )}{' '}
+                          {rule.scope !== 'direct' && (() => {
+                            const gMode = resolveGroupReplyMode(rule);
+                            const modeText =
+                              gMode === 'mentioned_only'
+                                ? rule.groupOnlyWhenReplied
+                                  ? 'mentioned or reply'
+                                  : 'mentioned only'
+                                : gMode === 'both'
+                                ? rule.groupOnlyWhenReplied
+                                  ? 'both / reply'
+                                  : 'both'
+                                : rule.groupOnlyWhenReplied
+                                ? 'reply only'
+                                : 'everyone';
+                            return ` (${modeText})`;
+                          })()}{' '}
                           · {rule.cooldownSeconds}s
                         </span>
                       </div>

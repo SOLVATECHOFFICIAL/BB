@@ -5,6 +5,10 @@ import type { SessionBackupService } from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
 import { createNotification, sendPushOnlyToUser } from './notificationService.ts';
 import { assertValidUid } from '../src/utils/sessionStorage.ts';
+import {
+  ReconnectionQueue,
+  type ConnectionFailureCategory,
+} from '../src/utils/connectionRecovery.ts';
 import type { WhatsAppStateSnapshot } from '../src/types/whatsapp.ts';
 
 export interface WorkerFactoryParams {
@@ -38,6 +42,11 @@ export interface CustomerWorkerSummary {
   lastActiveAt: string;
   createdAt: string;
   leaseHeld: boolean;
+  failureCategory?: ConnectionFailureCategory;
+  disconnectReason?: string | null;
+  retryAttempts?: number;
+  lastMessageProcessedAt?: string | null;
+  lastRecoveryAt?: string | null;
 }
 
 export interface MultiCustomerSessionManagerOptions {
@@ -88,6 +97,7 @@ export class MultiCustomerSessionManager {
 
   private readonly workers = new Map<string, WorkerEntry>();
   private readonly spawnMutexes = new Map<string, Promise<unknown>>();
+  private readonly reconnectionQueue = new ReconnectionQueue();
   private leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private shuttingDown = false;
@@ -332,18 +342,23 @@ export class MultiCustomerSessionManager {
               });
             }
             // Important disconnect event: persist in notification centre AND push to user devices
+            const detail =
+              typeof reason === 'string' && reason.trim()
+                ? reason.trim().slice(0, 220)
+                : 'Your WhatsApp session was unlinked from Linked Devices. Open Pair to reconnect.';
             void createNotification({
               recipientUid: safeUid,
               recipientRole: 'customer',
               type: 'whatsapp_disconnected',
               title: 'WhatsApp Disconnected',
-              message: 'Your WhatsApp session was unlinked. Open Pair to reconnect.',
+              message: detail,
               severity: 'important',
               linkTab: 'pair',
               persistInApp: true,
             }).catch(() => undefined);
           },
           onConnected: () => {
+            this.reconnectionQueue.markSuccess(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
             }
@@ -677,6 +692,15 @@ export class MultiCustomerSessionManager {
           }
         }
 
+        if (!this.reconnectionQueue.isDue(uid)) {
+          skipped += 1;
+          continue;
+        }
+        if (!this.reconnectionQueue.markInFlight(uid)) {
+          skipped += 1;
+          continue;
+        }
+
         try {
           if (!existing) {
             const authDir = this.getCustomerAuthDir(uid);
@@ -688,13 +712,23 @@ export class MultiCustomerSessionManager {
                   .catch(() => false)
               : false;
             if (!hasLocal && !hasMeta) {
+              this.reconnectionQueue.releaseInFlight(uid);
               skipped += 1;
               continue;
             }
           }
           await this.reconnectWithR2Restore(uid);
+          this.reconnectionQueue.markSuccess(uid);
           reconnected += 1;
-        } catch {
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Auto-reconnect failed';
+          const isRevoked =
+            err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED';
+          if (isRevoked) {
+            this.reconnectionQueue.remove(uid);
+          } else {
+            this.reconnectionQueue.markFailure(uid, msg, 'network_interruption');
+          }
           skipped += 1;
         }
       }
@@ -723,15 +757,20 @@ export class MultiCustomerSessionManager {
   public getAdminWorkersOverview(): {
     activeWorkers: number;
     connectedWorkers: number;
+    reconnectingWorkers: number;
     maxConcurrentWorkers: number;
+    reconnectionQueue: ReturnType<ReconnectionQueue['getStats']>;
     workers: CustomerWorkerSummary[];
   } {
     const workers: CustomerWorkerSummary[] = [];
     let connectedWorkers = 0;
+    let reconnectingWorkers = 0;
     for (const entry of this.workers.values()) {
       const snap = entry.worker.getSnapshot();
       if (snap.socketLive || snap.status === 'connected') {
         connectedWorkers += 1;
+      } else if (snap.status === 'connecting' || snap.recoveryInProgress) {
+        reconnectingWorkers += 1;
       }
       workers.push({
         uid: entry.uid,
@@ -741,12 +780,19 @@ export class MultiCustomerSessionManager {
         createdAt: new Date(entry.createdAtMs).toISOString(),
         lastActiveAt: new Date(entry.lastActiveAtMs).toISOString(),
         leaseHeld: entry.leaseHeld,
+        failureCategory: snap.failureCategory,
+        disconnectReason: snap.disconnectReason ?? snap.lastError,
+        retryAttempts: snap.retryAttempts ?? 0,
+        lastMessageProcessedAt: snap.lastMessageProcessedAt ?? null,
+        lastRecoveryAt: snap.lastRecoveryAt ?? null,
       });
     }
     return {
       activeWorkers: workers.length,
       connectedWorkers,
+      reconnectingWorkers,
       maxConcurrentWorkers: this.maxConcurrentWorkers,
+      reconnectionQueue: this.reconnectionQueue.getStats(),
       workers,
     };
   }

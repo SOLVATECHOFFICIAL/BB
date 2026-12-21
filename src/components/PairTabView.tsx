@@ -13,8 +13,10 @@ import {
   type AppTabId,
   type DeviceProfile,
   type WhatsAppStateSnapshot,
+  formatShortTime,
   getConnectionSummary,
 } from '../types/whatsapp';
+import { formatFailureCategoryLabel } from '../utils/connectionRecovery';
 
 interface PairTabViewProps {
   state: WhatsAppStateSnapshot;
@@ -104,15 +106,7 @@ export function PairTabView({
             {showPairMode ? 'Pair' : 'Connection'}
           </h1>
           <p className={`text-xs font-mono ${statusColor} truncate`}>
-            {isReallyConnected
-              ? 'Connected'
-              : showPairMode
-              ? state.removedFromPhone
-                ? 'Disconnected'
-                : 'Not paired'
-              : state.status === 'connecting'
-              ? 'Reconnecting...'
-              : 'Disconnected'}
+            {connection.label}
           </p>
         </div>
 
@@ -348,6 +342,71 @@ export function PairTabView({
           >
             {displayError}
           </p>
+        )}
+
+        {(state.failureCategory ||
+          state.disconnectReason ||
+          (state.retryAttempts ?? 0) > 0 ||
+          state.nextRetryAt ||
+          state.lastConnectedAt ||
+          state.lastMessageProcessedAt ||
+          state.lastRecoveryAt) && (
+          <div
+            className="rounded-xl bg-[#0A0A0F]/85 border border-white/[0.08] p-3.5 space-y-2"
+            data-testid="connection-health-panel"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                Connection Health
+              </span>
+              {state.failureCategory && !isReallyConnected && (
+                <span className="text-[10px] font-mono text-amber-300">
+                  {formatFailureCategoryLabel(state.failureCategory)}
+                </span>
+              )}
+            </div>
+
+            {state.disconnectReason && !isReallyConnected && (
+              <p className="text-[11px] text-zinc-300 leading-relaxed break-words">
+                {state.disconnectReason}
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px] font-mono tabular-nums">
+              {typeof state.retryAttempts === 'number' && state.retryAttempts > 0 && (
+                <div>
+                  <span className="text-zinc-500">Retries: </span>
+                  <span className="text-zinc-200">{state.retryAttempts}</span>
+                </div>
+              )}
+              {state.nextRetryAt && !isReallyConnected && (
+                <div>
+                  <span className="text-zinc-500">Next try: </span>
+                  <span className="text-amber-300">{formatShortTime(state.nextRetryAt)}</span>
+                </div>
+              )}
+              {state.lastConnectedAt && (
+                <div>
+                  <span className="text-zinc-500">Last online: </span>
+                  <span className="text-zinc-200">{formatShortTime(state.lastConnectedAt)}</span>
+                </div>
+              )}
+              {state.lastRecoveryAt && (
+                <div>
+                  <span className="text-zinc-500">Last recovery: </span>
+                  <span className="text-emerald-300">{formatShortTime(state.lastRecoveryAt)}</span>
+                </div>
+              )}
+              {state.lastMessageProcessedAt && (
+                <div className="col-span-2">
+                  <span className="text-zinc-500">Last message: </span>
+                  <span className="text-zinc-200">
+                    {formatShortTime(state.lastMessageProcessedAt)}
+                  </span>
+                </div>
+              )}
+            </div>
+          </div>
         )}
       </section>
     </div>

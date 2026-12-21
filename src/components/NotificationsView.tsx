@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   CheckCheck,
+  ChevronDown,
   ChevronRight,
   Loader2,
   Megaphone,
@@ -17,6 +18,7 @@ import {
   enablePushNotifications,
   useNotificationSupport,
 } from '../utils/pwa';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface NotificationsViewProps {
   uid?: string | null;
@@ -212,6 +214,40 @@ interface PushStatusState {
   fcmConfigured: boolean;
 }
 
+interface NotificationPrefsState {
+  disconnects: boolean;
+  reconnects: boolean;
+  licenceExpiry: boolean;
+  payments: boolean;
+  groupEvents: boolean;
+  announcements: boolean;
+  securityAlerts: boolean;
+}
+
+const DEFAULT_PREFS: NotificationPrefsState = {
+  disconnects: true,
+  reconnects: true,
+  licenceExpiry: true,
+  payments: true,
+  groupEvents: true,
+  announcements: true,
+  securityAlerts: true,
+};
+
+const PREF_ITEMS: Array<{
+  key: keyof NotificationPrefsState;
+  label: string;
+  desc: string;
+}> = [
+  { key: 'disconnects', label: 'Disconnects', desc: 'Alert when WhatsApp disconnects or is unlinked' },
+  { key: 'reconnects', label: 'Reconnects', desc: 'Confirm when your session recovers automatically' },
+  { key: 'licenceExpiry', label: 'Licence Expiry', desc: 'Trial and subscription renewal reminders' },
+  { key: 'payments', label: 'Payments', desc: 'Order approvals, rejections, and billing updates' },
+  { key: 'groupEvents', label: 'Group Events', desc: 'Important group moderation and greeting alerts' },
+  { key: 'announcements', label: 'Announcements', desc: 'Global notices from PHANTOM admins' },
+  { key: 'securityAlerts', label: 'Security Alerts', desc: 'Account access and suspension notifications' },
+];
+
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   uid,
   notifications,
@@ -235,6 +271,11 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     vapidKeyConfigured: false,
     fcmConfigured: false,
   });
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [prefs, setPrefs] = useState<NotificationPrefsState>(DEFAULT_PREFS);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
+  const [savingPrefKey, setSavingPrefKey] = useState<string | null>(null);
+  const [prefsError, setPrefsError] = useState<string | null>(null);
 
   const {
     supported,
@@ -269,9 +310,57 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     }
   }, [authFetch]);
 
+  const loadPrefs = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/notifications/preferences', {
+        cache: 'no-store',
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { preferences?: Partial<NotificationPrefsState> };
+      if (data.preferences) {
+        setPrefs((prev) => ({ ...prev, ...data.preferences }));
+      }
+      setPrefsLoaded(true);
+    } catch {
+      // Non-fatal
+    }
+  }, [authFetch]);
+
   useEffect(() => {
     void loadPushStatus();
-  }, [loadPushStatus]);
+    void loadPrefs();
+  }, [loadPushStatus, loadPrefs]);
+
+  const handleTogglePref = async (key: keyof NotificationPrefsState, nextVal: boolean) => {
+    const prev = prefs;
+    const updated = { ...prefs, [key]: nextVal };
+    setPrefs(updated);
+    setSavingPrefKey(key);
+    setPrefsError(null);
+    try {
+      const res = await authFetch('/api/notifications/preferences', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [key]: nextVal }),
+      });
+      if (!res.ok) {
+        setPrefs(prev);
+        setPrefsError('Could not save notification preference.');
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        preferences?: Partial<NotificationPrefsState>;
+      };
+      if (data.preferences) {
+        setPrefs((curr) => ({ ...curr, ...data.preferences }));
+      }
+    } catch {
+      setPrefs(prev);
+      setPrefsError('Network error while saving preference.');
+    } finally {
+      setSavingPrefKey(null);
+    }
+  };
 
   const visibleItems =
     filter === 'unread' ? notifications.filter((n) => !n.read) : notifications;
@@ -513,6 +602,56 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           >
             {statusFeedback.text}
           </p>
+        )}
+      </section>
+
+      {/* Collapsible Push Notification Preferences */}
+      <section className="rounded-xl border border-zinc-800 bg-[#11111A] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setPrefsOpen((v) => !v)}
+          className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#161622] transition cursor-pointer"
+        >
+          <div>
+            <h3 className="text-[13px] font-semibold text-zinc-100">
+              Notification Preferences
+            </h3>
+            <p className="text-[11px] text-zinc-400">
+              Choose which real-time alerts are delivered as push notifications.
+            </p>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${
+              prefsOpen ? 'rotate-180' : ''
+            }`}
+            aria-hidden="true"
+          />
+        </button>
+        {prefsOpen && (
+          <div className="border-t border-zinc-800 divide-y divide-zinc-800/80 px-4 sm:px-5">
+            {prefsError && (
+              <p className="py-2 text-[11px] text-rose-300">{prefsError}</p>
+            )}
+            {PREF_ITEMS.map((item) => (
+              <div
+                key={item.key}
+                className="py-3 flex items-center justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <p className="text-[12px] font-medium text-zinc-100">{item.label}</p>
+                  <p className="text-[11px] text-zinc-400">{item.desc}</p>
+                </div>
+                <ToggleSwitch
+                  checked={prefs[item.key]}
+                  disabled={savingPrefKey === item.key || !prefsLoaded}
+                  label={item.label}
+                  size="sm"
+                  testId={`notif-pref-${item.key}`}
+                  onChange={(next) => void handleTogglePref(item.key, next)}
+                />
+              </div>
+            ))}
+          </div>
         )}
       </section>
 

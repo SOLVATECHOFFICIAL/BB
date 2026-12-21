@@ -63,7 +63,8 @@ export type SharedEventKind =
   | 'moderate'
   | 'autoreact'
   | 'antidelete'
-  | 'antiedit';
+  | 'antiedit'
+  | 'autoreply';
 
 function groupDocId(groupJid: string): string {
   const safe = groupJid.trim().toLowerCase().replace(/[^a-z0-9._@-]/g, '_');
@@ -143,10 +144,111 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
   };
 }
 
-// In-memory fallbacks so single-instance / unconfigured dev environments keep working identically
+// In-memory TTL caches & lightweight zero-write telemetry counters for 300+ user efficiency
+const DEFAULT_CACHE_TTL_MS = 30_000;
+const MAX_CACHE_ENTRIES = 1000;
+
 const memoryGroupStates = new Map<string, SharedGroupState>();
+const memoryGroupCacheMeta = new Map<string, number>();
 const memoryEventClaims = new Map<string, { ownerUid: string; expiresAtMs: number }>();
 const memoryUserConfigs = new Map<string, PersistedUserBotConfig>();
+const memoryUserConfigMeta = new Map<string, number>();
+
+type GroupPatchListener = (groupJid: string, state: SharedGroupState) => void;
+const groupPatchListeners = new Set<GroupPatchListener>();
+
+export function subscribeSharedGroupUpdates(listener: GroupPatchListener): () => void {
+  groupPatchListeners.add(listener);
+  return () => {
+    groupPatchListeners.delete(listener);
+  };
+}
+
+function notifyGroupPatchListeners(groupJid: string, state: SharedGroupState): void {
+  for (const listener of groupPatchListeners) {
+    try {
+      listener(groupJid, structuredClone(state));
+    } catch {
+      // Never let a single listener break state propagation
+    }
+  }
+}
+
+const costMetrics = {
+  firestoreReads: 0,
+  firestoreWrites: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  skippedNoOpWrites: 0,
+};
+
+export function getFirestoreCostMetrics() {
+  let activeWarningsTotal = 0;
+  for (const state of memoryGroupStates.values()) {
+    for (const count of Object.values(state.warnings)) {
+      activeWarningsTotal += count;
+    }
+  }
+  return {
+    ...costMetrics,
+    cachedGroups: memoryGroupStates.size,
+    cachedUserConfigs: memoryUserConfigs.size,
+    activeEventClaims: memoryEventClaims.size,
+    activeWarningsTotal,
+    cacheHitRatePct:
+      costMetrics.cacheHits + costMetrics.cacheMisses > 0
+        ? Math.round(
+            (costMetrics.cacheHits / (costMetrics.cacheHits + costMetrics.cacheMisses)) * 100
+          )
+        : 0,
+  };
+}
+
+export function invalidateSharedGroupCache(groupJid?: string): void {
+  if (groupJid) {
+    memoryGroupCacheMeta.delete(groupJid);
+    return;
+  }
+  memoryGroupCacheMeta.clear();
+  memoryUserConfigMeta.clear();
+}
+
+export function resetSharedStateForTests(): void {
+  memoryGroupStates.clear();
+  memoryGroupCacheMeta.clear();
+  memoryEventClaims.clear();
+  memoryUserConfigs.clear();
+  memoryUserConfigMeta.clear();
+  costMetrics.firestoreReads = 0;
+  costMetrics.firestoreWrites = 0;
+  costMetrics.cacheHits = 0;
+  costMetrics.cacheMisses = 0;
+  costMetrics.skippedNoOpWrites = 0;
+}
+
+function setBoundedGroupCache(groupJid: string, state: SharedGroupState, nowMs = Date.now()): void {
+  if (memoryGroupStates.size >= MAX_CACHE_ENTRIES && !memoryGroupStates.has(groupJid)) {
+    const oldestKey = memoryGroupStates.keys().next().value;
+    if (oldestKey) {
+      memoryGroupStates.delete(oldestKey);
+      memoryGroupCacheMeta.delete(oldestKey);
+    }
+  }
+  memoryGroupStates.set(groupJid, structuredClone(state));
+  memoryGroupCacheMeta.set(groupJid, nowMs);
+}
+
+function setBoundedUserCache(uid: string, config: PersistedUserBotConfig, nowMs = Date.now()): void {
+  if (memoryUserConfigs.size >= MAX_CACHE_ENTRIES && !memoryUserConfigs.has(uid)) {
+    const oldestKey = memoryUserConfigs.keys().next().value;
+    if (oldestKey) {
+      memoryUserConfigs.delete(oldestKey);
+      memoryUserConfigMeta.delete(oldestKey);
+    }
+  }
+  memoryUserConfigs.set(uid, structuredClone(config));
+  memoryUserConfigMeta.set(uid, nowMs);
+}
 
 function pruneMemoryClaims(nowMs: number): void {
   if (memoryEventClaims.size < 2000) return;
@@ -157,35 +259,82 @@ function pruneMemoryClaims(nowMs: number): void {
   }
 }
 
-export async function getSharedGroupState(groupJid: string): Promise<SharedGroupState> {
+export function stableJsonEqual(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+export async function getSharedGroupState(
+  groupJid: string,
+  opts?: { forceRefresh?: boolean; cacheTtlMs?: number }
+): Promise<SharedGroupState> {
   if (!groupJid || !groupJid.endsWith('@g.us')) {
     return createEmptySharedGroupState(groupJid);
   }
+  const nowMs = Date.now();
+  const ttlMs = opts?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const cached = memoryGroupStates.get(groupJid);
+  const fetchedAt = memoryGroupCacheMeta.get(groupJid) ?? 0;
+
+  if (!opts?.forceRefresh && cached && nowMs - fetchedAt < ttlMs) {
+    costMetrics.cacheHits += 1;
+    return structuredClone(cached);
+  }
+
   const db = getAdminFirestore();
   if (!db) {
-    const existing = memoryGroupStates.get(groupJid);
-    return existing ? structuredClone(existing) : createEmptySharedGroupState(groupJid);
+    if (cached) {
+      costMetrics.cacheHits += 1;
+      return structuredClone(cached);
+    }
+    return createEmptySharedGroupState(groupJid);
   }
+
+  costMetrics.cacheMisses += 1;
+  costMetrics.firestoreReads += 1;
   try {
     const snap = await db.collection('groupSharedConfigs').doc(groupDocId(groupJid)).get();
-    if (!snap.exists) return createEmptySharedGroupState(groupJid);
-    return mapSharedGroupDoc(groupJid, snap.data() as Record<string, unknown>);
+    const mapped = snap.exists
+      ? mapSharedGroupDoc(groupJid, snap.data() as Record<string, unknown>)
+      : createEmptySharedGroupState(groupJid);
+    setBoundedGroupCache(groupJid, mapped, nowMs);
+    return mapped;
   } catch {
-    const existing = memoryGroupStates.get(groupJid);
-    return existing ? structuredClone(existing) : createEmptySharedGroupState(groupJid);
+    return cached ? structuredClone(cached) : createEmptySharedGroupState(groupJid);
   }
 }
 
 export async function getSharedGroupStatesBatch(
-  groupJids: string[]
+  groupJids: string[],
+  opts?: { forceRefresh?: boolean; cacheTtlMs?: number }
 ): Promise<Map<string, SharedGroupState>> {
   const unique = Array.from(new Set(groupJids.filter((j) => j && j.endsWith('@g.us'))));
   const out = new Map<string, SharedGroupState>();
   if (unique.length === 0) return out;
 
+  const nowMs = Date.now();
+  const ttlMs = opts?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const toFetch: string[] = [];
+
+  for (const jid of unique) {
+    const cached = memoryGroupStates.get(jid);
+    const fetchedAt = memoryGroupCacheMeta.get(jid) ?? 0;
+    if (!opts?.forceRefresh && cached && nowMs - fetchedAt < ttlMs) {
+      costMetrics.cacheHits += 1;
+      out.set(jid, structuredClone(cached));
+    } else {
+      toFetch.push(jid);
+    }
+  }
+
+  if (toFetch.length === 0) return out;
+
   const db = getAdminFirestore();
   if (!db) {
-    for (const jid of unique) {
+    for (const jid of toFetch) {
       const existing = memoryGroupStates.get(jid);
       if (existing) out.set(jid, structuredClone(existing));
     }
@@ -194,20 +343,25 @@ export async function getSharedGroupStatesBatch(
 
   try {
     const chunkSize = 100;
-    for (let i = 0; i < unique.length; i += chunkSize) {
-      const chunk = unique.slice(i, i + chunkSize);
+    for (let i = 0; i < toFetch.length; i += chunkSize) {
+      const chunk = toFetch.slice(i, i + chunkSize);
       const refs = chunk.map((jid) => db.collection('groupSharedConfigs').doc(groupDocId(jid)));
+      costMetrics.cacheMisses += chunk.length;
+      costMetrics.firestoreReads += chunk.length;
       const snaps = await db.getAll(...refs);
       snaps.forEach((snap, idx) => {
-        if (!snap.exists) return;
         const jid = chunk[idx];
+        if (!snap.exists) {
+          setBoundedGroupCache(jid, createEmptySharedGroupState(jid), nowMs);
+          return;
+        }
         const mapped = mapSharedGroupDoc(jid, snap.data() as Record<string, unknown>);
-        memoryGroupStates.set(jid, structuredClone(mapped));
+        setBoundedGroupCache(jid, mapped, nowMs);
         out.set(jid, mapped);
       });
     }
   } catch {
-    for (const jid of unique) {
+    for (const jid of toFetch) {
       const existing = memoryGroupStates.get(jid);
       if (existing) out.set(jid, structuredClone(existing));
     }
@@ -229,32 +383,51 @@ export async function saveSharedGroupPatch(
     return createEmptySharedGroupState(groupJid);
   }
   const current = await getSharedGroupState(groupJid);
+  const nextSecurity =
+    patch.security !== undefined
+      ? sanitizeGroupSecuritySettings(patch.security, current.security.warnLimit)
+      : current.security;
+  const nextGreetings =
+    patch.greetings !== undefined
+      ? sanitizeGroupGreetingSettings(patch.greetings, current.greetings)
+      : current.greetings;
+  const nextAntiDelete =
+    patch.antiDeleteEnabled !== undefined ? Boolean(patch.antiDeleteEnabled) : current.antiDeleteEnabled;
+  const nextAntiEdit =
+    patch.antiEditEnabled !== undefined ? Boolean(patch.antiEditEnabled) : current.antiEditEnabled;
+  const nextAutoReact =
+    patch.autoReact !== undefined
+      ? {
+          enabled: Boolean(patch.autoReact.enabled),
+          mode: (patch.autoReact.mode === 'reply_or_mention' ? 'reply_or_mention' : 'all') as AutoReactMode,
+        }
+      : current.autoReact;
+
+  // Skip no-op writes to minimize Firestore write costs and unnecessary cross-admin broadcasts
+  const changed =
+    (patch.security !== undefined && !stableJsonEqual(nextSecurity, current.security)) ||
+    (patch.greetings !== undefined && !stableJsonEqual(nextGreetings, current.greetings)) ||
+    (patch.antiDeleteEnabled !== undefined && nextAntiDelete !== current.antiDeleteEnabled) ||
+    (patch.antiEditEnabled !== undefined && nextAntiEdit !== current.antiEditEnabled) ||
+    (patch.autoReact !== undefined && !stableJsonEqual(nextAutoReact, current.autoReact));
+
+  if (!changed) {
+    costMetrics.skippedNoOpWrites += 1;
+    return current;
+  }
+
   const next: SharedGroupState = {
     ...current,
-    ...(patch.security !== undefined
-      ? { security: sanitizeGroupSecuritySettings(patch.security, current.security.warnLimit) }
-      : {}),
-    ...(patch.greetings !== undefined
-      ? { greetings: sanitizeGroupGreetingSettings(patch.greetings, current.greetings) }
-      : {}),
-    ...(patch.antiDeleteEnabled !== undefined
-      ? { antiDeleteEnabled: Boolean(patch.antiDeleteEnabled) }
-      : {}),
-    ...(patch.antiEditEnabled !== undefined
-      ? { antiEditEnabled: Boolean(patch.antiEditEnabled) }
-      : {}),
-    ...(patch.autoReact !== undefined
-      ? {
-          autoReact: {
-            enabled: Boolean(patch.autoReact.enabled),
-            mode: patch.autoReact.mode === 'reply_or_mention' ? 'reply_or_mention' : 'all',
-          },
-        }
-      : {}),
+    security: nextSecurity,
+    greetings: nextGreetings,
+    antiDeleteEnabled: nextAntiDelete,
+    antiEditEnabled: nextAntiEdit,
+    autoReact: nextAutoReact,
     updatedAt: new Date().toISOString(),
   };
 
-  memoryGroupStates.set(groupJid, structuredClone(next));
+  setBoundedGroupCache(groupJid, next);
+  notifyGroupPatchListeners(groupJid, next);
 
   const db = getAdminFirestore();
   if (!db) return next;
@@ -271,6 +444,7 @@ export async function saveSharedGroupPatch(
     if (patch.autoReact !== undefined) payload.autoReact = next.autoReact;
 
     await db.collection('groupSharedConfigs').doc(groupDocId(groupJid)).set(payload, { merge: true });
+    costMetrics.firestoreWrites += 1;
   } catch (err) {
     console.warn('[group-shared] failed to persist group patch to Firestore:', {
       groupJid,
@@ -516,13 +690,28 @@ export async function claimRandomGroupAction(params: {
   }
 }
 
-export async function loadUserBotConfig(uid: string): Promise<PersistedUserBotConfig | null> {
+export async function loadUserBotConfig(
+  uid: string,
+  opts?: { forceRefresh?: boolean; cacheTtlMs?: number }
+): Promise<PersistedUserBotConfig | null> {
   if (!uid) return null;
+  const nowMs = Date.now();
+  const ttlMs = opts?.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const cached = memoryUserConfigs.get(uid);
+  const fetchedAt = memoryUserConfigMeta.get(uid) ?? 0;
+
+  if (!opts?.forceRefresh && cached && nowMs - fetchedAt < ttlMs) {
+    costMetrics.cacheHits += 1;
+    return structuredClone(cached);
+  }
+
   const db = getAdminFirestore();
   if (!db) {
-    const cached = memoryUserConfigs.get(uid);
     return cached ? structuredClone(cached) : null;
   }
+
+  costMetrics.cacheMisses += 1;
+  costMetrics.firestoreReads += 1;
   try {
     const snap = await db.collection('userBotConfigs').doc(uid).get();
     if (!snap.exists) return null;
@@ -568,10 +757,9 @@ export async function loadUserBotConfig(uid: string): Promise<PersistedUserBotCo
         : {}),
       ...(typeof data.spamDelayMs === 'number' ? { spamDelayMs: data.spamDelayMs } : {}),
     };
-    memoryUserConfigs.set(uid, structuredClone(config));
+    setBoundedUserCache(uid, config, nowMs);
     return config;
   } catch {
-    const cached = memoryUserConfigs.get(uid);
     return cached ? structuredClone(cached) : null;
   }
 }
@@ -582,7 +770,19 @@ export async function saveUserBotConfigPatch(
 ): Promise<void> {
   if (!uid) return;
   const prev = memoryUserConfigs.get(uid) ?? {};
-  memoryUserConfigs.set(uid, { ...prev, ...patch, updatedAt: new Date().toISOString() });
+  let hasChange = false;
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined && !stableJsonEqual((prev as Record<string, unknown>)[k], v)) {
+      hasChange = true;
+      break;
+    }
+  }
+  if (!hasChange) {
+    costMetrics.skippedNoOpWrites += 1;
+    return;
+  }
+
+  setBoundedUserCache(uid, { ...prev, ...patch, updatedAt: new Date().toISOString() });
 
   const db = getAdminFirestore();
   if (!db) return;
@@ -599,6 +799,7 @@ export async function saveUserBotConfigPatch(
         },
         { merge: true }
       );
+    costMetrics.firestoreWrites += 1;
   } catch {
     // Non-fatal: local disk copy remains intact
   }

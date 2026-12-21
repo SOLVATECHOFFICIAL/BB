@@ -1901,6 +1901,8 @@ export default function App() {
               antiEditConfig={whatsappState.antiEditConfig}
               groupGreetingsConfig={whatsappState.groupGreetingsConfig}
               groupSecurityConfig={whatsappState.groupSecurityConfig}
+              autoReplyEnabled={whatsappState.autoReplyConfig.enabled}
+              autoReplyRuleCount={whatsappState.autoReplyConfig.rules.filter((r) => r.enabled).length}
               actionError={whatsappActionError}
               onRefreshGroups={handleRefreshGroups}
               onFetchGroupDetails={handleFetchGroupDetails}

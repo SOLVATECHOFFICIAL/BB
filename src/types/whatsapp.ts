@@ -40,6 +40,7 @@ import {
   type SpamSettings,
   type SpamStatusSnapshot,
 } from '../utils/licenseConfig';
+import { type ConnectionFailureCategory } from '../utils/connectionRecovery';
 
 export type AppTabId =
   | 'dashboard'
@@ -147,6 +148,13 @@ export interface WhatsAppStateSnapshot {
   storedMessageCount: number;
   vaultCount: number;
   lastError: string | null;
+  failureCategory?: ConnectionFailureCategory;
+  disconnectReason?: string | null;
+  retryAttempts?: number;
+  nextRetryAt?: string | null;
+  lastMessageProcessedAt?: string | null;
+  lastRecoveryAt?: string | null;
+  recoveryInProgress?: boolean;
   vivLogs: VivLogEntry[];
   decryptedMedia: DecryptedMediaRecord[];
   autoReactConfig: AutoReactConfig;
@@ -215,7 +223,10 @@ export function getConnectionSummary(
     return { label: 'Connected', tone: 'connected' };
   }
   if (state.status === 'connecting') {
-    return { label: 'Connecting...', tone: 'pending' };
+    return {
+      label: state.recoveryInProgress ? 'Recovering...' : 'Connecting...',
+      tone: 'pending',
+    };
   }
   if (state.status === 'qr') {
     return { label: 'Scan QR Code', tone: 'pending' };
@@ -223,14 +234,32 @@ export function getConnectionSummary(
   if (state.status === 'pairing') {
     return { label: 'Enter Pairing Code', tone: 'pending' };
   }
-  if (state.removedFromPhone) {
-    return { label: 'Removed from Phone', tone: 'error' };
+  if (state.failureCategory === 'licence_expired') {
+    return { label: 'Licence Expired', tone: 'error' };
+  }
+  if (state.removedFromPhone || state.failureCategory === 'auth_revoked') {
+    return { label: 'Unlinked — Re-pair Needed', tone: 'error' };
+  }
+  if (state.failureCategory === 'backup_unavailable') {
+    return { label: 'Backup Unavailable', tone: 'error' };
+  }
+  if (state.failureCategory === 'connection_replaced') {
+    return { label: 'Session Replaced', tone: 'pending' };
   }
   if (state.status === 'error') {
-    return { label: 'Connection Error', tone: 'error' };
+    return {
+      label: state.failureCategory === 'wa_unavailable' ? 'WhatsApp Unavailable' : 'Connection Error',
+      tone: 'error',
+    };
   }
   if (state.hasSavedSession) {
-    return { label: 'Disconnected', tone: 'pending' };
+    return {
+      label:
+        state.failureCategory === 'network_interruption'
+          ? 'Network Interrupted'
+          : 'Reconnecting Soon',
+      tone: 'pending',
+    };
   }
   return { label: 'Not Paired', tone: 'idle' };
 }
