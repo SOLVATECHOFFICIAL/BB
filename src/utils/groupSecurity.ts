@@ -514,17 +514,64 @@ export function detectDisallowedLink(
   return null;
 }
 
+export type RogueBotReason =
+  | 'bot_id'
+  | 'bot_command'
+  | 'quoted_bot_command'
+  | 'bot_behavior';
+
+const BOT_PREFIX_COMMAND_RE = /^[.!][a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)/;
+const BOT_BOX_MENU_RE = /[╭╰┏┗╔╚┌└][─━═]{2,}/;
+const BOT_BEHAVIOR_SIGNATURE_RE =
+  /\b(?:powered by\s+[a-z0-9_-]*\s*bot|command not found|unknown command|usage:\s*[.!][a-z]+|bot\s+(?:uptime|latency|ping|version)\s*[:=-]|response time:\s*\d+\s*ms|pong!?\s*\d+\s*ms|multi-device\s+bot|whatsapp\s+bot\s+menu)\b/i;
+
+export function isBotCommandText(text: string | null | undefined): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return BOT_PREFIX_COMMAND_RE.test(trimmed);
+}
+
+export function isBotLikeMessageText(text: string | null | undefined): boolean {
+  if (!text || typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (BOT_BOX_MENU_RE.test(trimmed)) return true;
+  if (BOT_BEHAVIOR_SIGNATURE_RE.test(trimmed)) return true;
+  return false;
+}
+
+export function getRogueBotReason(params: {
+  messageId?: string | null;
+  isFromMe?: boolean;
+  text?: string | null;
+  quotedText?: string | null;
+}): RogueBotReason | null {
+  if (params.isFromMe) return null;
+  const id = (params.messageId || '').trim();
+  // Common Baileys / automated bot message ID prefixes
+  if (id && ((id.startsWith('BAE5') && id.length === 16) || (id.startsWith('3EB0') && id.length >= 20))) {
+    return 'bot_id';
+  }
+  if (isBotCommandText(params.text)) {
+    return 'bot_command';
+  }
+  if (isBotCommandText(params.quotedText)) {
+    return 'quoted_bot_command';
+  }
+  if (isBotLikeMessageText(params.text)) {
+    return 'bot_behavior';
+  }
+  return null;
+}
+
 export function isLikelyRogueBotMessage(params: {
   messageId?: string | null;
   isFromMe?: boolean;
+  text?: string | null;
+  quotedText?: string | null;
 }): boolean {
-  if (params.isFromMe) return false;
-  const id = (params.messageId || '').trim();
-  if (!id) return false;
-  // Common Baileys / automated bot message ID prefixes
-  if (id.startsWith('BAE5') && id.length === 16) return true;
-  if (id.startsWith('3EB0') && id.length >= 20) return true;
-  return false;
+  return getRogueBotReason(params) !== null;
 }
 
 export function hasGroupStatusMention(message: unknown): boolean {

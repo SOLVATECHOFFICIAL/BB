@@ -10,7 +10,9 @@ import {
   detectDisallowedLink,
   findOverLimitMembers,
   formatGroupAge,
+  getRogueBotReason,
   hasUnparsedWarningHistoryData,
+  isLikelyRogueBotMessage,
   mergeWarningHistory,
   normalizeWarningHistory,
   parseExtendedCommand,
@@ -315,4 +317,47 @@ test('normalizeWarningHistory handles arrays, null/empty, corrupted spread objec
   assert.equal(merged.length, 2);
   assert.equal(merged[0].id, 'w-b');
   assert.equal(merged[1].id, 'w-a');
+});
+
+test('Anti-Bot detects bot IDs, dot/bang commands, quoted bot commands, and bot-like messages', () => {
+  // Known automated bot IDs
+  assert.equal(getRogueBotReason({ messageId: 'BAE51234567890AB', isFromMe: false }), 'bot_id');
+  assert.equal(getRogueBotReason({ messageId: '3EB01234567890ABCDEF', isFromMe: false }), 'bot_id');
+
+  // Commands starting with . or !
+  assert.equal(getRogueBotReason({ messageId: 'NORMAL1', text: '.bot' }), 'bot_command');
+  assert.equal(getRogueBotReason({ messageId: 'NORMAL2', text: '.menu' }), 'bot_command');
+  assert.equal(getRogueBotReason({ messageId: 'NORMAL3', text: '.anything hello' }), 'bot_command');
+  assert.equal(getRogueBotReason({ messageId: 'NORMAL4', text: '!ping' }), 'bot_command');
+
+  // Replies quoting a bot command
+  assert.equal(
+    getRogueBotReason({ messageId: 'NORMAL5', text: 'nice', quotedText: '.bot help' }),
+    'quoted_bot_command'
+  );
+  assert.equal(
+    getRogueBotReason({ messageId: 'NORMAL6', text: 'ok', quotedText: '.menu' }),
+    'quoted_bot_command'
+  );
+
+  // Bot-like message templates/menus
+  assert.equal(
+    getRogueBotReason({ messageId: 'NORMAL7', text: '╭── BOT MENU ──\n│ .ping\n╰──' }),
+    'bot_behavior'
+  );
+  assert.equal(
+    getRogueBotReason({ messageId: 'NORMAL8', text: 'Command not found. Usage: .menu' }),
+    'bot_behavior'
+  );
+  assert.equal(
+    getRogueBotReason({ messageId: 'NORMAL9', text: 'Powered by Alpha Bot' }),
+    'bot_behavior'
+  );
+
+  // Safe normal human messages and owner self-messages
+  assert.equal(isLikelyRogueBotMessage({ messageId: 'BAE51234567890AB', isFromMe: true, text: '.menu' }), false);
+  assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN1', text: 'hello everyone' }), false);
+  assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN2', text: '...' }), false);
+  assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN3', text: '.50 cents' }), false);
+  assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN4', text: 'see you later', quotedText: 'okay bro' }), false);
 });

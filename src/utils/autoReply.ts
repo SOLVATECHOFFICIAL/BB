@@ -72,7 +72,7 @@ export const DEFAULT_AUTO_REPLY_CONFIG: AutoReplyConfig = {
 };
 
 const BOT_COMMAND_RE =
-  /^(?:\.(?:menu|ping|uptime|owner|signature|share|plans|expire|ai|read|send|sticker|antisticker|tagall|tag\s+all|open|link|groupinfo|profile|pin|del|admins|schedules|cancel_schedule|kick|add|promote|demote|lock|unlock|warnlimit|warn|warns|clearwarns|resetwarns|spam|stop_spam|anti_status)|open)(?:\s|$)/i;
+  /^(?:\.[a-zA-Z][a-zA-Z0-9_-]*|![a-zA-Z][a-zA-Z0-9_-]*|open)(?:\s|$)/i;
 
 /**
  * Normalizes a WhatsApp JID or LID to its canonical `user@server` form (stripping device suffix `:N`).

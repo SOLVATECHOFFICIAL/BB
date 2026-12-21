@@ -238,6 +238,7 @@ import {
   findOverLimitMembers,
   formatDurationMs,
   formatGroupAge,
+  getRogueBotReason,
   hasGroupStatusMention,
   isLikelyRogueBotMessage,
   mergeWarningHistory,
@@ -3658,58 +3659,60 @@ export class BaileysManager {
 
         const msgChatJid = msg.key?.remoteJid || '';
         const msgIsGroup = msgChatJid.endsWith('@g.us');
+        const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+        const ownerLidJid = normalizeOwnerDmJid(
+          (sock.user as { lid?: string } | undefined)?.lid
+        );
+        const fromOwner = isFromConnectedAccount({
+          fromMe: msg.key?.fromMe,
+          participant: msg.key?.participant || msg.key?.remoteJid,
+          ownerDmJid,
+          ownerLidJid,
+        });
 
-        // 0a. .menu / .help command — dynamic by verified group admin role
+        // 0a. .menu / .help command — strictly owner-only (never answer non-owners or other bots)
         if (
+          fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
           !this.menuSentIds.has(msgId) &&
           parseMenuCommand(text)
         ) {
-          const fromOwner = isFromConnectedAccount({
-            fromMe: msg.key?.fromMe,
-            participant: msg.key?.participant || msg.key?.remoteJid,
-            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
-            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
-          });
-          if (fromOwner || msgIsGroup) {
-            if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
-            else this.markHandledCommand(msgId);
-            void this.handleMenuCommand(sock, msg);
-            continue;
-          }
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
+          void this.handleMenuCommand(sock, msg);
+          continue;
         }
 
-        // 0b. .send command — clean lossless status repost into chat, deletes .send instantly
-        if ((type === 'notify' || allowOfflineCommandReplay) && !this.sendSentIds.has(msgId) && parseSendCommand(text)) {
+        // 0b. .send command — strictly owner-only clean lossless status repost into chat
+        if (
+          fromOwner &&
+          (type === 'notify' || allowOfflineCommandReplay) &&
+          !this.sendSentIds.has(msgId) &&
+          parseSendCommand(text)
+        ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
           void this.handleSendStatusCommand(sock, msg);
           continue;
         }
 
-        // 0c. .sticker / .antisticker commands — available to group members & connected account
+        // 0c. .sticker / .antisticker commands — strictly owner-only
         const stickerCmd = parseStickerCommand(text);
         if (
+          fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
           !this.stickerSentIds.has(msgId) &&
           stickerCmd
         ) {
-          const fromOwner = isFromConnectedAccount({
-            fromMe: msg.key?.fromMe,
-            participant: msg.key?.participant || msg.key?.remoteJid,
-            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
-            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
-          });
-          if (fromOwner || msgIsGroup) {
-            if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
-            else this.markHandledCommand(msgId);
-            void this.handleStickerCommand(sock, msg, stickerCmd);
-            continue;
-          }
+          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+          else this.markHandledCommand(msgId);
+          void this.handleStickerCommand(sock, msg, stickerCmd);
+          continue;
         }
 
-        // 0d. Silent .tagall (hidetag) command — groups only (respects group lock & live role)
+        // 0d. Silent .tagall (hidetag) command — strictly owner-only
         if (
+          fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
           !this.tagAllSentIds.has(msgId) &&
           parseTagAllCommand(text)
@@ -3720,7 +3723,7 @@ export class BaileysManager {
           continue;
         }
 
-        // 0e. Keyword Auto-Reply (ignores self, statuses, channels, and bot commands)
+        // 0e. Keyword Auto-Reply (ignores self, statuses, channels, bot commands, and other bots)
         if (type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
           void this.handleAutoReply(sock, msg, text);
         }
@@ -3736,43 +3739,27 @@ export class BaileysManager {
           void this.enforceGroupSecurity(sock, msg, text);
         }
 
-        // 0g. schedule / .schedule — queue-first reference-only Scheduled Status (time set only on website)
+        // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue
         const scheduleCmd = parseScheduleCommand(text);
-        if (type === 'notify' && scheduleCmd) {
-          const fromOwner = isFromConnectedAccount({
-            fromMe: msg.key?.fromMe,
-            participant: msg.key?.participant || msg.key?.remoteJid,
-            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
-            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
-          });
-          if (fromOwner) {
-            this.markHandledCommand(msgId);
-            void this.handleScheduleStatusCommand(sock, msg, scheduleCmd.hasExtraArgs);
-            continue;
-          }
+        if (fromOwner && type === 'notify' && scheduleCmd) {
+          this.markHandledCommand(msgId);
+          void this.handleScheduleStatusCommand(sock, msg, scheduleCmd.hasExtraArgs);
+          continue;
         }
 
-        // 0h. Extended utility, AI/OCR, security, admin, spam, and license commands
+        // 0h. Extended utility, AI/OCR, security, admin, spam, and license commands — strictly owner-only
         const extCmd = parseExtendedCommand(text);
-        if (type === 'notify' && extCmd) {
-          const fromOwner = isFromConnectedAccount({
-            fromMe: msg.key?.fromMe,
-            participant: msg.key?.participant || msg.key?.remoteJid,
-            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
-            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
-          });
-          if (fromOwner || msgIsGroup) {
-            this.markHandledCommand(msgId);
-            void this.handleExtendedCommand(sock, msg, extCmd);
-            continue;
-          }
+        if (fromOwner && type === 'notify' && extCmd) {
+          this.markHandledCommand(msgId);
+          void this.handleExtendedCommand(sock, msg, extCmd);
+          continue;
         }
 
         // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (live or 24h append)
         await this.handleIncomingViewOnceAutoCapture(sock, msg, false);
 
-        // 2. Manual open / .open trigger (strictly View-Once only — ignores normal media)
-        if (!isVivCommand(text)) continue;
+        // 2. Manual open / .open / vv / .vv trigger — strictly owner-only; deletes trigger and DMs update notice
+        if (!isVivCommand(text) || !fromOwner) continue;
         if (type === 'append') {
           if (!this.offlineBackupConfig.enabled || hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)) {
             continue;
@@ -3788,118 +3775,16 @@ export class BaileysManager {
         const chatLabel = await this.resolveGroupLabel(sock, chatJid);
         const isGroupChat = chatJid.endsWith('@g.us');
 
-        // Auto-react then disappear the open/.open/vv/.vv command (answer goes privately to Vault & DM)
-        if (msg.key?.remoteJid && msg.key?.id) {
-          void this.reactAndDeleteCommand(sock, msg.key);
-        }
+        // Auto-react then disappear the open/.open/vv/.vv command (notice goes privately to owner's DM)
+        const triggerDeleted =
+          msg.key?.remoteJid && msg.key?.id
+            ? await this.reactAndDeleteCommand(sock, msg.key)
+            : false;
 
         const quotedCtx = extractQuotedContext(msg.message);
         const targetSender = quotedCtx.participant || senderJid;
-        const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
-        const ownerLidJid = normalizeOwnerDmJid(
-          (sock.user as { lid?: string } | undefined)?.lid
-        );
-        const quotedParticipantNormalized = normalizeOwnerDmJid(
-          quotedCtx.participant ?? undefined
-        );
-        const inferredFromMe = Boolean(
-          quotedParticipantNormalized &&
-            ((ownerDmJid && quotedParticipantNormalized === ownerDmJid) ||
-              (ownerLidJid && quotedParticipantNormalized === ownerLidJid))
-        );
 
-        let storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
-        let mergedQuoted = mergeQuotedWithStoredMessage(
-          quotedCtx.quotedMessage,
-          (storedOriginal?.message as Record<string, unknown> | undefined) ?? null
-        );
-        let media = unwrapViewOnceMedia(mergedQuoted);
-
-        const steps: string[] = [
-          `Trigger "${triggerWord}" received in ${
-            isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
-          } from ${senderJid}.`,
-        ];
-
-        if (!quotedCtx.stanzaId) {
-          steps.push(
-            `No quoted message ID was attached to "${triggerWord}" — you must swipe/reply directly on a View-Once photo, video, or voice note.`
-          );
-        } else {
-          steps.push(
-            `Quoted stanzaId=${quotedCtx.stanzaId} · quoted payload=${
-              quotedCtx.quotedMessage ? 'present' : 'missing'
-            } · local vault/store=${
-              storedOriginal
-                ? this.hasMessageMediaKey(storedOriginal)
-                  ? 'cached with decryption keys'
-                  : 'cached without decryption keys'
-                : 'not cached yet'
-            }.`
-          );
-        }
-
-        const looksLikeStubOrMissingKeys =
-          Boolean(quotedCtx.stanzaId) &&
-          (!media ||
-            (media.wasViewOnceFlagged &&
-              !hasDecryptableMediaKeys(media.mediaNode) &&
-              !hasRecoverableMediaKey(media.mediaNode))) &&
-          (media !== null ||
-            this.withheldViewOnceIds.has(quotedCtx.stanzaId!) ||
-            this.stubKeys.has(quotedCtx.stanzaId!) ||
-            hasViewOnceWrapper(quotedCtx.quotedMessage));
-
-        if (looksLikeStubOrMissingKeys && quotedCtx.stanzaId) {
-          steps.push(
-            `Keys missing locally — sending immediate phone resend (PDO) for ${quotedCtx.stanzaId}...`
-          );
-          const recoveryKey: WAMessageKey =
-            storedOriginal?.key ??
-            this.stubKeys.get(quotedCtx.stanzaId) ?? {
-              remoteJid: chatJid,
-              id: quotedCtx.stanzaId,
-              fromMe: inferredFromMe,
-              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
-            };
-          const rawTs = Number(msg.messageTimestamp || 0);
-          const anchorTimestampMs =
-            rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
-          const recovered = await this.recoverMissingViewOnceMessage(
-            sock,
-            recoveryKey,
-            quotedCtx.stanzaId,
-            {
-              timeoutMs: 6500,
-              anchorMsgKey: msg.key,
-              anchorTimestampMs,
-              steps,
-            }
-          );
-          if (recovered?.message) {
-            storedOriginal = recovered;
-            mergedQuoted = mergeQuotedWithStoredMessage(
-              quotedCtx.quotedMessage,
-              recovered.message as Record<string, unknown>
-            );
-            media = unwrapViewOnceMedia(mergedQuoted);
-            steps.push(
-              media &&
-                (hasDecryptableMediaKeys(media.mediaNode) ||
-                  hasRecoverableMediaKey(media.mediaNode))
-                ? 'Phone recovery returned usable media decryption keys.'
-                : 'Phone recovery returned a message, but decryption keys were still missing.'
-            );
-          } else {
-            steps.push(
-              'Phone PDO resend and on-demand history sync did not return decryption keys.'
-            );
-          }
-        }
-
-        // Check if this View-Once was already decrypted into our Vault on arrival
-        // so `.vv` / `.open` can still forward it privately to the owner's Self DM
-        // even after WhatsApp strips or expires its CDN decryption keys.
+        // If this View-Once was already decrypted into our Vault earlier, forward it privately to Self DM
         const tryForwardFromVault = async (): Promise<boolean> => {
           if (!quotedCtx.stanzaId) return false;
           const existing = this.decryptedMedia.find(
@@ -3957,11 +3842,10 @@ export class BaileysManager {
               });
               await sock.sendMessage(deliveredTo, { text: fullCaption });
             }
-            steps.push(`Forwarded previously captured View-Once from Vault to Self DM (${deliveredTo}).`);
             this.pushVivLog({
               status: 'decrypted',
               triggerWord,
-              triggerDeleted: false,
+              triggerDeleted,
               mediaType: existing.mediaType,
               sizeBytes: buf.byteLength,
               chatJid,
@@ -3973,154 +3857,82 @@ export class BaileysManager {
               mimetype: existing.mimetype,
               filename: existing.filename,
               caption: existing.caption,
-              steps,
               detail: `Forwarded cached View-Once ${existing.mediaType} (${(
                 buf.byteLength / 1024
               ).toFixed(1)} KB) from ${chatLabel} to DM ${deliveredTo}.`,
             });
             return true;
-          } catch (err) {
-            steps.push(
-              `Vault forward to DM failed: ${err instanceof Error ? err.message : String(err)}`
-            );
+          } catch {
             return false;
           }
         };
 
-        if (
-          quotedCtx.stanzaId &&
-          (!media ||
-            (!hasDecryptableMediaKeys(media.mediaNode) &&
-              !hasRecoverableMediaKey(media.mediaNode))) &&
-          (await tryForwardFromVault())
-        ) {
+        if (await tryForwardFromVault()) {
           continue;
         }
 
-        if (!media) {
-          const wasWithheldStub = Boolean(
-            quotedCtx.stanzaId &&
-              (this.withheldViewOnceIds.has(quotedCtx.stanzaId) ||
-                this.stubKeys.has(quotedCtx.stanzaId) ||
-                hasViewOnceWrapper(quotedCtx.quotedMessage))
-          );
-          if (wasWithheldStub) {
-            const detail =
-              this.deviceProfile === 'ubuntu'
-                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the linked session and your phone did not return keys via PDO or history sync.'
-                : 'WhatsApp withheld the decryption key for this View-Once message (view_once_unavailable_fanout) before it reached your linked device.';
-            steps.push(detail);
-            this.pushVivLog({
-              status: 'error',
-              triggerWord,
-              triggerDeleted: false,
-              chatJid,
-              chatLabel,
-              senderJid: targetSender,
-              steps,
-              detail,
-            });
-          } else {
-            const quotedKeys = quotedCtx.quotedMessage
-              ? Object.keys(quotedCtx.quotedMessage).join(', ') || 'empty'
-              : 'none';
-            const detail = quotedCtx.stanzaId
-              ? `${triggerWord} ignored: quoted message (${quotedKeys}) is not a View-Once voice note, picture, or video.`
-              : `${triggerWord} ignored: reply directly to a View-Once voice note, picture, or video.`;
-            steps.push(detail);
-            this.pushVivLog({
-              status: 'ignored',
-              triggerWord,
-              triggerDeleted: false,
-              chatJid,
-              chatLabel,
-              senderJid: targetSender,
-              steps,
-              detail,
-            });
+        // Send the WhatsApp View-Once update notice privately to the owner's DM
+        const viewOnceNotice = [
+          '🛡️ *PHANTOM — View-Once Update*',
+          '',
+          'The new WhatsApp update blocked View-Once recovery on linked devices. We are actively working on a solution and will roll it out as soon as possible.',
+          '',
+          'Thank you for partnering with PHANTOM.',
+        ].join('\n');
+
+        const dmPrimary = ownerDmJid ?? ownerLidJid;
+        const dmFallback = ownerLidJid && ownerLidJid !== dmPrimary ? ownerLidJid : null;
+        let dmStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
+        let deliveredTo: string | undefined;
+        let dmError: string | undefined;
+
+        if (dmPrimary) {
+          try {
+            await sock.sendMessage(dmPrimary, { text: viewOnceNotice });
+            dmStatus = 'sent';
+            deliveredTo = dmPrimary;
+          } catch (err) {
+            if (dmFallback) {
+              try {
+                await sock.sendMessage(dmFallback, { text: viewOnceNotice });
+                dmStatus = 'sent';
+                deliveredTo = dmFallback;
+              } catch (fallbackErr) {
+                dmStatus = 'failed';
+                dmError =
+                  fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+              }
+            } else {
+              dmStatus = 'failed';
+              dmError = err instanceof Error ? err.message : String(err);
+            }
           }
-          continue;
         }
 
-        // Reject normal (non-View-Once) voice notes, pictures, and videos cleanly
-        if (!media.wasViewOnceFlagged) {
-          const normalLabel =
-            media.mediaType === 'image'
-              ? 'normal picture'
-              : media.mediaType === 'video'
-              ? 'normal video'
-              : 'normal voice note';
-          const detail = `Ignored: this is a ${normalLabel}, not a View-Once message.`;
-          steps.push(
-            `Detected ${normalLabel} (${media.mimetype}, viewOnce=false) — ${triggerWord} only decrypts View-Once messages.`
-          );
-          this.pushVivLog({
-            status: 'ignored',
-            triggerWord,
-            triggerDeleted: false,
-            mediaType: media.mediaType,
-            chatJid,
-            chatLabel,
-            senderJid: targetSender,
-            steps,
-            detail,
-          });
-          continue;
-        }
-
-        steps.push(
-          `Detected View-Once ${media.mediaType} (${media.mimetype}) · mediaKey=${Boolean(
-            media.mediaNode.mediaKey
-          )} · directPath=${Boolean(media.mediaNode.directPath)} · url=${Boolean(
-            media.mediaNode.url
-          )}.`
-        );
-
-        if (!hasDecryptableMediaKeys(media.mediaNode) && !hasRecoverableMediaKey(media.mediaNode)) {
-          const wasBlockedByFanout = Boolean(
-            quotedCtx.stanzaId && this.withheldViewOnceIds.has(quotedCtx.stanzaId)
-          );
-          const detail = wasBlockedByFanout
-            ? this.deviceProfile === 'ubuntu'
-              ? `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) from the linked session.`
-              : `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) before it reached your linked device.`
-            : `WhatsApp stripped the decryption key for this View-Once ${media.mediaType} (blocked on linked devices or already opened before capture).`;
-          steps.push(detail);
-          this.pushVivLog({
-            status: 'error',
-            triggerWord,
-            triggerDeleted: false,
-            mediaType: media.mediaType,
-            chatJid,
-            chatLabel,
-            senderJid: targetSender,
-            steps,
-            detail,
-          });
-          continue;
-        }
-
-        const targetWaMsg: WAMessage = {
-          key: storedOriginal?.key ??
-            (quotedCtx.stanzaId ? this.stubKeys.get(quotedCtx.stanzaId) : undefined) ?? {
-              remoteJid: chatJid,
-              id: quotedCtx.stanzaId || msgId,
-              fromMe: inferredFromMe,
-              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
-            },
-          message: media.normalizedMessage as proto.IMessage,
-        };
-
-        await this.decryptSaveAndDeliverViewOnce({
-          sock,
-          media,
-          targetWaMsg,
+        const detail =
+          'The new WhatsApp update blocked View-Once recovery on linked devices. Trigger deleted and partnership update sent to your DM.';
+        this.pushVivLog({
+          status: 'ignored',
+          triggerWord,
+          triggerDeleted,
           chatJid,
           chatLabel,
           senderJid: targetSender,
-          triggerWord,
-          triggerMsgKey: msg.key,
-          steps,
+          deliveredTo,
+          dmStatus,
+          dmError,
+          steps: [
+            `Trigger "${triggerWord}" received in ${
+              isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+            }.`,
+            triggerDeleted
+              ? 'Trigger command deleted cleanly.'
+              : 'Attempted to delete trigger command.',
+            dmStatus === 'sent'
+              ? `View-Once update notice sent privately to your DM (${deliveredTo}).`
+              : `Could not deliver View-Once update notice to DM${dmError ? `: ${dmError}` : '.'}`,
+          ],
+          detail,
         });
       }
     });
@@ -4134,12 +3946,10 @@ export class BaileysManager {
       : chatJid;
     const isGroupChat = chatJid.endsWith('@g.us');
     const detail =
-      this.deviceProfile === 'ubuntu'
-        ? 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) from the linked session. Trying automatic phone recovery (PDO + history sync).'
-        : 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) without sending decryption keys to this linked device.';
+      'The new WhatsApp update blocked View-Once recovery on linked devices. We are actively working on a solution and thank you for partnering with PHANTOM.';
 
     this.pushVivLog({
-      status: 'error',
+      status: 'ignored',
       triggerWord: 'auto',
       triggerDeleted: false,
       chatJid,
@@ -4149,10 +3959,10 @@ export class BaileysManager {
         `View-Once arrival detected in ${
           isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
         } from ${senderJid}.`,
-        `WhatsApp server sent an empty View-Once stub (unavailable type=view_once_unavailable_fanout, no mediaKey) to ${browserLabelFor(
+        `WhatsApp server sent an empty View-Once stub (view_once_unavailable_fanout, no mediaKey) to ${browserLabelFor(
           this.deviceProfile
         )}.`,
-        'Requested phone PDO resend as fallback, but newer WhatsApp versions restrict View-Once keys away from linked Web/bot clients.',
+        'New WhatsApp update currently blocks View-Once recovery on linked devices. Thank you for partnering with PHANTOM.',
       ],
       detail,
     });
@@ -5029,6 +4839,7 @@ export class BaileysManager {
       ownerDmJid,
       ownerLidJid,
     });
+    if (!fromOwner) return;
 
     if (this.tagAllProcessedIds.has(msgId)) return;
     this.tagAllProcessedIds.add(msgId);
@@ -5408,7 +5219,7 @@ export class BaileysManager {
       ownerLidJid,
     });
     const isGroup = chatJid.endsWith('@g.us');
-    if (!fromOwner && !isGroup) return;
+    if (!fromOwner) return;
 
     if (this.menuProcessedIds.has(msgId)) return;
     this.menuProcessedIds.add(msgId);
@@ -8019,6 +7830,20 @@ export class BaileysManager {
     if (!chatJid) return;
     if (msgId && this.autoReplyHandledMsgIds.has(msgId)) return;
 
+    // Never answer another bot's message (by bot message ID, command prefix, quoted bot command, or bot signature)
+    const preQuotedCtx = extractQuotedContext(msg.message);
+    const preQuotedText = extractMessageText(preQuotedCtx.quotedMessage);
+    if (
+      isLikelyRogueBotMessage({
+        messageId: msgId,
+        isFromMe: Boolean(msg.key?.fromMe),
+        text,
+        quotedText: preQuotedText,
+      })
+    ) {
+      return;
+    }
+
     const isGroupChat = chatJid.endsWith('@g.us');
     let isOwnerTagged = false;
     let isReplyToOwner = false;
@@ -8763,7 +8588,7 @@ export class BaileysManager {
       ownerLidJid,
     });
     const isGroup = chatJid.endsWith('@g.us');
-    if (!fromOwner && !isGroup) return;
+    if (!fromOwner) return;
 
     if (this.stickerProcessedIds.has(msgId)) return;
     this.stickerProcessedIds.add(msgId);
@@ -10158,13 +9983,26 @@ export class BaileysManager {
         reason = 'Prohibited link removed';
       }
     }
-    if (
-      !violation &&
-      settings.antiBotEnabled &&
-      isLikelyRogueBotMessage({ messageId: msg.key?.id, isFromMe: Boolean(msg.key?.fromMe) })
-    ) {
-      violation = 'antibot';
-      reason = 'Automated bot message removed';
+    if (!violation && settings.antiBotEnabled) {
+      const quotedCtx = extractQuotedContext(msg.message);
+      const quotedText = extractMessageText(quotedCtx.quotedMessage);
+      const botReason = getRogueBotReason({
+        messageId: msg.key?.id,
+        isFromMe: Boolean(msg.key?.fromMe),
+        text,
+        quotedText,
+      });
+      if (botReason) {
+        violation = 'antibot';
+        reason =
+          botReason === 'bot_command'
+            ? 'Bot command message removed'
+            : botReason === 'quoted_bot_command'
+            ? 'Reply quoting a bot command removed'
+            : botReason === 'bot_behavior'
+            ? 'Bot-like automated message removed'
+            : 'Automated bot message removed';
+      }
     }
     if (!violation && settings.antiSpamEnabled) {
       const evalSpam = this.spamIncidentTracker.recordAndEvaluate({
@@ -10335,6 +10173,7 @@ export class BaileysManager {
       ownerDmJid,
       ownerLidJid,
     });
+    if (!fromOwner) return;
     const actorJid = fromOwner
       ? ownerDmJid || ownerLidJid || chatJid
       : normalizeOwnerDmJid(msg.key?.participant ?? undefined) || msg.key?.participant || chatJid;

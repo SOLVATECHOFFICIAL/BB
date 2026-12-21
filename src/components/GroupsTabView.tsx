@@ -1363,7 +1363,7 @@ function GroupDetailsPage({
               {
                 key: 'antiBotEnabled' as const,
                 title: 'Anti-Bot',
-                desc: 'Removes suspected automated bot messages and adds 1 shared warning.',
+                desc: 'Deletes .bot / .command messages, quoted bot commands, automated bot IDs, and bot-like messages, then adds 1 shared warning.',
                 on: sec.antiBotEnabled,
                 adminOnly: true,
               },
