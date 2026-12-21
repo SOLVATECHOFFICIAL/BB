@@ -207,6 +207,8 @@ import {
   formatGroupAge,
   hasGroupStatusMention,
   isLikelyRogueBotMessage,
+  mergeWarningHistory,
+  normalizeWarningHistory,
   parseExtendedCommand,
   sanitizeGroupSecurityConfig,
   sanitizeGroupSecuritySettings,
@@ -846,10 +848,10 @@ export class BaileysManager {
           ...this.groupSecurityConfig.warnings,
           [groupJid]: shared.warnings,
         },
-        warningHistory: {
-          ...this.groupSecurityConfig.warningHistory,
-          [groupJid]: shared.warningHistory,
-        },
+        warningHistory: mergeWarningHistory(
+          { raw: shared.warningHistory, fallbackGroupJid: groupJid },
+          this.groupSecurityConfig.warningHistory
+        ),
       };
       this.groupGreetingsConfig = {
         ...this.groupGreetingsConfig,
@@ -4214,10 +4216,9 @@ export class BaileysManager {
       if (sharedStates.size > 0) {
         const nextSecGroups = { ...this.groupSecurityConfig.groups };
         const nextWarnings = { ...this.groupSecurityConfig.warnings };
-        const mergedHistoryMap = new Map<string, WarningHistoryEntry>();
-        for (const h of this.groupSecurityConfig.warningHistory || []) {
-          if (h?.id) mergedHistoryMap.set(h.id, h);
-        }
+        const mergedSources: Array<{ raw: unknown; fallbackGroupJid?: string }> = [
+          { raw: this.groupSecurityConfig.warningHistory },
+        ];
         const nextGreetingsGroups = { ...this.groupGreetingsConfig.groups };
         const nextAdGroups = { ...this.antiDeleteConfig.groups };
         const nextAeGroups = { ...this.antiEditConfig.groups };
@@ -4230,18 +4231,14 @@ export class BaileysManager {
           } else {
             delete nextWarnings[jid];
           }
-          for (const h of shared.warningHistory) {
-            if (h?.id) mergedHistoryMap.set(h.id, h);
-          }
+          mergedSources.push({ raw: shared.warningHistory, fallbackGroupJid: jid });
           nextGreetingsGroups[jid] = shared.greetings;
           nextAdGroups[jid] = shared.antiDeleteEnabled;
           nextAeGroups[jid] = shared.antiEditEnabled;
           nextArGroups[jid] = shared.autoReact;
         }
 
-        const mergedHistory = Array.from(mergedHistoryMap.values())
-          .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
-          .slice(0, MAX_WARNING_HISTORY_ENTRIES);
+        const mergedHistory = mergeWarningHistory(...mergedSources);
 
         this.groupSecurityConfig = {
           ...this.groupSecurityConfig,
@@ -8102,9 +8099,14 @@ export class BaileysManager {
   private async persistGroupSecurityConfig(): Promise<void> {
     try {
       await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      const normalized = {
+        ...this.groupSecurityConfig,
+        warningHistory: normalizeWarningHistory(this.groupSecurityConfig.warningHistory),
+      };
+      this.groupSecurityConfig = normalized;
       await fs.writeFile(
         this.paths.GROUP_SECURITY_CONFIG_PATH,
-        JSON.stringify(this.groupSecurityConfig, null, 2),
+        JSON.stringify(normalized, null, 2),
         'utf8'
       );
     } catch {
@@ -8362,7 +8364,10 @@ export class BaileysManager {
         const updatedHistory = await appendSharedWarningHistory(groupJid, historyEntry);
         this.groupSecurityConfig = {
           ...this.groupSecurityConfig,
-          warningHistory: updatedHistory,
+          warningHistory: mergeWarningHistory(
+            { raw: updatedHistory, fallbackGroupJid: groupJid },
+            this.groupSecurityConfig.warningHistory
+          ),
         };
       } catch {
         // Ignore individual removal failures so other over-limit members are still processed
@@ -8804,7 +8809,7 @@ export class BaileysManager {
       defaultLimit,
     });
     const finalOutcome = meta?.outcome ?? (shared.count >= shared.limit ? 'removed' : 'warned');
-    const updatedHistory = shared.warningHistory.map((e) =>
+    const updatedHistory = normalizeWarningHistory(shared.warningHistory, groupJid).map((e) =>
       e.id === historyEntry.id ? { ...e, outcome: finalOutcome } : e
     );
 
@@ -8814,7 +8819,10 @@ export class BaileysManager {
         ...this.groupSecurityConfig.warnings,
         [groupJid]: shared.warnings,
       },
-      warningHistory: updatedHistory,
+      warningHistory: mergeWarningHistory(
+        { raw: updatedHistory, fallbackGroupJid: groupJid },
+        this.groupSecurityConfig.warningHistory
+      ),
     };
     await this.persistGroupSecurityConfig();
     this.emitState();

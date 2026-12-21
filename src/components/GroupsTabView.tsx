@@ -50,6 +50,7 @@ import {
   type GroupSecuritySettings,
   type UnifiedModerationPolicy,
   formatGroupAge,
+  normalizeWarningHistory,
 } from '../utils/groupSecurity';
 import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
 import { ToggleSwitch } from './ToggleSwitch';
@@ -837,13 +838,15 @@ function GroupDetailsPage({
       connectedAdminJid &&
       normalizeAdminJid(claim.adminJid) !== normalizeAdminJid(connectedAdminJid)
   );
-  const warnMap = groupSecurityConfig.warnings[group.jid] ?? {};
+  const warnMap = groupSecurityConfig.warnings?.[group.jid] ?? {};
   const warnEntries = Object.entries(warnMap);
-  const groupHistory = (groupSecurityConfig.warningHistory ?? []).filter(
-    (h) => h.groupJid === group.jid
-  );
+  const groupHistory = normalizeWarningHistory(
+    groupSecurityConfig.warningHistory,
+    group.jid
+  ).filter((h) => h.groupJid === group.jid);
+  const allowedDomains = Array.isArray(sec.allowedDomains) ? sec.allowedDomains : [];
 
-  const [domainsInput, setDomainsInput] = useState(sec.allowedDomains.join(', '));
+  const [domainsInput, setDomainsInput] = useState(allowedDomains.join(', '));
   const [warnLimitDraft, setWarnLimitDraft] = useState(sec.warnLimit ?? 3);
   const [savingWarnLimit, setSavingWarnLimit] = useState(false);
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
@@ -855,7 +858,7 @@ function GroupDetailsPage({
   const [savingGreeting, setSavingGreeting] = useState(false);
 
   useEffect(() => {
-    setDomainsInput(sec.allowedDomains.join(', '));
+    setDomainsInput((Array.isArray(sec.allowedDomains) ? sec.allowedDomains : []).join(', '));
   }, [sec.allowedDomains]);
 
   useEffect(() => {

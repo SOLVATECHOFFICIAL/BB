@@ -10,6 +10,9 @@ import {
   detectDisallowedLink,
   findOverLimitMembers,
   formatGroupAge,
+  hasUnparsedWarningHistoryData,
+  mergeWarningHistory,
+  normalizeWarningHistory,
   parseExtendedCommand,
   sanitizeGroupSecurityConfig,
   sanitizeUnifiedModerationPolicy,
@@ -203,3 +206,113 @@ test('findOverLimitMembers and buildWarnLimitChangeNotice tag everyone over the 
   assert.match(notice.text, /5 seconds/i);
 });
 
+test('normalizeWarningHistory handles arrays, null/empty, corrupted spread objects, keyed maps, legacy entries, and strings', () => {
+  const entryA = {
+    id: 'w-a',
+    timestamp: '2026-12-20T10:00:00.000Z',
+    groupJid: '120363000000001@g.us',
+    groupName: 'Group One',
+    memberJid: '2348011111111@s.whatsapp.net',
+    memberName: 'Alice',
+    source: 'antilink' as const,
+    reason: 'Posted disallowed link',
+    actorJid: '2348000000000@s.whatsapp.net',
+    actorLabel: 'Admin One',
+    totalWarnings: 1,
+    maxWarnings: 3,
+    outcome: 'warned' as const,
+  };
+  const entryB = {
+    id: 'w-b',
+    timestamp: '2026-12-20T11:00:00.000Z',
+    groupJid: '120363000000002@g.us',
+    groupName: 'Group Two',
+    memberJid: '2348022222222@s.whatsapp.net',
+    source: 'antispam' as const,
+    reason: 'Repeated spam',
+    actorJid: 'system',
+    actorLabel: 'PHANTOM',
+    totalWarnings: 2,
+    maxWarnings: 3,
+    outcome: 'warned' as const,
+  };
+
+  // Standard array (newest-first, deduplicated, ignores null/non-objects)
+  const fromArray = normalizeWarningHistory([entryA, entryB, entryA, null, 'bad']);
+  assert.equal(Array.isArray(fromArray), true);
+  assert.equal(fromArray.length, 2);
+  assert.equal(fromArray[0].id, 'w-b');
+  assert.equal(fromArray[1].id, 'w-a');
+
+  // Empty, null, undefined, primitives
+  assert.deepEqual(normalizeWarningHistory(null), []);
+  assert.deepEqual(normalizeWarningHistory(undefined), []);
+  assert.deepEqual(normalizeWarningHistory([]), []);
+  assert.deepEqual(normalizeWarningHistory(42), []);
+  assert.deepEqual(normalizeWarningHistory(true), []);
+  assert.deepEqual(normalizeWarningHistory(''), []);
+
+  // Exact runtime shape created by `{ ...this.groupSecurityConfig.warningHistory, [groupJid]: shared.warningHistory }`
+  const corruptedSpreadObj = {
+    '0': entryA,
+    '120363000000002@g.us': [entryB],
+  };
+  const recovered = normalizeWarningHistory(corruptedSpreadObj);
+  assert.equal(Array.isArray(recovered), true);
+  assert.equal(recovered.length, 2);
+  assert.equal(recovered[0].id, 'w-b');
+  assert.equal(recovered[1].id, 'w-a');
+  // Must support .filter() and .slice() without throwing
+  assert.equal(recovered.filter((e) => e.groupJid === '120363000000001@g.us').length, 1);
+  assert.equal(recovered.slice(0, 1).length, 1);
+
+  // Keyed map of arrays with legacy aliases
+  const fromKeyedMap = normalizeWarningHistory({
+    '120363000000009@g.us': [
+      {
+        memberId: '2348099999999@s.whatsapp.net',
+        issuedBy: '2348000000001@s.whatsapp.net',
+        createdAt: '2026-12-19T08:30:00.000Z',
+        warnCount: 2,
+        limit: 4,
+        rule: 'anti-link',
+        detail: 'Legacy link warning',
+      },
+    ],
+  });
+  assert.equal(fromKeyedMap.length, 1);
+  assert.equal(fromKeyedMap[0].groupJid, '120363000000009@g.us');
+  assert.equal(fromKeyedMap[0].memberJid, '2348099999999@s.whatsapp.net');
+  assert.equal(fromKeyedMap[0].actorJid, '2348000000001@s.whatsapp.net');
+  assert.equal(fromKeyedMap[0].totalWarnings, 2);
+  assert.equal(fromKeyedMap[0].maxWarnings, 4);
+  assert.equal(fromKeyedMap[0].source, 'antilink');
+  assert.equal(fromKeyedMap[0].reason, 'Legacy link warning');
+
+  // JSON-encoded strings and malformed strings
+  const fromJsonString = normalizeWarningHistory(JSON.stringify([entryA]));
+  assert.equal(fromJsonString.length, 1);
+  assert.equal(fromJsonString[0].id, 'w-a');
+  assert.deepEqual(normalizeWarningHistory('not-json'), []);
+  assert.deepEqual(normalizeWarningHistory('{broken json'), []);
+
+  // Non-empty unrecognized data must never be silently overwritten with []
+  assert.equal(hasUnparsedWarningHistoryData('{broken json', []), true);
+  assert.equal(hasUnparsedWarningHistoryData({ mysteryBlob: 123 }, []), true);
+  assert.equal(hasUnparsedWarningHistoryData([], []), false);
+  assert.equal(hasUnparsedWarningHistoryData(null, []), false);
+  assert.equal(hasUnparsedWarningHistoryData([entryA], [entryA]), false);
+
+  // sanitizeGroupSecurityConfig preserves records from corrupted warningHistory objects
+  const sanitized = sanitizeGroupSecurityConfig({
+    warningHistory: corruptedSpreadObj as unknown as [],
+  });
+  assert.equal(Array.isArray(sanitized.warningHistory), true);
+  assert.equal(sanitized.warningHistory.length, 2);
+
+  // mergeWarningHistory preserves entries across groups without duplicating
+  const merged = mergeWarningHistory([entryB], corruptedSpreadObj, [entryA]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, 'w-b');
+  assert.equal(merged[1].id, 'w-a');
+});

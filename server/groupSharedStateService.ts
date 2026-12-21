@@ -3,7 +3,9 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getAdminFirestore } from './firebaseAdmin.ts';
 import {
   DEFAULT_GROUP_SECURITY_SETTINGS,
-  MAX_WARNING_HISTORY_ENTRIES,
+  hasUnparsedWarningHistoryData,
+  mergeWarningHistory,
+  normalizeWarningHistory,
   sanitizeGroupSecuritySettings,
   type GroupSecuritySettings,
   type WarningHistoryEntry,
@@ -130,11 +132,7 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
       mode: autoReactRaw?.mode === 'reply_or_mention' ? 'reply_or_mention' : 'all',
     },
     warnings: sanitizeWarningsMap(data.warnings),
-    warningHistory: Array.isArray(data.warningHistory)
-      ? (data.warningHistory as WarningHistoryEntry[])
-          .filter((e) => Boolean(e && typeof e === 'object' && e.id))
-          .slice(0, MAX_WARNING_HISTORY_ENTRIES)
-      : [],
+    warningHistory: normalizeWarningHistory(data.warningHistory, groupJid),
     updatedAt:
       typeof data.updatedAt === 'string'
         ? data.updatedAt
@@ -472,10 +470,10 @@ export async function incrementSharedGroupWarning(params: {
     const limit = current.security.warnLimit || defaultLimit;
     const count = (current.warnings[memberJid] || 0) + 1;
     const warnings = { ...current.warnings, [memberJid]: count };
-    const warningHistory = [
-      { ...historyEntry, totalWarnings: count, maxWarnings: limit },
-      ...current.warningHistory,
-    ].slice(0, MAX_WARNING_HISTORY_ENTRIES);
+    const warningHistory = mergeWarningHistory(
+      [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
+      { raw: current.warningHistory, fallbackGroupJid: groupJid }
+    );
     memoryGroupStates.set(groupJid, {
       ...current,
       warnings,
@@ -489,27 +487,31 @@ export async function incrementSharedGroupWarning(params: {
   try {
     return await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
-      const current = snap.exists
-        ? mapSharedGroupDoc(groupJid, snap.data() as Record<string, unknown>)
+      const rawData = snap.exists ? (snap.data() as Record<string, unknown>) : null;
+      const current = rawData
+        ? mapSharedGroupDoc(groupJid, rawData)
         : createEmptySharedGroupState(groupJid);
       const limit = current.security.warnLimit || defaultLimit;
       const count = (current.warnings[memberJid] || 0) + 1;
       const warnings = { ...current.warnings, [memberJid]: count };
-      const warningHistory = [
-        { ...historyEntry, totalWarnings: count, maxWarnings: limit },
-        ...current.warningHistory,
-      ].slice(0, MAX_WARNING_HISTORY_ENTRIES);
-
-      tx.set(
-        ref,
-        {
-          groupJid,
-          warnings,
-          warningHistory,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
+      const warningHistory = mergeWarningHistory(
+        [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
+        { raw: current.warningHistory, fallbackGroupJid: groupJid }
       );
+      const skipHistoryOverwrite =
+        rawData !== null &&
+        hasUnparsedWarningHistoryData(rawData.warningHistory, current.warningHistory);
+
+      const writePayload: Record<string, unknown> = {
+        groupJid,
+        warnings,
+        updatedAt: FieldValue.serverTimestamp(),
+      };
+      if (!skipHistoryOverwrite && Array.isArray(warningHistory)) {
+        writePayload.warningHistory = warningHistory;
+      }
+
+      tx.set(ref, writePayload, { merge: true });
 
       memoryGroupStates.set(groupJid, {
         ...current,
@@ -524,10 +526,10 @@ export async function incrementSharedGroupWarning(params: {
     const limit = current.security.warnLimit || defaultLimit;
     const count = (current.warnings[memberJid] || 0) + 1;
     const warnings = { ...current.warnings, [memberJid]: count };
-    const warningHistory = [
-      { ...historyEntry, totalWarnings: count, maxWarnings: limit },
-      ...current.warningHistory,
-    ].slice(0, MAX_WARNING_HISTORY_ENTRIES);
+    const warningHistory = mergeWarningHistory(
+      [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
+      { raw: current.warningHistory, fallbackGroupJid: groupJid }
+    );
     memoryGroupStates.set(groupJid, {
       ...current,
       warnings,
@@ -583,7 +585,10 @@ export async function appendSharedWarningHistory(
   entry: WarningHistoryEntry
 ): Promise<WarningHistoryEntry[]> {
   const current = await getSharedGroupState(groupJid);
-  const warningHistory = [entry, ...current.warningHistory].slice(0, MAX_WARNING_HISTORY_ENTRIES);
+  const warningHistory = mergeWarningHistory([entry], {
+    raw: current.warningHistory,
+    fallbackGroupJid: groupJid,
+  });
   memoryGroupStates.set(groupJid, {
     ...current,
     warningHistory,
@@ -594,21 +599,42 @@ export async function appendSharedWarningHistory(
   if (!db) return warningHistory;
 
   try {
-    await db
-      .collection('groupSharedConfigs')
-      .doc(groupDocId(groupJid))
-      .set(
+    const ref = db.collection('groupSharedConfigs').doc(groupDocId(groupJid));
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const rawData = snap.exists ? (snap.data() as Record<string, unknown>) : null;
+      const existingNormalized = rawData
+        ? normalizeWarningHistory(rawData.warningHistory, groupJid)
+        : [];
+      const merged = mergeWarningHistory([entry], {
+        raw: existingNormalized,
+        fallbackGroupJid: groupJid,
+      });
+      const skipOverwrite =
+        rawData !== null &&
+        hasUnparsedWarningHistoryData(rawData.warningHistory, existingNormalized);
+      if (skipOverwrite) {
+        return;
+      }
+      tx.set(
+        ref,
         {
           groupJid,
-          warningHistory,
+          warningHistory: merged,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+      memoryGroupStates.set(groupJid, {
+        ...current,
+        warningHistory: merged,
+        updatedAt: new Date().toISOString(),
+      });
+    });
   } catch {
     // Non-fatal
   }
-  return warningHistory;
+  return memoryGroupStates.get(groupJid)?.warningHistory ?? warningHistory;
 }
 
 /**

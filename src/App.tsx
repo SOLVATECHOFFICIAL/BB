@@ -46,6 +46,7 @@ import {
 import { createDefaultOfflineBackupSummary } from './utils/offlineBackup';
 import {
   createDefaultGroupSecurityConfig,
+  normalizeWarningHistory,
   type GroupSecuritySettings,
   type UnifiedModerationPolicy,
 } from './utils/groupSecurity';
@@ -635,7 +636,18 @@ export default function App() {
             return;
           }
           if (parsed.type === 'state' && parsed.payload) {
-            setWhatsappState(parsed.payload);
+            const incoming = parsed.payload;
+            setWhatsappState({
+              ...incoming,
+              groupSecurityConfig: incoming.groupSecurityConfig
+                ? {
+                    ...incoming.groupSecurityConfig,
+                    warningHistory: normalizeWarningHistory(
+                      incoming.groupSecurityConfig.warningHistory
+                    ),
+                  }
+                : createDefaultGroupSecurityConfig(),
+            });
           }
         } catch {
           // Ignore malformed WS message

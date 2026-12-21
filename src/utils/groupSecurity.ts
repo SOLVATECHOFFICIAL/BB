@@ -177,12 +177,289 @@ export function sanitizeGroupSecuritySettings(
   };
 }
 
+const VALID_WARNING_SOURCES = new Set<WarningSource>([
+  'antilink',
+  'antispam',
+  'antibot',
+  'antistatus',
+  'manual',
+]);
+
+const VALID_WARNING_OUTCOMES = new Set<WarningHistoryEntry['outcome']>([
+  'warned',
+  'removed',
+  'limit_reached_no_perm',
+  'limit_reached_warn_only',
+]);
+
+function normalizeWarningSource(raw: unknown): WarningSource {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (VALID_WARNING_SOURCES.has(s as WarningSource)) return s as WarningSource;
+  if (s.includes('link')) return 'antilink';
+  if (s.includes('spam')) return 'antispam';
+  if (s.includes('bot')) return 'antibot';
+  if (s.includes('status')) return 'antistatus';
+  return 'manual';
+}
+
+function normalizeWarningOutcome(
+  raw: unknown,
+  totalWarnings: number,
+  maxWarnings: number
+): WarningHistoryEntry['outcome'] {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (VALID_WARNING_OUTCOMES.has(s as WarningHistoryEntry['outcome'])) {
+    return s as WarningHistoryEntry['outcome'];
+  }
+  return maxWarnings > 0 && totalWarnings >= maxWarnings ? 'removed' : 'warned';
+}
+
+function normalizeTimestampIso(raw: unknown): string {
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : raw.trim();
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 10_000_000_000 ? raw * 1000 : raw;
+    return new Date(ms).toISOString();
+  }
+  if (raw && typeof raw === 'object') {
+    const maybeTs = raw as { toDate?: () => Date; seconds?: unknown; _seconds?: unknown };
+    if (typeof maybeTs.toDate === 'function') {
+      try {
+        const d = maybeTs.toDate();
+        if (d instanceof Date && Number.isFinite(d.getTime())) return d.toISOString();
+      } catch {
+        // Fall through
+      }
+    }
+    const secs = Number(maybeTs.seconds ?? maybeTs._seconds);
+    if (Number.isFinite(secs) && secs > 0) {
+      return new Date(secs * 1000).toISOString();
+    }
+  }
+  return '';
+}
+
+function coerceSingleWarningEntry(
+  raw: unknown,
+  fallbackGroupJid?: string
+): WarningHistoryEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+
+  const groupJidRaw =
+    typeof obj.groupJid === 'string' && obj.groupJid.trim()
+      ? obj.groupJid.trim()
+      : typeof obj.groupId === 'string' && obj.groupId.trim()
+      ? obj.groupId.trim()
+      : fallbackGroupJid?.trim() || '';
+
+  const memberJidRaw =
+    typeof obj.memberJid === 'string' && obj.memberJid.trim()
+      ? obj.memberJid.trim()
+      : typeof obj.memberId === 'string' && obj.memberId.trim()
+      ? obj.memberId.trim()
+      : typeof obj.offenderJid === 'string' && obj.offenderJid.trim()
+      ? obj.offenderJid.trim()
+      : '';
+
+  const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+  const hasCoreIdentity = Boolean(rawId || memberJidRaw || obj.reason || obj.action);
+  if (!hasCoreIdentity || !groupJidRaw) return null;
+
+  const timestamp =
+    normalizeTimestampIso(obj.timestamp ?? obj.createdAt ?? obj.updatedAt) || '';
+
+  const maxWarningsRaw = Number(obj.maxWarnings ?? obj.warnLimit ?? obj.limit ?? 3);
+  const maxWarnings =
+    Number.isFinite(maxWarningsRaw) && maxWarningsRaw >= 1
+      ? Math.min(99, Math.floor(maxWarningsRaw))
+      : DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
+
+  const totalWarningsRaw = Number(obj.totalWarnings ?? obj.warnCount ?? obj.count ?? 1);
+  const totalWarnings =
+    Number.isFinite(totalWarningsRaw) && totalWarningsRaw >= 0
+      ? Math.min(99, Math.floor(totalWarningsRaw))
+      : 1;
+
+  const actorJid =
+    typeof obj.actorJid === 'string' && obj.actorJid.trim()
+      ? obj.actorJid.trim()
+      : typeof obj.issuedBy === 'string' && obj.issuedBy.trim()
+      ? obj.issuedBy.trim()
+      : typeof obj.adminId === 'string' && obj.adminId.trim()
+      ? obj.adminId.trim()
+      : 'system';
+
+  const actorLabel =
+    typeof obj.actorLabel === 'string' && obj.actorLabel.trim()
+      ? obj.actorLabel.trim()
+      : actorJid;
+
+  const memberJid = memberJidRaw || 'unknown';
+  const memberName =
+    typeof obj.memberName === 'string' && obj.memberName.trim()
+      ? obj.memberName.trim()
+      : undefined;
+
+  const groupName =
+    typeof obj.groupName === 'string' && obj.groupName.trim()
+      ? obj.groupName.trim()
+      : groupJidRaw;
+
+  const reason =
+    typeof obj.reason === 'string' && obj.reason.trim()
+      ? obj.reason.trim()
+      : typeof obj.detail === 'string' && obj.detail.trim()
+      ? obj.detail.trim()
+      : 'Group rule violation';
+
+  const id =
+    rawId || `legacy_${groupJidRaw}_${memberJid}_${timestamp || totalWarnings}`;
+
+  return {
+    id,
+    timestamp: timestamp || new Date(0).toISOString(),
+    groupJid: groupJidRaw,
+    groupName,
+    memberJid,
+    ...(memberName ? { memberName } : {}),
+    source: normalizeWarningSource(obj.source ?? obj.rule ?? obj.type),
+    reason,
+    actorJid,
+    actorLabel,
+    totalWarnings,
+    maxWarnings,
+    outcome: normalizeWarningOutcome(obj.outcome ?? obj.action, totalWarnings, maxWarnings),
+  };
+}
+
+/**
+ * Shared normalization helper for `warningHistory` across frontend, backend, and Firestore.
+ * Safely extracts and preserves valid warning records from:
+ * - standard arrays (`WarningHistoryEntry[]`)
+ * - corrupted spread objects (`{ "0": entryA, "120363...@g.us": [entryB] }`)
+ * - keyed maps (`{ "120363...@g.us": WarningHistoryEntry[] }`)
+ * - single legacy warning entry objects
+ * - JSON-encoded string arrays/objects
+ * Never throws on malformed values, deduplicates by entry `id`, sorts newest-first,
+ * and caps at `MAX_WARNING_HISTORY_ENTRIES`.
+ */
+export function normalizeWarningHistory(
+  raw: unknown,
+  fallbackGroupJid?: string,
+  maxEntries: number = MAX_WARNING_HISTORY_ENTRIES
+): WarningHistoryEntry[] {
+  const byId = new Map<string, WarningHistoryEntry>();
+  const visited = new Set<object>();
+
+  const collect = (value: unknown, hintGroupJid?: string, depth = 0): void => {
+    if (value === null || value === undefined || depth > 4) return;
+
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed || (trimmed[0] !== '[' && trimmed[0] !== '{')) return;
+      try {
+        const parsed = JSON.parse(trimmed);
+        collect(parsed, hintGroupJid, depth + 1);
+      } catch {
+        // Ignore malformed non-JSON strings safely without crashing
+      }
+      return;
+    }
+
+    if (typeof value !== 'object') return;
+    if (visited.has(value as object)) return;
+    visited.add(value as object);
+
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        collect(item, hintGroupJid, depth + 1);
+      }
+      return;
+    }
+
+    // Attempt to interpret as a single WarningHistoryEntry first
+    const direct = coerceSingleWarningEntry(value, hintGroupJid);
+    if (direct) {
+      if (!byId.has(direct.id)) {
+        byId.set(direct.id, direct);
+      }
+      return;
+    }
+
+    // Otherwise traverse keyed containers (e.g. `{ [groupJid]: entries[] }` or `{ "0": entry, [groupJid]: entries[] }`)
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      const nextHint = key.endsWith('@g.us') ? key : hintGroupJid;
+      collect(nested, nextHint, depth + 1);
+    }
+  };
+
+  collect(raw, fallbackGroupJid, 0);
+
+  return Array.from(byId.values())
+    .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+    .slice(0, Math.max(1, maxEntries));
+}
+
+/**
+ * Merges multiple `warningHistory` sources (arrays or legacy objects) into one
+ * deduplicated, newest-first array capped at `MAX_WARNING_HISTORY_ENTRIES`.
+ * Earlier sources take precedence on duplicate `id` values.
+ */
+export function mergeWarningHistory(
+  ...sources: Array<{ raw: unknown; fallbackGroupJid?: string } | unknown>
+): WarningHistoryEntry[] {
+  const byId = new Map<string, WarningHistoryEntry>();
+  for (const src of sources) {
+    const isWrapped =
+      src &&
+      typeof src === 'object' &&
+      !Array.isArray(src) &&
+      'raw' in (src as Record<string, unknown>) &&
+      Object.keys(src as Record<string, unknown>).every(
+        (k) => k === 'raw' || k === 'fallbackGroupJid'
+      );
+    const items = isWrapped
+      ? normalizeWarningHistory(
+          (src as { raw: unknown; fallbackGroupJid?: string }).raw,
+          (src as { raw: unknown; fallbackGroupJid?: string }).fallbackGroupJid,
+          MAX_WARNING_HISTORY_ENTRIES * 2
+        )
+      : normalizeWarningHistory(src, undefined, MAX_WARNING_HISTORY_ENTRIES * 2);
+    for (const entry of items) {
+      if (!byId.has(entry.id)) {
+        byId.set(entry.id, entry);
+      }
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.timestamp || '').localeCompare(a.timestamp || ''))
+    .slice(0, MAX_WARNING_HISTORY_ENTRIES);
+}
+
+/**
+ * Returns true if raw value contains non-empty unexpected data that must NOT
+ * be silently overwritten with an empty array during a Firestore write.
+ */
+export function hasUnparsedWarningHistoryData(
+  raw: unknown,
+  normalized: WarningHistoryEntry[]
+): boolean {
+  if (normalized.length > 0 || raw === null || raw === undefined) return false;
+  if (Array.isArray(raw)) return false;
+  if (typeof raw === 'string') return raw.trim().length > 0;
+  if (typeof raw === 'object') return Object.keys(raw as Record<string, unknown>).length > 0;
+  return false;
+}
+
 export function sanitizeGroupSecurityConfig(
   raw: Partial<GroupSecurityConfig> | null | undefined
 ): GroupSecurityConfig {
   const policy = sanitizeUnifiedModerationPolicy(raw?.policy);
   const groups: Record<string, GroupSecuritySettings> = {};
-  if (raw?.groups && typeof raw.groups === 'object') {
+  if (raw?.groups && typeof raw.groups === 'object' && !Array.isArray(raw.groups)) {
     for (const [jid, settings] of Object.entries(raw.groups)) {
       if (jid.endsWith('@g.us')) {
         groups[jid] = sanitizeGroupSecuritySettings(settings, policy.maxWarnings);
@@ -190,9 +467,9 @@ export function sanitizeGroupSecurityConfig(
     }
   }
   const warnings: Record<string, Record<string, number>> = {};
-  if (raw?.warnings && typeof raw.warnings === 'object') {
+  if (raw?.warnings && typeof raw.warnings === 'object' && !Array.isArray(raw.warnings)) {
     for (const [groupJid, map] of Object.entries(raw.warnings)) {
-      if (!groupJid.endsWith('@g.us') || !map || typeof map !== 'object') continue;
+      if (!groupJid.endsWith('@g.us') || !map || typeof map !== 'object' || Array.isArray(map)) continue;
       const cleanMap: Record<string, number> = {};
       for (const [memberJid, count] of Object.entries(map)) {
         const n = Math.floor(Number(count));
@@ -205,11 +482,7 @@ export function sanitizeGroupSecurityConfig(
       }
     }
   }
-  const warningHistory: WarningHistoryEntry[] = Array.isArray(raw?.warningHistory)
-    ? raw.warningHistory
-        .filter((e): e is WarningHistoryEntry => Boolean(e && typeof e === 'object' && e.id && e.groupJid))
-        .slice(0, MAX_WARNING_HISTORY_ENTRIES)
-    : [];
+  const warningHistory = normalizeWarningHistory(raw?.warningHistory);
   return { policy, groups, warnings, warningHistory };
 }
 

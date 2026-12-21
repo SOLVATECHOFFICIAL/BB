@@ -62,6 +62,7 @@ import {
   type GroupSecurityConfig,
   type GroupSecurityLogEntry,
   type UnifiedModerationPolicy,
+  normalizeWarningHistory,
 } from '../utils/groupSecurity';
 import {
   MAX_SCHEDULE_WINDOW_MS,
@@ -225,6 +226,10 @@ export function AutomationTabView({
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
   const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
+  const warningHistory = useMemo(
+    () => normalizeWarningHistory(groupSecurityConfig.warningHistory),
+    [groupSecurityConfig.warningHistory]
+  );
   const [policyDraft, setPolicyDraft] = useState<UnifiedModerationPolicy>(policy);
   const [policySaving, setPolicySaving] = useState(false);
   const [policySavedNotice, setPolicySavedNotice] = useState(false);
@@ -721,15 +726,15 @@ export function AutomationTabView({
 
           <section className="rounded-2xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
             <h2 className="text-sm font-semibold text-zinc-100">
-              Shared Warning History ({(groupSecurityConfig.warningHistory ?? []).length})
+              Shared Warning History ({warningHistory.length})
             </h2>
-            {(groupSecurityConfig.warningHistory ?? []).length === 0 ? (
+            {warningHistory.length === 0 ? (
               <p className="text-xs text-zinc-500">
                 No moderation warnings recorded yet. Configure per-group toggles inside Groups → Group Details.
               </p>
             ) : (
               <div className="max-h-72 overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.07]">
-                {(groupSecurityConfig.warningHistory ?? []).slice(0, 40).map((entry) => (
+                {warningHistory.slice(0, 40).map((entry) => (
                   <div
                     key={entry.id}
                     className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
