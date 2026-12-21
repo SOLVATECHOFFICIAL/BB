@@ -33,15 +33,19 @@ export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null 
 
 export const TAG_ALL_EMPTY_TEXT = '\u200E';
 
+export function getTagAllEditText(parsedText: string): string {
+  const trimmed = parsedText.trim();
+  return trimmed.length > 0 ? trimmed : TAG_ALL_EMPTY_TEXT;
+}
+
 export function shouldEditTagAllInPlace(params: {
   mode: TagAllLogEntry['mode'];
   fromMe: boolean;
   hasText: boolean;
 }): boolean {
-  // Never delete the .tagall trigger message (even for bare .tagall).
-  // Edit the owner's trigger message into an invisible empty/no-message placeholder,
-  // while sending a fresh message with mentions + mentionAll so WhatsApp still fires
-  // real mention notifications and @ badges to every member.
+  // Always keep strictly ONE message in the group: never delete and never send a second message.
+  // Edit the owner's .tagall trigger in place into the provided text, or into TAG_ALL_EMPTY_TEXT
+  // (no message) when bare .tagall is sent.
   return Boolean(params.fromMe);
 }
 

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTagAllMentions,
+  getTagAllEditText,
   isFromConnectedAccount,
   parseTagAllCommand,
   shouldEditTagAllInPlace,
+  TAG_ALL_EMPTY_TEXT,
 } from './tagAll';
 
 test('parseTagAllCommand matches .tagall, .tag all, @tagall, and @tag all with optional text', () => {
@@ -37,6 +39,9 @@ test('shouldEditTagAllInPlace edits owner triggers into no-message for text, rep
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: false }), true);
   assert.equal(shouldEditTagAllInPlace({ mode: 'reply', fromMe: true, hasText: false }), true);
   assert.equal(shouldEditTagAllInPlace({ mode: 'bare', fromMe: true, hasText: false }), true);
+  assert.equal(getTagAllEditText(''), TAG_ALL_EMPTY_TEXT);
+  assert.equal(getTagAllEditText('   '), TAG_ALL_EMPTY_TEXT);
+  assert.equal(getTagAllEditText('  hello team  '), 'hello team');
 });
 
 test('isFromConnectedAccount strictly allows only the connected account', () => {

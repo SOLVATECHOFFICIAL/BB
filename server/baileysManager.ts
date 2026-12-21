@@ -113,9 +113,9 @@ import {
   type TagAllLogEntry,
   buildTagAllMentions,
   isFromConnectedAccount,
+  getTagAllEditText,
   parseTagAllCommand,
   shouldEditTagAllInPlace,
-  TAG_ALL_EMPTY_TEXT,
 } from '../src/utils/tagAll.ts';
 import {
   type AntiDeleteConfig,
@@ -5867,18 +5867,17 @@ export class BaileysManager {
         ? `${bodyText.slice(0, 77)}...`
         : bodyText;
 
-    // Never delete the .tagall trigger message (even for bare .tagall).
-    // Edit the trigger message in place into an invisible empty/no-message placeholder,
-    // and send a brand-new message with fresh mentions + mentionAll so WhatsApp delivers
-    // real mention notifications and @ badges to every member.
-    const canEditTriggerBlank = shouldEditTagAllInPlace({
+    // Strictly ONE message in the group: never delete and never send a second message.
+    // Edit the trigger message in place into `parsed.text` (or invisible no-message placeholder
+    // when bare `.tagall`), carrying fresh addressing-mode-matched `mentions` + `mentionAll: true`.
+    const editText = getTagAllEditText(parsed.text);
+    const canEditInPlace = shouldEditTagAllInPlace({
       mode,
       fromMe: Boolean(msg.key.fromMe),
       hasText: Boolean(parsed.text),
     });
 
-    let triggerEdited = false;
-    if (canEditTriggerBlank) {
+    if (canEditInPlace) {
       try {
         this.tagAllSentIds.add(msgId);
         if (this.tagAllSentIds.size > 500) {
@@ -5892,15 +5891,41 @@ export class BaileysManager {
           fromMe: true,
         };
         await sock.sendMessage(chatJid, {
-          text: TAG_ALL_EMPTY_TEXT,
+          text: editText,
+          mentions,
+          mentionAll: true,
           edit: editKey,
         });
-        triggerEdited = true;
-      } catch {
-        // Still never delete the trigger even if WhatsApp rejects editing it
+        this.pushTagAllLog({
+          chatJid,
+          chatLabel,
+          taggedCount: mentions.length,
+          triggerDeleted: false,
+          triggerEdited: true,
+          mode,
+          status: 'sent',
+          preview: cleanedPreview,
+        });
+      } catch (err) {
+        this.pushTagAllLog({
+          chatJid,
+          chatLabel,
+          taggedCount: 0,
+          triggerDeleted: false,
+          triggerEdited: false,
+          mode,
+          status: 'error',
+          preview: cleanedPreview,
+          error:
+            err instanceof Error
+              ? `Failed to edit .tagall message: ${err.message}`
+              : 'Failed to edit .tagall message.',
+        });
       }
+      return;
     }
 
+    // Fallback only if trigger cannot be edited (non-fromMe); still never delete the trigger.
     try {
       const sent = await sock.sendMessage(
         chatJid,
@@ -5920,7 +5945,7 @@ export class BaileysManager {
         chatLabel,
         taggedCount: mentions.length,
         triggerDeleted: false,
-        triggerEdited,
+        triggerEdited: false,
         mode,
         status: 'sent',
         preview: cleanedPreview,
@@ -5931,7 +5956,7 @@ export class BaileysManager {
         chatLabel,
         taggedCount: 0,
         triggerDeleted: false,
-        triggerEdited,
+        triggerEdited: false,
         mode,
         status: 'error',
         preview: cleanedPreview,

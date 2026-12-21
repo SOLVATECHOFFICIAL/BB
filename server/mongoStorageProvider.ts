@@ -95,6 +95,8 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         serverSelectionTimeoutMS: 10_000,
         socketTimeoutMS: 20_000,
         connectTimeoutMS: 10_000,
+        retryWrites: true,
+        retryReads: true,
       });
       this.clientPromise = client.connect().catch((err) => {
         this.clientPromise = null;
