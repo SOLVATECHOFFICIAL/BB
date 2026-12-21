@@ -1,10 +1,15 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BaileysManager } from './baileysManager.ts';
 import type { SessionBackupService } from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
 import { createNotification, sendPushOnlyToUser } from './notificationService.ts';
-import { assertValidUid } from '../src/utils/sessionStorage.ts';
+import {
+  assertValidUid,
+  isBaileysAuthFilename,
+  validateSessionBundlePayload,
+} from '../src/utils/sessionStorage.ts';
 import {
   ReconnectionQueue,
   type ConnectionFailureCategory,
@@ -30,6 +35,7 @@ export interface ManagedWorkerHandle {
   markRevokedFromMetadata?(reason?: string | null): void;
   disconnect(resetAuth?: boolean): Promise<WhatsAppStateSnapshot>;
   reconnect(): Promise<WhatsAppStateSnapshot>;
+  forceReconnectWithAuthOnDisk?(): Promise<WhatsAppStateSnapshot>;
   updateLicenseConfig(config: Record<string, unknown>): Promise<unknown>;
   shutdown(): Promise<void>;
 }
@@ -676,6 +682,111 @@ export class MultiCustomerSessionManager {
       }
       throw firstErr;
     }
+  }
+
+  /**
+   * Restores a validated auth-key bundle handed back by the authenticated owner's
+   * browser vault after a server/Railway restart with wiped local disk, then forces
+   * an immediate WhatsApp reconnection without asking the user to pair again.
+   */
+  public async forceImportSessionAndReconnect(
+    uid: string,
+    rawBundle: unknown
+  ): Promise<WhatsAppStateSnapshot> {
+    const safeUid = assertValidUid(uid);
+    const check = validateSessionBundlePayload(rawBundle, safeUid, 'primary');
+    if (!check.valid) {
+      throw new WorkerManagerError(400, 'INVALID_SESSION_BUNDLE', check.error);
+    }
+
+    const meta = this.sessionBackups
+      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      : null;
+    if (meta?.sessionRevoked) {
+      throw new WorkerManagerError(
+        409,
+        'SESSION_REVOKED',
+        meta.revokedReason ||
+          'WhatsApp unlinked this device from your phone. Pair again to reconnect.'
+      );
+    }
+
+    // Refuse massive unexpected payloads to guard disk/memory
+    const MAX_FILES = 2500;
+    const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+    if (check.payload.files.length > MAX_FILES) {
+      throw new WorkerManagerError(
+        400,
+        'SESSION_BUNDLE_TOO_LARGE',
+        'Session backup contains too many files.'
+      );
+    }
+
+    const decodedFiles: Array<{ name: string; content: Buffer }> = [];
+    let totalBytes = 0;
+    let hasCreds = false;
+    for (const file of check.payload.files) {
+      if (!isBaileysAuthFilename(file.relativePath)) {
+        throw new WorkerManagerError(
+          400,
+          'UNSAFE_SESSION_FILENAME',
+          'Session bundle contains an invalid authentication filename.'
+        );
+      }
+      const buf = Buffer.from(file.contentBase64, 'base64');
+      totalBytes += buf.length;
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        throw new WorkerManagerError(
+          400,
+          'SESSION_BUNDLE_TOO_LARGE',
+          'Session backup exceeds the maximum allowed size.'
+        );
+      }
+      if (file.relativePath === 'creds.json') {
+        hasCreds = true;
+      }
+      decodedFiles.push({ name: file.relativePath, content: buf });
+    }
+    if (!hasCreds) {
+      throw new WorkerManagerError(
+        400,
+        'INCOMPLETE_SESSION',
+        'Session bundle is missing creds.json.'
+      );
+    }
+
+    return this.withUidMutex(safeUid, async () => {
+      const authDir = path.resolve(this.getCustomerAuthDir(safeUid));
+      await fs.mkdir(authDir, { recursive: true });
+      for (const item of decodedFiles) {
+        const finalPath = path.resolve(authDir, item.name);
+        if (!finalPath.startsWith(authDir + path.sep)) {
+          throw new WorkerManagerError(
+            400,
+            'UNSAFE_SESSION_FILENAME',
+            'Invalid file path inside session bundle.'
+          );
+        }
+        const tmpPath = `${finalPath}.vault-${crypto.randomBytes(4).toString('hex')}.tmp`;
+        await fs.writeFile(tmpPath, item.content);
+        await fs.rename(tmpPath, finalPath);
+      }
+
+      if (this.sessionBackups && this.sessionBackups.isProviderConfigured()) {
+        this.sessionBackups.scheduleBackup({
+          uid: safeUid,
+          sessionId: 'primary',
+          authDir,
+        });
+      }
+
+      const worker = await this.getOrCreateWorker(safeUid);
+      this.reconnectionQueue.remove(safeUid);
+      if (worker.forceReconnectWithAuthOnDisk) {
+        return worker.forceReconnectWithAuthOnDisk();
+      }
+      return worker.reconnect();
+    });
   }
 
   private autoReconnectInFlight = false;

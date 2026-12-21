@@ -79,6 +79,7 @@ import {
 import {
   SessionStorageHttpError,
   getSessionBackupService,
+  readBaileysAuthBundleFromDir,
 } from './server/sessionBackupService.ts';
 import { getStorageConfigStatus, getStorageMetrics } from './server/r2StorageProvider.ts';
 import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
@@ -195,7 +196,15 @@ async function bootstrap() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
-  app.use(express.json({ limit: '128kb' }));
+  const defaultJsonParser = express.json({ limit: '128kb' });
+  const vaultJsonParser = express.json({ limit: '15mb' });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path === '/api/whatsapp/session-vault/import') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const sessionBackups = getSessionBackupService();
   const sessionManager = new MultiCustomerSessionManager({
@@ -1433,6 +1442,70 @@ async function bootstrap() {
       res.json(state);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reconnect WhatsApp session.', 'RECONNECT_FAILED');
+    }
+  });
+
+  // Export ONLY the authenticated owner's Baileys auth keys so the browser vault
+  // can keep them safely across Railway restarts/outages without losing the link.
+  app.get('/api/whatsapp/session-vault/export', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const uid = req.authUser!.uid;
+      const meta = await sessionBackups.getSessionMetadata(uid).catch(() => null);
+      if (meta?.sessionRevoked) {
+        res.status(409).json({
+          ok: false,
+          code: 'SESSION_REVOKED',
+          error: 'WhatsApp unlinked this device from your phone.',
+        });
+        return;
+      }
+      const authDir = sessionManager.getCustomerAuthDir(uid);
+      const bundle = await readBaileysAuthBundleFromDir({
+        authDir,
+        uid,
+        sessionId: 'primary',
+      });
+      const existing = sessionManager.getExistingWorker(uid);
+      const snap = existing?.getSnapshot();
+      res.json({
+        ok: true,
+        bundle,
+        connectedUser: snap?.connectedUser ?? null,
+        exportedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof SessionStorageHttpError && (err.status === 404 || err.status === 400)) {
+        res.status(404).json({ ok: false, hasBundle: false });
+        return;
+      }
+      sendKnownError(res, err, 'Failed to export session backup.', 'SESSION_VAULT_EXPORT_FAILED');
+    }
+  });
+
+  // Accept ONLY the authenticated owner's validated Baileys auth keys back from the
+  // browser vault (auth + licence middleware run BEFORE parsing the larger JSON body).
+  app.post('/api/whatsapp/session-vault/import', vaultJsonParser, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const uid = req.authUser!.uid;
+      const bundle = req.body?.bundle;
+      if (!bundle || typeof bundle !== 'object') {
+        res.status(400).json({
+          code: 'INVALID_SESSION_BUNDLE',
+          error: 'Session backup bundle is missing.',
+        });
+        return;
+      }
+      const state = await sessionManager.forceImportSessionAndReconnect(uid, bundle);
+      res.json(state);
+    } catch (err) {
+      sendKnownError(
+        res,
+        err,
+        'Failed to restore session keys and reconnect.',
+        'SESSION_VAULT_IMPORT_FAILED'
+      );
     }
   });
 

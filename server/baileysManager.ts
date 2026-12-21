@@ -3005,6 +3005,27 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  public async forceReconnectWithAuthOnDisk(): Promise<WhatsAppStateSnapshot> {
+    const credsPath = path.resolve(this.paths.AUTH_DIR, 'creds.json');
+    const exists = await fileExists(credsPath);
+    if (!exists) {
+      throw new Error('WhatsApp session keys are not present on disk.');
+    }
+    this.hasSavedSession = true;
+    this.hasEverConnected = true;
+    this.manualDisconnect = false;
+    this.removedFromPhone = false;
+    this.pendingPairingPhone = null;
+    this.reconnectAttempts = 0;
+    this.recoveryInProgress = true;
+    this.failureCategory = 'recovery_in_progress';
+    this.disconnectReason = null;
+    this.lastError = 'Session keys restored. Forcing WhatsApp reconnection...';
+    this.emitState();
+    await this.startSocket({ mode: 'qr' });
+    return this.getSnapshot();
+  }
+
   public async disconnect(resetAuth = false): Promise<WhatsAppStateSnapshot> {
     this.manualDisconnect = true;
     this.pendingPairingPhone = null;
@@ -3610,14 +3631,15 @@ export class BaileysManager {
         const classification = classifyDisconnectReason(statusCode, {
           manualDisconnect: this.manualDisconnect,
         });
-        const unlinkedFromPhone =
-          statusCode === DisconnectReason.loggedOut ||
-          statusCode === DisconnectReason.badSession ||
-          statusCode === DisconnectReason.multideviceMismatch;
-        const shouldReconnect =
-          !this.manualDisconnect &&
-          !unlinkedFromPhone &&
-          classification.shouldReconnect;
+        // Only treat explicit WhatsApp phone logout (HTTP 401) as permanent session revocation.
+        // Transient 500/411/403 errors preserve keys and keep retrying so Railway/network hiccups
+        // or temporary phone outages never force unnecessary re-pairing.
+        const permanentlyLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const shouldTryArchiveFirst =
+          !permanentlyLoggedOut &&
+          (statusCode === DisconnectReason.badSession ||
+            statusCode === DisconnectReason.multideviceMismatch);
+        const shouldReconnect = !this.manualDisconnect && !permanentlyLoggedOut;
 
         this.connectedUser = null;
         this.qrDataUrl = null;
@@ -3629,44 +3651,7 @@ export class BaileysManager {
         };
         void this.persistOfflineBackupConfig();
 
-        if (unlinkedFromPhone) {
-          // For badSession/multideviceMismatch, attempt any remaining valid saved archive first
-          if (classification.canRestoreBackup && statusCode !== DisconnectReason.loggedOut) {
-            await this.loadSessionsIndex();
-            const fallbackCandidate = this.savedSessions.find(
-              (s) =>
-                s.hasValidCreds &&
-                s.status !== 'expired' &&
-                !this.failedArchiveIds.has(s.id)
-            );
-            if (fallbackCandidate) {
-              this.failedArchiveIds.add(fallbackCandidate.id);
-              this.status = 'connecting';
-              this.recoveryInProgress = true;
-              this.failureCategory = 'recovery_in_progress';
-              this.lastError = classification.userMessage;
-              this.emitState();
-              this.clearTimers();
-              this.reconnectTimer = setTimeout(() => {
-                this.reconnectTimer = null;
-                if (this.disposed || this.manualDisconnect) return;
-                void this.restoreAndReconnectSession(fallbackCandidate.id).catch(() => {
-                  this.removedFromPhone = true;
-                  this.hasSavedSession = false;
-                  this.recoveryInProgress = false;
-                  this.status = 'disconnected';
-                  this.failureCategory = 'auth_revoked';
-                  this.disconnectReason = `${classification.technicalReason} (backup restore failed)`;
-                  this.lastError =
-                    'Session could not be restored from backup and WhatsApp requires a fresh link. Pair again to reconnect.';
-                  this.emitState();
-                  this.sessionLifecycleListener?.onRevoked?.(this.lastError);
-                });
-              }, 1500);
-              return;
-            }
-          }
-
+        if (permanentlyLoggedOut) {
           await this.backupCurrentSession({
             markExpired: true,
             reason: classification.technicalReason,
@@ -3687,10 +3672,50 @@ export class BaileysManager {
           return;
         }
 
+        if (shouldTryArchiveFirst) {
+          await this.loadSessionsIndex();
+          const fallbackCandidate = this.savedSessions.find(
+            (s) =>
+              s.hasValidCreds &&
+              s.status !== 'expired' &&
+              !this.failedArchiveIds.has(s.id)
+          );
+          if (fallbackCandidate) {
+            this.failedArchiveIds.add(fallbackCandidate.id);
+            this.status = 'connecting';
+            this.recoveryInProgress = true;
+            this.failureCategory = 'recovery_in_progress';
+            this.lastError = classification.userMessage;
+            this.emitState();
+            this.clearTimers();
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
+              if (this.disposed || this.manualDisconnect) return;
+              void this.restoreAndReconnectSession(fallbackCandidate.id).catch(() => {
+                // Keep credentials intact and continue retry loop instead of forcing re-pair
+                if (this.disposed || this.manualDisconnect) return;
+                this.recoveryInProgress = true;
+                this.status = 'connecting';
+                this.lastError =
+                  'Session kept safely. Retrying connection automatically...';
+                this.emitState();
+                this.reconnectTimer = setTimeout(() => {
+                  this.reconnectTimer = null;
+                  if (!this.disposed && !this.manualDisconnect) {
+                    void this.startSocket({ mode: 'qr' });
+                  }
+                }, 15_000);
+              });
+            }, 1500);
+            return;
+          }
+        }
+
         if (shouldReconnect) {
+          const isSlowRetry = statusCode === DisconnectReason.forbidden;
           const delayMs = computeReconnectBackoffMs(this.reconnectAttempts, {
-            baseMs: 1500,
-            maxMs: 60_000,
+            baseMs: isSlowRetry ? 20_000 : 1500,
+            maxMs: isSlowRetry ? 60_000 : 45_000,
             jitterRatio: 0.25,
           });
           this.reconnectAttempts += 1;
@@ -3700,7 +3725,7 @@ export class BaileysManager {
           this.lastError =
             statusCode === DisconnectReason.restartRequired
               ? null
-              : classification.userMessage;
+              : `${classification.userMessage} Your session keys are safely kept.`;
           this.emitState();
           this.clearTimers();
           const stillWaitingForPairingQr = Boolean(

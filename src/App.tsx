@@ -62,6 +62,12 @@ import {
   type LicenseConfig,
 } from './utils/licenseConfig';
 import { showErrorPopup } from './utils/errorPopup';
+import {
+  clearBrowserSessionVault,
+  loadBrowserSessionVault,
+  saveBrowserSessionVault,
+  type BrowserSessionVaultRecord,
+} from './utils/browserSessionVault';
 const STORAGE_TAB_KEY = 'phantom_active_tab_v1';
 
 const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
@@ -233,6 +239,13 @@ export default function App() {
   const [trialCongratsDismissedForUid, setTrialCongratsDismissedForUid] = useState<string | null>(
     null
   );
+  const [browserVaultRecord, setBrowserVaultRecord] =
+    useState<BrowserSessionVaultRecord | null>(null);
+  const [restoringSessionBackup, setRestoringSessionBackup] = useState(false);
+  const vaultExportInFlightRef = useRef(false);
+  const vaultRestoreInFlightRef = useRef(false);
+  const lastVaultExportAtRef = useRef(0);
+  const lastAutoReconnectAtRef = useRef(0);
 
   const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
   const effectivelySuspended =
@@ -558,6 +571,212 @@ export default function App() {
       whatsappState.pendingStatuses
     );
   }, [user?.uid, whatsappState.pendingStatuses]);
+
+  // Hydrate per-UID browser session key vault immediately on login (survives Railway downtime for days)
+  useEffect(() => {
+    if (!user?.uid) {
+      setBrowserVaultRecord(null);
+      return;
+    }
+    let active = true;
+    void loadBrowserSessionVault(user.uid).then((rec) => {
+      if (active) setBrowserVaultRecord(rec);
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.uid]);
+
+  // Clear browser session vault ONLY on genuine WhatsApp 401 unlink (removedFromPhone)
+  useEffect(() => {
+    if (!user?.uid || !whatsappState.removedFromPhone) return;
+    setBrowserVaultRecord(null);
+    void clearBrowserSessionVault(user.uid);
+  }, [user?.uid, whatsappState.removedFromPhone]);
+
+  // When server/Railway goes offline, keep polling every 6s (and on browser 'online' event)
+  // so the website immediately detects recovery and hands session keys back automatically.
+  useEffect(() => {
+    if (!isVerifiedSession || serverOnline) return;
+    let active = true;
+    const probe = async () => {
+      try {
+        const res = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
+        if (!active || !res.ok) return;
+        const data = (await res.json()) as WhatsAppStateSnapshot;
+        if (active && data) {
+          setServerOnline(true);
+          setWhatsappState(data);
+        }
+      } catch {
+        // Keep waiting calmly while Railway is unavailable
+      }
+    };
+    const timer = window.setInterval(() => {
+      void probe();
+    }, 6_000);
+    const handleOnline = () => {
+      void probe();
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [isVerifiedSession, serverOnline, apiFetch]);
+
+  // Tightly back up live WhatsApp auth keys to the browser vault (on connect + every 5 minutes)
+  useEffect(() => {
+    if (
+      !isVerifiedSession ||
+      !user?.uid ||
+      !serverOnline ||
+      whatsappState.status !== 'connected' ||
+      !whatsappState.socketLive
+    ) {
+      return;
+    }
+    const uid = user.uid;
+    const exportVault = async (force = false) => {
+      const now = Date.now();
+      if (vaultExportInFlightRef.current) return;
+      if (!force && now - lastVaultExportAtRef.current < 4 * 60 * 1000) return;
+      vaultExportInFlightRef.current = true;
+      try {
+        const res = await apiFetch('/api/whatsapp/session-vault/export', {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          bundle?: BrowserSessionVaultRecord['bundle'];
+          connectedUser?: { jid: string; name: string } | null;
+        };
+        if (data?.ok && data.bundle) {
+          const saved = await saveBrowserSessionVault({
+            uid,
+            bundle: data.bundle,
+            connectedJid: data.connectedUser?.jid ?? whatsappState.connectedUser?.jid ?? null,
+            connectedName: data.connectedUser?.name ?? whatsappState.connectedUser?.name ?? null,
+          });
+          if (saved) {
+            lastVaultExportAtRef.current = Date.now();
+            setBrowserVaultRecord(saved);
+          }
+        }
+      } catch {
+        // Keep existing saved vault intact on transient failure
+      } finally {
+        vaultExportInFlightRef.current = false;
+      }
+    };
+    void exportVault(false);
+    const interval = window.setInterval(() => {
+      void exportVault(true);
+    }, 5 * 60 * 1000);
+    return () => {
+      window.clearInterval(interval);
+    };
+  }, [
+    isVerifiedSession,
+    user?.uid,
+    serverOnline,
+    whatsappState.status,
+    whatsappState.socketLive,
+    whatsappState.connectedUser?.jid,
+    whatsappState.connectedUser?.name,
+    apiFetch,
+  ]);
+
+  // Automatic push-back & forced reconnect whenever server/Railway comes back online
+  useEffect(() => {
+    const licenseActive =
+      isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active';
+    if (
+      !isVerifiedSession ||
+      !user?.uid ||
+      !serverOnline ||
+      effectivelySuspended ||
+      !licenseActive ||
+      Boolean(licenseNotice) ||
+      whatsappState.removedFromPhone ||
+      whatsappState.socketLive ||
+      whatsappState.status === 'connected' ||
+      whatsappState.status === 'connecting' ||
+      whatsappState.status === 'qr' ||
+      whatsappState.status === 'pairing'
+    ) {
+      return;
+    }
+    const uid = user.uid;
+    const now = Date.now();
+    if (vaultRestoreInFlightRef.current || now - lastAutoReconnectAtRef.current < 15_000) {
+      return;
+    }
+
+    // Case 1: Railway came back with an empty disk, and our browser holds the keys -> give them back!
+    if (!whatsappState.hasSavedSession && browserVaultRecord?.bundle && browserVaultRecord.uid === uid) {
+      vaultRestoreInFlightRef.current = true;
+      lastAutoReconnectAtRef.current = now;
+      setRestoringSessionBackup(true);
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/whatsapp/session-vault/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
+          });
+          if (res.ok) {
+            const next = (await res.json()) as WhatsAppStateSnapshot;
+            setWhatsappState(next);
+          } else if (res.status === 409) {
+            const errData = (await res.json().catch(() => ({}))) as { code?: string };
+            if (errData.code === 'SESSION_REVOKED') {
+              setBrowserVaultRecord(null);
+              void clearBrowserSessionVault(uid);
+            }
+          }
+        } catch {
+          // Server dropped again — keep keys safely in browser vault
+        } finally {
+          vaultRestoreInFlightRef.current = false;
+          setRestoringSessionBackup(false);
+        }
+      })();
+      return;
+    }
+
+    // Case 2: Server has saved creds on disk but socket is disconnected -> force reconnect!
+    if (whatsappState.hasSavedSession && whatsappState.status === 'disconnected') {
+      lastAutoReconnectAtRef.current = now;
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+          if (res.ok) {
+            const next = (await res.json()) as WhatsAppStateSnapshot;
+            setWhatsappState(next);
+          }
+        } catch {
+          // Keep retrying on next cycle
+        }
+      })();
+    }
+  }, [
+    isVerifiedSession,
+    user?.uid,
+    serverOnline,
+    isAdmin,
+    subscriptionStatus,
+    effectivelySuspended,
+    licenseNotice,
+    whatsappState.removedFromPhone,
+    whatsappState.socketLive,
+    whatsappState.status,
+    whatsappState.hasSavedSession,
+    browserVaultRecord,
+    apiFetch,
+  ]);
 
   // Real-time Baileys state sync via authenticated WebSocket + REST status verification
   useEffect(() => {
@@ -2129,6 +2348,30 @@ export default function App() {
               </div>
             )}
 
+          {!serverOnline && activeTab !== 'pair' && (
+            <div
+              role="status"
+              data-testid="global-server-paused-banner"
+              className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-100 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+                <span>
+                  {browserVaultRecord || whatsappState.hasSavedSession || whatsappState.hasEverConnected
+                    ? 'Railway / server is unavailable — bot is paused. Your WhatsApp session keys are safely kept here and will reconnect automatically when the server returns.'
+                    : 'Railway / server is temporarily unavailable — waiting to reconnect automatically.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshStatus()}
+                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-[#1F1402] transition-colors shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           <fieldset
             disabled={effectivelySuspended && activeTab !== 'admin'}
             aria-disabled={effectivelySuspended && activeTab !== 'admin' ? true : undefined}
@@ -2160,6 +2403,9 @@ export default function App() {
               actionError={whatsappActionError}
               registeredPhone={profile?.phoneNumberNormalized || profile?.phoneNumber || null}
               accountSuspended={effectivelySuspended}
+              hasLocalSessionBackup={Boolean(browserVaultRecord)}
+              localVaultSavedAt={browserVaultRecord?.savedAt ?? null}
+              restoringSessionBackup={restoringSessionBackup}
               onConnectQr={handleConnectQr}
               onConnectPairing={handleConnectPairing}
               onReconnect={handleReconnectWhatsApp}

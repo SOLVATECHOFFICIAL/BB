@@ -33,6 +33,9 @@ interface PairTabViewProps {
   actionError: string | null;
   registeredPhone?: string | null;
   accountSuspended?: boolean;
+  hasLocalSessionBackup?: boolean;
+  localVaultSavedAt?: string | null;
+  restoringSessionBackup?: boolean;
   onConnectQr: (deviceProfile: DeviceProfile) => void;
   onConnectPairing: (deviceProfile: DeviceProfile) => void;
   onReconnect: () => void;
@@ -50,6 +53,9 @@ export function PairTabView({
   actionError,
   registeredPhone = null,
   accountSuspended = false,
+  hasLocalSessionBackup = false,
+  localVaultSavedAt = null,
+  restoringSessionBackup = false,
   onConnectPairing,
   onReconnect,
   onRefreshStatus,
@@ -78,10 +84,14 @@ export function PairTabView({
     !state.removedFromPhone &&
     (Boolean(state.hasSavedSession) ||
       Boolean(state.hasEverConnected) ||
+      Boolean(hasLocalSessionBackup) ||
       state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired'));
 
-  // Only show Pair when WhatsApp truly unlinked / can't reach the user or no session exists yet.
+  // Never show Pair when Railway/server is offline or restoring saved session keys!
+  // Only show Pair when online and WhatsApp truly unlinked or no session exists anywhere.
   const showPairMode =
+    serverOnline &&
+    !restoringSessionBackup &&
     !isReallyConnected &&
     (state.removedFromPhone ||
       !hasValidReconnectableSession ||
@@ -218,19 +228,55 @@ export function PairTabView({
       {/* Main Card */}
       <section className="lg:col-span-5 rounded-2xl phantom-panel-accent p-5 sm:p-6 space-y-4">
         {!serverOnline && (
-          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
-              <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
-              Server offline
+          <div
+            data-testid="server-paused-panel"
+            className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 space-y-3"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <WifiOff className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-xs sm:text-sm font-semibold text-amber-200">
+                    Server Unavailable — Bot Paused
+                  </p>
+                  <p className="text-[11px] text-amber-100/80 mt-1 leading-relaxed">
+                    {hasValidReconnectableSession
+                      ? 'Railway / server is temporarily offline. Your WhatsApp session keys are safely kept here in your browser and will automatically be handed back to force-reconnect when the server returns. Do not pair again.'
+                      : 'Railway / server is temporarily offline. Waiting for the server to come back online automatically.'}
+                  </p>
+                  {localVaultSavedAt && (
+                    <p className="text-[10px] font-mono text-amber-200/75 mt-1.5">
+                      Session keys saved: {formatShortTime(localVaultSavedAt)}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={controlsDisabled}
+                onClick={onRefreshStatus}
+                className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors shrink-0"
+              >
+                Retry
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={controlsDisabled}
-              onClick={onRefreshStatus}
-              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors"
-            >
-              Refresh
-            </button>
+          </div>
+        )}
+
+        {serverOnline && restoringSessionBackup && (
+          <div
+            data-testid="restoring-session-panel"
+            className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/35 p-4 flex items-center gap-3"
+          >
+            <RefreshCw className="w-4 h-4 text-[#C4B5FD] animate-spin shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-semibold text-white">
+                Restoring Session Keys &amp; Reconnecting...
+              </p>
+              <p className="text-[11px] text-zinc-300 mt-0.5 leading-relaxed">
+                Handing your saved WhatsApp session back to the server so your bot resumes without pairing again.
+              </p>
+            </div>
           </div>
         )}
 
@@ -284,7 +330,7 @@ export function PairTabView({
         )}
 
         {/* Saved session present — Reconnect + Refresh only */}
-        {!isReallyConnected && !showPairMode && (
+        {serverOnline && !restoringSessionBackup && !isReallyConnected && !showPairMode && (
           <div className="space-y-3.5" data-testid="reconnect-flow-panel">
             <div className="grid grid-cols-2 gap-2.5">
               <button
