@@ -15,6 +15,19 @@ import {
 const execFileRaw = promisify(execFile);
 const EXEC_TIMEOUT_MS = 45_000;
 const EXEC_MAX_BUFFER = 8 * 1024 * 1024;
+const FLATTEN_BG = { r: 11, g: 20, b: 26, alpha: 1 }; // #0b141a
+
+type SharpFn = typeof import('sharp').default;
+
+let cachedSharpPromise: Promise<SharpFn | null> | null = null;
+async function getSharp(): Promise<SharpFn | null> {
+  if (!cachedSharpPromise) {
+    cachedSharpPromise = import('sharp')
+      .then((mod) => (mod.default ?? mod) as unknown as SharpFn)
+      .catch(() => null);
+  }
+  return cachedSharpPromise;
+}
 
 async function execFileAsync(
   file: string,
@@ -27,12 +40,130 @@ async function execFileAsync(
   return { stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
 }
 
+interface ImageMagickFlavor {
+  convertCmd: string;
+  convertPrefixArgs: string[];
+  identifyCmd: string;
+  identifyPrefixArgs: string[];
+}
+
+let cachedImFlavorPromise: Promise<ImageMagickFlavor | null> | null = null;
+
+/**
+ * Detects ImageMagick 7 (`magick` / `magick identify`) or ImageMagick 6 (`convert` / `identify`).
+ * Returns null when neither is installed so callers can fall back cleanly without ENOENT.
+ */
+export async function detectImageMagickFlavor(
+  runner: typeof execFileAsync = execFileAsync
+): Promise<ImageMagickFlavor | null> {
+  try {
+    await runner('magick', ['-version']);
+    return {
+      convertCmd: 'magick',
+      convertPrefixArgs: [],
+      identifyCmd: 'magick',
+      identifyPrefixArgs: ['identify'],
+    };
+  } catch {
+    // Try ImageMagick 6 binaries below
+  }
+  try {
+    await runner('convert', ['-version']);
+    return {
+      convertCmd: 'convert',
+      convertPrefixArgs: [],
+      identifyCmd: 'identify',
+      identifyPrefixArgs: [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getImageMagickFlavor(): Promise<ImageMagickFlavor | null> {
+  if (!cachedImFlavorPromise) {
+    cachedImFlavorPromise = detectImageMagickFlavor();
+  }
+  return cachedImFlavorPromise;
+}
+
+async function runImageMagickConvert(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const flavor = await getImageMagickFlavor();
+  if (!flavor) {
+    throw new Error('ImageMagick is not installed (neither magick nor convert found).');
+  }
+  return execFileAsync(flavor.convertCmd, [...flavor.convertPrefixArgs, ...args]);
+}
+
+async function runImageMagickIdentify(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const flavor = await getImageMagickFlavor();
+  if (!flavor) {
+    throw new Error('ImageMagick is not installed (neither magick nor identify found).');
+  }
+  return execFileAsync(flavor.identifyCmd, [...flavor.identifyPrefixArgs, ...args]);
+}
+
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
 async function cleanupDir(dir: string): Promise<void> {
   await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+}
+
+interface TrimBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+function computeAlphaTrimBoxFromRgba(
+  rgba: Buffer,
+  width: number,
+  height: number,
+  frameCount = 1
+): TrimBox | null {
+  if (width <= 0 || height <= 0 || frameCount <= 0) return null;
+  const frameStride = width * height * 4;
+  if (rgba.byteLength < frameStride * frameCount) return null;
+
+  const sampleIdxs = [
+    ...new Set([0, Math.floor(frameCount / 2), frameCount - 1]),
+  ];
+
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (const idx of sampleIdxs) {
+    const base = idx * frameStride;
+    for (let y = 0; y < height; y++) {
+      const rowOffset = base + y * width * 4;
+      for (let x = 0; x < width; x++) {
+        if (rgba[rowOffset + x * 4 + 3] > 8) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) return null;
+  const cropW = maxX - minX + 1;
+  const cropH = maxY - minY + 1;
+  if (cropW < 32 || cropH < 32) return null;
+  // Only crop when there actually is transparent padding to remove
+  if (cropW >= width - 2 && cropH >= height - 2) return null;
+  return { left: minX, top: minY, width: cropW, height: cropH };
+}
+
+function trimBoxToImGeom(box: TrimBox | null): string | null {
+  if (!box) return null;
+  return `${box.width}x${box.height}+${box.left}+${box.top}`;
 }
 
 export async function convertImageToFullSticker(
@@ -52,28 +183,34 @@ export async function convertImageToFullSticker(
     // Step down quality if needed so static stickers reliably fit within 100 KB.
     const qualityLadder = [84, 72, 60, 48, 36];
     let best: Buffer = Buffer.alloc(0);
+    let ffmpegFailed = false;
     for (const q of qualityLadder) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-i',
-        inputPath,
-        '-vf',
-        'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1',
-        '-vcodec',
-        'libwebp',
-        '-lossless',
-        '0',
-        '-compression_level',
-        '6',
-        '-q:v',
-        String(q),
-        '-preset',
-        'picture',
-        '-an',
-        '-vsync',
-        '0',
-        outputPath,
-      ]);
+      try {
+        await execFileAsync('ffmpeg', [
+          '-y',
+          '-i',
+          inputPath,
+          '-vf',
+          'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1',
+          '-vcodec',
+          'libwebp',
+          '-lossless',
+          '0',
+          '-compression_level',
+          '6',
+          '-q:v',
+          String(q),
+          '-preset',
+          'picture',
+          '-an',
+          '-vsync',
+          '0',
+          outputPath,
+        ]);
+      } catch {
+        ffmpegFailed = true;
+        break;
+      }
       const candidate = await fs.readFile(outputPath);
       if (candidate.byteLength === 0) continue;
       if (best.byteLength === 0 || candidate.byteLength < best.byteLength) {
@@ -83,6 +220,26 @@ export async function convertImageToFullSticker(
         return candidate;
       }
     }
+
+    if (ffmpegFailed && best.byteLength === 0) {
+      const sharp = await getSharp();
+      if (sharp) {
+        for (const q of qualityLadder) {
+          const candidate = await sharp(inputBuffer)
+            .resize(512, 512, { fit: 'cover', position: 'centre' })
+            .webp({ quality: q, effort: 6 })
+            .toBuffer();
+          if (candidate.byteLength === 0) continue;
+          if (best.byteLength === 0 || candidate.byteLength < best.byteLength) {
+            best = candidate;
+          }
+          if (candidate.byteLength <= MAX_STATIC_STICKER_BYTES) {
+            return candidate;
+          }
+        }
+      }
+    }
+
     if (best.byteLength === 0) {
       throw new Error('Could not convert this image into a WhatsApp WebP sticker.');
     }
@@ -298,8 +455,7 @@ export async function convertVideoToAnimatedSticker(
 
 /**
  * Re-encodes an existing animated or static WebP sticker into a WhatsApp-compatible
- * 512x512 WebP sticker. Coalesces animated frames via ImageMagick because FFmpeg 4.4
- * cannot decode animated WebP ANIM/ANMF chunks directly.
+ * 512x512 WebP sticker. Works with sharp (no ImageMagick required), ImageMagick 6/7, or ffmpeg.
  */
 export async function repackStickerWebp(
   inputBuffer: Buffer,
@@ -311,10 +467,26 @@ export async function repackStickerWebp(
     const tmpPng = path.join(dir, 'in.png');
     try {
       await fs.writeFile(inWebp, inputBuffer);
+      let decoded = false;
       try {
         await execFileAsync('ffmpeg', ['-y', '-i', inWebp, tmpPng]);
+        decoded = true;
       } catch {
-        await execFileAsync('convert', [inWebp, tmpPng]);
+        // Fallback below
+      }
+      if (!decoded) {
+        const sharp = await getSharp();
+        if (sharp) {
+          try {
+            await sharp(inputBuffer).png().toFile(tmpPng);
+            decoded = true;
+          } catch {
+            // Fallback to ImageMagick below
+          }
+        }
+      }
+      if (!decoded) {
+        await runImageMagickConvert([inWebp, tmpPng]);
       }
       const pngBuf = await fs.readFile(tmpPng);
       return await convertImageToFullSticker(pngBuf, 'png');
@@ -331,15 +503,63 @@ export async function repackStickerWebp(
   return repacked.webp;
 }
 
-async function detectAlphaTrimGeometry(
+async function detectAlphaTrimBox(
   framePaths: string[],
   canvasW = 512,
   canvasH = 512
-): Promise<string | null> {
+): Promise<TrimBox | null> {
   if (framePaths.length === 0) return null;
   const sampleIdxs = [
     ...new Set([0, Math.floor(framePaths.length / 2), framePaths.length - 1]),
   ];
+
+  // Primary: in-process sharp alpha scan (zero subprocesses, works without ImageMagick)
+  const sharp = await getSharp();
+  if (sharp) {
+    let minX = canvasW;
+    let minY = canvasH;
+    let maxX = -1;
+    let maxY = -1;
+    let validSamples = 0;
+
+    for (const idx of sampleIdxs) {
+      try {
+        const { data, info } = await sharp(framePaths[idx])
+          .ensureAlpha()
+          .raw()
+          .toBuffer({ resolveWithObject: true });
+        const box = computeAlphaTrimBoxFromRgba(data, info.width, info.height, 1);
+        if (!box) {
+          // Either opaque/full-frame or unreadable; only return null if truly full-frame
+          const full = data.byteLength >= info.width * info.height * 4;
+          if (full) {
+            return null;
+          }
+          continue;
+        }
+        minX = Math.min(minX, box.left);
+        minY = Math.min(minY, box.top);
+        maxX = Math.max(maxX, box.left + box.width - 1);
+        maxY = Math.max(maxY, box.top + box.height - 1);
+        validSamples++;
+      } catch {
+        // Ignore single-frame error
+      }
+    }
+
+    if (validSamples > 0 && maxX >= minX && maxY >= minY) {
+      const cropW = maxX - minX + 1;
+      const cropH = maxY - minY + 1;
+      if (cropW >= 32 && cropH >= 32 && (cropW < canvasW - 2 || cropH < canvasH - 2)) {
+        return { left: minX, top: minY, width: cropW, height: cropH };
+      }
+    }
+    return null;
+  }
+
+  // Fallback: ImageMagick 6 or 7
+  const imFlavor = await getImageMagickFlavor();
+  if (!imFlavor) return null;
 
   let minX = canvasW;
   let minY = canvasH;
@@ -349,7 +569,7 @@ async function detectAlphaTrimGeometry(
 
   for (const idx of sampleIdxs) {
     try {
-      const { stdout } = await execFileAsync('convert', [
+      const { stdout } = await runImageMagickConvert([
         framePaths[idx],
         '-alpha',
         'extract',
@@ -379,9 +599,236 @@ async function detectAlphaTrimGeometry(
   const cropW = maxX - minX;
   const cropH = maxY - minY;
   if (cropW < 32 || cropH < 32) return null;
-  // Only crop when there actually is transparent padding to remove
   if (cropW >= canvasW - 2 && cropH >= canvasH - 2) return null;
-  return `${cropW}x${cropH}+${minX}+${minY}`;
+  return { left: minX, top: minY, width: cropW, height: cropH };
+}
+
+async function extractStaticWebpToPng(
+  inputBuffer: Buffer,
+  inputPath: string,
+  outputPath: string
+): Promise<void> {
+  try {
+    await execFileAsync('ffmpeg', ['-y', '-i', inputPath, outputPath]);
+    return;
+  } catch {
+    // Fallback to sharp
+  }
+  const sharp = await getSharp();
+  if (sharp) {
+    try {
+      await sharp(inputBuffer).ensureAlpha().png().toFile(outputPath);
+      return;
+    } catch {
+      // Fallback to ImageMagick
+    }
+  }
+  await runImageMagickConvert([inputPath, outputPath]);
+}
+
+async function writeCroppedOrFlattenedPng(params: {
+  inputPng: string;
+  outputPng: string;
+  trimBox: TrimBox | null;
+  flattenBg: boolean;
+}): Promise<void> {
+  const { inputPng, outputPng, trimBox, flattenBg } = params;
+  const sharp = await getSharp();
+  if (sharp) {
+    let pipe = sharp(inputPng).ensureAlpha();
+    if (trimBox) {
+      pipe = pipe.extract(trimBox);
+    }
+    if (flattenBg) {
+      pipe = pipe.flatten({ background: FLATTEN_BG });
+    }
+    await pipe.png().toFile(outputPng);
+    return;
+  }
+
+  const imFlavor = await getImageMagickFlavor();
+  if (imFlavor) {
+    const geom = trimBoxToImGeom(trimBox);
+    const args = [inputPng];
+    if (geom) args.push('-crop', geom, '+repage');
+    if (flattenBg) args.push('-background', '#0b141a', '-alpha', 'remove', '-alpha', 'off');
+    args.push(outputPng);
+    await runImageMagickConvert(args);
+    return;
+  }
+
+  // Last resort without sharp or ImageMagick: keep original PNG (mux handles background)
+  await fs.copyFile(inputPng, outputPng);
+}
+
+/**
+ * Extracts coalesced animated WebP frames + per-frame delays in-process using sharp/libvips.
+ * Works on Railway/Linux containers even when ImageMagick (`convert`/`magick`) is absent.
+ */
+async function extractAnimatedWebpWithSharp(
+  inputBuffer: Buffer,
+  dir: string,
+  hasSoundInput: boolean
+): Promise<
+  | { kind: 'single'; pngBuffer: Buffer }
+  | { kind: 'frames'; files: string[]; delaysCs: number[] }
+  | null
+> {
+  const sharp = await getSharp();
+  if (!sharp) return null;
+
+  try {
+    const meta = await sharp(inputBuffer, { animated: true }).metadata();
+    const pages = meta.pages && meta.pages > 0 ? meta.pages : 1;
+    const width = meta.width && meta.width > 0 ? meta.width : 512;
+    const pageH =
+      meta.pageHeight && meta.pageHeight > 0
+        ? meta.pageHeight
+        : meta.height && meta.height > 0
+          ? Math.round(meta.height / pages)
+          : 512;
+    const delaysMs = Array.isArray(meta.delay) ? meta.delay : [];
+    const delaysCs = delaysMs
+      .map((ms) => Math.max(2, Math.round(ms / 10)))
+      .filter((n) => Number.isFinite(n) && n > 0);
+
+    const { data, info } = await sharp(inputBuffer, { animated: true })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const actualW = info.width || width;
+    const actualH = info.height || pageH * pages;
+    const actualPages = Math.max(1, Math.min(pages, Math.floor(actualH / Math.max(1, pageH)) || 1));
+    const actualPageH = Math.floor(actualH / actualPages);
+    const frameStride = actualW * actualPageH * 4;
+
+    const trimBox = computeAlphaTrimBoxFromRgba(data, actualW, actualPageH, actualPages);
+
+    if (actualPages <= 1 && !hasSoundInput) {
+      let pipe = sharp(data, {
+        raw: { width: actualW, height: actualPageH, channels: 4 },
+      });
+      if (trimBox) pipe = pipe.extract(trimBox);
+      return { kind: 'single', pngBuffer: await pipe.png().toBuffer() };
+    }
+
+    const files: string[] = [];
+    for (let i = 0; i < actualPages; i++) {
+      const start = i * frameStride;
+      const frameBuf = data.subarray(start, start + frameStride);
+      let pipe = sharp(frameBuf, {
+        raw: { width: actualW, height: actualPageH, channels: 4 },
+      });
+      if (trimBox) pipe = pipe.extract(trimBox);
+      pipe = pipe.flatten({ background: FLATTEN_BG });
+      const fileName = `frame_${String(i).padStart(4, '0')}.png`;
+      await pipe.png().toFile(path.join(dir, fileName));
+      files.push(fileName);
+    }
+
+    return { kind: 'frames', files, delaysCs };
+  } catch {
+    return null;
+  }
+}
+
+async function extractAnimatedWebpWithImageMagick(
+  inputPath: string,
+  dir: string,
+  hasSoundInput: boolean
+): Promise<
+  | { kind: 'single'; pngBuffer: Buffer }
+  | { kind: 'frames'; files: string[]; delaysCs: number[] }
+  | null
+> {
+  const imFlavor = await getImageMagickFlavor();
+  if (!imFlavor) return null;
+
+  try {
+    await runImageMagickConvert([inputPath, '-coalesce', path.join(dir, 'raw_%04d.png')]);
+    const rawFiles = (await fs.readdir(dir))
+      .filter((f) => /^raw_\d+\.png$/.test(f))
+      .sort()
+      .map((f) => path.join(dir, f));
+
+    if (rawFiles.length === 0) return null;
+
+    if (rawFiles.length <= 1 && !hasSoundInput) {
+      const singleSrc = rawFiles[0];
+      const trimBox = await detectAlphaTrimBox([singleSrc]);
+      const outPng = path.join(dir, 'single_out.png');
+      await writeCroppedOrFlattenedPng({
+        inputPng: singleSrc,
+        outputPng: outPng,
+        trimBox,
+        flattenBg: false,
+      });
+      return { kind: 'single', pngBuffer: await fs.readFile(outPng) };
+    }
+
+    let canvasW = 512;
+    let canvasH = 512;
+    try {
+      const { stdout } = await runImageMagickIdentify(['-format', '%w %h', rawFiles[0]]);
+      const [w, h] = stdout.trim().split(/\s+/).map(Number);
+      if (w > 0 && h > 0) {
+        canvasW = w;
+        canvasH = h;
+      }
+    } catch {
+      // Keep 512x512 default
+    }
+
+    const trimBox = await detectAlphaTrimBox(rawFiles, canvasW, canvasH);
+    const geom = trimBoxToImGeom(trimBox);
+    const flattenCmdArgs = geom
+      ? [
+          inputPath,
+          '-coalesce',
+          '-crop',
+          geom,
+          '+repage',
+          '-background',
+          '#0b141a',
+          '-alpha',
+          'remove',
+          '-alpha',
+          'off',
+          path.join(dir, 'frame_%04d.png'),
+        ]
+      : [
+          inputPath,
+          '-coalesce',
+          '-background',
+          '#0b141a',
+          '-alpha',
+          'remove',
+          '-alpha',
+          'off',
+          path.join(dir, 'frame_%04d.png'),
+        ];
+    await runImageMagickConvert(flattenCmdArgs);
+
+    const files = (await fs.readdir(dir))
+      .filter((f) => /^frame_\d+\.png$/.test(f))
+      .sort();
+
+    let delaysCs: number[] = [];
+    try {
+      const { stdout } = await runImageMagickIdentify(['-format', '%T\n', inputPath]);
+      delaysCs = stdout
+        .split(/\s+/)
+        .map((s) => Number(s))
+        .filter((n) => Number.isFinite(n) && n > 0);
+    } catch {
+      delaysCs = [];
+    }
+
+    return { kind: 'frames', files, delaysCs };
+  } catch {
+    return null;
+  }
 }
 
 export async function convertStickerToMedia(
@@ -414,20 +861,16 @@ export async function convertStickerToMedia(
     }
 
     if (!isAnimated) {
-      // Extract static frame first preserving alpha, then trim transparent padding back to original aspect ratio
-      try {
-        await execFileAsync('ffmpeg', ['-y', '-i', inputPath, rawPng]);
-      } catch {
-        await execFileAsync('convert', [inputPath, rawPng]);
-      }
-      const trimGeom = await detectAlphaTrimGeometry([rawPng]);
+      await extractStaticWebpToPng(inputBuffer, inputPath, rawPng);
+      const trimBox = await detectAlphaTrimBox([rawPng]);
 
       if (!hasSoundInput) {
-        if (trimGeom) {
-          await execFileAsync('convert', [rawPng, '-crop', trimGeom, '+repage', outputPng]);
-        } else {
-          await fs.copyFile(rawPng, outputPng);
-        }
+        await writeCroppedOrFlattenedPng({
+          inputPng: rawPng,
+          outputPng,
+          trimBox,
+          flattenBg: false,
+        });
         return {
           buffer: await fs.readFile(outputPng),
           type: 'image',
@@ -437,10 +880,12 @@ export async function convertStickerToMedia(
       }
 
       // Static sticker WITH sound -> crisp H.264 MP4 in the original trimmed aspect ratio + audio
-      const flattenArgs = trimGeom
-        ? [rawPng, '-crop', trimGeom, '+repage', '-background', '#0b141a', '-alpha', 'remove', '-alpha', 'off', cleanPng]
-        : [rawPng, '-background', '#0b141a', '-alpha', 'remove', '-alpha', 'off', cleanPng];
-      await execFileAsync('convert', flattenArgs);
+      await writeCroppedOrFlattenedPng({
+        inputPng: rawPng,
+        outputPng: cleanPng,
+        trimBox,
+        flattenBg: true,
+      });
 
       const targetSec = Math.min(MAX_STICKER_SOUND_SECONDS, Math.max(0.5, soundDurationSec ?? 5));
       await execFileAsync('ffmpeg', [
@@ -487,125 +932,128 @@ export async function convertStickerToMedia(
       };
     }
 
-    // Animated WebP: ffmpeg 4.4 cannot decode ANIM/ANMF chunks directly.
-    // Step 1: Coalesce frames preserving original alpha so we can trim transparent padding back to original aspect ratio.
-    await execFileAsync('convert', [
-      inputPath,
-      '-coalesce',
-      path.join(dir, 'raw_%04d.png'),
-    ]);
+    // Animated WebP: try in-process sharp first (works with zero ImageMagick installed),
+    // then ImageMagick 7 (`magick`) or ImageMagick 6 (`convert`/`identify`),
+    // then ffmpeg direct decode as a final fallback.
+    const extracted =
+      (await extractAnimatedWebpWithSharp(inputBuffer, dir, hasSoundInput)) ??
+      (await extractAnimatedWebpWithImageMagick(inputPath, dir, hasSoundInput));
 
-    const rawFiles = (await fs.readdir(dir))
-      .filter((f) => /^raw_\d+\.png$/.test(f))
-      .sort()
-      .map((f) => path.join(dir, f));
-
-    if (rawFiles.length <= 1 && !hasSoundInput) {
-      const singleSrc = rawFiles[0] || inputPath;
-      const trimGeom = rawFiles[0] ? await detectAlphaTrimGeometry([rawFiles[0]]) : null;
-      if (trimGeom) {
-        await execFileAsync('convert', [singleSrc, '-crop', trimGeom, '+repage', outputPng]);
-      } else {
-        await execFileAsync('convert', [singleSrc, outputPng]);
-      }
+    if (extracted?.kind === 'single') {
       return {
-        buffer: await fs.readFile(outputPng),
+        buffer: extracted.pngBuffer,
         type: 'image',
         mimetype: 'image/png',
         hasSound: false,
       };
     }
 
-    let canvasW = 512;
-    let canvasH = 512;
-    if (rawFiles[0]) {
-      try {
-        const { stdout } = await execFileAsync('identify', ['-format', '%w %h', rawFiles[0]]);
-        const [w, h] = stdout.trim().split(/\s+/).map(Number);
-        if (w > 0 && h > 0) {
-          canvasW = w;
-          canvasH = h;
-        }
-      } catch {
-        // Keep 512x512 default
+    if (extracted?.kind === 'frames' && extracted.files.length > 0) {
+      const { files, delaysCs } = extracted;
+      const defaultDelaySec = 1 / getStickerFpsFromDelays(delaysCs);
+      const frameLines: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const rawCs = delaysCs[i] ?? delaysCs[delaysCs.length - 1];
+        const delaySec =
+          typeof rawCs === 'number' && rawCs > 0
+            ? Math.max(0.02, rawCs / 100)
+            : defaultDelaySec;
+        const safePath = path.join(dir, files[i]).replace(/'/g, "'\\''");
+        frameLines.push(`file '${safePath}'`);
+        frameLines.push(`duration ${delaySec.toFixed(4)}`);
       }
+      const lastSafePath = path
+        .join(dir, files[files.length - 1])
+        .replace(/'/g, "'\\''");
+      frameLines.push(`file '${lastSafePath}'`);
+      await fs.writeFile(concatFile, `${frameLines.join('\n')}\n`, 'utf8');
+
+      const ffmpegArgs = hasSoundInput
+        ? [
+            '-y',
+            '-stream_loop',
+            '-1',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            concatFile,
+            '-i',
+            soundPath,
+            '-vf',
+            'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            '-c:v',
+            'libx264',
+            '-profile:v',
+            'high',
+            '-level',
+            '4.0',
+            '-crf',
+            '20',
+            '-preset',
+            'medium',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-b:a',
+            '128k',
+            '-ar',
+            '48000',
+            '-ac',
+            '2',
+            '-t',
+            Math.min(MAX_STICKER_SOUND_SECONDS, Math.max(0.5, soundDurationSec ?? 10)).toFixed(3),
+            '-movflags',
+            '+faststart',
+            outputMp4,
+          ]
+        : [
+            '-y',
+            '-f',
+            'concat',
+            '-safe',
+            '0',
+            '-i',
+            concatFile,
+            '-vf',
+            'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            '-c:v',
+            'libx264',
+            '-profile:v',
+            'high',
+            '-level',
+            '4.0',
+            '-crf',
+            '20',
+            '-preset',
+            'medium',
+            '-pix_fmt',
+            'yuv420p',
+            '-movflags',
+            '+faststart',
+            outputMp4,
+          ];
+
+      await execFileAsync('ffmpeg', ffmpegArgs);
+
+      return {
+        buffer: await fs.readFile(outputMp4),
+        type: 'video',
+        mimetype: 'video/mp4',
+        hasSound: hasSoundInput,
+      };
     }
 
-    const trimGeom = await detectAlphaTrimGeometry(rawFiles, canvasW, canvasH);
-
-    // Step 2: Single ImageMagick pass to trim transparent borders (restoring portrait/landscape shape!) and flatten onto #0b141a
-    const flattenCmdArgs = trimGeom
-      ? [
-          inputPath,
-          '-coalesce',
-          '-crop',
-          trimGeom,
-          '+repage',
-          '-background',
-          '#0b141a',
-          '-alpha',
-          'remove',
-          '-alpha',
-          'off',
-          path.join(dir, 'frame_%04d.png'),
-        ]
-      : [
-          inputPath,
-          '-coalesce',
-          '-background',
-          '#0b141a',
-          '-alpha',
-          'remove',
-          '-alpha',
-          'off',
-          path.join(dir, 'frame_%04d.png'),
-        ];
-    await execFileAsync('convert', flattenCmdArgs);
-
-    const files = (await fs.readdir(dir))
-      .filter((f) => /^frame_\d+\.png$/.test(f))
-      .sort();
-
-    let delaysCs: number[] = [];
-    try {
-      const { stdout } = await execFileAsync('identify', ['-format', '%T\n', inputPath]);
-      delaysCs = stdout
-        .split(/\s+/)
-        .map((s) => Number(s))
-        .filter((n) => Number.isFinite(n) && n > 0);
-    } catch {
-      delaysCs = [];
-    }
-
-    const defaultDelaySec = 1 / getStickerFpsFromDelays(delaysCs);
-    const frameLines: string[] = [];
-    for (let i = 0; i < files.length; i++) {
-      const rawCs = delaysCs[i] ?? delaysCs[delaysCs.length - 1];
-      const delaySec =
-        typeof rawCs === 'number' && rawCs > 0
-          ? Math.max(0.02, rawCs / 100)
-          : defaultDelaySec;
-      const safePath = path.join(dir, files[i]).replace(/'/g, "'\\''");
-      frameLines.push(`file '${safePath}'`);
-      frameLines.push(`duration ${delaySec.toFixed(4)}`);
-    }
-    const lastSafePath = path
-      .join(dir, files[files.length - 1])
-      .replace(/'/g, "'\\''");
-    frameLines.push(`file '${lastSafePath}'`);
-    await fs.writeFile(concatFile, `${frameLines.join('\n')}\n`, 'utf8');
-
-    const ffmpegArgs = hasSoundInput
+    // Final fallback: direct ffmpeg decode (works on newer ffmpeg 5+/6+/7+ builds)
+    const directArgs = hasSoundInput
       ? [
           '-y',
           '-stream_loop',
           '-1',
-          '-f',
-          'concat',
-          '-safe',
-          '0',
           '-i',
-          concatFile,
+          inputPath,
           '-i',
           soundPath,
           '-vf',
@@ -618,8 +1066,6 @@ export async function convertStickerToMedia(
           '4.0',
           '-crf',
           '20',
-          '-preset',
-          'medium',
           '-pix_fmt',
           'yuv420p',
           '-c:a',
@@ -638,12 +1084,8 @@ export async function convertStickerToMedia(
         ]
       : [
           '-y',
-          '-f',
-          'concat',
-          '-safe',
-          '0',
           '-i',
-          concatFile,
+          inputPath,
           '-vf',
           'scale=trunc(iw/2)*2:trunc(ih/2)*2',
           '-c:v',
@@ -654,8 +1096,6 @@ export async function convertStickerToMedia(
           '4.0',
           '-crf',
           '20',
-          '-preset',
-          'medium',
           '-pix_fmt',
           'yuv420p',
           '-movflags',
@@ -663,7 +1103,13 @@ export async function convertStickerToMedia(
           outputMp4,
         ];
 
-    await execFileAsync('ffmpeg', ffmpegArgs);
+    try {
+      await execFileAsync('ffmpeg', directArgs);
+    } catch {
+      throw new Error(
+        'Could not decode this animated sticker. Ensure sharp or ImageMagick (magick/convert) is available on the server.'
+      );
+    }
 
     return {
       buffer: await fs.readFile(outputMp4),
