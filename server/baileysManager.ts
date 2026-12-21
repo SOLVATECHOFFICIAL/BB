@@ -115,6 +115,7 @@ import {
   isFromConnectedAccount,
   parseTagAllCommand,
   shouldEditTagAllInPlace,
+  TAG_ALL_EMPTY_TEXT,
 } from '../src/utils/tagAll.ts';
 import {
   type AntiDeleteConfig,
@@ -5763,7 +5764,7 @@ export class BaileysManager {
 
     let metadata;
     try {
-      metadata = await this.getCachedGroupMetadata(sock, chatJid);
+      metadata = await this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true });
       if (metadata?.subject) {
         chatLabel = metadata.subject;
       }
@@ -5815,7 +5816,9 @@ export class BaileysManager {
       return;
     }
 
-    const mentions = buildTagAllMentions(participants, ownerDmJid, ownerLidJid);
+    const mentions = buildTagAllMentions(participants, ownerDmJid, ownerLidJid, {
+      addressingMode: metadata.addressingMode,
+    });
     if (mentions.length === 0) {
       this.pushTagAllLog({
         chatJid,
@@ -5864,16 +5867,18 @@ export class BaileysManager {
         ? `${bodyText.slice(0, 77)}...`
         : bodyText;
 
-    // For owner text commands (e.g. ".tagall whatsapp" or "@tagall how far"),
-    // edit the original message in place so the trigger disappears immediately,
-    // only the clean text stays visible (with "Edited"), and every member is tagged.
-    const canEditInPlace = shouldEditTagAllInPlace({
+    // Never delete the .tagall trigger message (even for bare .tagall).
+    // Edit the trigger message in place into an invisible empty/no-message placeholder,
+    // and send a brand-new message with fresh mentions + mentionAll so WhatsApp delivers
+    // real mention notifications and @ badges to every member.
+    const canEditTriggerBlank = shouldEditTagAllInPlace({
       mode,
-      fromMe: fromOwner,
+      fromMe: Boolean(msg.key.fromMe),
       hasText: Boolean(parsed.text),
     });
 
-    if (canEditInPlace) {
+    let triggerEdited = false;
+    if (canEditTriggerBlank) {
       try {
         this.tagAllSentIds.add(msgId);
         if (this.tagAllSentIds.size > 500) {
@@ -5887,30 +5892,14 @@ export class BaileysManager {
           fromMe: true,
         };
         await sock.sendMessage(chatJid, {
-          text: parsed.text,
-          mentions,
+          text: TAG_ALL_EMPTY_TEXT,
           edit: editKey,
         });
-        this.pushTagAllLog({
-          chatJid,
-          chatLabel,
-          taggedCount: mentions.length,
-          triggerDeleted: false,
-          triggerEdited: true,
-          mode,
-          status: 'sent',
-          preview: cleanedPreview,
-        });
-        return;
+        triggerEdited = true;
       } catch {
-        // Fall back to delete + resend if WhatsApp rejects editing this message
+        // Still never delete the trigger even if WhatsApp rejects editing it
       }
     }
-
-    const triggerDeletePromise: Promise<boolean> =
-      fromOwner || ownerRole.isAdmin
-        ? this.reactAndDeleteCommand(sock, msg.key).catch(() => false)
-        : Promise.resolve(false);
 
     try {
       const sent = await sock.sendMessage(
@@ -5926,25 +5915,23 @@ export class BaileysManager {
           if (oldest) this.tagAllSentIds.delete(oldest);
         }
       }
-      const triggerDeleted = await triggerDeletePromise;
       this.pushTagAllLog({
         chatJid,
         chatLabel,
         taggedCount: mentions.length,
-        triggerDeleted,
-        triggerEdited: false,
+        triggerDeleted: false,
+        triggerEdited,
         mode,
         status: 'sent',
         preview: cleanedPreview,
       });
     } catch (err) {
-      const triggerDeleted = await triggerDeletePromise;
       this.pushTagAllLog({
         chatJid,
         chatLabel,
         taggedCount: 0,
-        triggerDeleted,
-        triggerEdited: false,
+        triggerDeleted: false,
+        triggerEdited,
         mode,
         status: 'error',
         preview: cleanedPreview,

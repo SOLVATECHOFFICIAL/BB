@@ -31,12 +31,12 @@ test('parseTagAllCommand matches .tagall, .tag all, @tagall, and @tag all with o
   assert.equal(parseTagAllCommand('.tagallnow'), null);
 });
 
-test('shouldEditTagAllInPlace always returns false so WhatsApp fires real mention notifications', () => {
-  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), false);
+test('shouldEditTagAllInPlace edits owner triggers into no-message for text, reply, and bare modes', () => {
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), true);
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: false, hasText: true }), false);
-  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: false }), false);
-  assert.equal(shouldEditTagAllInPlace({ mode: 'reply', fromMe: true, hasText: false }), false);
-  assert.equal(shouldEditTagAllInPlace({ mode: 'bare', fromMe: true, hasText: false }), false);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: false }), true);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'reply', fromMe: true, hasText: false }), true);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'bare', fromMe: true, hasText: false }), true);
 });
 
 test('isFromConnectedAccount strictly allows only the connected account', () => {
@@ -71,7 +71,7 @@ test('isFromConnectedAccount strictly allows only the connected account', () => 
   );
 });
 
-test('buildTagAllMentions excludes owner (PN/LID) and deduplicates participant JIDs', () => {
+test('buildTagAllMentions excludes owner (PN/LID), deduplicates, and honors addressingMode', () => {
   const mentions = buildTagAllMentions(
     [
       { id: '2349063285877:1@s.whatsapp.net' },
@@ -84,4 +84,26 @@ test('buildTagAllMentions excludes owner (PN/LID) and deduplicates participant J
     '141365191176356@lid'
   );
   assert.deepEqual(mentions, ['111111111@lid', '222222222@s.whatsapp.net']);
+
+  const pnMentions = buildTagAllMentions(
+    [
+      { id: '333@lid', phoneNumber: '2348011112222@s.whatsapp.net', lid: '333@lid' },
+      { id: '2348033334444@s.whatsapp.net', lid: '444@lid' },
+    ],
+    '2349063285877@s.whatsapp.net',
+    '141365191176356@lid',
+    { addressingMode: 'pn' }
+  );
+  assert.deepEqual(pnMentions, ['2348011112222@s.whatsapp.net', '2348033334444@s.whatsapp.net']);
+
+  const lidMentions = buildTagAllMentions(
+    [
+      { id: '2348011112222@s.whatsapp.net', lid: '333@lid' },
+      { id: '2348033334444@s.whatsapp.net', lid: '444@lid' },
+    ],
+    '2349063285877@s.whatsapp.net',
+    '141365191176356@lid',
+    { addressingMode: 'lid' }
+  );
+  assert.deepEqual(lidMentions, ['333@lid', '444@lid']);
 });

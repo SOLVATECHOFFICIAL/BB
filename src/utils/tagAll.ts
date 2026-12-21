@@ -31,14 +31,18 @@ export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null 
   };
 }
 
-export function shouldEditTagAllInPlace(_params: {
+export const TAG_ALL_EMPTY_TEXT = '\u200E';
+
+export function shouldEditTagAllInPlace(params: {
   mode: TagAllLogEntry['mode'];
   fromMe: boolean;
   hasText: boolean;
 }): boolean {
-  // WhatsApp sends MESSAGE_EDIT silently with no mention push notification, sound, or @ badge.
-  // Always send a brand-new message with mentionedJid + mentionAll (nonJidMentions: 1) and delete the trigger.
-  return false;
+  // Never delete the .tagall trigger message (even for bare .tagall).
+  // Edit the owner's trigger message into an invisible empty/no-message placeholder,
+  // while sending a fresh message with mentions + mentionAll so WhatsApp still fires
+  // real mention notifications and @ badges to every member.
+  return Boolean(params.fromMe);
 }
 
 export function isFromConnectedAccount(params: {
@@ -65,7 +69,8 @@ export function buildTagAllMentions(
     lid?: string;
   }>,
   ownerDmJid: string | null,
-  ownerLidJid: string | null
+  ownerLidJid: string | null,
+  options?: { addressingMode?: 'lid' | 'pn' | string }
 ): string[] {
   const ownerJids = new Set<string>();
   for (const raw of [ownerDmJid, ownerLidJid]) {
@@ -73,23 +78,31 @@ export function buildTagAllMentions(
     if (normalized) ownerJids.add(normalized);
   }
 
+  const mode = options?.addressingMode;
   const mentions: string[] = [];
   const seen = new Set<string>();
 
   for (const p of participants) {
-    if (!p?.id || typeof p.id !== 'string') continue;
-    const normalizedId = normalizeOwnerDmJid(p.id);
-    if (!normalizedId) continue;
+    if (!p || typeof p !== 'object') continue;
 
     const aliases = [p.id, p.phoneNumber, p.lid]
       .map((j) => normalizeOwnerDmJid(j))
       .filter((j): j is string => Boolean(j));
 
+    if (aliases.length === 0) continue;
     if (aliases.some((j) => ownerJids.has(j))) {
       continue;
     }
 
-    if (seen.has(normalizedId)) continue;
+    const preferredRaw =
+      mode === 'pn'
+        ? p.phoneNumber || p.id || p.lid
+        : mode === 'lid'
+          ? p.lid || p.id || p.phoneNumber
+          : p.id || p.phoneNumber || p.lid;
+    const normalizedId = normalizeOwnerDmJid(preferredRaw ?? undefined);
+    if (!normalizedId || seen.has(normalizedId)) continue;
+
     seen.add(normalizedId);
     mentions.push(normalizedId);
   }
