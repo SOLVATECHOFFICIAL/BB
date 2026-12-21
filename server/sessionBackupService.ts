@@ -78,6 +78,23 @@ export function isSessionEffectivelyRevoked(
   return !isLegacyFalseRevocationReason(meta.revokedReason);
 }
 
+export function isStorageQuotaOrAuthError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const code = String(e.code || e.name || '');
+  const msg = String(e.message || '');
+  if (
+    /AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|QuotaExceeded|SlowDown|BandwidthLimitExceeded/i.test(
+      code
+    )
+  ) {
+    return true;
+  }
+  return /cap exceeded|download bandwidth|transaction \(class [abc]\)|caps & alerts|access denied|quota exceeded/i.test(
+    msg
+  );
+}
+
 function createEmptyMetadata(
   uid: string,
   sessionId: string,
@@ -523,8 +540,11 @@ export class SessionBackupService {
     this.metadataStore = options.metadataStore;
     this.keyRingLoader = options.keyRingLoader ?? (() => loadEncryptionKeyRing());
     this.workerId = options.workerId || `phantom-worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
-    this.debounceMs = options.debounceMs ?? 2_000;
-    this.maxRetainedVersions = Math.max(1, options.maxRetainedVersions ?? 3);
+    this.debounceMs = options.debounceMs ?? 15_000;
+    this.maxRetainedVersions = Math.max(
+      1,
+      options.maxRetainedVersions ?? (this.provider.kind === 'mongodb' ? 1 : 3)
+    );
     this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 45_000);
   }
 
@@ -713,6 +733,7 @@ export class SessionBackupService {
     return {
       provider: this.provider.kind,
       configured: this.provider.configured && storageStatus.configured,
+      mongoConfigured: Boolean(storageStatus.mongoConfigured),
       b2Configured: storageStatus.b2Configured,
       r2Configured: storageStatus.r2Configured,
       missingEnvVars: storageStatus.missingEnvVars,
@@ -923,7 +944,7 @@ export class SessionBackupService {
 
       try {
         // Upload versioned object first (leaves prior verified `latest.enc.json` intact if interrupted)
-        await this.provider.putObject({
+        const putVersion = await this.provider.putObject({
           key: versionKey,
           body: encryptedBody,
           contentType: 'application/json',
@@ -935,18 +956,17 @@ export class SessionBackupService {
           },
         });
 
-        // Verify uploaded object before trusting backup
-        const head = await this.provider.headObject(versionKey);
-        if (!head || head.size !== encryptedBody.length) {
-          throw new Error('Uploaded backup verification failed (size mismatch).');
-        }
-        const readBack = await this.provider.getObject(versionKey);
-        if (!readBack || sha256Hex(readBack.body) !== expectedUploadSha256) {
-          throw new Error('Uploaded backup verification failed (checksum mismatch).');
+        // Verify upload response directly (TLS + SHA-256 + byte length) without wasting
+        // 3 extra B2 Class B download/head transactions per backup.
+        if (
+          putVersion.size !== encryptedBody.length ||
+          (putVersion.sha256 && putVersion.sha256 !== expectedUploadSha256)
+        ) {
+          throw new Error('Uploaded backup verification failed (size/checksum mismatch).');
         }
 
-        // Promote `latest.enc.json` only after versioned object is verified
-        await this.provider.putObject({
+        // Promote `latest.enc.json` only after versioned object upload succeeds
+        const putLatest = await this.provider.putObject({
           key: latestKey,
           body: encryptedBody,
           contentType: 'application/json',
@@ -957,8 +977,10 @@ export class SessionBackupService {
             'x-phantom-key-id': envelope.keyId,
           },
         });
-        const latestVerify = await this.provider.getObject(latestKey);
-        if (!latestVerify || sha256Hex(latestVerify.body) !== expectedUploadSha256) {
+        if (
+          putLatest.size !== encryptedBody.length ||
+          (putLatest.sha256 && putLatest.sha256 !== expectedUploadSha256)
+        ) {
           throw new Error('Latest backup pointer verification failed.');
         }
 
@@ -993,8 +1015,10 @@ export class SessionBackupService {
         this.metrics.lastUploadAt = verifiedAt;
         this.metrics.lastMeasuredAt = verifiedAt;
 
-        // Best-effort retention pruning (keeps most recent N versioned objects + latest)
-        await this.pruneOldVersions(safeUid, safeSession).catch(() => undefined);
+        // Keep MongoDB free 512 MB lean by pruning immediately; on S3/B2 prune every 3rd upload to save Class C calls
+        if (this.provider.kind === 'mongodb' || nextVersion % 3 === 0) {
+          await this.pruneOldVersions(safeUid, safeSession).catch(() => undefined);
+        }
 
         return {
           uploaded: true,
@@ -1188,6 +1212,9 @@ export class SessionBackupService {
         const found = await tryDecryptKey(key);
         if (found) return found;
       } catch (err) {
+        if (isStorageQuotaOrAuthError(err)) {
+          throw err;
+        }
         if (err instanceof SessionStorageHttpError) {
           lastDecryptError = err;
         } else {
@@ -1230,6 +1257,9 @@ export class SessionBackupService {
             const found = await tryDecryptKey(safeKey);
             if (found) return found;
           } catch (err) {
+            if (isStorageQuotaOrAuthError(err)) {
+              throw err;
+            }
             if (err instanceof SessionStorageHttpError) {
               lastDecryptError = err;
             }
@@ -1358,6 +1388,7 @@ export class SessionBackupService {
     return {
       provider: this.provider.kind,
       configured: this.provider.configured && storageStatus.configured,
+      mongoConfigured: Boolean(storageStatus.mongoConfigured),
       b2Configured: storageStatus.b2Configured,
       r2Configured: storageStatus.r2Configured,
       missingEnvVars: storageStatus.missingEnvVars,

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { BaileysManager } from './baileysManager.ts';
 import {
   isSessionEffectivelyRevoked,
+  isStorageQuotaOrAuthError,
   type SessionBackupService,
 } from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
@@ -110,6 +111,29 @@ export class MultiCustomerSessionManager {
   private leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private shuttingDown = false;
+  private storageCapCooldownUntilMs = 0;
+  private lastStorageCapAtMs = 0;
+  private lastStorageCapMessage = '';
+  private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
+
+  private isStorageCapCoolingDown(): boolean {
+    return Date.now() < this.storageCapCooldownUntilMs;
+  }
+
+  private tripStorageCapCooldown(err: unknown): void {
+    if (!isStorageQuotaOrAuthError(err)) return;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/cap exceeded|download bandwidth|transaction \(class|quota exceeded/i.test(msg)) {
+      const now = Date.now();
+      this.storageCapCooldownUntilMs = now + MultiCustomerSessionManager.STORAGE_CAP_COOLDOWN_MS;
+      this.lastStorageCapAtMs = now;
+      this.lastStorageCapMessage = msg;
+      console.error(
+        '[session-manager] cloud storage cap exceeded — pausing background cloud restores for 5m:',
+        { until: new Date(this.storageCapCooldownUntilMs).toISOString(), error: msg }
+      );
+    }
+  }
 
   constructor(options: MultiCustomerSessionManagerOptions = {}) {
     this.baseRootDir = path.resolve(
@@ -259,6 +283,9 @@ export class MultiCustomerSessionManager {
       console.warn('[session-manager] skipping cloud session restore because R2/B2 storage is not configured.');
       return { outcome: 'skipped' };
     }
+    if (this.isStorageCapCoolingDown()) {
+      return { outcome: 'skipped', reason: 'STORAGE_CAP_EXCEEDED' };
+    }
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
@@ -299,12 +326,25 @@ export class MultiCustomerSessionManager {
         return { outcome: 'none', reason: result.reason ?? 'NO_BACKUP_FOUND' };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const isQuota = isStorageQuotaOrAuthError(err);
+        if (isQuota) {
+          this.tripStorageCapCooldown(err);
+        }
+        const errCode = (err as { code?: string })?.code || '';
+        const isPermanent =
+          isQuota ||
+          errCode === 'DECRYPTION_FAILED' ||
+          errCode === 'CORRUPTED_BACKUP' ||
+          errCode === 'INVALID_SESSION_BUNDLE' ||
+          errCode === 'MISSING_ENCRYPTION_KEY' ||
+          errCode === 'STORAGE_NOT_CONFIGURED' ||
+          errCode === 'FORBIDDEN_NAMESPACE';
         console.warn('[session-manager] cloud session restore attempt failed:', {
           uid,
           attempt,
           error: msg,
         });
-        if (attempt === 1) {
+        if (attempt === 1 && !isPermanent) {
           await new Promise((r) => setTimeout(r, 600));
         } else {
           return { outcome: 'none', reason: msg };
@@ -768,6 +808,13 @@ export class MultiCustomerSessionManager {
           backupExpected: isBackupExpected,
         });
         restoreError = { status: 503, code, message };
+      } else if (this.lastStorageCapAtMs > 0 && Date.now() - this.lastStorageCapAtMs < 3_000) {
+        // tryRestoreFromR2 inside getOrCreateWorker just hit the storage cap milliseconds ago — don't double-hit B2
+        restoreError = {
+          status: 503,
+          code: 'AccessDenied',
+          message: this.lastStorageCapMessage,
+        };
       } else {
         for (let attempt = 1; attempt <= 2; attempt += 1) {
           try {
@@ -832,7 +879,12 @@ export class MultiCustomerSessionManager {
               message,
               provider: this.sessionBackups.getProviderKind(),
             });
+            const isQuota = isStorageQuotaOrAuthError(err);
+            if (isQuota) {
+              this.tripStorageCapCooldown(err);
+            }
             const isPermanent =
+              isQuota ||
               code === 'DECRYPTION_FAILED' ||
               code === 'CORRUPTED_BACKUP' ||
               code === 'INVALID_SESSION_BUNDLE' ||
@@ -1131,6 +1183,7 @@ export class MultiCustomerSessionManager {
         // Also scan storage prefixes once per discovery window for any orphaned backups
         if (
           this.isCloudBackupReady() &&
+          !this.isStorageCapCoolingDown() &&
           typeof this.sessionBackups.listBackupUidsFromStorage === 'function'
         ) {
           const storageUids = await this.sessionBackups.listBackupUidsFromStorage().catch(() => []);
@@ -1237,6 +1290,11 @@ export class MultiCustomerSessionManager {
               return;
             }
             const hasMeta = this.hasRecoverableMeta(meta);
+            if (!hasLocal && this.isStorageCapCoolingDown()) {
+              this.reconnectionQueue.releaseInFlight(uid);
+              skipped += 1;
+              return;
+            }
             if (!hasLocal && !hasMeta && !this.isCloudBackupReady()) {
               this.reconnectionQueue.releaseInFlight(uid);
               skipped += 1;

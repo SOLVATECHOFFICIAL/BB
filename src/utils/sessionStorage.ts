@@ -1,4 +1,4 @@
-export type StorageProviderKind = 'mock' | 'r2' | 'b2';
+export type StorageProviderKind = 'mock' | 'r2' | 'b2' | 'mongodb';
 
 export type SessionBackupStatus =
   | 'never'

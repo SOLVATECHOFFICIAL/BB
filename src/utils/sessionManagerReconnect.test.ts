@@ -696,3 +696,149 @@ test('SessionBackupService.restoreSessionToDir takes over stale lease from previ
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('backupSessionBundle performs zero redundant Class B headObject/getObject calls', async () => {
+  const { MemorySessionMetadataStore, SessionBackupService: RealService } = await import(
+    '../../server/sessionBackupService.ts'
+  );
+  const { MockR2StorageProvider } = await import('../../server/r2StorageProvider.ts');
+  const { loadEncryptionKeyRing } = await import('../../server/sessionEncryption.ts');
+  const cryptoMod = await import('node:crypto');
+
+  const provider = new MockR2StorageProvider();
+  let headCalls = 0;
+  let getCalls = 0;
+  let listCalls = 0;
+  const origHead = provider.headObject.bind(provider);
+  const origGet = provider.getObject.bind(provider);
+  const origList = provider.listObjects.bind(provider);
+  provider.headObject = async (key) => {
+    headCalls += 1;
+    return origHead(key);
+  };
+  provider.getObject = async (key) => {
+    getCalls += 1;
+    return origGet(key);
+  };
+  provider.listObjects = async (prefix) => {
+    listCalls += 1;
+    return origList(prefix);
+  };
+
+  const service = new RealService({
+    provider,
+    metadataStore: new MemorySessionMetadataStore(),
+    keyRingLoader: () =>
+      loadEncryptionKeyRing({
+        SESSION_ENCRYPTION_KEY: cryptoMod.randomBytes(32).toString('hex'),
+        SESSION_ENCRYPTION_KEY_ID: 'v1',
+      }),
+    workerId: 'w-class-b',
+  });
+
+  const credsBuf = Buffer.from(JSON.stringify({ registered: true, registrationId: 7 }), 'utf8');
+  const result = await service.backupSessionBundle({
+    uid: 'cust_b2_save',
+    sessionId: 'primary',
+    bundle: {
+      schemaVersion: 1,
+      uid: 'cust_b2_save',
+      sessionId: 'primary',
+      capturedAt: new Date().toISOString(),
+      files: [{ relativePath: 'creds.json', contentBase64: credsBuf.toString('base64'), bytes: credsBuf.length }],
+    },
+  });
+
+  assert.equal(result.verified, true);
+  assert.equal(headCalls, 0);
+  assert.equal(getCalls, 0);
+  assert.equal(listCalls, 0);
+});
+
+test('B2 Class B cap exceeded stops retries immediately and pauses background cloud restores', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-b2-cap-'));
+  let restoreCalls = 0;
+  let listStorageCalls = 0;
+  const uid = 'user-b2-capped';
+
+  const mockBackups = {
+    getProviderKind: () => 'b2',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => ({
+      uid,
+      backupVersion: 5,
+      sessionRevoked: false,
+      backupStatus: 'verified',
+    }),
+    listAllSessionMetadata: async () => [
+      {
+        uid,
+        backupVersion: 5,
+        sessionRevoked: false,
+        backupStatus: 'verified',
+      },
+    ],
+    listBackupUidsFromStorage: async () => {
+      listStorageCalls += 1;
+      return [uid];
+    },
+    restoreSessionToDir: async () => {
+      restoreCalls += 1;
+      const err = new Error(
+        'Cannot download file, download bandwidth or transaction (Class B) cap exceeded. See the Caps & Alerts page to increase your cap.'
+      ) as Error & { name: string; code?: string };
+      err.name = 'AccessDenied';
+      err.code = 'AccessDenied';
+      throw err;
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => ({
+      ownerUid: wUid,
+      getAuthDir: () => authDir,
+      getSnapshot: () => makeSnapshot({ hasSavedSession: false, removedFromPhone: false }),
+      subscribe: () => () => undefined,
+      setAuthStateUpdateListener: () => undefined,
+      hasLocalRegisteredCreds: async () => false,
+      disconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      reconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      updateLicenseConfig: async () => undefined,
+      shutdown: async () => undefined,
+    }),
+  });
+
+  const prevKey = process.env.SESSION_ENCRYPTION_KEY;
+  process.env.SESSION_ENCRYPTION_KEY = '0'.repeat(64);
+  try {
+    await assert.rejects(
+      () => manager.reconnectWithR2Restore(uid),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === 'AccessDenied' &&
+        /cap exceeded/i.test(err.message)
+    );
+    // Only 1 call in tryRestoreFromR2 (which trips the cooldown), zero retry loops!
+    assert.equal(restoreCalls, 1);
+
+    await manager.autoReconnectSavedSessions(async () => true, { forceDiscovery: true });
+    assert.equal(listStorageCalls, 0);
+    assert.equal(restoreCalls, 1);
+  } finally {
+    if (prevKey === undefined) {
+      delete process.env.SESSION_ENCRYPTION_KEY;
+    } else {
+      process.env.SESSION_ENCRYPTION_KEY = prevKey;
+    }
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});

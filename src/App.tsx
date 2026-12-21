@@ -774,6 +774,19 @@ export default function App() {
           if (res.ok) {
             const next = (await res.json()) as WhatsAppStateSnapshot;
             setWhatsappState(next);
+            return;
+          }
+          // If server cloud storage is unavailable/capped, hand back the browser vault copy immediately
+          if (browserVaultRecord?.bundle && browserVaultRecord.uid === uid) {
+            const importRes = await apiFetch('/api/whatsapp/session-vault/import', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
+            });
+            if (importRes.ok) {
+              const next = (await importRes.json()) as WhatsAppStateSnapshot;
+              setWhatsappState(next);
+            }
           }
         } catch {
           // Keep retrying on next cycle

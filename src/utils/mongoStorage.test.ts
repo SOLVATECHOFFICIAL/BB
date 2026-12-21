@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  MongoSessionStorageProvider,
+  type MongoSessionCollectionAdapter,
+  type MongoSessionObjectDoc,
+} from '../../server/mongoStorageProvider.ts';
+import {
+  createConfiguredStorageProvider,
+  getStorageConfigStatus,
+} from '../../server/r2StorageProvider.ts';
+import {
+  MemorySessionMetadataStore,
+  SessionBackupService,
+} from '../../server/sessionBackupService.ts';
+import { loadEncryptionKeyRing } from '../../server/sessionEncryption.ts';
+
+function createInMemoryMongoAdapter(): {
+  adapter: MongoSessionCollectionAdapter;
+  docs: Map<string, MongoSessionObjectDoc>;
+  getListReturnedBody: () => boolean;
+} {
+  const docs = new Map<string, MongoSessionObjectDoc>();
+  let listReturnedBody = false;
+
+  const adapter: MongoSessionCollectionAdapter = {
+    async replaceOne(filter, replacement) {
+      docs.set(filter._id, replacement);
+      return { acknowledged: true, upsertedCount: 1 };
+    },
+    async findOne(filter, options) {
+      const found = docs.get(filter._id);
+      if (!found) return null;
+      if (options?.projection?.body === 0) {
+        const { body: _omitted, ...rest } = found;
+        return rest as MongoSessionObjectDoc;
+      }
+      return found;
+    },
+    async findByPrefix(prefix) {
+      const out: Array<Omit<MongoSessionObjectDoc, 'body'>> = [];
+      for (const [id, doc] of docs.entries()) {
+        if (!id.startsWith(prefix)) continue;
+        const { body: _omitted, ...rest } = doc;
+        if ('body' in rest) listReturnedBody = true;
+        out.push(rest);
+      }
+      return out.sort((a, b) => a._id.localeCompare(b._id));
+    },
+    async deleteOne(filter) {
+      const existed = docs.delete(filter._id);
+      return { deletedCount: existed ? 1 : 0 };
+    },
+    async deleteByPrefix(prefix) {
+      let count = 0;
+      for (const id of Array.from(docs.keys())) {
+        if (id.startsWith(prefix)) {
+          docs.delete(id);
+          count += 1;
+        }
+      }
+      return { deletedCount: count };
+    },
+  };
+
+  return { adapter, docs, getListReturnedBody: () => listReturnedBody };
+}
+
+test('getStorageConfigStatus prefers MONGODB_URI over B2/R2 and fails closed when invalid', () => {
+  const mongoOverB2 = getStorageConfigStatus({
+    NODE_ENV: 'production',
+    MONGODB_URI: 'mongodb+srv://user:pass@cluster0.mongodb.net/?retryWrites=true&w=majority',
+    MONGODB_DB_NAME: 'phantom_prod',
+    B2_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',
+    B2_BUCKET_NAME: 'old-b2',
+    B2_KEY_ID: 'key',
+    B2_APPLICATION_KEY: 'secret',
+  });
+  assert.equal(mongoOverB2.provider, 'mongodb');
+  assert.equal(mongoOverB2.configured, true);
+  assert.equal(mongoOverB2.mongoConfigured, true);
+  assert.equal(mongoOverB2.bucketName, 'phantom_prod.session_objects');
+  assert.equal(mongoOverB2.productionError, null);
+
+  const created = createConfiguredStorageProvider({
+    NODE_ENV: 'production',
+    MONGODB_URI: 'mongodb+srv://user:pass@cluster0.mongodb.net/',
+  });
+  assert.equal(created.kind, 'mongodb');
+  assert.equal(created.configured, true);
+
+  const forcedMissing = getStorageConfigStatus({
+    NODE_ENV: 'production',
+    STORAGE_PROVIDER: 'mongodb',
+  });
+  assert.equal(forcedMissing.provider, 'mongodb');
+  assert.equal(forcedMissing.configured, false);
+  assert.ok(forcedMissing.productionError);
+
+  const forcedInvalid = getStorageConfigStatus({
+    NODE_ENV: 'production',
+    STORAGE_PROVIDER: 'mongodb',
+    MONGODB_URI: 'https://not-a-mongo-uri.example.com',
+  });
+  assert.equal(forcedInvalid.configured, false);
+  assert.match(forcedInvalid.productionError || '', /mongodb/i);
+});
+
+test('MongoSessionStorageProvider enforces prefix isolation, omits body on list, and restores cleanly across fresh server dirs', async () => {
+  const { adapter, docs, getListReturnedBody } = createInMemoryMongoAdapter();
+  const provider = new MongoSessionStorageProvider({
+    uri: 'mongodb+srv://local-test.invalid/',
+    dbName: 'phantom_test',
+    collectionName: 'session_objects',
+    collectionAdapter: adapter,
+  });
+
+  const metadataStore = new MemorySessionMetadataStore();
+  const keyRing = loadEncryptionKeyRing({
+    SESSION_ENCRYPTION_KEY: crypto.randomBytes(32).toString('hex'),
+    SESSION_ENCRYPTION_KEY_ID: 'v1',
+  });
+
+  const service = new SessionBackupService({
+    provider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+    workerId: 'railway-old',
+  });
+
+  const makeBundle = (uid: string, marker: string) => {
+    const buf = Buffer.from(
+      JSON.stringify({ registered: true, me: { id: `${uid}:1@s.whatsapp.net` }, marker }),
+      'utf8'
+    );
+    return {
+      schemaVersion: 1 as const,
+      uid,
+      sessionId: 'primary',
+      capturedAt: new Date().toISOString(),
+      files: [{ relativePath: 'creds.json', contentBase64: buf.toString('base64'), bytes: buf.length }],
+    };
+  };
+
+  // Upload 3 versions for cust_a and 1 for cust_b
+  await service.backupSessionBundle({ uid: 'cust_a', sessionId: 'primary', bundle: makeBundle('cust_a', 'v1') });
+  await service.backupSessionBundle({ uid: 'cust_a', sessionId: 'primary', bundle: makeBundle('cust_a', 'v2') });
+  const r3 = await service.backupSessionBundle({
+    uid: 'cust_a',
+    sessionId: 'primary',
+    bundle: makeBundle('cust_a', 'v3'),
+  });
+  await service.backupSessionBundle({ uid: 'cust_b', sessionId: 'primary', bundle: makeBundle('cust_b', 'b1') });
+
+  assert.equal(r3.verified, true);
+  assert.equal(r3.version, 3);
+
+  // MongoDB keeps only latest.enc.json + 1 versioned doc per user to stay lean inside 512 MB free tier
+  const custAObjects = await provider.listObjects('sessions/cust_a/');
+  assert.equal(custAObjects.length, 2);
+  assert.equal(getListReturnedBody(), false);
+  assert.ok(custAObjects.some((o) => o.key.endsWith('/latest.enc.json')));
+  assert.ok(custAObjects.some((o) => o.key.endsWith('/v000003.enc.json')));
+
+  // Simulate moving to a brand new Railway account with wiped local disk & same MONGODB_URI
+  const freshService = new SessionBackupService({
+    provider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+    workerId: 'railway-new',
+  });
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-mongo-move-'));
+  try {
+    const restored = await freshService.restoreSessionToDir({
+      actorUid: 'cust_a',
+      targetUid: 'cust_a',
+      sessionId: 'primary',
+      targetDir: tmpDir,
+    });
+    assert.equal(restored.restored, true);
+    const creds = JSON.parse(await fs.readFile(path.join(tmpDir, 'creds.json'), 'utf8'));
+    assert.equal(creds.marker, 'v3');
+    assert.equal(creds.registered, true);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // Deleting cust_a must never touch cust_b
+  const deleted = await provider.deletePrefix('sessions/cust_a/');
+  assert.equal(deleted, 2);
+  assert.equal(docs.size, 2);
+  const custBStillThere = await provider.listObjects('sessions/cust_b/');
+  assert.equal(custBStillThere.length, 2);
+});

@@ -13,6 +13,7 @@ import {
   extractB2Region,
   type StorageProviderKind,
 } from '../src/utils/sessionStorage.ts';
+import { MongoSessionStorageProvider } from './mongoStorageProvider.ts';
 
 export interface StoredObjectInfo {
   key: string;
@@ -49,6 +50,7 @@ export interface SessionStorageProvider {
 export interface StorageConfigStatus {
   provider: StorageProviderKind;
   configured: boolean;
+  mongoConfigured?: boolean;
   b2Configured: boolean;
   r2Configured: boolean;
   missingEnvVars: string[];
@@ -123,9 +125,25 @@ function resolveR2Credentials(env: NodeJS.ProcessEnv) {
   };
 }
 
+function resolveMongoConfig(env: NodeJS.ProcessEnv) {
+  const uri = (env.MONGODB_URI || '').trim();
+  const dbName = (env.MONGODB_DB_NAME || 'phantom_sessions').trim() || 'phantom_sessions';
+  const collectionName = (env.MONGODB_COLLECTION || 'session_objects').trim() || 'session_objects';
+  const missing: string[] = [];
+  if (!uri) missing.push('MONGODB_URI');
+  return {
+    uri,
+    dbName,
+    collectionName,
+    bucketName: `${dbName}.${collectionName}`,
+    hasAll: Boolean(uri && /^mongodb(\+srv)?:\/\//i.test(uri)),
+    missing,
+  };
+}
+
 /**
  * Resolves the active session backup storage configuration.
- * Priority: Backblaze B2 (`B2_*`) -> Cloudflare R2 (`R2_*`) -> mock (non-production only).
+ * Priority: Explicit `STORAGE_PROVIDER` -> MongoDB (`MONGODB_URI`) -> Backblaze B2 (`B2_*`) -> Cloudflare R2 (`R2_*`) -> mock (non-production only).
  * In production (`NODE_ENV === 'production'`), mock storage is strictly disallowed and
  * missing/misconfigured permanent storage fails closed.
  */
@@ -133,10 +151,34 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
   const isProduction = env.NODE_ENV === 'production';
   const forcedRaw = (env.STORAGE_PROVIDER || env.R2_STORAGE_PROVIDER || '').trim().toLowerCase();
   const forcedProvider: StorageProviderKind | null =
-    forcedRaw === 'b2' || forcedRaw === 'r2' || forcedRaw === 'mock' ? forcedRaw : null;
+    forcedRaw === 'mongodb' || forcedRaw === 'b2' || forcedRaw === 'r2' || forcedRaw === 'mock'
+      ? forcedRaw
+      : null;
 
+  const mongo = resolveMongoConfig(env);
   const b2 = resolveB2Credentials(env);
   const r2 = resolveR2Credentials(env);
+
+  if (forcedProvider === 'mongodb') {
+    const productionError = !mongo.hasAll
+      ? mongo.uri
+        ? 'MONGODB_URI must start with mongodb:// or mongodb+srv://.'
+        : 'MongoDB storage is required but missing environment variable: MONGODB_URI.'
+      : null;
+    return {
+      provider: 'mongodb',
+      configured: mongo.hasAll,
+      mongoConfigured: mongo.hasAll,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: mongo.hasAll ? [] : mongo.missing.length ? mongo.missing : ['MONGODB_URI'],
+      bucketName: mongo.bucketName,
+      endpoint: null,
+      region: 'atlas',
+      isProduction,
+      productionError,
+    };
+  }
 
   if (forcedProvider === 'b2') {
     const productionError = !b2.hasAll
@@ -145,6 +187,7 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
     return {
       provider: 'b2',
       configured: b2.hasAll,
+      mongoConfigured: mongo.hasAll,
       b2Configured: b2.hasAll,
       r2Configured: r2.hasAll,
       missingEnvVars: b2.missing,
@@ -163,6 +206,7 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
     return {
       provider: 'r2',
       configured: r2.hasAll,
+      mongoConfigured: mongo.hasAll,
       b2Configured: b2.hasAll,
       r2Configured: r2.hasAll,
       missingEnvVars: r2.missing,
@@ -179,6 +223,7 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
       return {
         provider: 'b2',
         configured: false,
+        mongoConfigured: mongo.hasAll,
         b2Configured: b2.hasAll,
         r2Configured: r2.hasAll,
         missingEnvVars: b2.missing,
@@ -187,12 +232,13 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
         region: null,
         isProduction,
         productionError:
-          'Mock session storage is forbidden in production. Configure Backblaze B2 (B2_*) or Cloudflare R2 (R2_*) credentials.',
+          'Mock session storage is forbidden in production. Configure MONGODB_URI, Backblaze B2 (B2_*), or Cloudflare R2 (R2_*) credentials.',
       };
     }
     return {
       provider: 'mock',
       configured: true,
+      mongoConfigured: mongo.hasAll,
       b2Configured: b2.hasAll,
       r2Configured: r2.hasAll,
       missingEnvVars: b2.missing,
@@ -204,11 +250,29 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
     };
   }
 
-  // Auto-detect: prefer Backblaze B2, keep R2 for backward compatibility
+  // Auto-detect: prefer MongoDB when MONGODB_URI is set (cardless, no B2 Class B cap)
+  if (mongo.hasAll) {
+    return {
+      provider: 'mongodb',
+      configured: true,
+      mongoConfigured: true,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: [],
+      bucketName: mongo.bucketName,
+      endpoint: null,
+      region: 'atlas',
+      isProduction,
+      productionError: null,
+    };
+  }
+
+  // Fallback: prefer Backblaze B2, keep R2 for backward compatibility
   if (b2.hasAll) {
     return {
       provider: 'b2',
       configured: true,
+      mongoConfigured: false,
       b2Configured: true,
       r2Configured: r2.hasAll,
       missingEnvVars: [],
@@ -224,6 +288,7 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
     return {
       provider: 'r2',
       configured: true,
+      mongoConfigured: false,
       b2Configured: false,
       r2Configured: true,
       missingEnvVars: [],
@@ -235,12 +300,13 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
     };
   }
 
-  // Neither B2 nor R2 is configured
+  // No permanent storage provider configured
   const missingEnvVars = b2.missing;
   if (isProduction) {
     return {
       provider: 'b2',
       configured: false,
+      mongoConfigured: false,
       b2Configured: false,
       r2Configured: false,
       missingEnvVars,
@@ -248,13 +314,14 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
       endpoint: null,
       region: null,
       isProduction,
-      productionError: `Permanent session storage is not configured in production. Set Backblaze B2 variables (${missingEnvVars.join(', ')}) or backward-compatible R2 variables.`,
+      productionError: `Permanent session storage is not configured in production. Set MONGODB_URI (MongoDB Atlas free tier), Backblaze B2 variables (${missingEnvVars.join(', ')}), or R2 variables.`,
     };
   }
 
   return {
     provider: 'mock',
     configured: false,
+    mongoConfigured: false,
     b2Configured: false,
     r2Configured: false,
     missingEnvVars,
@@ -598,6 +665,29 @@ export function createConfiguredStorageProvider(
 ): SessionStorageProvider {
   const status = getStorageConfigStatus(env);
 
+  if (status.provider === 'mongodb' && status.mongoConfigured) {
+    const mongo = resolveMongoConfig(env);
+    return new MongoSessionStorageProvider({
+      uri: mongo.uri,
+      dbName: mongo.dbName,
+      collectionName: mongo.collectionName,
+      metrics: {
+        recordUpload: () => {
+          storageMetrics.uploads += 1;
+          storageMetrics.lastSuccessAt = new Date().toISOString();
+        },
+        recordDownload: () => {
+          storageMetrics.downloads += 1;
+          storageMetrics.lastSuccessAt = new Date().toISOString();
+        },
+        recordFailure: () => {
+          storageMetrics.failures += 1;
+          storageMetrics.lastErrorAt = new Date().toISOString();
+        },
+      },
+    });
+  }
+
   if (status.provider === 'b2' && status.b2Configured && status.endpoint && status.bucketName) {
     const b2 = resolveB2Credentials(env);
     return new S3SessionStorageProvider({
@@ -626,7 +716,7 @@ export function createConfiguredStorageProvider(
     return new UnconfiguredProductionStorageProvider(
       status.provider,
       status.productionError ||
-        'Permanent session storage is not configured in production. Set Backblaze B2 (B2_*) or R2 (R2_*) environment variables.'
+        'Permanent session storage is not configured in production. Set MONGODB_URI, Backblaze B2 (B2_*), or R2 (R2_*) environment variables.'
     );
   }
 
