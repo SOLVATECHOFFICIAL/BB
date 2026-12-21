@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { getAdminFirestore } from './firebaseAdmin.ts';
+import { isFirestoreQuotaLikeError } from './mongoAppStateStore.ts';
 import {
   createConfiguredStorageProvider,
   getStorageConfigStatus,
@@ -1121,7 +1122,10 @@ export class SessionBackupService {
     }
 
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
-    const metadata = await this.metadataStore.get(safeTarget);
+    const metadata = await this.metadataStore.get(safeTarget).catch((err) => {
+      if (isFirestoreQuotaLikeError(err)) return null;
+      throw err;
+    });
     const candidateKeys: string[] = [];
     const seenKeys = new Set<string>();
     const addCandidate = (key?: string | null) => {
@@ -1312,7 +1316,10 @@ export class SessionBackupService {
 
     this.assertStorageReadyForProduction();
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
-    const preMeta = await this.metadataStore.get(safeTarget);
+    const preMeta = await this.metadataStore.get(safeTarget).catch((err) => {
+      if (isFirestoreQuotaLikeError(err)) return null;
+      throw err;
+    });
     if (isSessionEffectivelyRevoked(preMeta)) {
       return {
         restored: false,
@@ -1322,6 +1329,14 @@ export class SessionBackupService {
 
     await this.acquireWorkerLease(safeTarget, safeSession, Date.now(), {
       forceTakeover: params.forceTakeover ?? true,
+    }).catch((err) => {
+      if (isFirestoreQuotaLikeError(err)) {
+        console.warn('[session-backup] skipping Firestore worker lease during quota exhaustion:', {
+          uid: safeTarget,
+        });
+        return;
+      }
+      throw err;
     });
 
     const retrieved = await this.retrieveAndDecryptBackup({
@@ -1347,16 +1362,22 @@ export class SessionBackupService {
       await fs.rename(tmpPath, finalPath);
     }
 
-    const existing = await this.metadataStore.get(safeTarget);
-    if (existing) {
-      const nowIso = new Date().toISOString();
-      await this.metadataStore.save({
-        ...existing,
-        backupStatus: 'restored',
-        lastRestoreAt: nowIso,
-        lastError: null,
-        updatedAt: nowIso,
-      });
+    try {
+      const existing = await this.metadataStore.get(safeTarget);
+      if (existing) {
+        const nowIso = new Date().toISOString();
+        await this.metadataStore.save({
+          ...existing,
+          backupStatus: 'restored',
+          lastRestoreAt: nowIso,
+          lastError: null,
+          updatedAt: nowIso,
+        });
+      }
+    } catch (err) {
+      if (!isFirestoreQuotaLikeError(err)) {
+        throw err;
+      }
     }
 
     return {
