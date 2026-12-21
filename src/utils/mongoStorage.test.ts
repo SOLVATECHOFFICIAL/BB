@@ -73,6 +73,8 @@ function createInMemoryMongoAdapter(): {
 test('getStorageConfigStatus prefers MONGODB_URI over B2/R2 and fails closed when invalid', () => {
   const mongoOverB2 = getStorageConfigStatus({
     NODE_ENV: 'production',
+    STORAGE_PROVIDER: 'b2',
+    R2_STORAGE_PROVIDER: 'r2',
     MONGODB_URI: 'mongodb+srv://user:pass@cluster0.mongodb.net/?retryWrites=true&w=majority',
     MONGODB_DB_NAME: 'phantom_prod',
     B2_ENDPOINT: 'https://s3.us-west-004.backblazeb2.com',

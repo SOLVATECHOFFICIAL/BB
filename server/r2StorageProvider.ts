@@ -143,7 +143,8 @@ function resolveMongoConfig(env: NodeJS.ProcessEnv) {
 
 /**
  * Resolves the active session backup storage configuration.
- * Priority: Explicit `STORAGE_PROVIDER` -> MongoDB (`MONGODB_URI`) -> Backblaze B2 (`B2_*`) -> Cloudflare R2 (`R2_*`) -> mock (non-production only).
+ * Priority: MongoDB (`MONGODB_URI`, always preferred once set so legacy B2/R2 vars are ignored)
+ * -> Explicit `STORAGE_PROVIDER` -> Backblaze B2 (`B2_*`) -> Cloudflare R2 (`R2_*`) -> mock (non-production only).
  * In production (`NODE_ENV === 'production'`), mock storage is strictly disallowed and
  * missing/misconfigured permanent storage fails closed.
  */
@@ -158,6 +159,23 @@ export function getStorageConfigStatus(env: NodeJS.ProcessEnv = process.env): St
   const mongo = resolveMongoConfig(env);
   const b2 = resolveB2Credentials(env);
   const r2 = resolveR2Credentials(env);
+
+  // Whenever MONGODB_URI is validly configured, always use MongoDB and ignore any leftover B2/R2 settings
+  if (mongo.hasAll && (isProduction || forcedProvider !== 'mock')) {
+    return {
+      provider: 'mongodb',
+      configured: true,
+      mongoConfigured: true,
+      b2Configured: b2.hasAll,
+      r2Configured: r2.hasAll,
+      missingEnvVars: [],
+      bucketName: mongo.bucketName,
+      endpoint: null,
+      region: 'atlas',
+      isProduction,
+      productionError: null,
+    };
+  }
 
   if (forcedProvider === 'mongodb') {
     const productionError = !mongo.hasAll
