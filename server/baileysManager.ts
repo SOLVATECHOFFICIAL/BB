@@ -95,6 +95,7 @@ import {
   buildTagAllMentions,
   isFromConnectedAccount,
   parseTagAllCommand,
+  shouldEditTagAllInPlace,
 } from '../src/utils/tagAll.ts';
 import {
   type AntiDeleteConfig,
@@ -4912,18 +4913,14 @@ export class BaileysManager {
       return;
     }
 
-    const triggerDeleted =
-      fromOwner || ownerRole.isAdmin
-        ? await this.reactAndDeleteCommand(sock, msg.key)
-        : false;
-
     const mentions = buildTagAllMentions(participants, ownerDmJid, ownerLidJid);
     if (mentions.length === 0) {
       this.pushTagAllLog({
         chatJid,
         chatLabel,
         taggedCount: 0,
-        triggerDeleted,
+        triggerDeleted: false,
+        triggerEdited: false,
         mode,
         status: 'error',
         error: 'No other group members found to tag.',
@@ -4965,6 +4962,54 @@ export class BaileysManager {
         ? `${bodyText.slice(0, 77)}...`
         : bodyText;
 
+    // For owner text commands (e.g. ".tagall whatsapp" or "@tagall how far"),
+    // edit the original message in place so the trigger disappears immediately,
+    // only the clean text stays visible (with "Edited"), and every member is tagged.
+    const canEditInPlace = shouldEditTagAllInPlace({
+      mode,
+      fromMe: fromOwner,
+      hasText: Boolean(parsed.text),
+    });
+
+    if (canEditInPlace) {
+      try {
+        this.tagAllSentIds.add(msgId);
+        if (this.tagAllSentIds.size > 500) {
+          const oldest = this.tagAllSentIds.values().next().value;
+          if (oldest) this.tagAllSentIds.delete(oldest);
+        }
+        const editKey: proto.IMessageKey = {
+          ...msg.key,
+          remoteJid: chatJid,
+          id: msgId,
+          fromMe: true,
+        };
+        await sock.sendMessage(chatJid, {
+          text: parsed.text,
+          mentions,
+          edit: editKey,
+        });
+        this.pushTagAllLog({
+          chatJid,
+          chatLabel,
+          taggedCount: mentions.length,
+          triggerDeleted: false,
+          triggerEdited: true,
+          mode,
+          status: 'sent',
+          preview: cleanedPreview,
+        });
+        return;
+      } catch {
+        // Fall back to delete + resend if WhatsApp rejects editing this message
+      }
+    }
+
+    const triggerDeleted =
+      fromOwner || ownerRole.isAdmin
+        ? await this.reactAndDeleteCommand(sock, msg.key)
+        : false;
+
     try {
       const sent = await sock.sendMessage(
         chatJid,
@@ -4984,6 +5029,7 @@ export class BaileysManager {
         chatLabel,
         taggedCount: mentions.length,
         triggerDeleted,
+        triggerEdited: false,
         mode,
         status: 'sent',
         preview: cleanedPreview,
@@ -4994,6 +5040,7 @@ export class BaileysManager {
         chatLabel,
         taggedCount: 0,
         triggerDeleted,
+        triggerEdited: false,
         mode,
         status: 'error',
         preview: cleanedPreview,
@@ -8395,6 +8442,7 @@ export class BaileysManager {
     // Never forward status edits to Self DM — only groups or 1v1 chats
     if (!isAntiEditEnabledForChat(this.antiEditConfig, chatJid)) return;
     if (editFromMe) return;
+    if (this.tagAllProcessedIds.has(targetId) || this.tagAllSentIds.has(targetId)) return;
 
     const dedupeKey = `${targetId}::${newText}`;
     if (this.antiEditProcessedIds.has(dedupeKey)) return;

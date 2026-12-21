@@ -4,9 +4,10 @@ import {
   buildTagAllMentions,
   isFromConnectedAccount,
   parseTagAllCommand,
+  shouldEditTagAllInPlace,
 } from './tagAll';
 
-test('parseTagAllCommand matches .tagall and .tag all with optional text', () => {
+test('parseTagAllCommand matches .tagall, .tag all, @tagall, and @tag all with optional text', () => {
   assert.deepEqual(parseTagAllCommand('.tagall'), { matched: true, text: '' });
   assert.deepEqual(parseTagAllCommand('  .TAGALL   hello team  '), {
     matched: true,
@@ -16,9 +17,26 @@ test('parseTagAllCommand matches .tagall and .tag all with optional text', () =>
     matched: true,
     text: 'check this\nline 2',
   });
+  assert.deepEqual(parseTagAllCommand('@tagall whatsapp'), {
+    matched: true,
+    text: 'whatsapp',
+  });
+  assert.deepEqual(parseTagAllCommand('@tag all how far'), {
+    matched: true,
+    text: 'how far',
+  });
   assert.equal(parseTagAllCommand('tagall'), null);
   assert.equal(parseTagAllCommand('hello .tagall'), null);
+  assert.equal(parseTagAllCommand('hello @tagall'), null);
   assert.equal(parseTagAllCommand('.tagallnow'), null);
+});
+
+test('shouldEditTagAllInPlace edits only owner text commands in place', () => {
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), true);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: false, hasText: true }), false);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: false }), false);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'reply', fromMe: true, hasText: false }), false);
+  assert.equal(shouldEditTagAllInPlace({ mode: 'bare', fromMe: true, hasText: false }), false);
 });
 
 test('isFromConnectedAccount strictly allows only the connected account', () => {

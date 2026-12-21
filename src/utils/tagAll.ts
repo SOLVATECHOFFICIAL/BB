@@ -7,6 +7,7 @@ export interface TagAllLogEntry {
   chatLabel: string;
   taggedCount: number;
   triggerDeleted: boolean;
+  triggerEdited?: boolean;
   mode: 'text' | 'reply' | 'bare';
   status: 'sent' | 'error';
   preview?: string;
@@ -18,7 +19,7 @@ export interface ParsedTagAllCommand {
   text: string;
 }
 
-const TAG_ALL_RE = /^\.tag\s*all(?:\s+([\s\S]*))?$/i;
+const TAG_ALL_RE = /^[.@]tag\s*all(?:\s+([\s\S]*))?$/i;
 
 export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null {
   const trimmed = rawText.trim();
@@ -28,6 +29,14 @@ export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null 
     matched: true,
     text: (match[1] ?? '').trim(),
   };
+}
+
+export function shouldEditTagAllInPlace(params: {
+  mode: TagAllLogEntry['mode'];
+  fromMe: boolean;
+  hasText: boolean;
+}): boolean {
+  return params.mode === 'text' && params.fromMe && params.hasText;
 }
 
 export function isFromConnectedAccount(params: {

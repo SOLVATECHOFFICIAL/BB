@@ -2239,7 +2239,8 @@ export function AutomationTabView({
                       <div key={entry.id} className="px-4 py-2 flex justify-between gap-2 text-[11px] font-mono">
                         <span className="truncate text-zinc-300">
                           <span className="text-[#A78BFA] mr-1.5">.tagall</span>
-                          {entry.chatLabel} ({entry.taggedCount})
+                          {entry.chatLabel} ({entry.taggedCount}
+                          {entry.triggerEdited ? ' · edited' : ''})
                         </span>
                         <span className="text-zinc-500 tabular-nums shrink-0">
                           {formatShortTime(entry.timestamp)}
