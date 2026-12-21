@@ -6,6 +6,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { BaileysManager } from './server/baileysManager.ts';
 import {
   RegistrationHttpError,
+  changeCustomerPhoneByAdmin,
+  deleteCustomerAccountByAdmin,
   getAuthHealth,
   getCustomerPermanentPhone,
   isUserAdmin,
@@ -31,6 +33,7 @@ import {
   grantTimeToUserByAdmin,
   redeemLicenseCode,
   rejectPaymentByAdmin,
+  revokeAllLicensesForUserByAdmin,
   revokeLicenseCodeByAdmin,
   runSubscriptionExpirySweep,
   submitBankTransferPayment,
@@ -1083,6 +1086,58 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/admin/users/:uid/phone', async (req, res) => {
+    const rawPhone = typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : '';
+    const countryDialCode =
+      typeof req.body?.countryDialCode === 'string' ? req.body.countryDialCode : undefined;
+    try {
+      const result = await changeCustomerPhoneByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+        rawPhone,
+        countryDialCode,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update customer phone number.', 'PHONE_UPDATE_ERROR');
+    }
+  });
+
+  app.post('/api/admin/users/:uid/revoke-licenses', async (req, res) => {
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+    try {
+      const result = await revokeAllLicensesForUserByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+        note,
+        hooks: sessionHooks,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to remove customer licences.', 'LICENSE_REVOKE_ERROR');
+    }
+  });
+
+  app.delete('/api/admin/users/:uid', async (req, res) => {
+    if (req.body?.confirm !== 'DELETE_USER') {
+      res.status(400).json({
+        error: 'Explicit confirmation required to delete a user account.',
+        code: 'CONFIRMATION_REQUIRED',
+      });
+      return;
+    }
+    try {
+      await sessionManager.deleteCustomerData(req.params.uid, req.authUser!.uid).catch(() => undefined);
+      const result = await deleteCustomerAccountByAdmin({
+        adminUser: req.authUser!,
+        targetUid: req.params.uid,
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to delete customer account.', 'DELETE_USER_ERROR');
+    }
+  });
+
   app.post('/api/admin/licenses', async (req, res) => {
     const planId = typeof req.body?.planId === 'string' ? req.body.planId : '';
     const isLifetime = Boolean(req.body?.isLifetime);
@@ -1351,8 +1406,9 @@ async function bootstrap() {
         }
       }
 
+      const pairingPhone = permanent.phoneNumberNormalized.replace(/^\+2340([789]\d{9})$/, '+234$1');
       const baileys = await getCustomerWorker(req);
-      const state = await baileys.connectWithPairingCode(permanent.phoneNumberNormalized, profile);
+      const state = await baileys.connectWithPairingCode(pairingPhone, profile);
       res.json(state);
     } catch (err) {
       res.status(400).json({

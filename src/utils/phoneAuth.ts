@@ -63,21 +63,39 @@ export function normalizePhoneToE164(
   let combinedDigits = '';
   let resolvedCountryCode = dialDigits;
 
+  const stripTrunkZero = (code: string, subscriber: string): string => {
+    const keepLeadingZero = code === '225' && /^(01|05|07)\d{8}$/.test(subscriber);
+    return keepLeadingZero ? subscriber : subscriber.replace(/^0+/, '');
+  };
+
   if (startsWithPlus) {
     combinedDigits = rawDigits;
   } else if (startsWithDoubleZero) {
     combinedDigits = rawDigits.slice(2);
   } else if (dialDigits) {
-    // Strip a single national trunk leading 0 (e.g., 0803... -> 803...)
-    const localDigits = rawDigits.startsWith(dialDigits) && rawDigits.length >= dialDigits.length + 7
-      ? rawDigits.slice(dialDigits.length)
-      : rawDigits.replace(/^0+/, '');
+    // Strip a single national trunk leading 0 (e.g., 0803... -> 803..., 090... -> 90..., 070... -> 70...)
+    const rawSubscriber =
+      rawDigits.startsWith(dialDigits) && rawDigits.length >= dialDigits.length + 7
+        ? rawDigits.slice(dialDigits.length)
+        : rawDigits;
+    const localDigits = stripTrunkZero(dialDigits, rawSubscriber);
     if (!localDigits) {
       return { valid: false, error: 'Enter a valid local phone number.' };
     }
     combinedDigits = `${dialDigits}${localDigits}`;
   } else {
     combinedDigits = rawDigits.replace(/^0+/, '');
+  }
+
+  // Also strip accidental national trunk zero after an explicit country code
+  // (e.g., +234 090 123 4567 -> +234901234567, 00234 070 123 4567 -> +234701234567)
+  if (resolvedCountryCode && combinedDigits.startsWith(resolvedCountryCode)) {
+    const sub = combinedDigits.slice(resolvedCountryCode.length);
+    if (sub.startsWith('0') && sub.length >= 8) {
+      combinedDigits = `${resolvedCountryCode}${stripTrunkZero(resolvedCountryCode, sub)}`;
+    }
+  } else if (/^2340[789]\d{9}$/.test(combinedDigits)) {
+    combinedDigits = `234${combinedDigits.slice(4)}`;
   }
 
   const e164 = `+${combinedDigits}`;

@@ -41,6 +41,7 @@ export function PairTabView({
   serverOnline,
   busyAction,
   actionError,
+  registeredPhone = null,
   accountSuspended = false,
   onConnectPairing,
   onReconnect,
@@ -229,6 +230,17 @@ export function PairTabView({
         {showPairMode && (
           <div className="space-y-4" data-testid="first-time-pair-panel">
             <form onSubmit={handlePairingSubmit} className="space-y-3.5">
+              {registeredPhone && (
+                <div className="rounded-xl bg-[#0A0A0F]/80 border border-zinc-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-zinc-400">Linking number</span>
+                  <span
+                    data-testid="pairing-registered-phone"
+                    className="font-mono text-xs font-semibold text-zinc-100 tabular-nums"
+                  >
+                    {registeredPhone}
+                  </span>
+                </div>
+              )}
               {state.pairingCode && (
                 <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
                   <span
@@ -269,6 +281,9 @@ export function PairTabView({
               </button>
               <p className="text-[11px] text-zinc-400 text-center leading-relaxed">
                 Works with WhatsApp and WhatsApp Business on both Android and iPhone. Open Linked devices &gt; Link a device &gt; Link with phone number instead, then enter your 8-character code.
+              </p>
+              <p className="text-[11px] text-amber-200/90 bg-amber-500/10 border border-amber-500/25 rounded-xl px-3 py-2 leading-relaxed">
+                <strong>Getting &ldquo;Couldn&rsquo;t link device&rdquo;?</strong> Make sure the linking number shown above matches your WhatsApp account (no wrong digit or extra 0), wait for a fresh code by tapping <em>Get Pairing Code</em> again, and enter it immediately before it expires. If your saved number has a mistake, contact the admin to change it.
               </p>
             </form>
           </div>

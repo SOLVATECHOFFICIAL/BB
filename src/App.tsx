@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Clock3 } from 'lucide-react';
+import { AlertTriangle, Clock3, Gift, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
 import { BottomTabBar } from './components/BottomTabBar';
@@ -221,6 +221,9 @@ export default function App() {
   const [dismissedBannerNotifIds, setDismissedBannerNotifIds] = useState<string[]>([]);
   const [adminInitialSection, setAdminInitialSection] = useState<AdminSectionTab>('users');
   const [showInstallPromptManual, setShowInstallPromptManual] = useState(false);
+  const [trialCongratsDismissedForUid, setTrialCongratsDismissedForUid] = useState<string | null>(
+    null
+  );
 
   const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
   const effectivelySuspended =
@@ -2203,6 +2206,96 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* 30-Minute Free Trial Congratulations Modal */}
+      {(() => {
+        if (!isVerifiedSession || isAdmin || effectivelySuspended || subscriptionStatus !== 'trial_active') {
+          return null;
+        }
+        const storageKey = `phantom_trial_congrats_seen_${user.uid}`;
+        const alreadySeen = (() => {
+          try {
+            return window.localStorage.getItem(storageKey) === '1';
+          } catch {
+            return false;
+          }
+        })();
+        if (alreadySeen || trialCongratsDismissedForUid === user.uid) {
+          return null;
+        }
+        const dismissTrialModal = (goToTab?: AppTabId) => {
+          try {
+            window.localStorage.setItem(storageKey, '1');
+          } catch {
+            // Ignore storage restriction
+          }
+          setTrialCongratsDismissedForUid(user.uid);
+          if (goToTab) setActiveTab(goToTab);
+        };
+        const remaining = formatCountdownMMSS(
+          subscription?.trialExpiresAt || subscription?.expiresAt || null,
+          serverTickNow
+        );
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="trial-congrats-title"
+            data-testid="trial-congrats-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="relative w-full max-w-md rounded-2xl bg-[#12121A] border border-[#8B5CF6]/55 p-6 shadow-2xl space-y-5">
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => dismissTrialModal()}
+                className="absolute right-3.5 top-3.5 w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/80 transition-colors"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+
+              <div className="flex flex-col items-center text-center space-y-3 pt-1">
+                <div className="w-14 h-14 rounded-2xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/45 flex items-center justify-center">
+                  <Gift className="w-7 h-7 text-[#C4B5FD]" aria-hidden="true" />
+                </div>
+                <div className="space-y-1.5">
+                  <h2 id="trial-congrats-title" className="text-xl font-bold text-white tracking-tight">
+                    Congratulations! You got 30 Minutes Free
+                  </h2>
+                  <p className="text-sm text-zinc-300 leading-relaxed">
+                    You have gained <strong className="text-white">30 minutes of free access</strong> to test the website, pair your WhatsApp bot, and try every feature before choosing a plan.
+                  </p>
+                </div>
+
+                <div className="w-full rounded-xl bg-[#0D0D14] border border-[#8B5CF6]/35 px-4 py-3 flex items-center justify-center gap-2.5">
+                  <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                  <span className="text-xs text-zinc-400">Time remaining:</span>
+                  <span className="font-mono text-lg font-bold text-[#C4B5FD] tabular-nums">
+                    {remaining}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => dismissTrialModal('pair')}
+                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-sm font-semibold text-white transition-colors"
+                >
+                  Start Testing Now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => dismissTrialModal('subscription')}
+                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#181824] hover:bg-[#222233] border border-zinc-700 text-sm font-medium text-zinc-200 transition-colors"
+                >
+                  View Plans to Buy
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Swipeable PWA Install Prompt Banner */}
       <InstallPromptBanner

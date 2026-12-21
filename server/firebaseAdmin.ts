@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import type { NextFunction, Request, Response } from 'express';
 import {
   normalizeFullNameKey,
+  normalizePhoneToE164,
   validateRegistrationInput,
   type RegistrationInput,
 } from '../src/utils/phoneAuth.ts';
@@ -1058,5 +1059,306 @@ export async function getCustomerPermanentPhone(uid: string): Promise<{
     adminConfigured: true,
     phoneNumber,
     phoneNumberNormalized,
+  };
+}
+
+/**
+ * Allows an administrator to change a customer's registered WhatsApp phone number.
+ * Strictly normalizes (e.g. 090, 90, 234090, +234090 -> +23490...) and refuses
+ * the change if another account already holds that normalized number.
+ */
+export async function changeCustomerPhoneByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+  rawPhone: string;
+  countryDialCode?: string;
+}): Promise<{
+  uid: string;
+  oldPhone: string | null;
+  phoneNumber: string;
+  phoneNumberNormalized: string;
+}> {
+  const cleanUid = String(params.targetUid ?? '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    throw new RegistrationHttpError(400, 'INVALID_UID', 'Select a valid customer account.');
+  }
+
+  const normalized = normalizePhoneToE164(params.rawPhone, params.countryDialCode);
+  if (!normalized.valid) {
+    throw new RegistrationHttpError(400, 'INVALID_PHONE', normalized.error);
+  }
+
+  initAdminResources();
+  if (!adminApp || !adminDb) {
+    throw new RegistrationHttpError(
+      503,
+      'ADMIN_NOT_CONFIGURED',
+      'Firebase Admin credentials are not configured on the server.'
+    );
+  }
+
+  const nextE164 = normalized.e164;
+  const nextDisplay = normalized.display;
+  const userRef = adminDb.collection('users').doc(cleanUid);
+  const newPhoneRef = adminDb.collection('phoneRegistry').doc(nextE164);
+
+  // Also scan users collection in case an older account predates phoneRegistry
+  const duplicateUsersSnap = await adminDb
+    .collection('users')
+    .where('phoneNumberNormalized', '==', nextE164)
+    .limit(5)
+    .get();
+  const conflictingUser = duplicateUsersSnap.docs.find((d) => d.id !== cleanUid);
+  if (conflictingUser) {
+    const other = conflictingUser.data() as Record<string, unknown>;
+    const otherLabel =
+      (typeof other.fullName === 'string' && other.fullName.trim()) ||
+      (typeof other.email === 'string' && other.email.trim()) ||
+      conflictingUser.id;
+    throw new RegistrationHttpError(
+      409,
+      'PHONE_ALREADY_IN_USE',
+      `Cannot change to ${nextE164} — someone already has this number (${otherLabel}).`
+    );
+  }
+
+  const result = await adminDb.runTransaction(async (tx) => {
+    const [userSnap, existingNewPhoneSnap] = await Promise.all([
+      tx.get(userRef),
+      tx.get(newPhoneRef),
+    ]);
+    if (!userSnap.exists) {
+      throw new RegistrationHttpError(404, 'USER_NOT_FOUND', 'Customer profile not found.');
+    }
+    const userData = userSnap.data() as Record<string, unknown>;
+    const oldPhone =
+      typeof userData.phoneNumberNormalized === 'string' && userData.phoneNumberNormalized.trim()
+        ? userData.phoneNumberNormalized.trim()
+        : null;
+
+    if (existingNewPhoneSnap.exists) {
+      const regData = existingNewPhoneSnap.data() as Record<string, unknown>;
+      const ownerUid = typeof regData.uid === 'string' ? regData.uid : '';
+      if (ownerUid && ownerUid !== cleanUid) {
+        const otherSnap = await tx.get(adminDb!.collection('users').doc(ownerUid));
+        const otherData = otherSnap.exists ? (otherSnap.data() as Record<string, unknown>) : null;
+        const otherLabel =
+          (otherData && typeof otherData.fullName === 'string' && otherData.fullName.trim()) ||
+          (otherData && typeof otherData.email === 'string' && otherData.email.trim()) ||
+          ownerUid;
+        throw new RegistrationHttpError(
+          409,
+          'PHONE_ALREADY_IN_USE',
+          `Cannot change to ${nextE164} — someone already has this number (${otherLabel}).`
+        );
+      }
+    }
+
+    const now = FieldValue.serverTimestamp();
+    if (oldPhone && oldPhone !== nextE164) {
+      const oldPhoneRef = adminDb!.collection('phoneRegistry').doc(oldPhone);
+      const oldPhoneSnap = await tx.get(oldPhoneRef);
+      if (oldPhoneSnap.exists) {
+        const oldData = oldPhoneSnap.data() as Record<string, unknown>;
+        if (!oldData.uid || oldData.uid === cleanUid) {
+          tx.delete(oldPhoneRef);
+        }
+      }
+    }
+
+    tx.set(
+      newPhoneRef,
+      {
+        uid: cleanUid,
+        phoneNumberNormalized: nextE164,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+
+    tx.update(userRef, {
+      phoneNumber: nextDisplay,
+      phoneNumberNormalized: nextE164,
+      updatedAt: now,
+    });
+
+    return { oldPhone };
+  });
+
+  await adminDb.collection('paymentAuditLogs').add({
+    action: 'phone_changed',
+    uid: cleanUid,
+    actorUid: params.adminUser.uid,
+    paymentId: null,
+    note: `Admin changed phone from ${result.oldPhone || 'none'} to ${nextE164}.`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    uid: cleanUid,
+    oldPhone: result.oldPhone,
+    phoneNumber: nextDisplay,
+    phoneNumberNormalized: nextE164,
+  };
+}
+
+async function batchDeleteQuery(
+  db: Firestore,
+  collectionName: string,
+  field: string,
+  value: string
+): Promise<number> {
+  let deleted = 0;
+  for (let round = 0; round < 10; round += 1) {
+    const snap = await db.collection(collectionName).where(field, '==', value).limit(200).get();
+    if (snap.empty) break;
+    const batch = db.batch();
+    for (const docSnap of snap.docs) {
+      batch.delete(docSnap.ref);
+    }
+    await batch.commit();
+    deleted += snap.size;
+    if (snap.size < 200) break;
+  }
+  return deleted;
+}
+
+/**
+ * Completely deletes a customer profile, releases their phone and name reservations,
+ * removes every licence / payment / history / bot config / notification record tied to them,
+ * and attempts to delete their Firebase Authentication account as well.
+ */
+export async function deleteCustomerAccountByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+}): Promise<{
+  uid: string;
+  deletedEmail: string | null;
+  releasedPhone: string | null;
+  deletedLicenses: number;
+  deletedRecords: number;
+  authDeleted: boolean;
+  authDeleteWarning: string | null;
+}> {
+  const cleanUid = String(params.targetUid ?? '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    throw new RegistrationHttpError(400, 'INVALID_UID', 'Select a valid customer account.');
+  }
+  if (cleanUid === params.adminUser.uid) {
+    throw new RegistrationHttpError(400, 'CANNOT_DELETE_SELF', 'You cannot delete your own admin account.');
+  }
+
+  initAdminResources();
+  if (!adminApp || !adminDb) {
+    throw new RegistrationHttpError(
+      503,
+      'ADMIN_NOT_CONFIGURED',
+      'Firebase Admin credentials are not configured on the server.'
+    );
+  }
+
+  const adminDoc = await adminDb.collection('admins').doc(cleanUid).get();
+  if (adminDoc.exists) {
+    throw new RegistrationHttpError(403, 'CANNOT_DELETE_ADMIN', 'Administrator accounts cannot be deleted.');
+  }
+
+  const userRef = adminDb.collection('users').doc(cleanUid);
+  const userSnap = await userRef.get();
+  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : null;
+  const deletedEmail =
+    userData && typeof userData.email === 'string' && userData.email.trim()
+      ? userData.email.trim().toLowerCase()
+      : null;
+  if (deletedEmail && isSuperAdminEmail(deletedEmail)) {
+    throw new RegistrationHttpError(403, 'CANNOT_DELETE_ADMIN', 'Super Admin account cannot be deleted.');
+  }
+  const releasedPhone =
+    userData && typeof userData.phoneNumberNormalized === 'string' && userData.phoneNumberNormalized.trim()
+      ? userData.phoneNumberNormalized.trim()
+      : null;
+
+  let deletedRecords = 0;
+
+  // Release phone & name registry entries so they can be reused cleanly
+  if (releasedPhone) {
+    const pRef = adminDb.collection('phoneRegistry').doc(releasedPhone);
+    const pSnap = await pRef.get().catch(() => null);
+    if (pSnap?.exists) {
+      const pData = pSnap.data() as Record<string, unknown>;
+      if (!pData.uid || pData.uid === cleanUid) {
+        await pRef.delete().catch(() => undefined);
+        deletedRecords += 1;
+      }
+    }
+  }
+  deletedRecords += await batchDeleteQuery(adminDb, 'phoneRegistry', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'nameRegistry', 'uid', cleanUid).catch(() => 0);
+
+  // Delete every licence code associated with this customer
+  const deletedLicenses = await batchDeleteQuery(adminDb, 'licenseCodes', 'redeemedBy', cleanUid).catch(() => 0);
+  deletedRecords += deletedLicenses;
+
+  // Delete all related collections
+  deletedRecords += await batchDeleteQuery(adminDb, 'paymentOrders', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'paymentSubmissions', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'activationHistory', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'suspensionHistory', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'pushSubscriptions', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(adminDb, 'notifications', 'recipientUid', cleanUid).catch(() => 0);
+
+  // Delete direct uid-keyed documents
+  const directCollections = [
+    'subscriptions',
+    'userBotConfigs',
+    'whatsappSessions',
+    'notificationStates',
+    'users',
+  ];
+  for (const col of directCollections) {
+    const ref = adminDb.collection(col).doc(cleanUid);
+    const snap = await ref.get().catch(() => null);
+    if (snap?.exists) {
+      await ref.delete().catch(() => undefined);
+      deletedRecords += 1;
+    }
+  }
+
+  // Attempt to delete Firebase Auth user so the email cannot sign in again
+  let authDeleted = false;
+  let authDeleteWarning: string | null = null;
+  try {
+    await getAuth(adminApp).deleteUser(cleanUid);
+    authDeleted = true;
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    if (code === 'auth/user-not-found') {
+      authDeleted = true;
+    } else {
+      authDeleteWarning = deletedEmail
+        ? `Profile and licences were completely deleted, but Firebase Auth could not remove ${deletedEmail} automatically. Delete it in Firebase Console → Authentication.`
+        : 'Profile and licences were completely deleted, but Firebase Auth user could not be removed automatically. Delete it in Firebase Console → Authentication.';
+    }
+  }
+
+  await adminDb.collection('paymentAuditLogs').add({
+    action: 'account_deleted',
+    uid: cleanUid,
+    actorUid: params.adminUser.uid,
+    paymentId: null,
+    note: `Deleted customer profile, released phone (${releasedPhone || 'none'}), deleted ${deletedLicenses} licence(s) and ${deletedRecords} total record(s). Auth deleted: ${authDeleted ? 'yes' : 'no'}.`,
+    createdAt: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    uid: cleanUid,
+    deletedEmail,
+    releasedPhone,
+    deletedLicenses,
+    deletedRecords,
+    authDeleted,
+    authDeleteWarning,
   };
 }

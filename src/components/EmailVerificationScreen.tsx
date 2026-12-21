@@ -82,6 +82,12 @@ export function EmailVerificationScreen() {
             Before opening PHANTOM, confirm the verification link sent to{' '}
             <span className="font-mono text-zinc-200 break-all">{user?.email}</span>.
           </p>
+          <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+            <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              <strong>Check your Spam / Junk folder:</strong> Gmail often places verification links inside Spam. If you find it there, tap it and mark it as Not Spam.
+            </span>
+          </div>
         </div>
 
         {error && (

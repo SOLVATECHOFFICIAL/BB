@@ -1609,6 +1609,131 @@ export async function grantTimeToUserByAdmin(params: {
   return { ...outcome, reconnected };
 }
 
+/**
+ * Removes/revokes every active, trial, or Unlimited (Lifetime) licence for a customer
+ * and resets their account back to zero active licences immediately.
+ */
+export async function revokeAllLicensesForUserByAdmin(params: {
+  adminUser: VerifiedRequestUser;
+  targetUid: string;
+  note?: string;
+  hooks: CustomerSessionHooks;
+}): Promise<{ revokedCodes: number; previousPlan: string | null }> {
+  const db = requireDb();
+  const cleanUid = String(params.targetUid ?? '').trim();
+  if (!cleanUid) {
+    throw new SubscriptionHttpError(400, 'INVALID_UID', 'Select a valid customer account.');
+  }
+  if (cleanUid === params.adminUser.uid) {
+    throw new SubscriptionHttpError(400, 'CANNOT_REVOKE_SELF', 'You cannot remove licences from your own admin account.');
+  }
+  if (await isUserAdmin(cleanUid)) {
+    throw new SubscriptionHttpError(403, 'CANNOT_REVOKE_ADMIN', 'Administrator accounts cannot have licences removed.');
+  }
+
+  const subRef = db.collection('subscriptions').doc(cleanUid);
+  const previousPlan = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(subRef);
+    const prev = snap.exists
+      ? mapSubscriptionDoc(cleanUid, snap.data() as Record<string, unknown>)
+      : null;
+    const serverNow = FieldValue.serverTimestamp();
+    tx.set(subRef, {
+      uid: cleanUid,
+      planId: null,
+      planName: null,
+      status: 'none',
+      durationDays: 0,
+      isLifetime: false,
+      activatedAt: null,
+      expiresAt: null,
+      trialEligible: false,
+      trialUsed: true,
+      trialStartedAt: null,
+      trialExpiresAt: null,
+      lastPaymentId: null,
+      lastLicenseId: null,
+      updatedAt: serverNow,
+    });
+
+    const histRef = db.collection('activationHistory').doc();
+    tx.create(histRef, {
+      uid: cleanUid,
+      type: 'license',
+      planId: 'revoked_to_zero',
+      planName: 'All Licences Removed by Admin',
+      durationMs: 0,
+      previousExpiresAt:
+        prev?.expiresAt && !Number.isNaN(Date.parse(prev.expiresAt))
+          ? Timestamp.fromDate(new Date(prev.expiresAt))
+          : null,
+      newExpiresAt: null,
+      sourceRef: params.note?.trim().slice(0, 80) || `admin:${params.adminUser.uid.slice(0, 8)}`,
+      createdAt: serverNow,
+    });
+
+    return prev?.planName || (prev?.isLifetime ? LIFETIME_PLAN_NAME : null);
+  });
+
+  // Also revoke any licenseCodes redeemed by this user
+  let revokedCodes = 0;
+  try {
+    const codesSnap = await db
+      .collection('licenseCodes')
+      .where('redeemedBy', '==', cleanUid)
+      .limit(100)
+      .get();
+    if (!codesSnap.empty) {
+      const batch = db.batch();
+      for (const docSnap of codesSnap.docs) {
+        const data = docSnap.data() as Record<string, unknown>;
+        if (data.status !== 'revoked') {
+          batch.update(docSnap.ref, {
+            status: 'revoked',
+            revokedBy: params.adminUser.uid,
+            revokedAt: FieldValue.serverTimestamp(),
+          });
+          revokedCodes += 1;
+        }
+      }
+      if (revokedCodes > 0) {
+        await batch.commit();
+      }
+    }
+  } catch {
+    // Non-fatal if code index query fails; subscription doc is already reset to zero
+  }
+
+  await appendAuditLog(db, {
+    action: 'license_revoked',
+    uid: cleanUid,
+    actorUid: params.adminUser.uid,
+    note: `Admin removed all licences (reset to zero; previous: ${previousPlan || 'none'}, codes revoked: ${revokedCodes})${params.note ? ` — ${params.note}` : '.'}`,
+  });
+
+  await createNotification({
+    recipientUid: cleanUid,
+    recipientRole: 'customer',
+    type: 'licence_expired',
+    title: 'Licence Removed',
+    message:
+      'An administrator removed your active PHANTOM licence. Purchase or redeem a new licence to resume bot access.',
+    severity: 'important',
+    linkTab: 'subscription',
+  });
+
+  await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
+    source: 'firebase',
+    active: false,
+    planName: null,
+    expiresAt: null,
+    isLifetime: false,
+  });
+  await params.hooks.disconnectCustomerNonDestructive(cleanUid);
+
+  return { revokedCodes, previousPlan };
+}
+
 export async function getAdminOverview() {
   const db = requireDb();
   const [paymentsSnap, subsSnap, licensesSnap, auditSnap] = await Promise.all([

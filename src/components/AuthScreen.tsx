@@ -285,7 +285,7 @@ export function AuthScreen() {
               >
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  If an account matches <span className="font-mono">{email.trim().toLowerCase()}</span>, a password reset link has been sent. Check your inbox and spam folder.
+                  If an account matches <span className="font-mono">{email.trim().toLowerCase()}</span>, a password reset link has been sent. <strong>Please check your Spam / Junk folder</strong> if you do not see it in your inbox.
                 </span>
               </div>
             )}
@@ -386,8 +386,11 @@ export function AuthScreen() {
                         : phonePreview.error}
                     </p>
                   )}
+                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 leading-relaxed">
+                    <strong>Note:</strong> This WhatsApp number you enter is the exact number that will be used for <strong>pairing your bot</strong> and <strong>when you want to pay</strong>. Double-check it carefully — <span className="font-mono">090</span>, <span className="font-mono">90</span>, and <span className="font-mono">+234 90</span> are automatically treated as the same number.
+                  </div>
                   <p className="text-[11px] text-zinc-500 leading-snug">
-                    Phone uniqueness is enforced across all PHANTOM accounts (E.164 format). No phone OTP required.
+                    After signing up, please check your Gmail <strong>Spam / Junk</strong> folder for the verification link. No phone OTP required.
                   </p>
                 </div>
               )}

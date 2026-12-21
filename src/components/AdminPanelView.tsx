@@ -11,17 +11,21 @@ import {
   Infinity as InfinityIcon,
   KeyRound,
   Megaphone,
+  Phone,
   Plus,
   RefreshCw,
   Search,
   Send,
   ShieldCheck,
+  Trash2,
   UserCheck,
   Users,
   Wifi,
   WifiOff,
   XCircle,
 } from 'lucide-react';
+import { ALL_COUNTRIES } from '../utils/countries';
+import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import {
   EMPTY_BANK_DETAILS,
   LIFETIME_PLAN_ID,
@@ -224,6 +228,11 @@ export function AdminPanelView({
   const [customNoteInput, setCustomNoteInput] = useState('');
   const [suspendTargetUid, setSuspendTargetUid] = useState<string | null>(null);
   const [suspendReasonInput, setSuspendReasonInput] = useState('');
+  const [editPhoneUid, setEditPhoneUid] = useState<string | null>(null);
+  const [editPhoneCountryIso, setEditPhoneCountryIso] = useState('NG');
+  const [editPhoneInput, setEditPhoneInput] = useState('');
+  const [revokeLicenseUid, setRevokeLicenseUid] = useState<string | null>(null);
+  const [deleteUserUid, setDeleteUserUid] = useState<string | null>(null);
 
   // Orders & legacy payments state
   const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
@@ -518,6 +527,107 @@ export function AdminPanelView({
       await loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while reinstating account.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleChangeUserPhone = async (uid: string) => {
+    const country = ALL_COUNTRIES.find((c) => c.iso === editPhoneCountryIso) || ALL_COUNTRIES[0];
+    const preview = normalizePhoneToE164(editPhoneInput, country.dialCode);
+    if (!preview.valid) {
+      setNotice({ tone: 'error', text: preview.error });
+      return;
+    }
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/phone`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phoneNumber: editPhoneInput,
+          countryDialCode: country.dialCode,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({
+          tone: 'error',
+          text: data.error || 'Could not update customer phone number.',
+        });
+        return;
+      }
+      setEditPhoneUid(null);
+      setEditPhoneInput('');
+      setNotice({
+        tone: 'ok',
+        text: `Phone number updated to ${data.phoneNumberNormalized}.`,
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while updating phone number.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleRevokeUserLicenses = async (uid: string) => {
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(
+        `/api/admin/users/${encodeURIComponent(uid)}/revoke-licenses`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ note: 'All licences removed by admin' }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not remove licences.' });
+        return;
+      }
+      setRevokeLicenseUid(null);
+      setNotice({
+        tone: 'ok',
+        text: `All licences removed (reset to zero). Codes revoked: ${data.revokedCodes ?? 0}.`,
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while removing licences.' });
+    } finally {
+      setBusyUserUid(null);
+    }
+  };
+
+  const handleDeleteUser = async (uid: string) => {
+    setBusyUserUid(uid);
+    setNotice(null);
+    try {
+      const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'DELETE_USER' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not delete account.' });
+        return;
+      }
+      setDeleteUserUid(null);
+      if (data.authDeleteWarning) {
+        setNotice({ tone: 'error', text: data.authDeleteWarning });
+      } else {
+        setNotice({
+          tone: 'ok',
+          text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), and removed ${data.deletedLicenses ?? 0} licence(s)${data.authDeleted ? ' (including Firebase login)' : ''}.`,
+        });
+      }
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while deleting account.' });
     } finally {
       setBusyUserUid(null);
     }
@@ -1192,6 +1302,46 @@ export function AdminPanelView({
                                 Suspend
                               </button>
                             )}
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setEditPhoneUid((prev) => (prev === u.uid ? null : u.uid));
+                                setEditPhoneInput(u.phoneNumberNormalized || '');
+                                setRevokeLicenseUid(null);
+                                setDeleteUserUid(null);
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-[#0D0D14] hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Phone className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                              Edit Phone
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setRevokeLicenseUid((prev) => (prev === u.uid ? null : u.uid));
+                                setEditPhoneUid(null);
+                                setDeleteUserUid(null);
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <XCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                              Remove Licences
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setDeleteUserUid((prev) => (prev === u.uid ? null : u.uid));
+                                setEditPhoneUid(null);
+                                setRevokeLicenseUid(null);
+                              }}
+                              className="min-h-[34px] px-2.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/45 text-rose-200 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              Delete
+                            </button>
                           </>
                         )}
                       </div>
@@ -1271,6 +1421,118 @@ export function AdminPanelView({
                         >
                           Cancel
                         </button>
+                      </div>
+                    )}
+
+                    {/* Inline Edit Phone Panel */}
+                    {editPhoneUid === u.uid && !isProtectedAdmin && (() => {
+                      const selectedCountry =
+                        ALL_COUNTRIES.find((c) => c.iso === editPhoneCountryIso) || ALL_COUNTRIES[0];
+                      const preview = editPhoneInput.trim()
+                        ? normalizePhoneToE164(editPhoneInput, selectedCountry.dialCode)
+                        : null;
+                      return (
+                        <div className="pt-3 border-t border-zinc-800 space-y-2">
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <select
+                              aria-label="Country calling code"
+                              value={editPhoneCountryIso}
+                              onChange={(e) => setEditPhoneCountryIso(e.target.value)}
+                              className="sm:w-36 min-h-[36px] px-2.5 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-white"
+                            >
+                              {ALL_COUNTRIES.map((country) => (
+                                <option key={country.iso} value={country.iso}>
+                                  {country.iso} (+{country.dialCode})
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="tel"
+                              value={editPhoneInput}
+                              onChange={(e) => setEditPhoneInput(e.target.value)}
+                              placeholder="09012345678 or +2349012345678"
+                              className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-[#8B5CF6]/45 text-xs font-mono text-white"
+                            />
+                            <button
+                              type="button"
+                              disabled={busy || !preview?.valid}
+                              onClick={() => void handleChangeUserPhone(u.uid)}
+                              className="min-h-[36px] px-4 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-xs font-semibold disabled:opacity-50"
+                            >
+                              Save Number
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditPhoneUid(null)}
+                              className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                          {preview && (
+                            <p
+                              className={`text-[11px] font-mono ${
+                                preview.valid ? 'text-[#A78BFA]' : 'text-rose-300'
+                              }`}
+                            >
+                              {preview.valid
+                                ? `Normalized number: ${preview.e164} (blocks duplicates across 090 / 90 / +234 90)`
+                                : preview.error}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* Inline Remove All Licences Confirmation */}
+                    {revokeLicenseUid === u.uid && !isProtectedAdmin && (
+                      <div className="pt-3 border-t border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <p className="text-xs text-amber-200 leading-relaxed">
+                          Remove <strong>ALL licences</strong> (including Unlimited / Lifetime and redeemed codes) and reset this user to <strong>0</strong> active licences?
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleRevokeUserLicenses(u.uid)}
+                            className="min-h-[36px] px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#1F1402] text-xs font-semibold disabled:opacity-50"
+                          >
+                            Confirm Remove All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRevokeLicenseUid(null)}
+                            className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Inline Delete Account Confirmation */}
+                    {deleteUserUid === u.uid && !isProtectedAdmin && (
+                      <div className="pt-3 border-t border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <p className="text-xs text-rose-200 leading-relaxed">
+                          Permanently delete <strong>{u.fullName || u.email}</strong>, release their phone number, remove <strong>all licences &amp; history</strong>, wipe their WhatsApp session, and delete their Firebase login?
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void handleDeleteUser(u.uid)}
+                            className="min-h-[36px] px-3.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
+                          >
+                            Confirm Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteUserUid(null)}
+                            className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                          >
+                            Cancel
+                          </button>
+                        </div>
                       </div>
                     )}
                   </article>

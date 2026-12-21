@@ -170,7 +170,9 @@ export interface PaymentAuditEntry {
     | 'plan_updated'
     | 'bank_updated'
     | 'license_generated'
-    | 'license_revoked';
+    | 'license_revoked'
+    | 'phone_changed'
+    | 'account_deleted';
   uid: string | null;
   actorUid: string | null;
   paymentId: string | null;

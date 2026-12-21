@@ -46,6 +46,32 @@ test('normalizePhoneToE164 avoids duplicating country code if already typed', ()
   }
 });
 
+test('normalizePhoneToE164 treats 090/90 and 070/70 and +234090 identically', () => {
+  const variants90 = [
+    '09012345678',
+    '9012345678',
+    '2349012345678',
+    '23409012345678',
+    '+2349012345678',
+    '+23409012345678',
+    '0023409012345678',
+  ];
+  for (const input of variants90) {
+    const res = normalizePhoneToE164(input, '234');
+    assert.equal(res.valid, true, `expected valid for ${input}`);
+    if (res.valid) {
+      assert.equal(res.e164, '+2349012345678', `mismatch for ${input}`);
+    }
+  }
+
+  const v070 = normalizePhoneToE164('07012345678', '234');
+  const v70 = normalizePhoneToE164('7012345678', '234');
+  const vPlus070 = normalizePhoneToE164('+234 070 123 45678', '234');
+  assert.equal(v070.valid && v070.e164, '+2347012345678');
+  assert.equal(v70.valid && v70.e164, '+2347012345678');
+  assert.equal(vPlus070.valid && vPlus070.e164, '+2347012345678');
+});
+
 test('normalizePhoneToE164 rejects empty, non-numeric, and out-of-range inputs', () => {
   assert.equal(normalizePhoneToE164('', '234').valid, false);
   assert.equal(normalizePhoneToE164('abc-def', '234').valid, false);

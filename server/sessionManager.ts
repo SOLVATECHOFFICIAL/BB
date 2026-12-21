@@ -750,6 +750,22 @@ export class MultiCustomerSessionManager {
     }
   }
 
+  public async deleteCustomerData(uid: string, actorUid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    await this.stopWorker(safeUid);
+    const resolved = this.getCustomerBaseDir(safeUid);
+    await fs.rm(resolved, { recursive: true, force: true }).catch(() => undefined);
+    if (this.sessionBackups) {
+      await this.sessionBackups
+        .deleteCustomerSessionBackups({
+          actorUid,
+          actorIsAdmin: true,
+          targetUid: safeUid,
+        })
+        .catch(() => undefined);
+    }
+  }
+
   public getWorkerCount(): number {
     return this.workers.size;
   }

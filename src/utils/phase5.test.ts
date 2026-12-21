@@ -431,7 +431,6 @@ test('Scenario 9: Permanent phone identity rejects tampering and removes editabl
   assert.doesNotMatch(pairSrc, /id="wa-pairing-phone"/);
   assert.doesNotMatch(pairSrc, /id="wa-pairing-country"/);
   assert.doesNotMatch(pairSrc, /type="tel"/);
-  assert.doesNotMatch(pairSrc, /\{registeredPhone\}/);
   assert.match(rulesSrc, /hasOnly\(\['fullName', 'updatedAt'\]\)/);
 });
 
