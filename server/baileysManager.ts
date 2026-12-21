@@ -1942,7 +1942,7 @@ export class BaileysManager {
           logger,
           browser:
             deviceProfile === 'android'
-              ? Browsers.android(PHANTOM_BRAND.productName)
+              ? Browsers.android('Chrome')
               : Browsers.ubuntu('Chrome'),
           printQRInTerminal: false,
           markOnlineOnConnect: false,
@@ -2587,7 +2587,7 @@ export class BaileysManager {
 
   public async connectWithPairingCode(
     phoneInput: string,
-    _deviceProfile: DeviceProfile = 'ubuntu',
+    deviceProfile: DeviceProfile = 'ubuntu',
     countryCode?: string
   ): Promise<WhatsAppStateSnapshot> {
     const check = sanitizePhoneForPairing(phoneInput, countryCode);
@@ -2598,15 +2598,23 @@ export class BaileysManager {
       throw new Error(check.error);
     }
 
-    // Pairing code requires a fresh unregistered session using canonical Chrome
-    // Web pairing so WhatsApp reliably delivers real push notifications across
-    // Personal WhatsApp, Switch Account, and WhatsApp Business.
+    // Pairing code uses a fresh unregistered session with the requested device profile.
+    // Android mode uses canonical Browsers.android('Chrome') so WhatsApp treats the
+    // linked session as an Android companion (required for View-Once delivery on newer builds).
     this.manualDisconnect = false;
     this.removedFromPhone = false;
+    if (this.sock && this.status === 'connected') {
+      try {
+        await this.sock.logout('Switching WhatsApp link mode');
+      } catch {
+        // Continue teardown if logout times out
+      }
+    }
     await this.backupCurrentSession();
     await this.teardownSocket();
     await this.wipeAuthDir();
-    await this.saveDeviceProfile('ubuntu');
+    this.connectedUser = null;
+    await this.saveDeviceProfile(deviceProfile === 'android' ? 'android' : 'ubuntu');
 
     this.pendingPairingPhone = check.digits;
     this.qrDataUrl = null;
@@ -3055,7 +3063,7 @@ export class BaileysManager {
       logger,
       browser:
         this.deviceProfile === 'android'
-          ? Browsers.android(PHANTOM_BRAND.productName)
+          ? Browsers.android('Chrome')
           : Browsers.ubuntu('Chrome'),
       printQRInTerminal: false,
       markOnlineOnConnect: false,

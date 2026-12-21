@@ -49,6 +49,7 @@ export function PairTabView({
   onRefreshStatus,
 }: PairTabViewProps) {
   const [authMode, setAuthMode] = useState<'pairing' | 'qr'>('pairing');
+  const [pairingProfile, setPairingProfile] = useState<DeviceProfile>('android');
   const [copiedCode, setCopiedCode] = useState(false);
   const [confirmAndroidSwitch, setConfirmAndroidSwitch] = useState(false);
 
@@ -74,7 +75,11 @@ export function PairTabView({
 
   const isAndroidMode = state.deviceProfile === 'android';
   const effectiveAuthMode: 'pairing' | 'qr' =
-    state.status === 'qr' && state.qrDataUrl ? 'qr' : authMode;
+    state.status === 'qr' && state.qrDataUrl
+      ? 'qr'
+      : state.status === 'pairing' && state.pairingCode
+      ? 'pairing'
+      : authMode;
 
   const handleStartAndroidQr = () => {
     if (controlsDisabled || !serverOnline) return;
@@ -83,10 +88,18 @@ export function PairTabView({
     onConnectQr('android');
   };
 
+  const handleStartAndroidCode = () => {
+    if (controlsDisabled || !serverOnline) return;
+    setConfirmAndroidSwitch(false);
+    setPairingProfile('android');
+    setAuthMode('pairing');
+    onConnectPairing('android');
+  };
+
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (controlsDisabled) return;
-    onConnectPairing('ubuntu');
+    onConnectPairing(pairingProfile);
   };
 
   const handleCopyCode = async () => {
@@ -209,28 +222,38 @@ export function PairTabView({
                 {confirmAndroidSwitch ? (
                   <div className="space-y-2.5">
                     <p className="text-[11px] text-zinc-300 leading-relaxed">
-                      This will unlink your current Chrome Web session and show an Android QR code to scan from WhatsApp &gt; Linked Devices. Your settings and saved history stay safe.
+                      This will unlink your current Chrome Web session so you can re-link in Android companion mode (for View-Once). Your settings and saved history stay safe.
                     </p>
                     <div className="grid grid-cols-2 gap-2">
                       <button
                         type="button"
                         disabled={controlsDisabled || !serverOnline}
-                        onClick={handleStartAndroidQr}
-                        data-testid="confirm-android-qr-button"
+                        onClick={handleStartAndroidCode}
+                        data-testid="confirm-android-code-button"
                         className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
                       >
-                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                        Generate QR
+                        <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                        Android Code
                       </button>
                       <button
                         type="button"
-                        disabled={controlsDisabled}
-                        onClick={() => setConfirmAndroidSwitch(false)}
-                        className="min-h-[40px] inline-flex items-center justify-center px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-300 border border-zinc-700/80 transition-colors"
+                        disabled={controlsDisabled || !serverOnline}
+                        onClick={handleStartAndroidQr}
+                        data-testid="confirm-android-qr-button"
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-200 border border-zinc-700/80 transition-colors"
                       >
-                        Cancel
+                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                        Android QR
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      disabled={controlsDisabled}
+                      onClick={() => setConfirmAndroidSwitch(false)}
+                      className="w-full min-h-[36px] inline-flex items-center justify-center px-3 text-xs font-medium rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors"
+                    >
+                      Cancel
+                    </button>
                   </div>
                 ) : (
                   <button
@@ -240,8 +263,8 @@ export function PairTabView({
                     data-testid="switch-android-qr-button"
                     className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors"
                   >
-                    <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                    Switch to Android QR (for View-Once)
+                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                    Switch to Android Mode (for View-Once)
                   </button>
                 )}
               </div>
@@ -316,6 +339,35 @@ export function PairTabView({
 
             {effectiveAuthMode === 'pairing' ? (
               <form onSubmit={handlePairingSubmit} className="space-y-3.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={controlsDisabled}
+                    onClick={() => setPairingProfile('android')}
+                    data-testid="pairing-profile-android"
+                    className={`min-h-[38px] text-xs font-medium rounded-lg border transition-colors disabled:opacity-50 ${
+                      pairingProfile === 'android'
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/60 text-[#DDD6FE] font-semibold'
+                        : 'bg-[#181824]/70 border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Android Code
+                  </button>
+                  <button
+                    type="button"
+                    disabled={controlsDisabled}
+                    onClick={() => setPairingProfile('ubuntu')}
+                    data-testid="pairing-profile-ubuntu"
+                    className={`min-h-[38px] text-xs font-medium rounded-lg border transition-colors disabled:opacity-50 ${
+                      pairingProfile === 'ubuntu'
+                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/60 text-[#DDD6FE] font-semibold'
+                        : 'bg-[#181824]/70 border-white/[0.08] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Web Code
+                  </button>
+                </div>
+
                 {state.pairingCode && (
                   <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
                     <span
@@ -351,8 +403,15 @@ export function PairTabView({
                   className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
                 >
                   <KeyRound className="w-4 h-4" aria-hidden="true" />
-                  {busyAction ? 'Getting Code...' : 'Get Code'}
+                  {busyAction
+                    ? 'Getting Code...'
+                    : pairingProfile === 'android'
+                    ? 'Get Android Code'
+                    : 'Get Web Code'}
                 </button>
+                <p className="text-[11px] text-zinc-400 text-center">
+                  Android Code links as an Android companion for View-Once. Use Web Code only if your phone rejects the Android notification.
+                </p>
               </form>
             ) : (
               <div className="space-y-3.5">

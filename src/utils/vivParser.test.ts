@@ -297,3 +297,13 @@ test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate
   assert.match(src, /tryForwardFromVault/);
   assert.match(src, /reactAndDeleteCommand\(sock, msg\.key\)/);
 });
+
+test('Android pairing code uses canonical Browsers.android(Chrome) and respects deviceProfile', () => {
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  const pairSrc = fs.readFileSync('src/components/PairTabView.tsx', 'utf8');
+  assert.match(bmSrc, /Browsers\.android\('Chrome'\)/);
+  assert.doesNotMatch(bmSrc, /Browsers\.android\(PHANTOM_BRAND\.productName\)/);
+  assert.match(bmSrc, /saveDeviceProfile\(deviceProfile === 'android' \? 'android' : 'ubuntu'\)/);
+  assert.match(pairSrc, /useState<DeviceProfile>\('android'\)/);
+  assert.match(pairSrc, /onConnectPairing\('android'\)/);
+});
