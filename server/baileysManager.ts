@@ -5908,7 +5908,7 @@ export class BaileysManager {
     try {
       const sent = await sock.sendMessage(
         chatJid,
-        { text: bodyText, mentions },
+        { text: bodyText, mentions, mentionAll: true },
         quotedMsg ? { quoted: quotedMsg } : undefined
       );
       const sentId = sent?.key?.id;

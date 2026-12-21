@@ -31,8 +31,8 @@ test('parseTagAllCommand matches .tagall, .tag all, @tagall, and @tag all with o
   assert.equal(parseTagAllCommand('.tagallnow'), null);
 });
 
-test('shouldEditTagAllInPlace edits only owner text commands in place', () => {
-  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), true);
+test('shouldEditTagAllInPlace always returns false so WhatsApp fires real mention notifications', () => {
+  assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), false);
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: false, hasText: true }), false);
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: false }), false);
   assert.equal(shouldEditTagAllInPlace({ mode: 'reply', fromMe: true, hasText: false }), false);

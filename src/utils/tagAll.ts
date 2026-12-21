@@ -31,12 +31,14 @@ export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null 
   };
 }
 
-export function shouldEditTagAllInPlace(params: {
+export function shouldEditTagAllInPlace(_params: {
   mode: TagAllLogEntry['mode'];
   fromMe: boolean;
   hasText: boolean;
 }): boolean {
-  return params.mode === 'text' && params.fromMe && params.hasText;
+  // WhatsApp sends MESSAGE_EDIT silently with no mention push notification, sound, or @ badge.
+  // Always send a brand-new message with mentionedJid + mentionAll (nonJidMentions: 1) and delete the trigger.
+  return false;
 }
 
 export function isFromConnectedAccount(params: {
