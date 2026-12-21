@@ -435,6 +435,22 @@ export function PairTabView({
                 <KeyRound className="w-4 h-4" aria-hidden="true" />
                 {busyAction ? 'Getting Code...' : 'Get Pairing Code'}
               </button>
+              <button
+                type="button"
+                data-testid="reconnect-button"
+                disabled={controlsDisabled || !serverOnline}
+                onClick={onReconnect}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/40 transition-colors"
+              >
+                <RotateCw
+                  className={`w-4 h-4 ${busyAction ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {busyAction ? 'Reconnecting...' : 'Reconnect Saved Session'}
+              </button>
+              <p className="text-[11px] text-zinc-400 text-center leading-relaxed">
+                Already linked before? PHANTOM tries to reconnect automatically in the background — or tap <strong className="text-zinc-200">Reconnect Saved Session</strong> above to restore from backup right now.
+              </p>
               <p className="text-[11px] text-zinc-400 text-center leading-relaxed">
                 Works with WhatsApp and WhatsApp Business on both Android and iPhone. Open Linked devices &gt; Link a device &gt; Link with phone number instead, then enter your 8-character code.
               </p>

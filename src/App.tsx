@@ -1025,6 +1025,17 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (data?.code === 'SESSION_ALREADY_EXISTS') {
+          const reconRes = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+          const reconData = await reconRes.json().catch(() => ({}));
+          if (reconRes.ok) {
+            setServerOnline(true);
+            setWhatsappState(reconData as WhatsAppStateSnapshot);
+            return;
+          }
+          setWhatsappActionError(reconData.error || data.error || 'Failed to restore saved session.');
+          return;
+        }
         setWhatsappActionError(data.error || 'Failed to generate WhatsApp QR code.');
       } else {
         setServerOnline(true);
@@ -1050,6 +1061,17 @@ export default function App() {
         });
         const data = await res.json();
         if (!res.ok) {
+          if (data?.code === 'SESSION_ALREADY_EXISTS') {
+            const reconRes = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+            const reconData = await reconRes.json().catch(() => ({}));
+            if (reconRes.ok) {
+              setServerOnline(true);
+              setWhatsappState(reconData as WhatsAppStateSnapshot);
+              return;
+            }
+            setWhatsappActionError(reconData.error || data.error || 'Failed to restore saved session.');
+            return;
+          }
           setWhatsappActionError(data.error || 'Failed to request pairing code.');
         } else {
           setServerOnline(true);

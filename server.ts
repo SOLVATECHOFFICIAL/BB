@@ -1308,14 +1308,33 @@ async function bootstrap() {
   const getCustomerWorker = (req: express.Request): Promise<BaileysManager> =>
     sessionManager.getOrCreateBaileys(req.authUser!.uid);
 
+  const enrichStatusSnapshot = async (uid: string, snap: ReturnType<BaileysManager['getSnapshot']>) => {
+    if (snap.socketLive || snap.status === 'connected' || snap.hasSavedSession) {
+      return snap;
+    }
+    const hasCloud = await sessionManager.hasRecoverableCloudBackup(uid).catch(() => false);
+    if (!hasCloud) {
+      return snap;
+    }
+    return {
+      ...snap,
+      hasSavedSession: true,
+      hasEverConnected: true,
+      removedFromPhone: false,
+      failureCategory:
+        snap.failureCategory === 'auth_revoked' ? 'recovery_in_progress' : snap.failureCategory,
+    };
+  };
+
   app.get('/api/whatsapp/status', async (req, res) => {
     try {
-      const existing = sessionManager.getExistingWorker(req.authUser!.uid);
+      const uid = req.authUser!.uid;
+      const existing = sessionManager.getExistingWorker(uid);
       if (existing) {
-        res.json(existing.getSnapshot());
+        res.json(await enrichStatusSnapshot(uid, existing.getSnapshot()));
         return;
       }
-      const suspended = await isAccountSuspended(req.authUser!.uid);
+      const suspended = await isAccountSuspended(uid);
       if (suspended.suspended) {
         res.json({
           status: 'disconnected',
@@ -1331,7 +1350,7 @@ async function bootstrap() {
         return;
       }
       const baileys = await getCustomerWorker(req);
-      res.json(baileys.getSnapshot());
+      res.json(await enrichStatusSnapshot(uid, baileys.getSnapshot()));
     } catch (err) {
       sendKnownError(res, err, 'Failed to load WhatsApp status.', 'WORKER_ERROR');
     }

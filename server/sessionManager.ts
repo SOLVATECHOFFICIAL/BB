@@ -610,6 +610,27 @@ export class MultiCustomerSessionManager {
     return this.ensureCustomerReconnected(uid);
   }
 
+  public async hasRecoverableCloudBackup(uid: string): Promise<boolean> {
+    if (!this.sessionBackups) return false;
+    const safeUid = assertValidUid(uid);
+    const cached = this.cachedMetaByUid.get(safeUid);
+    if (cached !== undefined) {
+      return this.hasRecoverableMeta(cached);
+    }
+    const meta = await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null);
+    if (meta) {
+      this.cachedMetaByUid.set(safeUid, meta);
+      if (isSessionEffectivelyRevoked(meta)) {
+        this.cachedRevokedUids.add(safeUid);
+        this.cachedDiscoveredUids.delete(safeUid);
+      } else if (this.hasRecoverableMeta(meta)) {
+        this.cachedDiscoveredUids.add(safeUid);
+        this.cachedRevokedUids.delete(safeUid);
+      }
+    }
+    return this.hasRecoverableMeta(meta);
+  }
+
   /**
    * Checks whether this customer is genuinely eligible for first-time pairing.
    * Only new customers without a valid non-revoked session (or customers whose
