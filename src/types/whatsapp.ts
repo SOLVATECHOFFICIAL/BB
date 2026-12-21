@@ -78,6 +78,7 @@ export interface DecryptedMediaRecord {
   chatLabel: string;
   senderJid: string;
   caption?: string;
+  sourceMsgId?: string;
   dmStatus: 'sent' | 'failed' | 'skipped';
   deliveredTo?: string;
   dmError?: string;

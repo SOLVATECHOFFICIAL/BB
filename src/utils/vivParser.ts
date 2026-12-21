@@ -189,6 +189,7 @@ export function extractQuotedContext(message: unknown): QuotedContextInfo {
     'extendedTextMessage',
     'imageMessage',
     'videoMessage',
+    'ptvMessage',
     'audioMessage',
     'documentMessage',
   ];
@@ -276,6 +277,11 @@ function pickNonEmpty<T>(primary: T, fallback: T): T {
   return hasNonEmptyValue(primary) ? primary : fallback;
 }
 
+export function hasRecoverableMediaKey(node: Record<string, unknown> | null | undefined): boolean {
+  if (!node) return false;
+  return hasNonEmptyValue(node.mediaKey);
+}
+
 export function hasDecryptableMediaKeys(node: Record<string, unknown> | null | undefined): boolean {
   if (!node) return false;
   return (
@@ -290,7 +296,7 @@ export function isViewOnceMessagePayload(message: unknown): boolean {
   if (hasViewOnceWrapper(rec)) return true;
   const inner = unwrapContainer(rec);
   if (!inner) return false;
-  for (const key of ['imageMessage', 'videoMessage', 'audioMessage']) {
+  for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage']) {
     const node = asRecord(inner[key]);
     if (node?.viewOnce === true) return true;
   }
@@ -316,6 +322,7 @@ export function unwrapViewOnceMedia(
   const candidates: { key: string; mediaType: VivMediaType; defaultMime: string }[] = [
     { key: 'imageMessage', mediaType: 'image', defaultMime: 'image/jpeg' },
     { key: 'videoMessage', mediaType: 'video', defaultMime: 'video/mp4' },
+    { key: 'ptvMessage', mediaType: 'video', defaultMime: 'video/mp4' },
     { key: 'audioMessage', mediaType: 'audio', defaultMime: 'audio/ogg; codecs=opus' },
   ];
 
@@ -355,10 +362,12 @@ export function unwrapViewOnceMedia(
       ...(resolvedUrl ? { url: resolvedUrl } : {}),
     };
 
+    const normalizedKey = candidate.key === 'ptvMessage' ? 'videoMessage' : candidate.key;
+
     return {
       mediaType: candidate.mediaType,
       mediaNode: cleanedNode,
-      normalizedMessage: { [candidate.key]: cleanedNode },
+      normalizedMessage: { [normalizedKey]: cleanedNode },
       caption: typeof node.caption === 'string' ? node.caption : '',
       mimetype:
         typeof node.mimetype === 'string' && node.mimetype.trim()
@@ -383,10 +392,18 @@ export function mergeQuotedWithStoredMessage(
   const quotedInner = unwrapContainer(quotedMessage) ?? quotedMessage;
   const storedInner = unwrapContainer(storedMessage) ?? storedMessage;
 
-  for (const key of ['imageMessage', 'videoMessage', 'audioMessage']) {
+  const quotedWasViewOnce = hasViewOnceWrapper(quotedMessage);
+  const storedWasViewOnce = hasViewOnceWrapper(storedMessage);
+
+  for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage']) {
     const qNode = asRecord(quotedInner[key]);
     const sNode = asRecord(storedInner[key]);
     if (qNode && sNode) {
+      const mergedViewOnce =
+        quotedWasViewOnce ||
+        storedWasViewOnce ||
+        qNode.viewOnce === true ||
+        sNode.viewOnce === true;
       return {
         [key]: {
           ...sNode,
@@ -397,12 +414,21 @@ export function mergeQuotedWithStoredMessage(
           fileSha256: pickNonEmpty(qNode.fileSha256, sNode.fileSha256),
           fileEncSha256: pickNonEmpty(qNode.fileEncSha256, sNode.fileEncSha256),
           mimetype: pickNonEmpty(qNode.mimetype, sNode.mimetype),
+          caption: pickNonEmpty(qNode.caption, sNode.caption),
           ptt: Boolean(qNode.ptt || sNode.ptt),
+          ...(mergedViewOnce ? { viewOnce: true } : {}),
         },
       };
     }
     if (sNode && !qNode) {
-      return { [key]: sNode };
+      const mergedViewOnce =
+        quotedWasViewOnce || storedWasViewOnce || sNode.viewOnce === true;
+      return {
+        [key]: {
+          ...sNode,
+          ...(mergedViewOnce ? { viewOnce: true } : {}),
+        },
+      };
     }
   }
 

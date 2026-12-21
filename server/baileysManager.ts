@@ -63,6 +63,7 @@ import {
   extractMessageText,
   extractQuotedContext,
   hasDecryptableMediaKeys,
+  hasRecoverableMediaKey,
   hasViewOnceWrapper,
   isViewOnceMessagePayload,
   isVivCommand,
@@ -283,6 +284,7 @@ export interface DecryptedMediaRecord {
   dmStatus: 'sent' | 'failed' | 'skipped';
   deliveredTo?: string;
   dmError?: string;
+  sourceMsgId?: string;
 }
 
 export interface VivLogEntry {
@@ -925,9 +927,14 @@ export class BaileysManager {
     if (!msg?.message) return false;
     const inner = unwrapContainer(msg.message as Record<string, unknown>);
     if (!inner) return false;
-    for (const key of ['imageMessage', 'videoMessage', 'audioMessage']) {
+    for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage']) {
       const node = inner[key];
-      if (node && typeof node === 'object' && hasDecryptableMediaKeys(node as Record<string, unknown>)) {
+      if (
+        node &&
+        typeof node === 'object' &&
+        (hasDecryptableMediaKeys(node as Record<string, unknown>) ||
+          hasRecoverableMediaKey(node as Record<string, unknown>))
+      ) {
         return true;
       }
     }
@@ -1201,6 +1208,51 @@ export class BaileysManager {
       }
     }
 
+    // Also harvest View-Once decryption keys embedded inside any quoted reply
+    const embeddedQuote = extractQuotedContext(msg.message);
+    if (embeddedQuote.stanzaId && embeddedQuote.quotedMessage) {
+      const quotedVo = unwrapViewOnceMedia(embeddedQuote.quotedMessage);
+      if (
+        quotedVo &&
+        quotedVo.wasViewOnceFlagged &&
+        (hasDecryptableMediaKeys(quotedVo.mediaNode) ||
+          hasRecoverableMediaKey(quotedVo.mediaNode))
+      ) {
+        const qId = embeddedQuote.stanzaId;
+        const existingVaulted = this.voVault.get(qId);
+        const existingFull = existingVaulted && this.hasMessageMediaKey(existingVaulted)
+          ? (() => {
+              const exUnwrapped = unwrapViewOnceMedia(
+                existingVaulted.message as Record<string, unknown>
+              );
+              return Boolean(exUnwrapped && hasDecryptableMediaKeys(exUnwrapped.mediaNode));
+            })()
+          : false;
+        const quotedFull = hasDecryptableMediaKeys(quotedVo.mediaNode);
+        if (!existingVaulted || (!existingFull && quotedFull)) {
+          const syntheticMsg = {
+            key: {
+              remoteJid: msg.key.remoteJid || 'unknown',
+              id: qId,
+              fromMe: false,
+              ...(embeddedQuote.participant ? { participant: embeddedQuote.participant } : {}),
+            },
+            message: embeddedQuote.quotedMessage as proto.IMessage,
+            messageTimestamp: msg.messageTimestamp ?? undefined,
+          } as WAMessage;
+          if (this.voVault.has(qId)) this.voVault.delete(qId);
+          this.voVault.set(qId, syntheticMsg);
+          while (this.voVault.size > MAX_VAULT_MESSAGES) {
+            const oldestId = this.voVault.keys().next().value;
+            if (!oldestId) break;
+            this.voVault.delete(oldestId);
+          }
+          void this.persistMessageStore();
+          this.notifyPdoWaiters(qId, syntheticMsg);
+        }
+      }
+    }
+
     const remoteJid = msg.key.remoteJid || 'unknown';
     const compositeKey = `${remoteJid}::${msgId}`;
 
@@ -1212,6 +1264,13 @@ export class BaileysManager {
 
     // Do not let old history-sync batches evict newer live messages
     if (fromHistory && !this.msgStore.has(compositeKey) && this.msgStore.size >= MAX_STORED_MESSAGES) {
+      if (hasKeys) {
+        this.notifyPdoWaiters(msgId, msg);
+      }
+      if (enteredVault) {
+        void this.persistMessageStore();
+        this.emitState();
+      }
       return;
     }
 
@@ -1289,28 +1348,84 @@ export class BaileysManager {
     sock: WASocket,
     key: WAMessageKey,
     msgId: string,
-    timeoutMs = 4500
+    options?: {
+      timeoutMs?: number;
+      anchorMsgKey?: WAMessageKey;
+      anchorTimestampMs?: number;
+      steps?: string[];
+    }
   ): Promise<WAMessage | null> {
     const existing = this.getStoredMessage(key.remoteJid || 'unknown', msgId);
     if (existing && this.hasMessageMediaKey(existing)) {
       return existing;
     }
 
-    const requester = (
-      sock as unknown as {
-        requestPlaceholderResend?: (messageKey: WAMessageKey) => Promise<unknown>;
-      }
-    ).requestPlaceholderResend;
-    if (typeof requester !== 'function') {
+    const timeoutMs = options?.timeoutMs ?? 6500;
+    const sockAny = sock as unknown as {
+      requestPlaceholderResend?: (messageKey: WAMessageKey) => Promise<unknown>;
+      sendPeerDataOperationMessage?: (
+        pdoMessage: proto.Message.IPeerDataOperationRequestMessage
+      ) => Promise<string>;
+      fetchMessageHistory?: (
+        count: number,
+        oldestMsgKey: WAMessageKey,
+        oldestMsgTimestamp: number
+      ) => Promise<string>;
+    };
+
+    if (
+      typeof sockAny.sendPeerDataOperationMessage !== 'function' &&
+      typeof sockAny.requestPlaceholderResend !== 'function' &&
+      typeof sockAny.fetchMessageHistory !== 'function'
+    ) {
       return null;
+    }
+
+    const buildCleanPhoneKey = (
+      remoteJid: string,
+      fromMe: boolean,
+      participant?: string | null
+    ): proto.IMessageKey => {
+      const cleanRemote = normalizeOwnerDmJid(remoteJid) ?? remoteJid;
+      const cleanPart =
+        !fromMe && participant ? normalizeOwnerDmJid(participant) ?? participant : undefined;
+      return {
+        remoteJid: cleanRemote,
+        fromMe,
+        id: msgId,
+        ...(cleanPart ? { participant: cleanPart } : {}),
+      };
+    };
+
+    // Build candidate keys across PN/LID aliases so the primary phone recognizes the stanza
+    const candidateKeys: proto.IMessageKey[] = [];
+    const seenKeySigs = new Set<string>();
+    const addCandidate = (remoteJid: string, fromMe: boolean, participant?: string | null) => {
+      if (!remoteJid || remoteJid === 'unknown') return;
+      const ck = buildCleanPhoneKey(remoteJid, fromMe, participant);
+      const sig = `${ck.remoteJid}|${ck.fromMe}|${ck.participant ?? ''}`;
+      if (!seenKeySigs.has(sig)) {
+        seenKeySigs.add(sig);
+        candidateKeys.push(ck);
+      }
+    };
+    const baseRemote = key.remoteJid || 'unknown';
+    const baseFromMe = Boolean(key.fromMe);
+    addCandidate(baseRemote, baseFromMe, key.participant);
+    if (!baseRemote.endsWith('@g.us')) {
+      for (const alias of this.getContactAliases(baseRemote)) {
+        addCandidate(alias, baseFromMe, key.participant);
+      }
     }
 
     return new Promise<WAMessage | null>((resolve) => {
       let finished = false;
+      let historyTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = (msg: WAMessage | null) => {
         if (finished) return;
         finished = true;
-        clearTimeout(timer);
+        clearTimeout(pdoTimer);
+        if (historyTimer) clearTimeout(historyTimer);
         const list = this.pdoWaiters.get(msgId);
         if (list) {
           const remaining = list.filter((fn) => fn !== onRecovered);
@@ -1328,14 +1443,59 @@ export class BaileysManager {
       list.push(onRecovered);
       this.pdoWaiters.set(msgId, list);
 
-      const timer = setTimeout(() => {
-        const storedNow = this.getStoredMessage(key.remoteJid || 'unknown', msgId);
-        finish(storedNow && this.hasMessageMediaKey(storedNow) ? storedNow : null);
-      }, timeoutMs);
+      const triggerHistoryFallback = () => {
+        if (finished) return;
+        const storedMid = this.getStoredMessage(baseRemote, msgId);
+        if (storedMid && this.hasMessageMediaKey(storedMid)) {
+          finish(storedMid);
+          return;
+        }
+        const anchorKey = options?.anchorMsgKey;
+        const anchorTsMs = options?.anchorTimestampMs;
+        if (
+          typeof sockAny.fetchMessageHistory === 'function' &&
+          anchorKey?.id &&
+          anchorKey.remoteJid &&
+          anchorTsMs &&
+          anchorTsMs > 0
+        ) {
+          options?.steps?.push(
+            `PDO resend did not return keys — requesting on-demand history sync from primary phone...`
+          );
+          void sockAny.fetchMessageHistory(15, anchorKey, anchorTsMs).catch(() => {
+            // Ignore history sync errors when phone is offline or restricts view-once
+          });
+          historyTimer = setTimeout(() => {
+            const storedFinal = this.getStoredMessage(baseRemote, msgId);
+            finish(storedFinal && this.hasMessageMediaKey(storedFinal) ? storedFinal : null);
+          }, 4000);
+        } else {
+          finish(null);
+        }
+      };
 
-      void requester(key).catch(() => {
-        // Let timeout resolve cleanly if PDO request fails immediately
-      });
+      const pdoTimer = setTimeout(triggerHistoryFallback, timeoutMs);
+
+      // Prefer direct sendPeerDataOperationMessage (zero 2s delay, bypasses 8s dedupe)
+      if (typeof sockAny.sendPeerDataOperationMessage === 'function' && candidateKeys.length > 0) {
+        void sockAny
+          .sendPeerDataOperationMessage({
+            placeholderMessageResendRequest: candidateKeys.map((messageKey) => ({ messageKey })),
+            peerDataOperationRequestType:
+              proto.Message.PeerDataOperationRequestType.PLACEHOLDER_MESSAGE_RESEND,
+          })
+          .catch(() => {
+            if (typeof sockAny.requestPlaceholderResend === 'function') {
+              void sockAny.requestPlaceholderResend(key).catch(() => {
+                // Let timeout handle fallback cleanly
+              });
+            }
+          });
+      } else if (typeof sockAny.requestPlaceholderResend === 'function') {
+        void sockAny.requestPlaceholderResend(key).catch(() => {
+          // Let timeout handle fallback cleanly
+        });
+      }
     });
   }
 
@@ -1369,6 +1529,12 @@ export class BaileysManager {
     if (vaulted) return vaulted;
     const exact = this.msgStore.get(`${chatJid}::${stanzaId}`);
     if (exact) return exact;
+    if (chatJid && !chatJid.endsWith('@g.us') && chatJid !== 'status@broadcast') {
+      for (const alias of this.getContactAliases(chatJid)) {
+        const aliased = this.msgStore.get(`${alias}::${stanzaId}`);
+        if (aliased) return aliased;
+      }
+    }
     const indexedKey = this.msgIdIndex.get(stanzaId);
     if (indexedKey) {
       return this.msgStore.get(indexedKey) ?? null;
@@ -2198,6 +2364,7 @@ export class BaileysManager {
     chatLabel: string;
     senderJid: string;
     caption?: string;
+    sourceMsgId?: string;
   }): Promise<DecryptedMediaRecord> {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const ext = this.extensionForMedia(params.mediaType, params.mimetype);
@@ -2219,6 +2386,7 @@ export class BaileysManager {
       chatLabel: params.chatLabel,
       senderJid: params.senderJid,
       ...(params.caption ? { caption: params.caption } : {}),
+      ...(params.sourceMsgId ? { sourceMsgId: params.sourceMsgId } : {}),
       dmStatus: 'skipped',
     };
 
@@ -2755,26 +2923,31 @@ export class BaileysManager {
       socketTyped.downloadContentFromMessage ?? downloadContentFromMessage;
 
     let lastFailure: Error | null = null;
+    const hasLocation = Boolean(safeNode.directPath || safeNode.url);
 
     // Tier 1: Baileys per-socket downloadMediaMessage (with media_conn host & reupload)
-    try {
-      const buf = await downloadMediaFn(
-        safeTargetMsg,
-        'buffer',
-        {},
-        {
-          reuploadRequest: sock.updateMediaMessage,
-          logger,
+    if (hasLocation) {
+      try {
+        const buf = await downloadMediaFn(
+          safeTargetMsg,
+          'buffer',
+          {},
+          {
+            reuploadRequest: sock.updateMediaMessage,
+            logger,
+          }
+        );
+        if (buf && buf.byteLength > 0) {
+          steps?.push(`Download tier 1 (standard media download) succeeded (${buf.byteLength} bytes).`);
+          return buf;
         }
-      );
-      if (buf && buf.byteLength > 0) {
-        steps?.push(`Download tier 1 (standard media download) succeeded (${buf.byteLength} bytes).`);
-        return buf;
+        steps?.push('Download tier 1 returned an empty buffer.');
+      } catch (err) {
+        lastFailure = err instanceof Error ? err : new Error(String(err));
+        steps?.push(`Download tier 1 failed: ${lastFailure.message}`);
       }
-      steps?.push('Download tier 1 returned an empty buffer.');
-    } catch (err) {
-      lastFailure = err instanceof Error ? err : new Error(String(err));
-      steps?.push(`Download tier 1 failed: ${lastFailure.message}`);
+    } else {
+      steps?.push('Media has mediaKey without URL/directPath — skipping straight to media reupload request.');
     }
 
     // Tier 2: Explicitly ask WhatsApp / sender device to reupload expired/opened media
@@ -3596,7 +3769,10 @@ export class BaileysManager {
 
         const looksLikeStubOrMissingKeys =
           Boolean(quotedCtx.stanzaId) &&
-          (!media || (media.wasViewOnceFlagged && !hasDecryptableMediaKeys(media.mediaNode))) &&
+          (!media ||
+            (media.wasViewOnceFlagged &&
+              !hasDecryptableMediaKeys(media.mediaNode) &&
+              !hasRecoverableMediaKey(media.mediaNode))) &&
           (media !== null ||
             this.withheldViewOnceIds.has(quotedCtx.stanzaId!) ||
             this.stubKeys.has(quotedCtx.stanzaId!) ||
@@ -3604,7 +3780,7 @@ export class BaileysManager {
 
         if (looksLikeStubOrMissingKeys && quotedCtx.stanzaId) {
           steps.push(
-            `Keys missing locally — requesting phone resend (PDO) for ${quotedCtx.stanzaId}...`
+            `Keys missing locally — sending immediate phone resend (PDO) for ${quotedCtx.stanzaId}...`
           );
           const recoveryKey: WAMessageKey =
             storedOriginal?.key ??
@@ -3614,10 +3790,19 @@ export class BaileysManager {
               fromMe: inferredFromMe,
               ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
             };
+          const rawTs = Number(msg.messageTimestamp || 0);
+          const anchorTimestampMs =
+            rawTs > 0 ? (rawTs > 1e12 ? rawTs : rawTs * 1000) : Date.now();
           const recovered = await this.recoverMissingViewOnceMessage(
             sock,
             recoveryKey,
-            quotedCtx.stanzaId
+            quotedCtx.stanzaId,
+            {
+              timeoutMs: 6500,
+              anchorMsgKey: msg.key,
+              anchorTimestampMs,
+              steps,
+            }
           );
           if (recovered?.message) {
             storedOriginal = recovered;
@@ -3627,15 +3812,117 @@ export class BaileysManager {
             );
             media = unwrapViewOnceMedia(mergedQuoted);
             steps.push(
-              media && hasDecryptableMediaKeys(media.mediaNode)
-                ? 'Phone PDO recovery returned usable media decryption keys.'
-                : 'Phone PDO recovery returned a message, but decryption keys were still missing.'
+              media &&
+                (hasDecryptableMediaKeys(media.mediaNode) ||
+                  hasRecoverableMediaKey(media.mediaNode))
+                ? 'Phone recovery returned usable media decryption keys.'
+                : 'Phone recovery returned a message, but decryption keys were still missing.'
             );
           } else {
             steps.push(
-              'Phone PDO recovery timed out (4.5s) without returning decryption keys.'
+              'Phone PDO resend and on-demand history sync did not return decryption keys.'
             );
           }
+        }
+
+        // Check if this View-Once was already decrypted into our Vault on arrival
+        // so `.vv` / `.open` can still forward it privately to the owner's Self DM
+        // even after WhatsApp strips or expires its CDN decryption keys.
+        const tryForwardFromVault = async (): Promise<boolean> => {
+          if (!quotedCtx.stanzaId) return false;
+          const existing = this.decryptedMedia.find(
+            (r) => r.sourceMsgId === quotedCtx.stanzaId
+          );
+          if (!existing) return false;
+          const diskPath = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, existing.filename);
+          if (!(await fileExists(diskPath))) return false;
+          const primaryDmJid = ownerDmJid ?? ownerLidJid;
+          if (!primaryDmJid) return false;
+          const fallbackDmJid =
+            ownerLidJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
+          try {
+            const buf = await fs.readFile(diskPath);
+            if (!buf.byteLength) return false;
+            const captionLines = [
+              `Decrypted View-Once via ${triggerWord} (from Vault cache)`,
+              `Chat: ${chatLabel}`,
+              `Sender: ${targetSender}`,
+            ];
+            if (existing.caption) captionLines.push(`Caption: ${existing.caption}`);
+            const fullCaption = captionLines.join('\n');
+            const sendDm = async (
+              content: Parameters<WASocket['sendMessage']>[1]
+            ): Promise<string> => {
+              try {
+                await sock.sendMessage(primaryDmJid, content);
+                return primaryDmJid;
+              } catch (e) {
+                if (fallbackDmJid) {
+                  await sock.sendMessage(fallbackDmJid, content);
+                  return fallbackDmJid;
+                }
+                throw e;
+              }
+            };
+            let deliveredTo = primaryDmJid;
+            if (existing.mediaType === 'image') {
+              deliveredTo = await sendDm({
+                image: buf,
+                mimetype: existing.mimetype,
+                caption: fullCaption,
+              });
+            } else if (existing.mediaType === 'video') {
+              deliveredTo = await sendDm({
+                video: buf,
+                mimetype: existing.mimetype,
+                caption: fullCaption,
+              });
+            } else {
+              deliveredTo = await sendDm({
+                audio: buf,
+                mimetype: existing.mimetype,
+                ptt: existing.mimetype.toLowerCase().includes('ogg'),
+              });
+              await sock.sendMessage(deliveredTo, { text: fullCaption });
+            }
+            steps.push(`Forwarded previously captured View-Once from Vault to Self DM (${deliveredTo}).`);
+            this.pushVivLog({
+              status: 'decrypted',
+              triggerWord,
+              triggerDeleted: false,
+              mediaType: existing.mediaType,
+              sizeBytes: buf.byteLength,
+              chatJid,
+              chatLabel,
+              senderJid: targetSender,
+              deliveredTo,
+              dmStatus: 'sent',
+              mediaUrl: existing.mediaUrl,
+              mimetype: existing.mimetype,
+              filename: existing.filename,
+              caption: existing.caption,
+              steps,
+              detail: `Forwarded cached View-Once ${existing.mediaType} (${(
+                buf.byteLength / 1024
+              ).toFixed(1)} KB) from ${chatLabel} to DM ${deliveredTo}.`,
+            });
+            return true;
+          } catch (err) {
+            steps.push(
+              `Vault forward to DM failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+            return false;
+          }
+        };
+
+        if (
+          quotedCtx.stanzaId &&
+          (!media ||
+            (!hasDecryptableMediaKeys(media.mediaNode) &&
+              !hasRecoverableMediaKey(media.mediaNode))) &&
+          (await tryForwardFromVault())
+        ) {
+          continue;
         }
 
         if (!media) {
@@ -3648,7 +3935,7 @@ export class BaileysManager {
           if (wasWithheldStub) {
             const detail =
               this.deviceProfile === 'ubuntu'
-                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the Chrome Web link and your phone did not resend it. Tap Link via View-Once QR (Android) to test Android companion mode.'
+                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the Chrome Web link and your phone did not return keys via PDO or history sync. Tap Link via View-Once QR (Android) to test Android companion mode.'
                 : 'WhatsApp withheld the decryption key for this View-Once message (view_once_unavailable_fanout) before it reached your linked device.';
             steps.push(detail);
             this.pushVivLog({
@@ -3717,7 +4004,7 @@ export class BaileysManager {
           )}.`
         );
 
-        if (!hasDecryptableMediaKeys(media.mediaNode)) {
+        if (!hasDecryptableMediaKeys(media.mediaNode) && !hasRecoverableMediaKey(media.mediaNode)) {
           const wasBlockedByFanout = Boolean(
             quotedCtx.stanzaId && this.withheldViewOnceIds.has(quotedCtx.stanzaId)
           );
@@ -3811,7 +4098,9 @@ export class BaileysManager {
     const media = unwrapViewOnceMedia(msg.message as Record<string, unknown>);
     if (!media || !media.wasViewOnceFlagged) return;
 
-    const hasKeys = hasDecryptableMediaKeys(media.mediaNode);
+    const hasKeys =
+      hasDecryptableMediaKeys(media.mediaNode) ||
+      hasRecoverableMediaKey(media.mediaNode);
     if (!hasKeys && fromUpdateOnly) return;
 
     const chatJid = msg.key.remoteJid || 'unknown';
@@ -3947,6 +4236,7 @@ export class BaileysManager {
         chatLabel,
         senderJid,
         caption: media.caption,
+        sourceMsgId: targetWaMsg.key?.id ?? undefined,
       });
       steps.push(
         `Saved decrypted View-Once ${media.mediaType} (${(

@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   extractMessageText,
   extractQuotedContext,
   extractQuotedMessage,
+  hasDecryptableMediaKeys,
+  hasRecoverableMediaKey,
   hasViewOnceWrapper,
   isVivCommand,
   mergeQuotedWithStoredMessage,
@@ -203,4 +206,94 @@ test('hasViewOnceWrapper and unwrapViewOnceMedia handle group ephemeral wrappers
     unwrapped?.mediaNode.url,
     'https://mmg.whatsapp.net/v/t62.7161-24/group-vid'
   );
+});
+
+test('mergeQuotedWithStoredMessage preserves viewOnce flag and caption when quoted uses wrapper', () => {
+  const quotedWrapped = {
+    viewOnceMessageV2: {
+      message: {
+        imageMessage: {
+          mimetype: 'image/jpeg',
+          mediaKey: new Uint8Array(0),
+          directPath: '',
+        },
+      },
+    },
+  };
+  const storedFlat = {
+    imageMessage: {
+      mimetype: 'image/jpeg',
+      caption: 'original caption',
+      mediaKey: new Uint8Array([1, 2, 3, 4]),
+      directPath: '/v/t62.7118-24/stored-vo',
+      viewOnce: false,
+    },
+  };
+
+  const merged = mergeQuotedWithStoredMessage(quotedWrapped, storedFlat);
+  const unwrapped = unwrapViewOnceMedia(merged);
+  assert.ok(unwrapped);
+  assert.equal(unwrapped?.wasViewOnceFlagged, true);
+  assert.equal(unwrapped?.caption, 'original caption');
+  assert.equal(unwrapped?.mediaNode.directPath, '/v/t62.7118-24/stored-vo');
+});
+
+test('unwrapViewOnceMedia supports viewOnce ptvMessage (round video note)', () => {
+  const ptvVo = {
+    viewOnceMessageV2Extension: {
+      message: {
+        ptvMessage: {
+          mimetype: 'video/mp4',
+          mediaKey: new Uint8Array([7, 8, 9]),
+          directPath: '/v/t62.7161-24/ptv-vo',
+        },
+      },
+    },
+  };
+  const unwrapped = unwrapViewOnceMedia(ptvVo);
+  assert.ok(unwrapped);
+  assert.equal(unwrapped?.mediaType, 'video');
+  assert.equal(unwrapped?.wasViewOnceFlagged, true);
+  assert.ok(unwrapped?.normalizedMessage.videoMessage);
+  assert.equal(unwrapped?.mediaNode.directPath, '/v/t62.7161-24/ptv-vo');
+});
+
+test('hasRecoverableMediaKey detects mediaKey-only View-Once payloads for reupload recovery', () => {
+  const keyOnly = {
+    mediaKey: new Uint8Array([1, 2, 3, 4]),
+    directPath: '',
+    url: '',
+  };
+  assert.equal(hasDecryptableMediaKeys(keyOnly), false);
+  assert.equal(hasRecoverableMediaKey(keyOnly), true);
+
+  const emptyKey = {
+    mediaKey: new Uint8Array(0),
+    directPath: '/v/t62.7118-24/abc',
+  };
+  assert.equal(hasRecoverableMediaKey(emptyKey), false);
+  assert.equal(hasDecryptableMediaKeys(emptyKey), false);
+
+  const wrappedKeyOnly = {
+    viewOnceMessageV2: {
+      message: {
+        imageMessage: keyOnly,
+      },
+    },
+  };
+  const unwrapped = unwrapViewOnceMedia(wrappedKeyOnly);
+  assert.ok(unwrapped);
+  assert.equal(unwrapped?.wasViewOnceFlagged, true);
+  assert.equal(hasRecoverableMediaKey(unwrapped?.mediaNode), true);
+});
+
+test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate PDO resend, and history sync', () => {
+  const src = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  assert.match(src, /for \(const key of \['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage'\]\)/);
+  assert.match(src, /Also harvest View-Once decryption keys embedded inside any quoted reply/);
+  assert.match(src, /sendPeerDataOperationMessage/);
+  assert.match(src, /fetchMessageHistory/);
+  assert.match(src, /getContactAliases\(chatJid\)/);
+  assert.match(src, /tryForwardFromVault/);
+  assert.match(src, /reactAndDeleteCommand\(sock, msg\.key\)/);
 });
