@@ -319,3 +319,13 @@ test('Android pairing companion_hello uses canonical platform display and distin
   assert.match(bmSrc, /normalizedCode === '404'/);
 });
 
+test('Manual .vv and Anti-VV run live quoted recovery, PDO/history sync, and retryable auto-capture', () => {
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  assert.match(bmSrc, /mergeQuotedWithStoredMessage\(/);
+  assert.match(bmSrc, /recoverMissingViewOnceMessage\(/);
+  assert.match(bmSrc, /recoverAndAutoCaptureStub\(/);
+  assert.match(bmSrc, /alreadyDeleted:\s*triggerDeleted/);
+  assert.match(bmSrc, /this\.autoCapturedSuccessIds\.delete\(msgId\)/);
+  assert.match(bmSrc, /this\.withheldViewOnceIds\.has\(histId\)/);
+});
+

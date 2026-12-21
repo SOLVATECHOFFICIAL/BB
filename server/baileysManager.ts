@@ -1281,6 +1281,9 @@ export class BaileysManager {
           if (oldest) this.withheldViewOnceIds.delete(oldest);
         }
         void this.triggerPlaceholderResend(msg.key);
+        if (this.sock && this.isSocketLive()) {
+          void this.recoverAndAutoCaptureStub(this.sock, msg, flaggedUnavailableViewOnce);
+        }
         if (flaggedUnavailableViewOnce) {
           void this.logWithheldViewOnceEnvelope(msg);
         }
@@ -3276,6 +3279,20 @@ export class BaileysManager {
       for (const m of messages) {
         this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, true);
+        const histId = m?.key?.id;
+        if (
+          histId &&
+          !this.autoCapturedSuccessIds.has(histId) &&
+          (this.withheldViewOnceIds.has(histId) || this.autoCapturedMissingKeyIds.has(histId)) &&
+          this.hasMessageMediaKey(m)
+        ) {
+          void this.handleIncomingViewOnceAutoCapture(
+            sock,
+            m,
+            false,
+            this.withheldViewOnceIds.has(histId)
+          );
+        }
         if (isChannelJid(m?.key?.remoteJid)) {
           const tsSec = Number(m.messageTimestamp || 0);
           const lastPostAt =
@@ -4034,71 +4051,270 @@ export class BaileysManager {
           continue;
         }
 
-        // Send the WhatsApp View-Once update notice privately to the owner's DM
-        const viewOnceNotice = [
-          '🛡️ *PHANTOM — View-Once Update*',
-          '',
-          'The new WhatsApp update blocked View-Once recovery on linked devices. We are actively working on a solution and will roll it out as soon as possible.',
-          '',
-          'Thank you for partnering with PHANTOM.',
-        ].join('\n');
+        // Live View-Once / quoted media recovery:
+        // 1) Merge quoted payload with any cached message in voVault/msgStore
+        // 2) If decryption keys are missing, try PDO resend + on-demand history sync
+        // 3) If keys exist, download (4-tier fallback), save to Vault, and DM owner
+        const steps: string[] = [
+          `Trigger "${triggerWord}" received in ${
+            isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
+          }.`,
+          triggerDeleted
+            ? 'Trigger command deleted cleanly.'
+            : 'Attempted to delete trigger command.',
+        ];
 
-        const dmPrimary = ownerDmJid ?? ownerLidJid;
-        const dmFallback = ownerLidJid && ownerLidJid !== dmPrimary ? ownerLidJid : null;
-        let dmStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
-        let deliveredTo: string | undefined;
-        let dmError: string | undefined;
+        const sendFallbackNotice = async (noticeText: string, logDetail: string) => {
+          const dmPrimary = ownerDmJid ?? ownerLidJid;
+          const dmFallback = ownerLidJid && ownerLidJid !== dmPrimary ? ownerLidJid : null;
+          let dmStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
+          let deliveredTo: string | undefined;
+          let dmError: string | undefined;
 
-        if (dmPrimary) {
-          try {
-            await sock.sendMessage(dmPrimary, { text: viewOnceNotice });
-            dmStatus = 'sent';
-            deliveredTo = dmPrimary;
-          } catch (err) {
-            if (dmFallback) {
-              try {
-                await sock.sendMessage(dmFallback, { text: viewOnceNotice });
-                dmStatus = 'sent';
-                deliveredTo = dmFallback;
-              } catch (fallbackErr) {
+          if (dmPrimary) {
+            try {
+              await sock.sendMessage(dmPrimary, { text: noticeText });
+              dmStatus = 'sent';
+              deliveredTo = dmPrimary;
+            } catch (err) {
+              if (dmFallback) {
+                try {
+                  await sock.sendMessage(dmFallback, { text: noticeText });
+                  dmStatus = 'sent';
+                  deliveredTo = dmFallback;
+                } catch (fallbackErr) {
+                  dmStatus = 'failed';
+                  dmError =
+                    fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+                }
+              } else {
                 dmStatus = 'failed';
-                dmError =
-                  fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+                dmError = err instanceof Error ? err.message : String(err);
               }
-            } else {
-              dmStatus = 'failed';
-              dmError = err instanceof Error ? err.message : String(err);
             }
+          }
+
+          steps.push(
+            dmStatus === 'sent'
+              ? `Status notice sent privately to your DM (${deliveredTo}).`
+              : `Could not deliver status notice to DM${dmError ? `: ${dmError}` : '.'}`
+          );
+          this.pushVivLog({
+            status: 'ignored',
+            triggerWord,
+            triggerDeleted,
+            chatJid,
+            chatLabel,
+            senderJid: targetSender,
+            deliveredTo,
+            dmStatus,
+            dmError,
+            steps,
+            detail: logDetail,
+          });
+        };
+
+        if (!quotedCtx.stanzaId && !quotedCtx.quotedMessage) {
+          await sendFallbackNotice(
+            [
+              '🛡️ *PHANTOM — View-Once*',
+              '',
+              `Reply directly to a View-Once photo, video, or voice note with *${triggerWord}* to recover it.`,
+            ].join('\n'),
+            `Trigger "${triggerWord}" had no quoted message to recover.`
+          );
+          continue;
+        }
+
+        let storedTarget = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+        const trackedStubKey = quotedCtx.stanzaId
+          ? this.stubKeys.get(quotedCtx.stanzaId) ?? null
+          : null;
+
+        let mergedPayload = mergeQuotedWithStoredMessage(
+          quotedCtx.quotedMessage,
+          (storedTarget?.message as Record<string, unknown> | undefined) ?? null
+        );
+        let unwrapped = unwrapViewOnceMedia(mergedPayload);
+        let hasKeys = Boolean(
+          unwrapped &&
+            (hasDecryptableMediaKeys(unwrapped.mediaNode) ||
+              hasRecoverableMediaKey(unwrapped.mediaNode))
+        );
+
+        if (storedTarget?.message) {
+          steps.push(
+            `Found cached message for stanza ${quotedCtx.stanzaId ?? 'unknown'} (hasKeys=${hasKeys}).`
+          );
+        } else if (quotedCtx.quotedMessage) {
+          steps.push(
+            `Inspecting quoted payload for stanza ${quotedCtx.stanzaId ?? 'unknown'} (hasKeys=${hasKeys}).`
+          );
+        } else {
+          steps.push(
+            `No local cache or quoted body for stanza ${quotedCtx.stanzaId ?? 'unknown'} — will try phone recovery.`
+          );
+        }
+
+        let recoveredTarget: WAMessage | null = null;
+        if (!hasKeys && quotedCtx.stanzaId) {
+          const ownerNormalized = ownerDmJid ? normalizeOwnerDmJid(ownerDmJid) : null;
+          const quotedParticipantNorm = quotedCtx.participant
+            ? normalizeOwnerDmJid(quotedCtx.participant)
+            : null;
+          const guessedFromMe =
+            Boolean(storedTarget?.key?.fromMe ?? trackedStubKey?.fromMe) ||
+            (!isGroupChat &&
+              Boolean(ownerNormalized && quotedParticipantNorm && ownerNormalized === quotedParticipantNorm));
+          const candidateKey: WAMessageKey = {
+            remoteJid: trackedStubKey?.remoteJid || storedTarget?.key?.remoteJid || chatJid,
+            id: quotedCtx.stanzaId,
+            fromMe: guessedFromMe,
+            ...((trackedStubKey?.participant || storedTarget?.key?.participant || quotedCtx.participant)
+              ? {
+                  participant:
+                    trackedStubKey?.participant ||
+                    storedTarget?.key?.participant ||
+                    quotedCtx.participant ||
+                    undefined,
+                }
+              : {}),
+          };
+
+          const anchorTsMs = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
+          steps.push(
+            `Decryption keys missing — requesting PDO resend & history sync from primary phone (${candidateKey.fromMe ? 'fromMe' : 'incoming'})...`
+          );
+          recoveredTarget = await this.recoverMissingViewOnceMessage(
+            sock,
+            candidateKey,
+            quotedCtx.stanzaId,
+            {
+              timeoutMs: 7500,
+              anchorMsgKey: msg.key,
+              anchorTimestampMs: anchorTsMs,
+              steps,
+            }
+          );
+
+          // On personal chats, if the first guess didn't match, try the opposite fromMe flag
+          if (!recoveredTarget && !isGroupChat && !trackedStubKey && !storedTarget?.key) {
+            const flippedKey: WAMessageKey = {
+              ...candidateKey,
+              fromMe: !candidateKey.fromMe,
+            };
+            steps.push(
+              `Retrying PDO resend with flipped sender direction (${flippedKey.fromMe ? 'fromMe' : 'incoming'})...`
+            );
+            recoveredTarget = await this.recoverMissingViewOnceMessage(
+              sock,
+              flippedKey,
+              quotedCtx.stanzaId,
+              {
+                timeoutMs: 4500,
+                steps,
+              }
+            );
+          }
+
+          if (recoveredTarget?.message) {
+            storedTarget = recoveredTarget;
+            mergedPayload = mergeQuotedWithStoredMessage(
+              quotedCtx.quotedMessage,
+              recoveredTarget.message as Record<string, unknown>
+            );
+            unwrapped = unwrapViewOnceMedia(mergedPayload);
+            hasKeys = Boolean(
+              unwrapped &&
+                (hasDecryptableMediaKeys(unwrapped.mediaNode) ||
+                  hasRecoverableMediaKey(unwrapped.mediaNode))
+            );
+            steps.push(
+              hasKeys
+                ? 'Primary phone PDO/history recovery returned decryption keys!'
+                : 'Primary phone responded, but media decryption keys were still empty.'
+            );
+          } else {
+            steps.push(
+              'Primary phone did not return decryption keys before timeout (WhatsApp may withhold View-Once from linked devices).'
+            );
           }
         }
 
-        const detail =
-          'The new WhatsApp update blocked View-Once recovery on linked devices. Trigger deleted and partnership update sent to your DM.';
-        this.pushVivLog({
-          status: 'ignored',
-          triggerWord,
-          triggerDeleted,
-          chatJid,
-          chatLabel,
-          senderJid: targetSender,
-          deliveredTo,
-          dmStatus,
-          dmError,
-          steps: [
-            `Trigger "${triggerWord}" received in ${
-              isGroupChat ? `group ${chatLabel}` : `personal chat ${chatLabel}`
-            }.`,
-            triggerDeleted
-              ? 'Trigger command deleted cleanly.'
-              : 'Attempted to delete trigger command.',
-            dmStatus === 'sent'
-              ? `View-Once update notice sent privately to your DM (${deliveredTo}).`
-              : `Could not deliver View-Once update notice to DM${dmError ? `: ${dmError}` : '.'}`,
-          ],
-          detail,
-        });
+        if (unwrapped && hasKeys) {
+          const targetKey: WAMessageKey = storedTarget?.key ??
+            recoveredTarget?.key ??
+            trackedStubKey ?? {
+              remoteJid: chatJid,
+              id: quotedCtx.stanzaId ?? msgId,
+              fromMe: false,
+              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+            };
+          const targetWaMsg: WAMessage = {
+            key: targetKey,
+            message: unwrapped.normalizedMessage as proto.IMessage,
+          };
+          const ok = await this.decryptSaveAndDeliverViewOnce({
+            sock,
+            media: unwrapped,
+            targetWaMsg,
+            chatJid,
+            chatLabel,
+            senderJid: targetSender,
+            triggerWord,
+            alreadyDeleted: triggerDeleted,
+            steps,
+          });
+          if (ok && targetKey.id) {
+            this.autoCapturedSuccessIds.add(targetKey.id);
+            if (this.autoCapturedSuccessIds.size > 1000) {
+              const oldest = this.autoCapturedSuccessIds.values().next().value;
+              if (oldest) this.autoCapturedSuccessIds.delete(oldest);
+            }
+          }
+          continue;
+        }
+
+        const withheldReason = !unwrapped
+          ? 'No View-Once media payload or decryption key was delivered to this linked device.'
+          : 'View-Once media arrived without decryption keys (stripped by WhatsApp server even after phone recovery).';
+
+        const viewOnceNotice = [
+          '🛡️ *PHANTOM — View-Once Update*',
+          '',
+          `Could not recover this View-Once message: ${withheldReason}`,
+          '',
+          'WhatsApp restricts View-Once keys on many Web-linked sessions (view_once_unavailable_fanout). When keys are delivered or cached by Anti-VV, .vv will decrypt and send them here automatically.',
+        ].join('\n');
+
+        await sendFallbackNotice(
+          viewOnceNotice,
+          `${withheldReason} Trigger deleted and diagnostic notice sent to your DM.`
+        );
       }
     });
+  }
+
+  private async recoverAndAutoCaptureStub(
+    sock: WASocket,
+    msg: WAMessage,
+    forceViewOnceFlag: boolean
+  ): Promise<void> {
+    const msgId = msg.key?.id;
+    if (!msgId || this.autoCapturedSuccessIds.has(msgId)) return;
+    const anchorTsMs = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
+    const recovered = await this.recoverMissingViewOnceMessage(sock, msg.key, msgId, {
+      timeoutMs: 7500,
+      anchorMsgKey: msg.key,
+      anchorTimestampMs: anchorTsMs,
+    });
+    if (!recovered?.message || !this.hasMessageMediaKey(recovered)) return;
+    await this.handleIncomingViewOnceAutoCapture(
+      sock,
+      recovered,
+      false,
+      forceViewOnceFlag
+    );
   }
 
   private async logWithheldViewOnceEnvelope(msg: WAMessage): Promise<void> {
@@ -4109,7 +4325,9 @@ export class BaileysManager {
       : chatJid;
     const isGroupChat = chatJid.endsWith('@g.us');
     const detail =
-      'The new WhatsApp update blocked View-Once recovery on linked devices. We are actively working on a solution and thank you for partnering with PHANTOM.';
+      `WhatsApp sent an empty View-Once stub (view_once_unavailable_fanout, no mediaKey) to ${browserLabelFor(
+        this.deviceProfile
+      )}. Automatic PDO resend + history recovery triggered.`;
 
     this.pushVivLog({
       status: 'ignored',
@@ -4125,7 +4343,7 @@ export class BaileysManager {
         `WhatsApp server sent an empty View-Once stub (view_once_unavailable_fanout, no mediaKey) to ${browserLabelFor(
           this.deviceProfile
         )}.`,
-        'New WhatsApp update currently blocks View-Once recovery on linked devices. Thank you for partnering with PHANTOM.',
+        'Automatic Anti-VV recovery requested resend (PDO + history sync) from your primary phone.',
       ],
       detail,
     });
@@ -4134,14 +4352,15 @@ export class BaileysManager {
   private async handleIncomingViewOnceAutoCapture(
     sock: WASocket,
     msg: WAMessage,
-    fromUpdateOnly: boolean
+    fromUpdateOnly: boolean,
+    forceViewOnceFlag = false
   ): Promise<void> {
     const msgId = msg.key?.id;
     if (!msgId || !msg.message) return;
     if (this.autoCapturedSuccessIds.has(msgId)) return;
 
     const media = unwrapViewOnceMedia(msg.message as Record<string, unknown>);
-    if (!media || !media.wasViewOnceFlagged) return;
+    if (!media || (!media.wasViewOnceFlagged && !forceViewOnceFlag)) return;
 
     const hasKeys =
       hasDecryptableMediaKeys(media.mediaNode) ||
@@ -4160,13 +4379,15 @@ export class BaileysManager {
         const oldest = this.autoCapturedMissingKeyIds.values().next().value;
         if (oldest) this.autoCapturedMissingKeyIds.delete(oldest);
       }
+      this.trackStubKey(msgId, msg.key);
       void this.triggerPlaceholderResend(msg.key);
+      void this.recoverAndAutoCaptureStub(sock, msg, true);
       const detail =
         this.deviceProfile === 'ubuntu'
           ? `View-Once ${media.mediaType} arrived without decryption keys (${browserLabelFor(
               this.deviceProfile
-            )}). Trying automatic phone PDO recovery.`
-          : `View-Once ${media.mediaType} arrived without decryption keys (stripped by WhatsApp server for linked devices).`;
+            )}). Trying automatic phone PDO + history recovery.`
+          : `View-Once ${media.mediaType} arrived without decryption keys — trying automatic phone PDO + history recovery.`;
       this.pushVivLog({
         status: 'error',
         triggerWord: 'auto',
@@ -4209,7 +4430,7 @@ export class BaileysManager {
       message: media.normalizedMessage as proto.IMessage,
     };
 
-    await this.decryptSaveAndDeliverViewOnce({
+    const ok = await this.decryptSaveAndDeliverViewOnce({
       sock,
       media,
       targetWaMsg,
@@ -4219,6 +4440,9 @@ export class BaileysManager {
       triggerWord: 'auto',
       steps,
     });
+    if (!ok) {
+      this.autoCapturedSuccessIds.delete(msgId);
+    }
   }
 
   private async decryptSaveAndDeliverViewOnce(params: {
@@ -4230,8 +4454,9 @@ export class BaileysManager {
     senderJid: string;
     triggerWord: string;
     triggerMsgKey?: WAMessageKey;
+    alreadyDeleted?: boolean;
     steps: string[];
-  }): Promise<void> {
+  }): Promise<boolean> {
     const {
       sock,
       media,
@@ -4241,6 +4466,7 @@ export class BaileysManager {
       senderJid,
       triggerWord,
       triggerMsgKey,
+      alreadyDeleted = false,
       steps,
     } = params;
 
@@ -4259,7 +4485,7 @@ export class BaileysManager {
       this.pushVivLog({
         status: 'error',
         triggerWord,
-        triggerDeleted: false,
+        triggerDeleted: alreadyDeleted,
         mediaType: media.mediaType,
         chatJid,
         chatLabel,
@@ -4267,7 +4493,7 @@ export class BaileysManager {
         steps,
         detail: `Failed to decrypt View-Once ${media.mediaType}: ${reason}`,
       });
-      return;
+      return false;
     }
 
     let savedRecord: DecryptedMediaRecord;
@@ -4295,7 +4521,7 @@ export class BaileysManager {
       this.pushVivLog({
         status: 'error',
         triggerWord,
-        triggerDeleted: false,
+        triggerDeleted: alreadyDeleted,
         mediaType: media.mediaType,
         chatJid,
         chatLabel,
@@ -4303,7 +4529,7 @@ export class BaileysManager {
         steps,
         detail: `Decrypted View-Once ${media.mediaType} but failed to save to disk: ${saveReason}`,
       });
-      return;
+      return false;
     }
 
     const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
@@ -4323,7 +4549,7 @@ export class BaileysManager {
       this.pushVivLog({
         status: 'decrypted',
         triggerWord,
-        triggerDeleted: false,
+        triggerDeleted: alreadyDeleted,
         mediaType: media.mediaType,
         sizeBytes: buffer.byteLength,
         chatJid,
@@ -4340,7 +4566,7 @@ export class BaileysManager {
           buffer.byteLength / 1024
         ).toFixed(1)} KB) from ${chatLabel} and displayed on website (DM skipped: ${dmError}).`,
       });
-      return;
+      return true;
     }
 
     const primaryDmJid = ownerDmJid ?? ownerLidJid!;
@@ -4408,7 +4634,7 @@ export class BaileysManager {
       }
       steps.push(`Self DM delivery succeeded (${deliveredDmJid}).`);
 
-      let triggerDeleted = false;
+      let triggerDeleted = alreadyDeleted;
       if (triggerMsgKey) {
         try {
           if (triggerMsgKey.id) {
@@ -4474,7 +4700,7 @@ export class BaileysManager {
       this.pushVivLog({
         status: 'decrypted',
         triggerWord,
-        triggerDeleted: false,
+        triggerDeleted: alreadyDeleted,
         mediaType: media.mediaType,
         sizeBytes: buffer.byteLength,
         chatJid,
@@ -4492,6 +4718,7 @@ export class BaileysManager {
         ).toFixed(1)} KB) from ${chatLabel} to Website Viewer, but DM send failed: ${dmReason}`,
       });
     }
+    return true;
   }
 
   private scheduleGroupRefresh(delayMs = 1500): void {
