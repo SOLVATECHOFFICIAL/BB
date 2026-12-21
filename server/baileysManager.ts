@@ -8,16 +8,21 @@ import makeWASocket, {
   BufferJSON,
   DisconnectReason,
   type DownloadableMessage,
+  S_WHATSAPP_NET,
   type WAMessage,
   type WAMessageKey,
   WAMessageStubType,
   type WASocket,
+  aesEncryptCTR,
+  bytesToCrockford,
   decodePatches,
   decodeSyncdSnapshot,
+  derivePairingCodeKey,
   downloadContentFromMessage,
   downloadMediaMessage,
   extractSyncdPatches,
   fetchLatestBaileysVersion,
+  jidEncode,
   proto,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -524,17 +529,34 @@ function browserLabelFor(profile: DeviceProfile): string {
   return formatBrowserProfileLabel(profile);
 }
 
-function formatWhatsAppPairingError(code: string, text: string): string {
-  if (code === '429') {
+const CANONICAL_PAIRING_PLATFORMS: ReadonlyArray<{ id: string; display: string }> = [
+  { id: '1', display: 'Chrome (Ubuntu)' },
+  { id: '1', display: 'Chrome (Mac OS)' },
+];
+
+export function formatWhatsAppPairingError(code: string, text: string): string {
+  const normalizedCode = String(code ?? '').trim();
+  const normalizedText = String(text ?? '').trim().toLowerCase();
+  if (normalizedCode === '429' || normalizedText.includes('rate-overlimit')) {
     return 'WhatsApp temporarily rate-limited pairing requests for this number. Wait a few minutes and try again.';
   }
-  if (code === '400' || code === '401' || code === '404') {
-    return 'WhatsApp rejected this phone number. Check your country and local number and confirm WhatsApp or WhatsApp Business is active on it.';
+  if (
+    normalizedCode === '404' ||
+    normalizedText.includes('item-not-found') ||
+    normalizedText.includes('not-registered')
+  ) {
+    return 'WhatsApp could not find an active account for this phone number. Check your country code and confirm WhatsApp or WhatsApp Business is active on it.';
   }
-  if (code === '405' || code === '406') {
+  if (normalizedCode === '400' || normalizedText.includes('bad-request')) {
+    return `WhatsApp rejected the pairing handshake (400${text ? `: ${text}` : ''}). Wait a moment and try again, or switch to Web Code / QR Code.`;
+  }
+  if (normalizedCode === '401' || normalizedText.includes('not-authorized')) {
+    return `WhatsApp rejected the pairing authorization (401${text ? `: ${text}` : ''}). Clear the session and try again.`;
+  }
+  if (normalizedCode === '405' || normalizedCode === '406') {
     return 'WhatsApp blocked this pairing attempt. Wait a moment and try again or use QR Code.';
   }
-  return `WhatsApp rejected the pairing request (${code || 'server error'}${text ? `: ${text}` : ''}).`;
+  return `WhatsApp rejected the pairing request (${normalizedCode || 'server error'}${text ? `: ${text}` : ''}).`;
 }
 
 function formatPairingCode(code: string): string {
@@ -2665,134 +2687,173 @@ export class BaileysManager {
   private async requestVerifiedPairingCode(
     sock: WASocket,
     digits: string,
-    mySeq: number
+    mySeq: number,
+    creds: AuthenticationState['creds'],
+    saveCreds: () => Promise<void>
   ): Promise<string> {
     const ws = (
       sock as unknown as {
         ws?: {
           isOpen?: boolean;
-          on?: (event: string, listener: (...args: unknown[]) => void) => void;
-          off?: (event: string, listener: (...args: unknown[]) => void) => void;
-          removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
         };
       }
     ).ws;
 
-    if (!ws || !ws.isOpen || typeof ws.on !== 'function') {
+    if (!ws || !ws.isOpen) {
       throw new Error('WhatsApp socket closed before pairing request could be confirmed.');
     }
 
-    return new Promise<string>((resolve, reject) => {
-      let settled = false;
-      let serverConfirmed = false;
-      let localCode: string | null = null;
-
-      const detach = (event: string, fn: (...args: unknown[]) => void) => {
-        if (typeof ws.off === 'function') {
-          ws.off(event, fn);
-        } else if (typeof ws.removeListener === 'function') {
-          ws.removeListener(event, fn);
-        }
+    const extractPairingError = (err: unknown): { code: string; text: string } => {
+      const boom = err as {
+        data?: unknown;
+        message?: unknown;
+        output?: { statusCode?: unknown; payload?: { message?: unknown; error?: unknown } };
       };
+      const codeRaw =
+        boom?.data !== undefined && boom?.data !== null && /^\d+$/.test(String(boom.data))
+          ? String(boom.data)
+          : boom?.output?.statusCode !== undefined && boom?.output?.statusCode !== null
+          ? String(boom.output.statusCode)
+          : '';
+      const textRaw =
+        typeof boom?.message === 'string' && boom.message.trim()
+          ? boom.message.trim()
+          : typeof boom?.output?.payload?.message === 'string'
+          ? boom.output.payload.message.trim()
+          : '';
+      return { code: codeRaw, text: textRaw };
+    };
 
-      const cleanup = () => {
-        clearTimeout(timer);
-        detach('CB:iq,type:result', onIqResult);
-        detach('CB:iq,type:error', onIqError);
-        detach('close', onWsClose);
-      };
+    const generatePairingKeyBuffer = async (pairingCode: string): Promise<Buffer> => {
+      const salt = crypto.randomBytes(32);
+      const randomIv = crypto.randomBytes(16);
+      const key = await derivePairingCodeKey(pairingCode, salt);
+      const ciphered = aesEncryptCTR(creds.pairingEphemeralKeyPair.public, key, randomIv);
+      return Buffer.concat([salt, randomIv, ciphered]);
+    };
 
-      const tryResolve = () => {
-        if (settled || !serverConfirmed || !localCode) return;
-        settled = true;
-        cleanup();
-        resolve(formatPairingCode(localCode));
-      };
+    // Baileys 7.2.4's getPairingCodePlatform(Browsers.android('Chrome')) emits
+    // { id: '9', display: 'Android (Chrome)' }, which WhatsApp's companion_hello RPC
+    // rejects with 400 bad-request. Send a canonical Chrome pairing platform header
+    // while keeping Browsers.android('Chrome') on the socket so registration still
+    // declares PlatformType.ANDROID_PHONE for View-Once delivery.
+    const previousMe = creds.me;
+    const previousPairingCode = creds.pairingCode;
+    const jid = jidEncode(digits, 's.whatsapp.net');
+    const candidatePlatforms =
+      this.deviceProfile === 'android'
+        ? CANONICAL_PAIRING_PLATFORMS
+        : [CANONICAL_PAIRING_PLATFORMS[0]];
 
-      const fail = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
-      };
+    let lastCode = '';
+    let lastText = '';
 
-      const onIqResult = (node: unknown) => {
+    for (let i = 0; i < candidatePlatforms.length; i += 1) {
+      if (mySeq !== this.sessionSeq) {
+        throw new Error('WhatsApp pairing session was superseded.');
+      }
+      const platform = candidatePlatforms[i];
+      const rawCode = bytesToCrockford(crypto.randomBytes(5));
+      const me = { id: jid, name: '~' };
+
+      creds.pairingCode = rawCode;
+      creds.me = me;
+      await saveCreds();
+
+      try {
+        const wrappedPub = await generatePairingKeyBuffer(rawCode);
+        await sock.query(
+          {
+            tag: 'iq',
+            attrs: {
+              to: S_WHATSAPP_NET,
+              type: 'set',
+              xmlns: 'md',
+            },
+            content: [
+              {
+                tag: 'link_code_companion_reg',
+                attrs: {
+                  jid,
+                  stage: 'companion_hello',
+                  should_show_push_notification: 'true',
+                },
+                content: [
+                  {
+                    tag: 'link_code_pairing_wrapped_companion_ephemeral_pub',
+                    attrs: {},
+                    content: wrappedPub,
+                  },
+                  {
+                    tag: 'companion_server_auth_key_pub',
+                    attrs: {},
+                    content: creds.noiseKey.public,
+                  },
+                  {
+                    tag: 'companion_platform_id',
+                    attrs: {},
+                    content: platform.id,
+                  },
+                  {
+                    tag: 'companion_platform_display',
+                    attrs: {},
+                    content: platform.display,
+                  },
+                  {
+                    tag: 'link_code_pairing_nonce',
+                    attrs: {},
+                    content: Buffer.alloc(1),
+                  },
+                ],
+              },
+            ],
+          },
+          15000
+        );
+
         if (mySeq !== this.sessionSeq) {
-          fail(new Error('WhatsApp pairing session was superseded.'));
-          return;
+          throw new Error('WhatsApp pairing session was cancelled.');
         }
-        const binary = node as BinaryNode | undefined;
-        const from = binary?.attrs?.from;
-        const hasCompanionReg = Array.isArray(binary?.content)
-          ? (binary.content as BinaryNode[]).some(
-              (c) => c?.tag === 'link_code_companion_reg'
-            )
-          : false;
-        if (
-          hasCompanionReg ||
-          !from ||
-          from === 's.whatsapp.net' ||
-          from === '@s.whatsapp.net'
-        ) {
-          serverConfirmed = true;
-          tryResolve();
+
+        console.log(
+          `[PHANTOM][pairing] companion_hello accepted: profile=${this.deviceProfile} platform="${platform.display}" id=${platform.id}`
+        );
+        return formatPairingCode(rawCode);
+      } catch (err) {
+        // Roll back creds if this request was still the active one
+        if (creds.pairingCode === rawCode && creds.me === me) {
+          creds.pairingCode = previousPairingCode;
+          creds.me = previousMe;
+          await saveCreds().catch(() => undefined);
         }
-      };
 
-      const onIqError = (node: unknown) => {
-        const binary = node as BinaryNode | undefined;
-        const from = binary?.attrs?.from;
-        if (from && from !== 's.whatsapp.net' && from !== '@s.whatsapp.net') return;
-        const errorChild = Array.isArray(binary?.content)
-          ? (binary.content as BinaryNode[]).find((c) => c?.tag === 'error')
-          : undefined;
-        const code = String(errorChild?.attrs?.code ?? binary?.attrs?.code ?? '');
-        const text = String(errorChild?.attrs?.text ?? '');
-        fail(new Error(formatWhatsAppPairingError(code, text)));
-      };
+        if (mySeq !== this.sessionSeq) {
+          throw new Error('WhatsApp pairing session was cancelled.');
+        }
 
-      const onWsClose = () => {
-        fail(
-          new Error(
-            'WhatsApp closed the connection before confirming the pairing notification.'
-          )
+        const { code, text } = extractPairingError(err);
+        lastCode = code;
+        lastText = text;
+        console.warn(
+          `[PHANTOM][pairing] companion_hello rejected: profile=${this.deviceProfile} platform="${platform.display}" id=${platform.id} code=${code || 'unknown'} text=${text || 'none'}`
         );
-      };
 
-      const timer = setTimeout(() => {
-        fail(
-          new Error(
-            'WhatsApp servers did not confirm the pairing notification in time. Check your number and try again.'
-          )
-        );
-      }, 15000);
+        const isBadRequest =
+          code === '400' || text.toLowerCase().includes('bad-request');
+        const hasFallbackPlatform = i < candidatePlatforms.length - 1;
+        if (isBadRequest && hasFallbackPlatform) {
+          continue;
+        }
+        if (code || text) {
+          throw new Error(formatWhatsAppPairingError(code, text));
+        }
+        throw err instanceof Error
+          ? err
+          : new Error('Failed to send pairing request to WhatsApp.');
+      }
+    }
 
-      ws.on!('CB:iq,type:result', onIqResult);
-      ws.on!('CB:iq,type:error', onIqError);
-      ws.on!('close', onWsClose);
-
-      sock
-        .requestPairingCode(digits)
-        .then((rawCode) => {
-          if (mySeq !== this.sessionSeq) {
-            fail(new Error('WhatsApp pairing session was cancelled.'));
-            return;
-          }
-          if (!rawCode) {
-            fail(new Error('WhatsApp did not return a pairing code.'));
-            return;
-          }
-          localCode = rawCode;
-          tryResolve();
-        })
-        .catch((err) => {
-          fail(
-            err instanceof Error
-              ? err
-              : new Error('Failed to send pairing request to WhatsApp.')
-          );
-        });
-    });
+    throw new Error(formatWhatsAppPairingError(lastCode, lastText));
   }
 
   public async reconnect(): Promise<WhatsAppStateSnapshot> {
@@ -3242,7 +3303,13 @@ export class BaileysManager {
           const digits = this.pendingPairingPhone;
           this.pendingPairingPhone = null;
           try {
-            const confirmedCode = await this.requestVerifiedPairingCode(sock, digits, mySeq);
+            const confirmedCode = await this.requestVerifiedPairingCode(
+              sock,
+              digits,
+              mySeq,
+              state.creds,
+              saveCreds
+            );
             if (mySeq !== this.sessionSeq) return;
             this.pairingCode = confirmedCode;
             this.pairingTargetPhone = digits;

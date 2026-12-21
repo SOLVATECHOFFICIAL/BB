@@ -410,7 +410,7 @@ export function PairTabView({
                     : 'Get Web Code'}
                 </button>
                 <p className="text-[11px] text-zinc-400 text-center">
-                  Android Code links as an Android companion for View-Once. Use Web Code only if your phone rejects the Android notification.
+                  Android Code sends a verified pairing code using a WhatsApp-accepted handshake and registers as an Android companion for View-Once. Use Web Code if your phone rejects Android mode.
                 </p>
               </form>
             ) : (
@@ -452,7 +452,7 @@ export function PairTabView({
                   </button>
                 </div>
                 <p className="text-[11px] text-zinc-400 text-center">
-                  Use Android QR for better View-Once compatibility (Code and Web QR link as Chrome Web).
+                  Android QR and Android Code both request Android companion mode for View-Once. WhatsApp may still withhold some View-Once keys on linked devices.
                 </p>
               </div>
             )}

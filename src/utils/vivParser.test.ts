@@ -307,3 +307,13 @@ test('Android pairing code uses canonical Browsers.android(Chrome) and respects 
   assert.match(pairSrc, /useState<DeviceProfile>\('android'\)/);
   assert.match(pairSrc, /onConnectPairing\('android'\)/);
 });
+
+test('Android pairing companion_hello uses canonical platform display and distinguishes 400 bad-request', () => {
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  assert.match(bmSrc, /display:\s*'Chrome \(Ubuntu\)'/);
+  assert.match(bmSrc, /display:\s*'Chrome \(Mac OS\)'/);
+  assert.match(bmSrc, /await sock\.query\(/);
+  assert.match(bmSrc, /WhatsApp rejected the pairing handshake \(400/);
+  assert.match(bmSrc, /normalizedCode === '404'/);
+});
+
