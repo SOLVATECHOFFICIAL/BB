@@ -2534,29 +2534,50 @@ async function bootstrap() {
     });
   });
 
+  const autoReconnectCache = new Map<string, { allowed: boolean; expiresAtMs: number }>();
+  const AUTO_RECONNECT_CACHE_TTL_MS = 5 * 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
       return false;
+    }
+    const nowMs = Date.now();
+    const cached = autoReconnectCache.get(uid);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return cached.allowed;
     }
     try {
       const access = await checkPaidBotAccess(
         { uid, email: '', name: '', emailVerified: true },
         sessionHooks
       );
+      if (autoReconnectCache.size > 2000) {
+        for (const [k, v] of autoReconnectCache.entries()) {
+          if (v.expiresAtMs <= nowMs) autoReconnectCache.delete(k);
+        }
+      }
+      autoReconnectCache.set(uid, {
+        allowed: access.allowed,
+        expiresAtMs: nowMs + AUTO_RECONNECT_CACHE_TTL_MS,
+      });
       return access.allowed;
     } catch {
       return false;
     }
   };
 
-  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows + fast bot auto-reconnect watchdog
+  // Background server-side sweeps (quota-friendly intervals; live API requests still enforce expiry immediately)
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
-    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
-  }, 30_000);
+  }, 5 * 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
+  }
+  const reconnectTimer = setInterval(() => {
+    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+  }, 2 * 60_000);
+  if (typeof reconnectTimer.unref === 'function') {
+    reconnectTimer.unref();
   }
 
   // Graceful controlled shutdown preserving customer credentials & R2 backup state
@@ -2568,6 +2589,7 @@ async function bootstrap() {
     shuttingDown = true;
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
+    clearInterval(reconnectTimer);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
     try {

@@ -717,7 +717,11 @@ export async function claimRandomGroupAction(params: {
     return memExisting.ownerUid === ownerUid;
   }
 
-  const db = getAdminFirestore();
+  // On single-server deployments (default), process-local memoryEventClaims elects
+  // exactly one worker per event with zero Firestore reads/writes. Set
+  // ENABLE_DISTRIBUTED_GROUP_CLAIMS=true only when running multiple server replicas.
+  const useDistributedClaims = process.env.ENABLE_DISTRIBUTED_GROUP_CLAIMS === 'true';
+  const db = useDistributedClaims ? getAdminFirestore() : null;
   if (!db) {
     memoryEventClaims.set(id, { ownerUid, expiresAtMs: nowMs + ttlMs });
     return true;

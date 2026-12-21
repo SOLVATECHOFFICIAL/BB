@@ -145,33 +145,37 @@ export class MultiCustomerSessionManager {
       options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 12)
     );
     this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
-    this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 20_000);
+    this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 5 * 60_000);
     this.sessionBackups = options.sessionBackups ?? null;
     this.workerFactory =
       options.workerFactory ??
       (({ uid, baseDir }) =>
         new BaileysManager({ ownerUid: uid, baseDir, autoInit: true }) as unknown as ManagedWorkerHandle);
 
-    this.startBackgroundMaintenance();
+    const enableLeaseRenewal =
+      Boolean(options.leaseRenewIntervalMs) || process.env.ENABLE_DISTRIBUTED_LEASES === 'true';
+    this.startBackgroundMaintenance(enableLeaseRenewal);
   }
 
-  private startBackgroundMaintenance(): void {
-    this.leaseRenewTimer = setInterval(() => {
-      if (this.shuttingDown || !this.sessionBackups) return;
-      for (const entry of this.workers.values()) {
-        if (!entry.leaseHeld) continue;
-        void this.sessionBackups
-          .acquireWorkerLease(entry.uid, 'primary')
-          .catch((err) => {
-            entry.leaseHeld = false;
-            console.warn('[session-manager] lease renewal lost for customer:', {
-              uid: entry.uid,
-              error: err instanceof Error ? err.message : 'Lease conflict',
+  private startBackgroundMaintenance(enableLeaseRenewal: boolean): void {
+    if (enableLeaseRenewal) {
+      this.leaseRenewTimer = setInterval(() => {
+        if (this.shuttingDown || !this.sessionBackups) return;
+        for (const entry of this.workers.values()) {
+          if (!entry.leaseHeld) continue;
+          void this.sessionBackups
+            .acquireWorkerLease(entry.uid, 'primary')
+            .catch((err) => {
+              entry.leaseHeld = false;
+              console.warn('[session-manager] lease renewal lost for customer:', {
+                uid: entry.uid,
+                error: err instanceof Error ? err.message : 'Lease conflict',
+              });
             });
-          });
-      }
-    }, this.leaseRenewIntervalMs);
-    if (typeof this.leaseRenewTimer.unref === 'function') this.leaseRenewTimer.unref();
+        }
+      }, this.leaseRenewIntervalMs);
+      if (typeof this.leaseRenewTimer.unref === 'function') this.leaseRenewTimer.unref();
+    }
 
     this.idleSweepTimer = setInterval(() => {
       if (this.shuttingDown) return;

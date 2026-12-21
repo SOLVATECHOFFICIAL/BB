@@ -552,7 +552,7 @@ export class SessionBackupService {
       1,
       options.maxRetainedVersions ?? (this.provider.kind === 'mongodb' ? 1 : 3)
     );
-    this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 45_000);
+    this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 12 * 60_000);
   }
 
   private withMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
