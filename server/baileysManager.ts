@@ -6028,7 +6028,10 @@ export class BaileysManager {
         };
       }
       if (remoteUserConfig.statusAutomationConfig) {
-        this.statusAutomationConfig = remoteUserConfig.statusAutomationConfig;
+        this.statusAutomationConfig = sanitizeStatusAutomationConfig(
+          remoteUserConfig.statusAutomationConfig,
+          DEFAULT_STATUS_AUTOMATION_CONFIG
+        );
       }
       if (Array.isArray(remoteUserConfig.statusHiddenExemptions)) {
         this.statusHiddenExemptedJids = new Set(
@@ -8085,7 +8088,7 @@ export class BaileysManager {
       this.statusAutomationConfig.autoLikeEnabled
     ) {
       throw new Error(
-        'Turn OFF both Auto View and Auto Like before processing Pending Statuses.'
+        'Turn OFF Auto View before processing Pending Statuses.'
       );
     }
     const sock = this.sock;
@@ -8277,7 +8280,7 @@ export class BaileysManager {
     const statusType = content.messageType;
 
     // When Auto View is OFF, store incoming statuses into Pending Status queue
-    // (unless Auto Like is ON by itself, in which case we still queue for viewing).
+    // and never like them (Auto-Like is strictly under Auto-View).
     if (!this.statusAutomationConfig.autoViewEnabled) {
       const nowMs = Date.now();
       const rawTs = Number(msg.messageTimestamp || 0);
@@ -8297,35 +8300,6 @@ export class BaileysManager {
           MAX_PENDING_STATUSES
         );
         this.pendingStatusMessages.set(msgId, msg);
-        // If Auto-Like is independently ON, attempt like without viewing
-        if (this.statusAutomationConfig.autoLikeEnabled && posterJid) {
-          try {
-            await sock.sendMessage(
-              'status@broadcast',
-              {
-                react: {
-                  text: STATUS_LIKE_EMOJI,
-                  key: {
-                    ...msg.key,
-                    remoteJid: 'status@broadcast',
-                    participant: posterJid,
-                  },
-                },
-              },
-              { statusJidList: [posterJid] }
-            );
-            this.pushStatusAutomationLog({
-              posterJid,
-              posterName: posterInfo.displayName,
-              statusType,
-              viewed: false,
-              liked: true,
-              emoji: STATUS_LIKE_EMOJI,
-            });
-          } catch {
-            // WhatsApp may reject liking unviewed status on some builds
-          }
-        }
         this.emitState();
       }
       return;
@@ -8350,9 +8324,12 @@ export class BaileysManager {
       error = err instanceof Error ? err.message : 'Failed to view status.';
     }
 
-    // Independent Auto-Like check
+    // Auto-Like is strictly under Auto-View: only like after viewing succeeded.
     const shouldLike =
-      this.statusAutomationConfig.autoLikeEnabled && Boolean(posterJid);
+      viewed &&
+      this.statusAutomationConfig.autoViewEnabled &&
+      this.statusAutomationConfig.autoLikeEnabled &&
+      Boolean(posterJid);
 
     const emoji = STATUS_LIKE_EMOJI;
 

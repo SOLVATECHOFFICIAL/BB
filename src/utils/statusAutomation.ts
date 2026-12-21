@@ -77,12 +77,13 @@ export function sanitizeStatusAutomationConfig(
       ? patch.autoViewEnabled
       : current.autoViewEnabled;
 
-  // Auto-Like Status is now independently controllable so users can toggle it
-  // alongside Auto-View without forcing Auto-View ON/OFF.
-  const autoLikeEnabled =
-    typeof patch.autoLikeEnabled === 'boolean'
+  // Auto-View is the parent/owner of Auto-Like. Auto-Like can never be ON
+  // while Auto-View is OFF, and turning Auto-View OFF turns Auto-Like OFF.
+  const autoLikeEnabled = autoViewEnabled
+    ? typeof patch.autoLikeEnabled === 'boolean'
       ? patch.autoLikeEnabled
-      : current.autoLikeEnabled;
+      : current.autoLikeEnabled
+    : false;
 
   // Status Like is always WhatsApp's green heart (💚).
   return {

@@ -376,7 +376,7 @@ export function buildBotMenuText(params: {
     params.antiEditEnabledGroups ?? 0
   }/${params.totalGroups} groups ON`;
   const statusText = `Auto-View ${params.statusAutoViewEnabled ? 'ON' : 'OFF'} · Auto-Like ${
-    params.statusAutoLikeEnabled ? 'ON (💚)' : 'OFF'
+    params.statusAutoViewEnabled && params.statusAutoLikeEnabled ? 'ON (💚)' : 'OFF'
   }`;
   const autoReplyText = `${params.autoReplyEnabled ? 'ON' : 'OFF'} · ${
     params.autoReplyRuleCount ?? 0

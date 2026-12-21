@@ -20,30 +20,66 @@ import {
   validateHiddenStatusExemptionUpdate,
 } from './statusAutomation.ts';
 
-test('sanitizeStatusAutomationConfig lets autoLikeEnabled toggle independently and locks Like to green heart', () => {
-  const independentLike = sanitizeStatusAutomationConfig(
+test('sanitizeStatusAutomationConfig makes autoViewEnabled the owner of autoLikeEnabled and locks Like to green heart', () => {
+  // Cannot enable Auto-Like while Auto-View is OFF
+  const blockedLike = sanitizeStatusAutomationConfig(
     { autoViewEnabled: false, autoLikeEnabled: true, likeEmoji: '👍' },
     DEFAULT_STATUS_AUTOMATION_CONFIG
   );
-  assert.equal(independentLike.autoViewEnabled, false);
-  assert.equal(independentLike.autoLikeEnabled, true);
-  assert.equal(independentLike.likeEmoji, STATUS_LIKE_EMOJI);
+  assert.equal(blockedLike.autoViewEnabled, false);
+  assert.equal(blockedLike.autoLikeEnabled, false);
+  assert.equal(blockedLike.likeEmoji, STATUS_LIKE_EMOJI);
 
+  // Turning Auto-Like ON without Auto-View ON stays OFF
+  const stillOff = sanitizeStatusAutomationConfig(
+    { autoLikeEnabled: true },
+    DEFAULT_STATUS_AUTOMATION_CONFIG
+  );
+  assert.equal(stillOff.autoViewEnabled, false);
+  assert.equal(stillOff.autoLikeEnabled, false);
+
+  // Enabling both works and locks Like to green heart
   const bothOn = sanitizeStatusAutomationConfig(
     { autoViewEnabled: true, autoLikeEnabled: true, likeEmoji: '🔥' },
-    independentLike
+    DEFAULT_STATUS_AUTOMATION_CONFIG
   );
   assert.equal(bothOn.autoViewEnabled, true);
   assert.equal(bothOn.autoLikeEnabled, true);
   assert.equal(bothOn.likeEmoji, '💚');
 
+  // Turning Auto-View OFF automatically turns Auto-Like OFF
   const turnedOffView = sanitizeStatusAutomationConfig(
     { autoViewEnabled: false },
     bothOn
   );
   assert.equal(turnedOffView.autoViewEnabled, false);
-  assert.equal(turnedOffView.autoLikeEnabled, true);
+  assert.equal(turnedOffView.autoLikeEnabled, false);
   assert.equal(turnedOffView.likeEmoji, '💚');
+});
+
+test('baileysManager never likes a status when Auto-View is OFF or before viewing it', () => {
+  const source = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/baileysManager.ts'),
+    'utf8'
+  );
+  const start = source.indexOf('private async handleIncomingStatus(');
+  assert.ok(start >= 0);
+  const block = source.slice(start, start + 4500);
+
+  // Inside the !autoViewEnabled branch, there must be no react/sendMessage call
+  const offStart = block.indexOf('if (!this.statusAutomationConfig.autoViewEnabled)');
+  const offEnd = block.indexOf('this.statusProcessedIds.add(msgId);');
+  assert.ok(offStart >= 0 && offEnd > offStart);
+  const offBranch = block.slice(offStart, offEnd);
+  assert.ok(!offBranch.includes('sendMessage('), 'must not send like when Auto-View is OFF');
+
+  // When Auto-View is ON, liking must require viewed === true and autoViewEnabled === true
+  assert.ok(
+    block.includes('viewed &&') &&
+      block.includes('this.statusAutomationConfig.autoViewEnabled &&') &&
+      block.includes('this.statusAutomationConfig.autoLikeEnabled &&'),
+    'must require viewed && autoViewEnabled && autoLikeEnabled before liking'
+  );
 });
 
 test('isStatusBroadcastJid matches status@broadcast strictly', () => {

@@ -565,7 +565,7 @@ export function AutomationTabView({
               statusAutomationConfig.autoLikeEnabled) && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-xs text-amber-200 space-y-2">
                 <p>
-                  Switch OFF both <strong>Auto View</strong> and <strong>Auto Like</strong> before processing Pending Statuses.
+                  Switch OFF <strong>Auto View</strong> (which also turns OFF Auto Like) before processing Pending Statuses.
                 </p>
                 <button
                   type="button"
@@ -577,7 +577,7 @@ export function AutomationTabView({
                   }
                   className="px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-amber-400 text-[#1F1402]"
                 >
-                  Turn Both OFF
+                  Turn Auto View OFF
                 </button>
               </div>
             )}
@@ -995,22 +995,40 @@ export function AutomationTabView({
                 />
               </div>
 
-              <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
+              <div
+                className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                  statusAutomationConfig.autoViewEnabled
+                    ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
+                    : 'border border-white/[0.05] border-l-zinc-700 opacity-65'
+                }`}
+              >
                 <div className="flex items-center gap-2 min-w-0">
                   <Heart
                     className={`w-3.5 h-3.5 shrink-0 ${
+                      statusAutomationConfig.autoViewEnabled &&
                       statusAutomationConfig.autoLikeEnabled
                         ? 'text-[#A78BFA] fill-violet-400'
                         : 'text-zinc-500'
                     }`}
                     aria-hidden="true"
                   />
-                  <span className="text-xs text-zinc-200 truncate">
-                    Auto-Like (💚 independent)
-                  </span>
+                  <div className="min-w-0">
+                    <span className="block text-xs text-zinc-200 truncate">
+                      Auto-Like (💚)
+                    </span>
+                    <span className="block text-[10px] text-zinc-500 truncate">
+                      {statusAutomationConfig.autoViewEnabled
+                        ? 'Turns OFF automatically when Auto-View is OFF'
+                        : 'Turn Auto-View ON to enable Auto-Like'}
+                    </span>
+                  </div>
                 </div>
                 <ToggleSwitch
-                  checked={statusAutomationConfig.autoLikeEnabled}
+                  checked={
+                    statusAutomationConfig.autoViewEnabled &&
+                    statusAutomationConfig.autoLikeEnabled
+                  }
+                  disabled={!statusAutomationConfig.autoViewEnabled}
                   label="Status Auto-Like"
                   size="sm"
                   onChange={(next) =>
