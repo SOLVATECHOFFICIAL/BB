@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Shield,
@@ -32,6 +33,18 @@ import {
   type AntiEditConfig,
   type AntiEditLogEntry,
 } from '../utils/antiEdit';
+import {
+  MAX_AUTO_REACT_EMOJIS,
+  parseEmojiPool,
+} from '../utils/autoReact';
+import {
+  DEFAULT_CHANNEL_AUTO_REACT_CONFIG,
+  countChannelReactStats,
+  isChannelAutoReactActive,
+  type ChannelAutoReactConfig,
+  type ChannelAutoReactLogEntry,
+  type FollowedChannelSummary,
+} from '../utils/channelAutoReact';
 import {
   DEFAULT_HIDDEN_STATUS_STATE,
   type HiddenStatusState,
@@ -103,6 +116,10 @@ interface AutomationTabViewProps {
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
   statusHiddenState: HiddenStatusState;
+  channels: FollowedChannelSummary[];
+  channelsLoading: boolean;
+  channelAutoReactConfig: ChannelAutoReactConfig;
+  channelAutoReactLogs: ChannelAutoReactLogEntry[];
   pendingStatuses: PendingStatusItem[];
   pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
@@ -124,6 +141,15 @@ interface AutomationTabViewProps {
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
   onRefreshHiddenStatuses: () => Promise<void>;
   onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
+  onUpdateChannelAutoReact: (
+    patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>
+  ) => void;
+  onUpdateChannelAutoReactChannel: (jid: string, enabled: boolean) => Promise<string | null>;
+  onBulkUpdateChannelAutoReact: (params: {
+    enabled: boolean;
+    clearOverrides?: boolean;
+  }) => Promise<string | null>;
+  onRefreshChannels: () => Promise<void>;
   onProcessPendingStatuses: (autoLike: boolean) => Promise<void>;
   onStopPendingStatuses: () => Promise<void>;
   onClearPendingStatuses: () => Promise<void>;
@@ -192,6 +218,10 @@ export function AutomationTabView({
   statusAutomationConfig,
   statusAutomationLogs,
   statusHiddenState,
+  channels,
+  channelsLoading,
+  channelAutoReactConfig,
+  channelAutoReactLogs,
   pendingStatuses,
   pendingStatusProcessing,
   autoReplyConfig,
@@ -213,6 +243,10 @@ export function AutomationTabView({
   onUpdateStatusAutomation,
   onRefreshHiddenStatuses,
   onSetHiddenStatusExemption,
+  onUpdateChannelAutoReact,
+  onUpdateChannelAutoReactChannel,
+  onBulkUpdateChannelAutoReact,
+  onRefreshChannels,
   onProcessPendingStatuses,
   onStopPendingStatuses,
   onClearPendingStatuses,
@@ -257,6 +291,26 @@ export function AutomationTabView({
         (c.phoneDisplay ?? '').toLowerCase().includes(q)
     );
   }, [hiddenState.contacts, hiddenSearch]);
+  const [channelsModalOpen, setChannelsModalOpen] = useState(false);
+  const [channelSearch, setChannelSearch] = useState('');
+  const [channelBusyJid, setChannelBusyJid] = useState<string | null>(null);
+  const [channelBulkBusy, setChannelBulkBusy] = useState(false);
+  const [channelEmojiInput, setChannelEmojiInput] = useState('');
+  const [channelEmojiNotice, setChannelEmojiNotice] = useState<string | null>(null);
+  const effectiveChannelConfig = channelAutoReactConfig ?? DEFAULT_CHANNEL_AUTO_REACT_CONFIG;
+  const channelStats = useMemo(
+    () => countChannelReactStats(channels, effectiveChannelConfig),
+    [channels, effectiveChannelConfig]
+  );
+  const filteredChannels = useMemo(() => {
+    const q = channelSearch.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.jid.toLowerCase().includes(q)
+    );
+  }, [channels, channelSearch]);
   const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
   const warningHistory = useMemo(
     () => normalizeWarningHistory(groupSecurityConfig.warningHistory),
@@ -322,6 +376,7 @@ export function AutomationTabView({
     antiDeleteLogs.length +
     antiEditLogs.length +
     statusAutomationLogs.length +
+    channelAutoReactLogs.length +
     stickerLogs.length +
     sendStatusLogs.length +
     tagAllLogs.length;
@@ -873,6 +928,179 @@ export function AutomationTabView({
         </div>
       )}
 
+      {/* Followed Channels Auto-React Modal */}
+      {channelsModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Followed Channels Auto-React"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-md max-h-[85vh] flex flex-col rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 gap-3.5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 shrink-0">
+              <div>
+                <h2 className="text-base font-semibold text-zinc-100">Followed Channels</h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Toggle auto-react per channel to exempt specific channels or turn all on.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChannelsModalOpen(false)}
+                className="px-2.5 py-1 text-xs rounded-lg bg-[#181824] text-zinc-300 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center shrink-0">
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Total</p>
+                <p className="text-base font-semibold text-zinc-100 tabular-nums">
+                  {channelStats.total}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Active</p>
+                <p className="text-base font-semibold text-[#A78BFA] tabular-nums">
+                  {channelStats.active}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Exempted</p>
+                <p className="text-base font-semibold text-zinc-400 tabular-nums">
+                  {channelStats.exempted}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="relative flex-1">
+                <Search
+                  className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={channelSearch}
+                  onChange={(e) => setChannelSearch(e.target.value)}
+                  placeholder="Search channels..."
+                  className="w-full min-h-[36px] pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!connected || channelsLoading}
+                onClick={() => void onRefreshChannels()}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-45 disabled:cursor-not-allowed text-[#C4B5FD] border border-white/[0.12] shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${channelsLoading ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {channelsLoading ? 'Syncing' : 'Refresh'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={channelBulkBusy}
+                onClick={async () => {
+                  setChannelBulkBusy(true);
+                  try {
+                    await onBulkUpdateChannelAutoReact({ enabled: true, clearOverrides: true });
+                  } finally {
+                    setChannelBulkBusy(false);
+                  }
+                }}
+                className="min-h-[34px] px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
+              >
+                React to All
+              </button>
+              <button
+                type="button"
+                disabled={channelBulkBusy}
+                onClick={async () => {
+                  setChannelBulkBusy(true);
+                  try {
+                    await onBulkUpdateChannelAutoReact({ enabled: false, clearOverrides: true });
+                  } finally {
+                    setChannelBulkBusy(false);
+                  }
+                }}
+                className="min-h-[34px] px-3 py-1.5 text-[11px] font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-200 border border-white/[0.12] transition-colors"
+              >
+                Exempt All
+              </button>
+            </div>
+
+            <div className="flex-1 min-h-[140px] max-h-72 overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.08]">
+              {filteredChannels.length === 0 ? (
+                <div className="px-4 py-8 text-center text-xs text-zinc-500 space-y-1">
+                  <p>
+                    {channelsLoading
+                      ? 'Syncing followed WhatsApp channels...'
+                      : channels.length === 0
+                        ? connected
+                          ? 'No followed channels detected yet. Channels appear here automatically when WhatsApp syncs or a channel posts.'
+                          : 'Connect WhatsApp to see channels you follow.'
+                        : 'No channels match your search.'}
+                  </p>
+                </div>
+              ) : (
+                filteredChannels.map((ch) => {
+                  const active = isChannelAutoReactActive(effectiveChannelConfig, ch.jid);
+                  const busy = channelBusyJid === ch.jid;
+                  return (
+                    <div
+                      key={ch.jid}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <p className="text-xs font-medium text-zinc-100 truncate">
+                            {ch.name}
+                          </p>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${
+                              active
+                                ? 'bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35'
+                                : 'bg-zinc-800 text-zinc-400 border border-white/[0.08]'
+                            }`}
+                          >
+                            {active ? 'Active' : 'Exempted'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                          {ch.subscribers != null
+                            ? `${ch.subscribers.toLocaleString()} followers`
+                            : ch.jid}
+                        </p>
+                      </div>
+                      <ToggleSwitch
+                        checked={active}
+                        disabled={busy}
+                        label={`Auto-react to ${ch.name}`}
+                        size="sm"
+                        onChange={async (next) => {
+                          setChannelBusyJid(ch.jid);
+                          try {
+                            await onUpdateChannelAutoReactChannel(ch.jid, next);
+                          } finally {
+                            setChannelBusyJid(null);
+                          }
+                        }}
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Sub-Tab: Anti Protection & Unified Moderation */}
       {subTab === 'protections' && (
         <div className="space-y-4">
@@ -1105,6 +1333,129 @@ export function AutomationTabView({
                   {hiddenState.exemptedCount > 0
                     ? `${hiddenState.blockedCount} · ${hiddenState.exemptedCount} ex`
                     : hiddenState.totalHiddenCount}
+                </span>
+              </button>
+            </section>
+
+            {/* Channel Auto-React */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Radio className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-zinc-100">Channel Auto-React</h2>
+                    <p className="text-[10px] text-zinc-500 truncate">
+                      Auto-react to new posts in channels you follow
+                    </p>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={effectiveChannelConfig.enabled}
+                  label="Channel Auto-React"
+                  size="sm"
+                  onChange={(next) => onUpdateChannelAutoReact({ enabled: next })}
+                />
+              </div>
+
+              <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-zinc-200">All Followed Channels</p>
+                  <p className="text-[10px] text-zinc-500">
+                    {effectiveChannelConfig.reactToAllByDefault
+                      ? 'Reacts to every channel except exempted ones'
+                      : 'Only reacts to channels turned ON below'}
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={effectiveChannelConfig.reactToAllByDefault}
+                  label="React to all followed channels by default"
+                  size="sm"
+                  onChange={(next) =>
+                    onUpdateChannelAutoReact({ reactToAllByDefault: next })
+                  }
+                />
+              </div>
+
+              <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-300">
+                    Reaction Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {effectiveChannelConfig.emojis.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      title={`Remove ${emoji}`}
+                      onClick={() => {
+                        const next = effectiveChannelConfig.emojis.filter((e) => e !== emoji);
+                        if (next.length > 0) {
+                          onUpdateChannelAutoReact({ emojis: next });
+                        }
+                      }}
+                      className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const incoming = parseEmojiPool(channelEmojiInput, MAX_AUTO_REACT_EMOJIS);
+                    if (incoming.length === 0) {
+                      setChannelEmojiNotice('Paste emojis first (e.g. ❤️ 🔥 👍).');
+                      return;
+                    }
+                    const merged = parseEmojiPool(
+                      [...effectiveChannelConfig.emojis, ...incoming],
+                      MAX_AUTO_REACT_EMOJIS
+                    );
+                    onUpdateChannelAutoReact({ emojis: merged });
+                    setChannelEmojiInput('');
+                    setChannelEmojiNotice(null);
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={channelEmojiInput}
+                    onChange={(e) => setChannelEmojiInput(e.target.value)}
+                    placeholder="Add emojis (e.g. 😍 💯)"
+                    className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
+                  >
+                    Add
+                  </button>
+                </form>
+                {channelEmojiNotice && (
+                  <p className="text-[10px] text-amber-300">{channelEmojiNotice}</p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setChannelsModalOpen(true)}
+                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
+              >
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-zinc-200">
+                    Manage Channels &amp; Exemptions
+                  </p>
+                  <p className="text-[11px] text-zinc-500 truncate">
+                    {channelStats.total > 0
+                      ? `${channelStats.active} active · ${channelStats.exempted} exempted`
+                      : 'Channels sync automatically once connected'}
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums shrink-0">
+                  {channelStats.exempted > 0
+                    ? `${channelStats.active} · ${channelStats.exempted} ex`
+                    : channelStats.total}
                 </span>
               </button>
             </section>
@@ -2134,6 +2485,31 @@ export function AutomationTabView({
                             {entry.liked ? '💚' : 'VIEW'}
                           </span>
                           {entry.posterName}
+                        </span>
+                        <span className="text-zinc-500 tabular-nums shrink-0">
+                          {formatShortTime(entry.timestamp)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
+              {channelAutoReactLogs.length > 0 && (
+                <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors overflow-hidden">
+                  <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center gap-2">
+                    <Radio className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                    <h3 className="text-xs font-semibold text-zinc-100">Channels</h3>
+                  </div>
+                  <div className="terminal-scroll max-h-48 overflow-y-auto divide-y divide-white/[0.06]">
+                    {channelAutoReactLogs.slice(0, 12).map((entry) => (
+                      <div key={entry.id} className="px-4 py-2 flex justify-between gap-2 text-[11px] font-mono">
+                        <span className="truncate text-zinc-200">
+                          <span className={entry.status === 'reacted' ? 'text-[#A78BFA] mr-1.5' : 'text-rose-400 mr-1.5'}>
+                            {entry.status === 'reacted' ? entry.emoji : 'ERR'}
+                          </span>
+                          {entry.channelName}
+                          {entry.error ? ` — ${entry.error}` : ''}
                         </span>
                         <span className="text-zinc-500 tabular-nums shrink-0">
                           {formatShortTime(entry.timestamp)}

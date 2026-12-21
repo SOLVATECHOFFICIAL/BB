@@ -1660,6 +1660,100 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/whatsapp/channels/refresh', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.refreshChannels();
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to refresh followed channels.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/channel-auto-react', async (req, res) => {
+    const patch: {
+      enabled?: boolean;
+      reactToAllByDefault?: boolean;
+      emojis?: string | string[];
+    } = {};
+    if (typeof req.body?.enabled === 'boolean') {
+      patch.enabled = req.body.enabled;
+    }
+    if (typeof req.body?.reactToAllByDefault === 'boolean') {
+      patch.reactToAllByDefault = req.body.reactToAllByDefault;
+    }
+    if (typeof req.body?.emojis === 'string' || Array.isArray(req.body?.emojis)) {
+      patch.emojis = Array.isArray(req.body.emojis)
+        ? req.body.emojis.filter((v: unknown): v is string => typeof v === 'string')
+        : req.body.emojis;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateChannelAutoReact(patch);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update channel auto-react settings.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/channel-auto-react/channel', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    if (!jid.endsWith('@newsletter') || typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({
+        error: 'Provide a valid channel JID ending in @newsletter and a boolean enabled flag.',
+      });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateChannelAutoReactChannel(jid, req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update channel auto-react exemption.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/channel-auto-react/bulk', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    const rawJids = req.body?.jids;
+    const jids = Array.isArray(rawJids)
+      ? rawJids.filter(
+          (v: unknown): v is string => typeof v === 'string' && v.endsWith('@newsletter')
+        )
+      : undefined;
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.bulkUpdateChannelAutoReact({
+        jids,
+        enabled: req.body.enabled,
+        clearOverrides: Boolean(req.body?.clearOverrides),
+      });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to bulk update channel auto-react settings.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/anti-delete/direct', async (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') {
       res.status(400).json({ error: 'Provide a boolean enabled flag.' });

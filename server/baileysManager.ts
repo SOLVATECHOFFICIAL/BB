@@ -93,6 +93,21 @@ import {
   pickRandomEmoji,
 } from '../src/utils/autoReact.ts';
 import {
+  DEFAULT_CHANNEL_REACT_EMOJIS,
+  MAX_CHANNEL_REACT_LOGS,
+  createDefaultChannelAutoReactConfig,
+  isChannelJid,
+  isReactableChannelPost,
+  normalizeChannelJid,
+  pickChannelReactionEmoji,
+  sanitizeChannelAutoReactConfig,
+  shouldAutoReactToChannel,
+  sortChannelsForDisplay,
+  type ChannelAutoReactConfig,
+  type ChannelAutoReactLogEntry,
+  type FollowedChannelSummary,
+} from '../src/utils/channelAutoReact.ts';
+import {
   type TagAllLogEntry,
   buildTagAllMentions,
   isFromConnectedAccount,
@@ -383,6 +398,10 @@ export interface WhatsAppStateSnapshot {
   groupsLoading: boolean;
   groupsLastUpdatedAt: string | null;
   autoReactLogs: AutoReactLogEntry[];
+  channels: FollowedChannelSummary[];
+  channelsLoading: boolean;
+  channelAutoReactConfig: ChannelAutoReactConfig;
+  channelAutoReactLogs: ChannelAutoReactLogEntry[];
   tagAllLogs: TagAllLogEntry[];
   antiDeleteConfig: AntiDeleteConfig;
   antiDeleteLogs: AntiDeleteLogEntry[];
@@ -442,6 +461,8 @@ interface BaileysPaths {
   VO_VAULT_PATH: string;
   VIV_LOGS_PATH: string;
   AUTO_REACT_CONFIG_PATH: string;
+  CHANNEL_AUTO_REACT_CONFIG_PATH: string;
+  CHANNELS_CACHE_PATH: string;
   ANTI_DELETE_CONFIG_PATH: string;
   ANTI_DELETE_LOGS_PATH: string;
   ANTI_EDIT_CONFIG_PATH: string;
@@ -482,6 +503,8 @@ function createBaileysPaths(baseDir?: string): BaileysPaths {
     VO_VAULT_PATH: path.resolve(authDir, 'vo-vault.json'),
     VIV_LOGS_PATH: path.resolve(authDir, 'viv-logs.json'),
     AUTO_REACT_CONFIG_PATH: path.resolve(authDir, 'auto-react.json'),
+    CHANNEL_AUTO_REACT_CONFIG_PATH: path.resolve(authDir, 'channel-auto-react.json'),
+    CHANNELS_CACHE_PATH: path.resolve(authDir, 'channels.json'),
     ANTI_DELETE_CONFIG_PATH: path.resolve(authDir, 'anti-delete.json'),
     ANTI_DELETE_LOGS_PATH: path.resolve(authDir, 'anti-delete-logs.json'),
     ANTI_EDIT_CONFIG_PATH: path.resolve(authDir, 'anti-edit.json'),
@@ -761,6 +784,13 @@ export class BaileysManager {
   private groupsLoading = false;
   private groupsLastUpdatedAt: string | null = null;
   private autoReactLogs: AutoReactLogEntry[] = [];
+  private channelAutoReactConfig: ChannelAutoReactConfig =
+    createDefaultChannelAutoReactConfig();
+  private channelAutoReactLogs: ChannelAutoReactLogEntry[] = [];
+  private channels: FollowedChannelSummary[] = [];
+  private channelsLoading = false;
+  private channelMap = new Map<string, FollowedChannelSummary>();
+  private subscribedNewsletterJids = new Set<string>();
   private groupSecurityConfig: GroupSecurityConfig = createDefaultGroupSecurityConfig();
   private groupSecurityLogs: GroupSecurityLogEntry[] = [];
   private scheduledStatuses: ScheduledStatusItem[] = [];
@@ -848,6 +878,7 @@ export class BaileysManager {
   private botDeletedIds = new Set<string>();
   private antiDeleteProcessedIds = new Set<string>();
   private autoReactedMsgIds = new Set<string>();
+  private autoReactedChannelKeys = new Set<string>();
   private autoCapturedSuccessIds = new Set<string>();
   private autoCapturedMissingKeyIds = new Set<string>();
   private withheldViewOnceIds = new Set<string>();
@@ -1120,6 +1151,45 @@ export class BaileysManager {
       await fs.writeFile(
         this.paths.AUTO_REACT_CONFIG_PATH,
         JSON.stringify(this.autoReactConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private async persistChannelAutoReactConfig(): Promise<void> {
+    try {
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        this.paths.CHANNEL_AUTO_REACT_CONFIG_PATH,
+        JSON.stringify(this.channelAutoReactConfig, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Ignore disk write issues
+    }
+  }
+
+  private channelsPersistTimer: NodeJS.Timeout | null = null;
+
+  private schedulePersistChannels(): void {
+    if (this.channelsPersistTimer) return;
+    this.channelsPersistTimer = setTimeout(() => {
+      this.channelsPersistTimer = null;
+      void this.persistChannelsCache();
+    }, 1500);
+    if (typeof this.channelsPersistTimer.unref === 'function') {
+      this.channelsPersistTimer.unref();
+    }
+  }
+
+  private async persistChannelsCache(): Promise<void> {
+    try {
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        this.paths.CHANNELS_CACHE_PATH,
+        JSON.stringify(this.channels, null, 2),
         'utf8'
       );
     } catch {
@@ -1675,6 +1745,8 @@ export class BaileysManager {
           entry.name === 'decrypted-media.json' ||
           entry.name === 'sticker-originals.json' ||
           entry.name === 'auto-react.json' ||
+          entry.name === 'channel-auto-react.json' ||
+          entry.name === 'channels.json' ||
           entry.name === 'anti-delete.json' ||
           entry.name === 'anti-delete-logs.json' ||
           entry.name === 'anti-edit.json' ||
@@ -2330,6 +2402,10 @@ export class BaileysManager {
       groupsLoading: this.groupsLoading,
       groupsLastUpdatedAt: this.groupsLastUpdatedAt,
       autoReactLogs: this.autoReactLogs,
+      channels: this.channels,
+      channelsLoading: this.channelsLoading,
+      channelAutoReactConfig: this.channelAutoReactConfig,
+      channelAutoReactLogs: this.channelAutoReactLogs,
       tagAllLogs: this.tagAllLogs,
       antiDeleteConfig: this.antiDeleteConfig,
       antiDeleteLogs: this.antiDeleteLogs,
@@ -2538,6 +2614,8 @@ export class BaileysManager {
         current.ev.removeAllListeners('messaging-history.set');
         current.ev.removeAllListeners('contacts.upsert');
         current.ev.removeAllListeners('contacts.update');
+        current.ev.removeAllListeners('chats.upsert');
+        current.ev.removeAllListeners('chats.update');
         current.ev.removeAllListeners('lid-mapping.update');
         current.ev.removeAllListeners('groups.upsert');
         current.ev.removeAllListeners('groups.update');
@@ -2567,6 +2645,12 @@ export class BaileysManager {
     this.stubKeys.clear();
     this.groupNames.clear();
     this.autoReactedMsgIds.clear();
+    this.autoReactedChannelKeys.clear();
+    this.subscribedNewsletterJids.clear();
+    this.channelMap.clear();
+    this.channels = [];
+    this.channelsLoading = false;
+    this.channelAutoReactLogs = [];
     this.autoCapturedSuccessIds.clear();
     this.autoCapturedMissingKeyIds.clear();
     this.groups = [];
@@ -3169,7 +3253,7 @@ export class BaileysManager {
       this.authStateUpdateListener?.();
     });
 
-    sock.ev.on('messaging-history.set', ({ messages, contacts, lidPnMappings }) => {
+    sock.ev.on('messaging-history.set', ({ chats, messages, contacts, lidPnMappings }) => {
       if (mySeq !== this.sessionSeq) return;
       if (Array.isArray(lidPnMappings)) {
         for (const mapping of lidPnMappings) {
@@ -3181,13 +3265,60 @@ export class BaileysManager {
           this.recordContactEntry(contact);
         }
       }
+      let channelsChanged = false;
+      if (Array.isArray(chats)) {
+        for (const chat of chats) {
+          if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
+            channelsChanged = true;
+          }
+        }
+      }
       for (const m of messages) {
         this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, true);
+        if (isChannelJid(m?.key?.remoteJid)) {
+          const tsSec = Number(m.messageTimestamp || 0);
+          const lastPostAt =
+            Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000).toISOString() : undefined;
+          if (this.recordFollowedChannel({ jid: m.key.remoteJid, lastPostAt })) {
+            channelsChanged = true;
+          }
+        }
+      }
+      if (channelsChanged) {
+        this.schedulePersistChannels();
       }
       this.schedulePersistContacts();
       this.schedulePersistStore();
       this.emitState();
+    });
+
+    sock.ev.on('chats.upsert', (chats) => {
+      if (mySeq !== this.sessionSeq) return;
+      let changed = false;
+      for (const chat of chats) {
+        if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.schedulePersistChannels();
+        this.emitState();
+      }
+    });
+
+    sock.ev.on('chats.update', (updates) => {
+      if (mySeq !== this.sessionSeq) return;
+      let changed = false;
+      for (const chat of updates) {
+        if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.schedulePersistChannels();
+        this.emitState();
+      }
     });
 
     sock.ev.on('contacts.upsert', (contacts) => {
@@ -3418,6 +3549,8 @@ export class BaileysManager {
 
         // Scan real WhatsApp hidden/muted statuses right after connect (read-only app state)
         void this.scanHiddenStatuses(false);
+        // Refresh metadata & subscribe to live updates for discovered followed channels
+        void this.refreshChannels();
 
         // Keep-alive check: detect silent drops without spawning overlapping sockets
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
@@ -3669,6 +3802,9 @@ export class BaileysManager {
         // 0. Auto-react to live incoming group messages if enabled for that group
         if (type === 'notify') {
           void this.handleAutoReact(sock, msg);
+          if (isChannelJid(msg.key?.remoteJid)) {
+            void this.handleChannelAutoReact(sock, msg);
+          }
         }
 
         const text = extractMessageText(msg.message);
@@ -4835,6 +4971,335 @@ export class BaileysManager {
     }
   }
 
+  private recordFollowedChannel(input: {
+    jid?: string | null;
+    name?: string | null;
+    subscribers?: number | null;
+    pictureUrl?: string | null;
+    description?: string | null;
+    inviteCode?: string | null;
+    muted?: boolean;
+    lastPostAt?: string | null;
+  }): boolean {
+    const jid = normalizeChannelJid(input.jid);
+    if (!jid) return false;
+    const prev = this.channelMap.get(jid);
+    const cleanName =
+      typeof input.name === 'string' && input.name.trim()
+        ? input.name.trim()
+        : prev?.name || `Channel ${jid.split('@')[0].slice(-6)}`;
+    const nextLastPostAt = (() => {
+      const a = prev?.lastPostAt ? Date.parse(prev.lastPostAt) : 0;
+      const b = input.lastPostAt ? Date.parse(input.lastPostAt) : 0;
+      if (b > a) return input.lastPostAt!;
+      return prev?.lastPostAt ?? null;
+    })();
+    const next: FollowedChannelSummary = {
+      jid,
+      name: cleanName,
+      subscribers:
+        typeof input.subscribers === 'number' && Number.isFinite(input.subscribers)
+          ? input.subscribers
+          : prev?.subscribers ?? null,
+      pictureUrl: input.pictureUrl ?? prev?.pictureUrl ?? null,
+      description: input.description ?? prev?.description ?? null,
+      inviteCode: input.inviteCode ?? prev?.inviteCode ?? null,
+      muted: typeof input.muted === 'boolean' ? input.muted : prev?.muted,
+      lastPostAt: nextLastPostAt,
+    };
+    const changed =
+      !prev ||
+      prev.name !== next.name ||
+      prev.subscribers !== next.subscribers ||
+      prev.pictureUrl !== next.pictureUrl ||
+      prev.description !== next.description ||
+      prev.inviteCode !== next.inviteCode ||
+      prev.muted !== next.muted ||
+      prev.lastPostAt !== next.lastPostAt;
+    if (!changed) return false;
+    this.channelMap.set(jid, next);
+    this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+    return true;
+  }
+
+  private pushChannelAutoReactLog(
+    entry: Omit<ChannelAutoReactLogEntry, 'id' | 'timestamp'>
+  ): void {
+    const record: ChannelAutoReactLogEntry = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+    };
+    this.channelAutoReactLogs = [
+      record,
+      ...this.channelAutoReactLogs.slice(0, MAX_CHANNEL_REACT_LOGS - 1),
+    ];
+    this.emitState();
+  }
+
+  public async refreshChannels(): Promise<WhatsAppStateSnapshot> {
+    const sock = this.sock;
+    // Also discover any @newsletter JIDs already present in msgStore
+    let changed = false;
+    for (const [chatJid] of this.msgStore.entries()) {
+      if (isChannelJid(chatJid) && this.recordFollowedChannel({ jid: chatJid })) {
+        changed = true;
+      }
+    }
+    if (!sock || !this.isSocketLive()) {
+      if (changed) {
+        this.schedulePersistChannels();
+        this.emitState();
+      }
+      return this.getSnapshot();
+    }
+
+    this.channelsLoading = true;
+    this.emitState();
+    try {
+      const jids = Array.from(this.channelMap.keys());
+      for (const jid of jids) {
+        if (!this.isSocketLive() || this.sock !== sock) break;
+        try {
+          const meta = (await sock.newsletterMetadata('jid', jid)) as {
+            id?: string;
+            name?: string;
+            subscribers?: number;
+            description?: string;
+            invite?: string;
+            mute_state?: string;
+            thread_metadata?: {
+              name?: { text?: string };
+              description?: { text?: string };
+              subscribers_count?: string | number;
+              invite?: string;
+              picture?: { direct_path?: string };
+            };
+            viewer_metadata?: { mute?: string };
+          } | null;
+          if (meta) {
+            const tm = meta.thread_metadata;
+            const subsRaw = meta.subscribers ?? tm?.subscribers_count;
+            const subsNum = subsRaw != null ? Number(subsRaw) : null;
+            const muteRaw = meta.mute_state ?? meta.viewer_metadata?.mute;
+            const didUpdate = this.recordFollowedChannel({
+              jid,
+              name: meta.name || tm?.name?.text || undefined,
+              description: meta.description || tm?.description?.text || undefined,
+              inviteCode: meta.invite || tm?.invite || undefined,
+              subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+              muted:
+                typeof muteRaw === 'string'
+                  ? muteRaw.toUpperCase() === 'ON'
+                  : undefined,
+            });
+            if (didUpdate) changed = true;
+          }
+        } catch {
+          // Ignore individual metadata errors (e.g. unfollowed channel)
+        }
+        if (!this.subscribedNewsletterJids.has(jid)) {
+          try {
+            await sock.subscribeNewsletterUpdates(jid);
+            this.subscribedNewsletterJids.add(jid);
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+      if (changed) {
+        this.schedulePersistChannels();
+      }
+    } finally {
+      this.channelsLoading = false;
+      this.emitState();
+    }
+    return this.getSnapshot();
+  }
+
+  public async updateChannelAutoReact(patch: {
+    enabled?: boolean;
+    reactToAllByDefault?: boolean;
+    emojis?: string | string[];
+  }): Promise<WhatsAppStateSnapshot> {
+    const nextEnabled =
+      typeof patch.enabled === 'boolean'
+        ? patch.enabled
+        : this.channelAutoReactConfig.enabled;
+    const nextReactToAll =
+      typeof patch.reactToAllByDefault === 'boolean'
+        ? patch.reactToAllByDefault
+        : this.channelAutoReactConfig.reactToAllByDefault;
+    let nextEmojis = this.channelAutoReactConfig.emojis;
+    if (patch.emojis !== undefined) {
+      const parsed = parseEmojiPool(patch.emojis, MAX_AUTO_REACT_EMOJIS);
+      nextEmojis = parsed.length > 0 ? parsed : [...DEFAULT_CHANNEL_REACT_EMOJIS];
+    }
+    this.channelAutoReactConfig = {
+      ...this.channelAutoReactConfig,
+      enabled: nextEnabled,
+      reactToAllByDefault: nextReactToAll,
+      emojis: nextEmojis,
+    };
+    await this.persistChannelAutoReactConfig();
+    void saveUserBotConfigPatch(this.ownerUid, {
+      channelAutoReactConfig: this.channelAutoReactConfig,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async updateChannelAutoReactChannel(
+    channelJid: string,
+    enabled: boolean
+  ): Promise<WhatsAppStateSnapshot> {
+    const jid = normalizeChannelJid(channelJid);
+    if (!jid) {
+      throw new Error('Invalid WhatsApp channel JID.');
+    }
+    this.recordFollowedChannel({ jid });
+    this.channelAutoReactConfig = {
+      ...this.channelAutoReactConfig,
+      channels: {
+        ...this.channelAutoReactConfig.channels,
+        [jid]: Boolean(enabled),
+      },
+    };
+    await this.persistChannelAutoReactConfig();
+    this.schedulePersistChannels();
+    void saveUserBotConfigPatch(this.ownerUid, {
+      channelAutoReactConfig: this.channelAutoReactConfig,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  public async bulkUpdateChannelAutoReact(params: {
+    jids?: string[];
+    enabled: boolean;
+    clearOverrides?: boolean;
+  }): Promise<WhatsAppStateSnapshot> {
+    const nextChannels: Record<string, boolean> = params.clearOverrides
+      ? {}
+      : { ...this.channelAutoReactConfig.channels };
+    if (!params.clearOverrides) {
+      const targetJids = Array.isArray(params.jids) && params.jids.length > 0
+        ? params.jids
+        : Array.from(this.channelMap.keys());
+      for (const raw of targetJids) {
+        const jid = normalizeChannelJid(raw);
+        if (!jid) continue;
+        nextChannels[jid] = Boolean(params.enabled);
+      }
+    }
+    this.channelAutoReactConfig = {
+      ...this.channelAutoReactConfig,
+      reactToAllByDefault: Boolean(params.enabled),
+      channels: nextChannels,
+    };
+    await this.persistChannelAutoReactConfig();
+    void saveUserBotConfigPatch(this.ownerUid, {
+      channelAutoReactConfig: this.channelAutoReactConfig,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async handleChannelAutoReact(sock: WASocket, msg: WAMessage): Promise<void> {
+    const check = isReactableChannelPost(msg);
+    const jidFromKey = normalizeChannelJid(msg.key?.remoteJid);
+    if (jidFromKey) {
+      const tsSec = Number(msg.messageTimestamp || 0);
+      const lastPostAt =
+        Number.isFinite(tsSec) && tsSec > 0
+          ? new Date(tsSec * 1000).toISOString()
+          : new Date().toISOString();
+      const changed = this.recordFollowedChannel({
+        jid: jidFromKey,
+        lastPostAt,
+      });
+      if (changed) {
+        this.schedulePersistChannels();
+        // Lazy-fetch channel name/metadata once when a brand new channel posts
+        void sock
+          .newsletterMetadata('jid', jidFromKey)
+          .then((meta) => {
+            if (!meta) return;
+            const m = meta as {
+              name?: string;
+              subscribers?: number;
+              description?: string;
+              invite?: string;
+              thread_metadata?: {
+                name?: { text?: string };
+                description?: { text?: string };
+                subscribers_count?: string | number;
+                invite?: string;
+              };
+            };
+            const subsRaw = m.subscribers ?? m.thread_metadata?.subscribers_count;
+            const subsNum = subsRaw != null ? Number(subsRaw) : null;
+            if (
+              this.recordFollowedChannel({
+                jid: jidFromKey,
+                name: m.name || m.thread_metadata?.name?.text || undefined,
+                description:
+                  m.description || m.thread_metadata?.description?.text || undefined,
+                inviteCode: m.invite || m.thread_metadata?.invite || undefined,
+                subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+              })
+            ) {
+              this.schedulePersistChannels();
+              this.emitState();
+            }
+          })
+          .catch(() => undefined);
+        this.emitState();
+      }
+    }
+
+    if (!check.valid || !check.channelJid || !check.serverId) return;
+    if (!shouldAutoReactToChannel(this.channelAutoReactConfig, check.channelJid)) return;
+
+    const dedupeKey = `${check.channelJid}:${check.serverId}`;
+    if (this.autoReactedChannelKeys.has(dedupeKey)) return;
+    this.autoReactedChannelKeys.add(dedupeKey);
+    if (this.autoReactedChannelKeys.size > 1500) {
+      const oldest = this.autoReactedChannelKeys.values().next().value;
+      if (oldest) this.autoReactedChannelKeys.delete(oldest);
+    }
+
+    const emoji = pickChannelReactionEmoji(this.channelAutoReactConfig);
+    const channelName = this.channelMap.get(check.channelJid)?.name || check.channelJid;
+
+    // Gentle jitter delay so reactions look natural and avoid burst limits
+    const delayMs = 600 + Math.floor(Math.random() * 900);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (this.sock !== sock || !this.isSocketLive()) return;
+    // Re-check in case user exempted/disabled during the brief delay
+    if (!shouldAutoReactToChannel(this.channelAutoReactConfig, check.channelJid)) return;
+
+    try {
+      await sock.newsletterReactMessage(check.channelJid, check.serverId, emoji);
+      this.pushChannelAutoReactLog({
+        emoji,
+        channelJid: check.channelJid,
+        channelName,
+        serverId: check.serverId,
+        status: 'reacted',
+      });
+    } catch (err) {
+      this.pushChannelAutoReactLog({
+        emoji,
+        channelJid: check.channelJid,
+        channelName,
+        serverId: check.serverId,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Failed to react to channel post.',
+      });
+    }
+  }
+
   private pushTagAllLog(entry: Omit<TagAllLogEntry, 'id' | 'timestamp'>): void {
     const record: TagAllLogEntry = {
       ...entry,
@@ -5943,6 +6408,48 @@ export class BaileysManager {
     }
 
     try {
+      if (await fileExists(this.paths.CHANNEL_AUTO_REACT_CONFIG_PATH)) {
+        const rawChConfig = await fs.readFile(
+          this.paths.CHANNEL_AUTO_REACT_CONFIG_PATH,
+          'utf8'
+        );
+        this.channelAutoReactConfig = sanitizeChannelAutoReactConfig(
+          JSON.parse(rawChConfig)
+        );
+      }
+    } catch {
+      // Ignore corrupt channel auto-react config
+    }
+
+    try {
+      if (await fileExists(this.paths.CHANNELS_CACHE_PATH)) {
+        const rawChannels = await fs.readFile(this.paths.CHANNELS_CACHE_PATH, 'utf8');
+        const parsed = JSON.parse(rawChannels);
+        if (Array.isArray(parsed)) {
+          this.channelMap.clear();
+          for (const item of parsed) {
+            if (item && typeof item === 'object') {
+              const rec = item as Partial<FollowedChannelSummary>;
+              this.recordFollowedChannel({
+                jid: rec.jid,
+                name: rec.name,
+                subscribers: rec.subscribers,
+                pictureUrl: rec.pictureUrl,
+                description: rec.description,
+                inviteCode: rec.inviteCode,
+                muted: rec.muted,
+                lastPostAt: rec.lastPostAt,
+              });
+            }
+          }
+          this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+        }
+      }
+    } catch {
+      // Ignore corrupt channels cache
+    }
+
+    try {
       if (await fileExists(this.paths.ANTI_DELETE_CONFIG_PATH)) {
         const rawAd = await fs.readFile(this.paths.ANTI_DELETE_CONFIG_PATH, 'utf8');
         const parsedAd = JSON.parse(rawAd) as Partial<AntiDeleteConfig>;
@@ -6099,6 +6606,11 @@ export class BaileysManager {
           ...this.autoReactConfig,
           emojis: remoteUserConfig.autoReactEmojis,
         };
+      }
+      if (remoteUserConfig.channelAutoReactConfig) {
+        this.channelAutoReactConfig = sanitizeChannelAutoReactConfig(
+          remoteUserConfig.channelAutoReactConfig
+        );
       }
       if (remoteUserConfig.statusAutomationConfig) {
         this.statusAutomationConfig = sanitizeStatusAutomationConfig(

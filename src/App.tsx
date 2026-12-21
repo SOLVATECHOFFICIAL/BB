@@ -31,6 +31,10 @@ import {
 } from './utils/subscription';
 import { type AutoReactMode } from './utils/autoReact';
 import {
+  DEFAULT_CHANNEL_AUTO_REACT_CONFIG,
+  type ChannelAutoReactConfig,
+} from './utils/channelAutoReact';
+import {
   DEFAULT_HIDDEN_STATUS_STATE,
   DEFAULT_PENDING_STATUS_PROGRESS,
   DEFAULT_STATUS_AUTOMATION_CONFIG,
@@ -88,6 +92,10 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   groupsLoading: false,
   groupsLastUpdatedAt: null,
   autoReactLogs: [],
+  channels: [],
+  channelsLoading: false,
+  channelAutoReactConfig: { ...DEFAULT_CHANNEL_AUTO_REACT_CONFIG },
+  channelAutoReactLogs: [],
   tagAllLogs: [],
   antiDeleteConfig: { directChatsEnabled: false, groups: {} },
   antiDeleteLogs: [],
@@ -1332,6 +1340,105 @@ export default function App() {
     []
   );
 
+  const handleUpdateChannelAutoReact = useCallback(
+    async (patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/channel-auto-react', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update channel auto-react.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating channel auto-react.');
+      }
+    },
+    []
+  );
+
+  const handleUpdateChannelAutoReactChannel = useCallback(
+    async (jid: string, enabled: boolean): Promise<string | null> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/channel-auto-react/channel', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, enabled }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const message = data.error || 'Failed to update channel exemption.';
+          setWhatsappActionError(message);
+          return message;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return null;
+      } catch {
+        setServerOnline(false);
+        const message = 'Network error while updating channel exemption.';
+        setWhatsappActionError(message);
+        return message;
+      }
+    },
+    []
+  );
+
+  const handleBulkUpdateChannelAutoReact = useCallback(
+    async (params: { enabled: boolean; clearOverrides?: boolean }): Promise<string | null> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/channel-auto-react/bulk', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const message = data.error || 'Failed to update all channels.';
+          setWhatsappActionError(message);
+          return message;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return null;
+      } catch {
+        setServerOnline(false);
+        const message = 'Network error while updating channels.';
+        setWhatsappActionError(message);
+        return message;
+      }
+    },
+    []
+  );
+
+  const handleRefreshChannels = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/channels/refresh', {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to refresh followed channels.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while refreshing followed channels.');
+    }
+  }, []);
+
   const handleRefreshHiddenStatuses = useCallback(async () => {
     setWhatsappActionError(null);
     try {
@@ -2119,6 +2226,12 @@ export default function App() {
               statusAutomationConfig={whatsappState.statusAutomationConfig}
               statusAutomationLogs={whatsappState.statusAutomationLogs}
               statusHiddenState={whatsappState.statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE}
+              channels={whatsappState.channels ?? []}
+              channelsLoading={Boolean(whatsappState.channelsLoading)}
+              channelAutoReactConfig={
+                whatsappState.channelAutoReactConfig ?? DEFAULT_CHANNEL_AUTO_REACT_CONFIG
+              }
+              channelAutoReactLogs={whatsappState.channelAutoReactLogs ?? []}
               pendingStatuses={whatsappState.pendingStatuses}
               pendingStatusProcessing={whatsappState.pendingStatusProcessing}
               autoReplyConfig={whatsappState.autoReplyConfig}
@@ -2140,6 +2253,10 @@ export default function App() {
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
               onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
               onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
+              onUpdateChannelAutoReact={handleUpdateChannelAutoReact}
+              onUpdateChannelAutoReactChannel={handleUpdateChannelAutoReactChannel}
+              onBulkUpdateChannelAutoReact={handleBulkUpdateChannelAutoReact}
+              onRefreshChannels={handleRefreshChannels}
               onProcessPendingStatuses={handleProcessPendingStatuses}
               onStopPendingStatuses={handleStopPendingStatuses}
               onClearPendingStatuses={handleClearPendingStatuses}

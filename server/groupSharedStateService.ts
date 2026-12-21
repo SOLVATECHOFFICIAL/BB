@@ -17,6 +17,10 @@ import {
 } from '../src/utils/groupGreetings.ts';
 import { type AutoReactMode } from '../src/utils/autoReact.ts';
 import {
+  sanitizeChannelAutoReactConfig,
+  type ChannelAutoReactConfig,
+} from '../src/utils/channelAutoReact.ts';
+import {
   DEFAULT_STATUS_AUTOMATION_CONFIG,
   sanitizeExemptedHiddenJids,
   sanitizeStatusAutomationConfig,
@@ -52,6 +56,7 @@ export interface PersistedUserBotConfig {
   antiDeleteDirectEnabled?: boolean;
   antiEditDirectEnabled?: boolean;
   autoReactEmojis?: string[];
+  channelAutoReactConfig?: ChannelAutoReactConfig;
   statusAutomationConfig?: StatusAutomationConfig;
   statusHiddenExemptions?: string[];
   autoReplyConfig?: AutoReplyConfig;
@@ -788,6 +793,13 @@ export async function loadUserBotConfig(
         ? {
             autoReactEmojis: data.autoReactEmojis.filter(
               (v): v is string => typeof v === 'string'
+            ),
+          }
+        : {}),
+      ...(data.channelAutoReactConfig && typeof data.channelAutoReactConfig === 'object'
+        ? {
+            channelAutoReactConfig: sanitizeChannelAutoReactConfig(
+              data.channelAutoReactConfig
             ),
           }
         : {}),

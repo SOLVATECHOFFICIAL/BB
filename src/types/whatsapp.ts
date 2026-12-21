@@ -4,6 +4,11 @@ import {
   type AutoReactLogEntry,
   type WhatsAppGroupSummary,
 } from '../utils/autoReact';
+import {
+  type ChannelAutoReactConfig,
+  type ChannelAutoReactLogEntry,
+  type FollowedChannelSummary,
+} from '../utils/channelAutoReact';
 import { type TagAllLogEntry } from '../utils/tagAll';
 import {
   type AntiDeleteConfig,
@@ -164,6 +169,10 @@ export interface WhatsAppStateSnapshot {
   groupsLoading: boolean;
   groupsLastUpdatedAt: string | null;
   autoReactLogs: AutoReactLogEntry[];
+  channels: FollowedChannelSummary[];
+  channelsLoading: boolean;
+  channelAutoReactConfig: ChannelAutoReactConfig;
+  channelAutoReactLogs: ChannelAutoReactLogEntry[];
   tagAllLogs: TagAllLogEntry[];
   antiDeleteConfig: AntiDeleteConfig;
   antiDeleteLogs: AntiDeleteLogEntry[];
