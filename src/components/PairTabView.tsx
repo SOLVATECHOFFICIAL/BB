@@ -80,20 +80,24 @@ export function PairTabView({
     }
   }, [state.lastError]);
 
+  const isConfirmedPhoneUnlink =
+    state.failureCategory === 'auth_revoked' &&
+    Boolean(state.removedFromPhone);
+
   const hasValidReconnectableSession =
-    !state.removedFromPhone &&
+    !isConfirmedPhoneUnlink &&
     (Boolean(state.hasSavedSession) ||
       Boolean(state.hasEverConnected) ||
       Boolean(hasLocalSessionBackup) ||
       state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired'));
 
   // Never show Pair when Railway/server is offline or restoring saved session keys!
-  // Only show Pair when online and WhatsApp truly unlinked or no session exists anywhere.
+  // Only show Pair when online and WhatsApp truly unlinked (401 auth_revoked) or no session exists anywhere.
   const showPairMode =
     serverOnline &&
     !restoringSessionBackup &&
     !isReallyConnected &&
-    (state.removedFromPhone ||
+    (isConfirmedPhoneUnlink ||
       !hasValidReconnectableSession ||
       state.status === 'qr' ||
       state.status === 'pairing');
@@ -334,9 +338,20 @@ export function PairTabView({
           </div>
         )}
 
-        {/* Saved session present — Reconnect + Refresh only */}
+        {/* Saved session present — automatic background recovery + manual controls */}
         {serverOnline && !restoringSessionBackup && !isReallyConnected && !showPairMode && (
           <div className="space-y-3.5" data-testid="reconnect-flow-panel">
+            <div className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 p-3.5 flex items-start gap-2.5">
+              <RefreshCw className="w-4 h-4 text-[#C4B5FD] animate-spin shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-white">
+                  Reconnecting your saved session automatically
+                </p>
+                <p className="text-[11px] text-zinc-300 mt-0.5 leading-relaxed">
+                  No need to pair again — PHANTOM is restoring your saved WhatsApp link in the background.
+                </p>
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"

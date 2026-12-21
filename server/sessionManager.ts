@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { BaileysManager } from './baileysManager.ts';
-import type { SessionBackupService } from './sessionBackupService.ts';
+import {
+  isSessionEffectivelyRevoked,
+  type SessionBackupService,
+} from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
 import { createNotification, sendPushOnlyToUser } from './notificationService.ts';
 import {
@@ -207,6 +210,24 @@ export class MultiCustomerSessionManager {
     return isEncryptionConfigured() || this.sessionBackups.getProviderKind() === 'mock';
   }
 
+  private hasRecoverableMeta(
+    meta:
+      | {
+          sessionRevoked?: boolean;
+          revokedReason?: string | null;
+          backupVersion?: number;
+          latestObjectKey?: string | null;
+          objectKey?: string | null;
+        }
+      | null
+      | undefined
+  ): boolean {
+    if (!meta || isSessionEffectivelyRevoked(meta)) return false;
+    return Boolean(
+      (meta.backupVersion ?? 0) > 0 || meta.latestObjectKey || meta.objectKey
+    );
+  }
+
   private async tryRestoreFromR2(
     uid: string,
     authDir: string
@@ -220,11 +241,11 @@ export class MultiCustomerSessionManager {
       });
       return null;
     });
-    if (meta?.sessionRevoked) {
+    if (isSessionEffectivelyRevoked(meta)) {
       return {
         outcome: 'revoked',
         reason:
-          meta.revokedReason ||
+          meta?.revokedReason ||
           'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
       };
     }
@@ -248,6 +269,9 @@ export class MultiCustomerSessionManager {
           targetDir: authDir,
         });
         if (result.restored) {
+          if (meta?.sessionRevoked) {
+            void this.sessionBackups.clearSessionRevoked(uid).catch(() => undefined);
+          }
           console.log('[session-manager] restored session from cloud storage:', {
             uid,
             version: result.version,
@@ -384,6 +408,8 @@ export class MultiCustomerSessionManager {
         // Persist revocation / clear revocation strictly scoped to this customer UID
         worker.setSessionLifecycleListener?.({
           onRevoked: (reason) => {
+            this.cachedRevokedUids.add(safeUid);
+            this.cachedDiscoveredUids.delete(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.markSessionRevoked(safeUid, reason).catch((err) => {
                 console.warn('[session-manager] failed to persist session revocation:', {
@@ -410,6 +436,8 @@ export class MultiCustomerSessionManager {
           },
           onConnected: () => {
             this.reconnectionQueue.markSuccess(safeUid);
+            this.cachedRevokedUids.delete(safeUid);
+            this.cachedDiscoveredUids.add(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
               if (
@@ -515,7 +543,7 @@ export class MultiCustomerSessionManager {
       if (snap.socketLive && snap.status === 'connected') {
         return true;
       }
-      if (snap.removedFromPhone) {
+      if (snap.removedFromPhone && snap.failureCategory === 'auth_revoked') {
         return false;
       }
       const hasLocalReg = existing.worker.hasLocalRegisteredCreds
@@ -523,7 +551,10 @@ export class MultiCustomerSessionManager {
         : snap.hasSavedSession;
       if (!hasLocalReg && this.sessionBackups) {
         const meta = await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null);
-        if (!meta || meta.sessionRevoked || meta.backupVersion <= 0) {
+        if (isSessionEffectivelyRevoked(meta)) {
+          return false;
+        }
+        if (!this.hasRecoverableMeta(meta)) {
           return false;
         }
       } else if (!hasLocalReg && !snap.hasSavedSession) {
@@ -550,8 +581,8 @@ export class MultiCustomerSessionManager {
     const meta = this.sessionBackups
       ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
       : null;
-    if (meta?.sessionRevoked) return false;
-    const hasCloudBackup = Boolean(meta && !meta.sessionRevoked && meta.backupVersion > 0);
+    if (isSessionEffectivelyRevoked(meta)) return false;
+    const hasCloudBackup = this.hasRecoverableMeta(meta);
     if (!hasLocal && !hasCloudBackup) {
       return false;
     }
@@ -594,14 +625,14 @@ export class MultiCustomerSessionManager {
       ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
       : null;
 
-    if (meta?.sessionRevoked) {
+    if (isSessionEffectivelyRevoked(meta)) {
       return { allowed: true, reason: 'session_revoked' };
     }
 
     const existingEntry = this.workers.get(safeUid);
     if (existingEntry) {
       const snap = existingEntry.worker.getSnapshot();
-      if (snap.removedFromPhone) {
+      if (snap.removedFromPhone && snap.failureCategory === 'auth_revoked') {
         return { allowed: true, reason: 'session_revoked' };
       }
       if (snap.socketLive || snap.status === 'connected') {
@@ -669,41 +700,64 @@ export class MultiCustomerSessionManager {
       ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
       : null;
 
-    if (meta?.sessionRevoked) {
+    if (isSessionEffectivelyRevoked(meta)) {
       const worker = await this.getOrCreateWorker(safeUid);
       const reason =
-        meta.revokedReason ||
-        'WhatsApp disconnected. Please pair again.';
+        meta?.revokedReason ||
+        'WhatsApp unlinked this device from your phone. Pair again to reconnect.';
       worker.markRevokedFromMetadata?.(reason);
       throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
     }
 
     const worker = await this.getOrCreateWorker(safeUid);
-    const snap = worker.getSnapshot();
     const authDir = worker.getAuthDir();
-    const hasLocalReg = worker.hasLocalRegisteredCreds
+    let hasLocalReg = worker.hasLocalRegisteredCreds
       ? await worker.hasLocalRegisteredCreds()
       : await this.hasLocalRegisteredCredsFile(authDir);
+    let restoredFromCloud = false;
 
-    // Always attempt R2 restore when local credentials are missing/unregistered
-    if (!hasLocalReg && this.sessionBackups) {
-      if (isEncryptionConfigured() || this.sessionBackups.getProviderKind() === 'mock') {
-        try {
-          const restored = await this.sessionBackups.restoreSessionToDir({
-            actorUid: safeUid,
-            targetUid: safeUid,
-            sessionId: 'primary',
-            targetDir: authDir,
-          });
-          if (!restored.restored && restored.reason === 'SESSION_REVOKED') {
-            const reason = 'WhatsApp disconnected. Please pair again.';
-            worker.markRevokedFromMetadata?.(reason);
-            throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
+    // Always attempt R2/B2 restore when local credentials are missing/unregistered
+    if (!hasLocalReg && this.sessionBackups && this.isCloudBackupReady()) {
+      try {
+        const restored = await this.sessionBackups.restoreSessionToDir({
+          actorUid: safeUid,
+          targetUid: safeUid,
+          sessionId: 'primary',
+          targetDir: authDir,
+        });
+        if (restored.restored) {
+          restoredFromCloud = true;
+          hasLocalReg = true;
+          if (meta?.sessionRevoked) {
+            void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
           }
-        } catch (err) {
-          if (err instanceof WorkerManagerError) throw err;
-          // Continue to worker.reconnect() so archived local sessions are still tried
+        } else if (restored.reason === 'SESSION_REVOKED') {
+          const reason =
+            'WhatsApp unlinked this device from your phone. Pair again to reconnect.';
+          worker.markRevokedFromMetadata?.(reason);
+          throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
         }
+      } catch (err) {
+        if (err instanceof WorkerManagerError) throw err;
+        // Continue so local archives are still attempted
+      }
+    }
+
+    // If cloud just restored fresh registered keys, force-reconnect cleanly and clear any stale error flag
+    if (restoredFromCloud && worker.forceReconnectWithAuthOnDisk) {
+      return await worker.forceReconnectWithAuthOnDisk();
+    }
+
+    // If local disk has no registered creds and cloud didn't restore any, avoid marking removedFromPhone
+    if (!hasLocalReg) {
+      const snap = worker.getSnapshot();
+      const hasArchive = snap.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired');
+      if (!hasArchive) {
+        throw new WorkerManagerError(
+          503,
+          'BACKUP_UNAVAILABLE',
+          'Saved session keys are not on the server yet. Waiting for automatic restore.'
+        );
       }
     }
 
@@ -711,8 +765,8 @@ export class MultiCustomerSessionManager {
     try {
       return await worker.reconnect();
     } catch (firstErr) {
-      // If active creds failed and R2 backup exists, force one restore attempt and retry
-      if (this.sessionBackups && (isEncryptionConfigured() || this.sessionBackups.getProviderKind() === 'mock')) {
+      // If active creds failed and R2/B2 backup exists, force one restore attempt and retry
+      if (this.sessionBackups && this.isCloudBackupReady()) {
         try {
           const restored = await this.sessionBackups.restoreSessionToDir({
             actorUid: safeUid,
@@ -721,23 +775,23 @@ export class MultiCustomerSessionManager {
             targetDir: authDir,
           });
           if (restored.restored) {
+            if (meta?.sessionRevoked) {
+              void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+            }
+            if (worker.forceReconnectWithAuthOnDisk) {
+              return await worker.forceReconnectWithAuthOnDisk();
+            }
             return await worker.reconnect();
           }
           if (restored.reason === 'SESSION_REVOKED') {
-            const reason = 'WhatsApp disconnected. Please pair again.';
+            const reason =
+              'WhatsApp unlinked this device from your phone. Pair again to reconnect.';
             worker.markRevokedFromMetadata?.(reason);
             throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
           }
         } catch (restoreErr) {
           if (restoreErr instanceof WorkerManagerError) throw restoreErr;
         }
-      }
-      if (snap.removedFromPhone) {
-        throw new WorkerManagerError(
-          409,
-          'SESSION_REVOKED',
-          'WhatsApp disconnected. Please pair again.'
-        );
       }
       throw firstErr;
     }
@@ -761,11 +815,11 @@ export class MultiCustomerSessionManager {
     const meta = this.sessionBackups
       ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
       : null;
-    if (meta?.sessionRevoked) {
+    if (isSessionEffectivelyRevoked(meta)) {
       throw new WorkerManagerError(
         409,
         'SESSION_REVOKED',
-        meta.revokedReason ||
+        meta?.revokedReason ||
           'WhatsApp unlinked this device from your phone. Pair again to reconnect.'
       );
     }
@@ -850,6 +904,10 @@ export class MultiCustomerSessionManager {
           });
       }
 
+      if (meta?.sessionRevoked && this.sessionBackups) {
+        void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+      }
+
       const worker = await this.getOrCreateWorker(safeUid);
       this.reconnectionQueue.remove(safeUid);
       if (worker.forceReconnectWithAuthOnDisk) {
@@ -860,14 +918,34 @@ export class MultiCustomerSessionManager {
   }
 
   private autoReconnectInFlight = false;
+  private lastDiscoveryAtMs = 0;
+  private cachedDiscoveredUids = new Set<string>();
+  private cachedRevokedUids = new Set<string>();
+  private cachedMetaByUid = new Map<
+    string,
+    {
+      uid: string;
+      sessionRevoked?: boolean;
+      revokedReason?: string | null;
+      backupVersion?: number;
+      latestObjectKey?: string | null;
+      objectKey?: string | null;
+    }
+  >();
+  private static readonly DISCOVERY_CACHE_TTL_MS = 30 * 60_000;
 
   /**
    * Discovers saved non-revoked customer sessions across both Firestore/R2 metadata
    * and local disk namespaces, then reconnects any disconnected bot in the background
    * as long as its license is active and account is not suspended.
+   *
+   * Quota-safe for 300+ users: metadata & storage prefix discovery run once on startup
+   * and then at most every 30 minutes (instead of every 30s sweep), and reconnection
+   * backoff is checked BEFORE calling canReconnectUid().
    */
   public async autoReconnectSavedSessions(
-    canReconnectUid?: (uid: string) => Promise<boolean>
+    canReconnectUid?: (uid: string) => Promise<boolean>,
+    options?: { forceDiscovery?: boolean }
   ): Promise<{ checked: number; reconnected: number; skipped: number }> {
     if (this.shuttingDown || this.autoReconnectInFlight) {
       return { checked: 0, reconnected: 0, skipped: 0 };
@@ -878,22 +956,60 @@ export class MultiCustomerSessionManager {
     let skipped = 0;
 
     try {
-      const candidateUids = new Set<string>();
-      const revokedUids = new Set<string>();
+      const nowMs = Date.now();
+      const shouldRefreshDiscovery =
+        Boolean(options?.forceDiscovery) ||
+        this.lastDiscoveryAtMs === 0 ||
+        nowMs - this.lastDiscoveryAtMs >= MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS;
 
-      if (this.sessionBackups) {
+      if (shouldRefreshDiscovery && this.sessionBackups) {
+        const nextDiscovered = new Set<string>();
+        const nextRevoked = new Set<string>();
+        const nextMetaByUid = new Map<
+          string,
+          {
+            uid: string;
+            sessionRevoked?: boolean;
+            revokedReason?: string | null;
+            backupVersion?: number;
+            latestObjectKey?: string | null;
+            objectKey?: string | null;
+          }
+        >();
+
         const allMeta = await this.sessionBackups.listAllSessionMetadata().catch(() => []);
         for (const meta of allMeta) {
           if (!meta?.uid) continue;
-          if (meta.sessionRevoked) {
-            revokedUids.add(meta.uid);
+          nextMetaByUid.set(meta.uid, meta);
+          if (isSessionEffectivelyRevoked(meta)) {
+            nextRevoked.add(meta.uid);
             continue;
           }
-          if (meta.backupVersion > 0) {
-            candidateUids.add(meta.uid);
+          if (this.hasRecoverableMeta(meta)) {
+            nextDiscovered.add(meta.uid);
           }
         }
+        // Also scan storage prefixes once per discovery window for any orphaned backups
+        if (
+          this.isCloudBackupReady() &&
+          typeof this.sessionBackups.listBackupUidsFromStorage === 'function'
+        ) {
+          const storageUids = await this.sessionBackups.listBackupUidsFromStorage().catch(() => []);
+          for (const uid of storageUids) {
+            if (!nextRevoked.has(uid)) {
+              nextDiscovered.add(uid);
+            }
+          }
+        }
+
+        this.cachedDiscoveredUids = nextDiscovered;
+        this.cachedRevokedUids = nextRevoked;
+        this.cachedMetaByUid = nextMetaByUid;
+        this.lastDiscoveryAtMs = nowMs;
       }
+
+      const candidateUids = new Set<string>(this.cachedDiscoveredUids);
+      const revokedUids = this.cachedRevokedUids;
 
       try {
         const entries = await fs.readdir(this.baseRootDir, { withFileTypes: true });
@@ -937,25 +1053,28 @@ export class MultiCustomerSessionManager {
             snap.status === 'connecting' ||
             snap.status === 'qr' ||
             snap.status === 'pairing' ||
-            snap.removedFromPhone
+            (snap.removedFromPhone && snap.failureCategory === 'auth_revoked')
           ) {
             skipped += 1;
             return;
           }
         }
 
+        // Check backoff BEFORE hitting Firestore via canReconnectUid()
+        if (!this.reconnectionQueue.isDue(uid)) {
+          skipped += 1;
+          return;
+        }
+
         if (canReconnectUid) {
           const eligible = await canReconnectUid(uid).catch(() => false);
           if (!eligible) {
+            this.reconnectionQueue.markFailure(uid, 'Not eligible for auto-reconnect', 'licence_expired');
             skipped += 1;
             return;
           }
         }
 
-        if (!this.reconnectionQueue.isDue(uid)) {
-          skipped += 1;
-          return;
-        }
         if (!this.reconnectionQueue.markInFlight(uid)) {
           skipped += 1;
           return;
@@ -965,13 +1084,21 @@ export class MultiCustomerSessionManager {
           if (!existing) {
             const authDir = this.getCustomerAuthDir(uid);
             const hasLocal = await this.hasLocalRegisteredCredsFile(authDir);
-            const hasMeta = this.sessionBackups
-              ? await this.sessionBackups
-                  .getSessionMetadata(uid)
-                  .then((m) => Boolean(m && !m.sessionRevoked && m.backupVersion > 0))
-                  .catch(() => false)
-              : false;
-            if (!hasLocal && !hasMeta) {
+            const cachedMeta = this.cachedMetaByUid.get(uid);
+            const meta =
+              cachedMeta !== undefined
+                ? cachedMeta
+                : this.sessionBackups && !this.cachedDiscoveredUids.has(uid)
+                ? await this.sessionBackups.getSessionMetadata(uid).catch(() => null)
+                : null;
+            if (isSessionEffectivelyRevoked(meta)) {
+              this.cachedRevokedUids.add(uid);
+              this.reconnectionQueue.releaseInFlight(uid);
+              skipped += 1;
+              return;
+            }
+            const hasMeta = this.hasRecoverableMeta(meta);
+            if (!hasLocal && !hasMeta && !this.isCloudBackupReady()) {
               this.reconnectionQueue.releaseInFlight(uid);
               skipped += 1;
               return;
@@ -984,8 +1111,12 @@ export class MultiCustomerSessionManager {
           const msg = err instanceof Error ? err.message : 'Auto-reconnect failed';
           const isRevoked =
             err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED';
+          const isMissingBackup =
+            err instanceof WorkerManagerError && err.code === 'BACKUP_UNAVAILABLE';
           if (isRevoked) {
             this.reconnectionQueue.remove(uid);
+          } else if (isMissingBackup) {
+            this.reconnectionQueue.markFailure(uid, msg, 'backup_unavailable');
           } else {
             this.reconnectionQueue.markFailure(uid, msg, 'network_interruption');
           }

@@ -61,6 +61,23 @@ export interface SessionMetadataStore {
   releaseLease(uid: string, workerId: string): Promise<void>;
 }
 
+/**
+ * Older versions of refreshGroups() wrote this exact generic string to sessionRevoked
+ * on transient auth/network errors even when WhatsApp Linked Devices remained linked.
+ * Real WhatsApp HTTP 401 loggedOut writes a distinct message mentioning 401/unlinked/logged out.
+ */
+export function isLegacyFalseRevocationReason(reason?: string | null): boolean {
+  if (!reason) return false;
+  return reason.trim() === 'WhatsApp disconnected. Please pair again.';
+}
+
+export function isSessionEffectivelyRevoked(
+  meta?: Pick<SessionBackupMetadata, 'sessionRevoked' | 'revokedReason'> | null
+): boolean {
+  if (!meta?.sessionRevoked) return false;
+  return !isLegacyFalseRevocationReason(meta.revokedReason);
+}
+
 function createEmptyMetadata(
   uid: string,
   sessionId: string,
@@ -610,6 +627,36 @@ export class SessionBackupService {
   }
 
   /**
+   * Scans the configured object storage bucket under `sessions/` to discover any
+   * backed-up customer UIDs whose Firestore metadata doc may be missing or stale
+   * (e.g., if a container restarted before metadata finalized).
+   */
+  public async listBackupUidsFromStorage(maxObjects = 500): Promise<string[]> {
+    if (!this.provider.configured) return [];
+    try {
+      const objects = await this.provider.listObjects('sessions/');
+      const uids = new Set<string>();
+      for (const obj of objects.slice(0, maxObjects)) {
+        const parts = obj.key.split('/');
+        if (parts.length < 3 || parts[0] !== 'sessions') continue;
+        const rawUid = parts[1];
+        if (!rawUid) continue;
+        try {
+          uids.add(assertValidUid(rawUid));
+        } catch {
+          // Skip unexpected storage keys
+        }
+      }
+      return Array.from(uids);
+    } catch (err) {
+      console.warn('[session-backup] failed to list storage prefixes for discovery:', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  }
+
+  /**
    * Marks a customer's saved session metadata as revoked (e.g., manual logout
    * or removal from WhatsApp Linked Devices) while preserving historical records
    * and backups for auditability.
@@ -1036,67 +1083,129 @@ export class SessionBackupService {
 
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
     const metadata = await this.metadataStore.get(safeTarget);
-    const candidateKey =
-      params.objectKey ||
-      metadata?.latestObjectKey ||
-      metadata?.objectKey ||
-      buildLatestObjectKey(safeTarget, safeSession);
-
-    const safeKey = assertKeyOwnedByUid(candidateKey, safeTarget);
-    const stored = await this.provider.getObject(safeKey);
-    if (!stored) return null;
-
-    let envelope: unknown;
-    try {
-      envelope = JSON.parse(stored.body.toString('utf8'));
-    } catch {
-      throw new SessionStorageHttpError(
-        500,
-        'CORRUPTED_BACKUP',
-        'Stored session backup is corrupted and cannot be parsed.'
-      );
-    }
-
-    const keyRing = this.loadKeyRingOrThrow();
-    let plaintext: Buffer;
-    try {
-      plaintext = decryptSessionEnvelope({
-        envelope,
-        uid: safeTarget,
-        sessionId: metadata?.sessionId || safeSession,
-        keyRing,
-      });
-    } catch (err) {
-      const code = err instanceof SessionEncryptionError ? err.code : 'DECRYPTION_FAILED';
-      const msg = err instanceof Error ? err.message : 'Failed to decrypt session backup.';
-      throw new SessionStorageHttpError(500, code, msg);
-    }
-
-    let parsedBundle: unknown;
-    try {
-      parsedBundle = JSON.parse(plaintext.toString('utf8'));
-    } catch {
-      throw new SessionStorageHttpError(
-        500,
-        'CORRUPTED_BACKUP',
-        'Decrypted session backup payload is invalid JSON.'
-      );
-    }
-
-    const validated = validateSessionBundlePayload(
-      parsedBundle,
-      safeTarget,
-      metadata?.sessionId || safeSession
-    );
-    if (!validated.valid) {
-      throw new SessionStorageHttpError(500, 'INVALID_SESSION_BUNDLE', validated.error);
-    }
-
-    return {
-      bundle: validated.payload,
-      objectKey: safeKey,
-      version: metadata?.backupVersion || 1,
+    const candidateKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    const addCandidate = (key?: string | null) => {
+      if (!key) return;
+      try {
+        const safeKey = assertKeyOwnedByUid(key, safeTarget);
+        if (!seenKeys.has(safeKey)) {
+          seenKeys.add(safeKey);
+          candidateKeys.push(safeKey);
+        }
+      } catch {
+        // Ignore invalid or foreign keys
+      }
     };
+
+    addCandidate(params.objectKey);
+    addCandidate(metadata?.latestObjectKey);
+    addCandidate(metadata?.objectKey);
+    addCandidate(buildLatestObjectKey(safeTarget, safeSession));
+
+    const tryDecryptKey = async (
+      safeKey: string
+    ): Promise<{ bundle: SessionBundlePayload; objectKey: string; version: number } | null> => {
+      const stored = await this.provider.getObject(safeKey);
+      if (!stored) return null;
+
+      let envelope: unknown;
+      try {
+        envelope = JSON.parse(stored.body.toString('utf8'));
+      } catch {
+        throw new SessionStorageHttpError(
+          500,
+          'CORRUPTED_BACKUP',
+          'Stored session backup is corrupted and cannot be parsed.'
+        );
+      }
+
+      const keyRing = this.loadKeyRingOrThrow();
+      let plaintext: Buffer;
+      try {
+        plaintext = decryptSessionEnvelope({
+          envelope,
+          uid: safeTarget,
+          sessionId: metadata?.sessionId || safeSession,
+          keyRing,
+        });
+      } catch (err) {
+        const code = err instanceof SessionEncryptionError ? err.code : 'DECRYPTION_FAILED';
+        const msg = err instanceof Error ? err.message : 'Failed to decrypt session backup.';
+        throw new SessionStorageHttpError(500, code, msg);
+      }
+
+      let parsedBundle: unknown;
+      try {
+        parsedBundle = JSON.parse(plaintext.toString('utf8'));
+      } catch {
+        throw new SessionStorageHttpError(
+          500,
+          'CORRUPTED_BACKUP',
+          'Decrypted session backup payload is invalid JSON.'
+        );
+      }
+
+      const validated = validateSessionBundlePayload(
+        parsedBundle,
+        safeTarget,
+        metadata?.sessionId || safeSession
+      );
+      if (!validated.valid) {
+        throw new SessionStorageHttpError(500, 'INVALID_SESSION_BUNDLE', validated.error);
+      }
+
+      const versionMatch = safeKey.match(/\/v(\d+)\.enc\.json$/i);
+      const parsedVersion = versionMatch ? Number(versionMatch[1]) : 0;
+      return {
+        bundle: validated.payload,
+        objectKey: safeKey,
+        version: parsedVersion || metadata?.backupVersion || 1,
+      };
+    };
+
+    let lastDecryptError: SessionStorageHttpError | null = null;
+    for (const key of candidateKeys) {
+      try {
+        const found = await tryDecryptKey(key);
+        if (found) return found;
+      } catch (err) {
+        if (err instanceof SessionStorageHttpError) {
+          lastDecryptError = err;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // Fallback: scan versioned backups newest-first if latest.enc.json was missing or corrupt
+    if (!params.objectKey) {
+      const versionPrefix = assertKeyOwnedByUid(`sessions/${safeTarget}/${safeSession}/v`, safeTarget);
+      const versionObjs = await this.provider.listObjects(versionPrefix).catch(() => []);
+      const newestFirst = [...versionObjs].sort((a, b) => {
+        const aVer = Number(a.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+        const bVer = Number(b.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+        if (bVer !== aVer) return bVer - aVer;
+        return b.key.localeCompare(a.key);
+      });
+      for (const obj of newestFirst) {
+        if (seenKeys.has(obj.key)) continue;
+        try {
+          const safeKey = assertKeyOwnedByUid(obj.key, safeTarget);
+          const found = await tryDecryptKey(safeKey);
+          if (found) return found;
+        } catch (err) {
+          if (err instanceof SessionStorageHttpError) {
+            lastDecryptError = err;
+          }
+        }
+      }
+    }
+
+    if (lastDecryptError) {
+      throw lastDecryptError;
+    }
+    return null;
   }
 
   /**
@@ -1122,7 +1231,7 @@ export class SessionBackupService {
     this.assertStorageReadyForProduction();
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
     const preMeta = await this.metadataStore.get(safeTarget);
-    if (preMeta?.sessionRevoked) {
+    if (isSessionEffectivelyRevoked(preMeta)) {
       return {
         restored: false,
         reason: 'SESSION_REVOKED',

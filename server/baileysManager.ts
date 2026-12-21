@@ -704,15 +704,18 @@ export class BaileysManager {
   }
 
   public markRevokedFromMetadata(reason?: string | null): void {
+    const detail =
+      reason?.trim() ||
+      'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing below using your registered phone number or QR code.';
     this.hasSavedSession = false;
     this.removedFromPhone = true;
     this.status = 'disconnected';
+    this.failureCategory = 'auth_revoked';
+    this.disconnectReason = detail;
     this.pairingCode = null;
     this.pairingTargetPhone = null;
     this.pairingConfirmedByServer = false;
-    this.lastError =
-      reason?.trim() ||
-      'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing below using your registered phone number or QR code.';
+    this.lastError = detail;
     this.emitState();
   }
 
@@ -3019,9 +3022,14 @@ export class BaileysManager {
           this.failedArchiveIds.add(candidate.id);
         }
       }
+      // Missing local creds on an ephemeral server disk does NOT mean WhatsApp unlinked the phone!
+      // Only a genuine HTTP 401 loggedOut event in connection.update sets removedFromPhone = true.
       this.hasSavedSession = false;
-      this.removedFromPhone = true;
-      this.lastError = 'WhatsApp disconnected. Please pair again.';
+      this.failureCategory = 'backup_unavailable';
+      this.disconnectReason =
+        'Session keys are not loaded on the server yet. Waiting for automatic restore.';
+      this.lastError =
+        'Saved session keys are not on the server yet. Waiting to restore automatically...';
       this.status = 'disconnected';
       this.emitState();
       throw new Error(this.lastError);
@@ -5047,13 +5055,12 @@ export class BaileysManager {
         /logged out|connection closed.*401|not authorized/i.test(errMsg);
       if (looksUnlinked) {
         this.groupFetchAuthFailCount += 1;
-        if (this.groupFetchAuthFailCount >= 2) {
-          this.removedFromPhone = true;
-          this.hasSavedSession = false;
-          this.status = 'disconnected';
-          this.lastError = 'WhatsApp disconnected. Please pair again.';
-          this.sessionLifecycleListener?.onRevoked?.(this.lastError);
-        }
+        this.lastError =
+          'Temporary WhatsApp sync error while loading groups. Keeping your session active and retrying.';
+        this.failureCategory = 'network_interruption';
+        this.disconnectReason = errMsg;
+        // Never permanently revoke a session or mark removedFromPhone from a group fetch error;
+        // only WhatsApp's authoritative HTTP 401 loggedOut connection close event may revoke keys.
       } else {
         this.lastError = errMsg;
       }

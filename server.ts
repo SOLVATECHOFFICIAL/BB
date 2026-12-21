@@ -79,6 +79,7 @@ import {
 import {
   SessionStorageHttpError,
   getSessionBackupService,
+  isSessionEffectivelyRevoked,
   readBaileysAuthBundleFromDir,
 } from './server/sessionBackupService.ts';
 import { getStorageConfigStatus, getStorageMetrics } from './server/r2StorageProvider.ts';
@@ -1452,7 +1453,7 @@ async function bootstrap() {
     try {
       const uid = req.authUser!.uid;
       const meta = await sessionBackups.getSessionMetadata(uid).catch(() => null);
-      if (meta?.sessionRevoked) {
+      if (isSessionEffectivelyRevoked(meta)) {
         res.status(409).json({
           ok: false,
           code: 'SESSION_REVOKED',
@@ -1527,7 +1528,7 @@ async function bootstrap() {
     }
     try {
       const meta = await sessionBackups.getSessionMetadata(req.authUser!.uid).catch(() => null);
-      if (meta?.sessionRevoked) {
+      if (meta?.sessionRevoked && isSessionEffectivelyRevoked(meta)) {
         res.status(409).json({
           code: 'SESSION_REVOKED',
           error:

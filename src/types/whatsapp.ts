@@ -249,7 +249,13 @@ export function getConnectionSummary(
   if (state.failureCategory === 'licence_expired') {
     return { label: 'Licence Expired', tone: 'error' };
   }
-  if (state.removedFromPhone || state.failureCategory === 'auth_revoked') {
+  if (
+    state.failureCategory === 'auth_revoked' ||
+    (state.removedFromPhone &&
+      state.failureCategory !== 'none' &&
+      state.failureCategory !== 'backup_unavailable' &&
+      state.failureCategory !== 'network_interruption')
+  ) {
     return { label: 'Unlinked — Re-pair Needed', tone: 'error' };
   }
   if (state.failureCategory === 'backup_unavailable') {

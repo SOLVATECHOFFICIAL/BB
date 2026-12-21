@@ -587,12 +587,19 @@ export default function App() {
     };
   }, [user?.uid]);
 
-  // Clear browser session vault ONLY on genuine WhatsApp 401 unlink (removedFromPhone)
+  const isConfirmedPhoneUnlink =
+    whatsappState.removedFromPhone &&
+    whatsappState.failureCategory === 'auth_revoked' &&
+    /401|loggedOut|unlinked this device|removed from linked devices/i.test(
+      `${whatsappState.disconnectReason || ''} ${whatsappState.lastError || ''}`
+    );
+
+  // Clear browser session vault ONLY on a genuine, confirmed WhatsApp 401 unlink
   useEffect(() => {
-    if (!user?.uid || !whatsappState.removedFromPhone) return;
+    if (!user?.uid || !isConfirmedPhoneUnlink) return;
     setBrowserVaultRecord(null);
     void clearBrowserSessionVault(user.uid);
-  }, [user?.uid, whatsappState.removedFromPhone]);
+  }, [user?.uid, isConfirmedPhoneUnlink]);
 
   // When server/Railway goes offline, keep polling every 6s (and on browser 'online' event)
   // so the website immediately detects recovery and hands session keys back automatically.
@@ -700,7 +707,7 @@ export default function App() {
       effectivelySuspended ||
       !licenseActive ||
       Boolean(licenseNotice) ||
-      whatsappState.removedFromPhone ||
+      isConfirmedPhoneUnlink ||
       whatsappState.socketLive ||
       whatsappState.status === 'connected' ||
       whatsappState.status === 'connecting' ||
@@ -711,11 +718,11 @@ export default function App() {
     }
     const uid = user.uid;
     const now = Date.now();
-    if (vaultRestoreInFlightRef.current || now - lastAutoReconnectAtRef.current < 15_000) {
+    if (vaultRestoreInFlightRef.current || now - lastAutoReconnectAtRef.current < 8_000) {
       return;
     }
 
-    // Case 1: Railway came back with an empty disk, and our browser holds the keys -> give them back!
+    // Case 1: Railway came back with an empty disk, and our browser holds the keys -> give them back automatically!
     if (!whatsappState.hasSavedSession && browserVaultRecord?.bundle && browserVaultRecord.uid === uid) {
       vaultRestoreInFlightRef.current = true;
       lastAutoReconnectAtRef.current = now;
@@ -731,8 +738,16 @@ export default function App() {
             const next = (await res.json()) as WhatsAppStateSnapshot;
             setWhatsappState(next);
           } else if (res.status === 409) {
-            const errData = (await res.json().catch(() => ({}))) as { code?: string };
-            if (errData.code === 'SESSION_REVOKED') {
+            const errData = (await res.json().catch(() => ({}))) as {
+              code?: string;
+              error?: string;
+            };
+            if (
+              errData.code === 'SESSION_REVOKED' &&
+              /401|loggedOut|unlinked this device|removed from linked devices/i.test(
+                errData.error || ''
+              )
+            ) {
               setBrowserVaultRecord(null);
               void clearBrowserSessionVault(uid);
             }
@@ -747,8 +762,11 @@ export default function App() {
       return;
     }
 
-    // Case 2: Server has saved creds on disk but socket is disconnected -> force reconnect!
-    if (whatsappState.hasSavedSession && whatsappState.status === 'disconnected') {
+    // Case 2: Server has saved creds (or previously connected session) and socket is disconnected -> auto-reconnect!
+    if (
+      (whatsappState.hasSavedSession || whatsappState.hasEverConnected) &&
+      (whatsappState.status === 'disconnected' || whatsappState.status === 'error')
+    ) {
       lastAutoReconnectAtRef.current = now;
       void (async () => {
         try {
@@ -770,10 +788,11 @@ export default function App() {
     subscriptionStatus,
     effectivelySuspended,
     licenseNotice,
-    whatsappState.removedFromPhone,
+    isConfirmedPhoneUnlink,
     whatsappState.socketLive,
     whatsappState.status,
     whatsappState.hasSavedSession,
+    whatsappState.hasEverConnected,
     browserVaultRecord,
     apiFetch,
   ]);
