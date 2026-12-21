@@ -506,7 +506,7 @@ export class SessionBackupService {
     this.metadataStore = options.metadataStore;
     this.keyRingLoader = options.keyRingLoader ?? (() => loadEncryptionKeyRing());
     this.workerId = options.workerId || `phantom-worker-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
-    this.debounceMs = options.debounceMs ?? 15_000;
+    this.debounceMs = options.debounceMs ?? 2_000;
     this.maxRetainedVersions = Math.max(1, options.maxRetainedVersions ?? 3);
     this.leaseTtlMs = Math.max(10_000, options.leaseTtlMs ?? 45_000);
   }

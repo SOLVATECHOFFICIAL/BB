@@ -8,6 +8,7 @@ import {
   STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
   buildHiddenStatusStateSummary,
+  classifyIncomingStatus,
   extractContactRecordsFromMutations,
   extractUserStatusMuteJidsFromMutations,
   isPendingStatusExpired,
@@ -358,3 +359,116 @@ test('buildHiddenStatusStateSummary counts skipped vs exempted and sorts skipped
     ['Ada', 'Bola', 'Zoe']
   );
 });
+
+test('classifyIncomingStatus detects broadcast, group statuses, and status mentions while ignoring normal messages', () => {
+  // Personal broadcast status
+  const bc = classifyIncomingStatus({
+    key: { remoteJid: 'status@broadcast', id: 'S1', fromMe: false, participant: '234801@s.whatsapp.net' },
+    message: { imageMessage: { caption: 'Hello' } },
+  });
+  assert.equal(bc?.kind, 'broadcast');
+  assert.equal(bc?.statusId, 'S1');
+  assert.equal(bc?.posterJid, '234801@s.whatsapp.net');
+  assert.equal(bc?.reactTargetJid, 'status@broadcast');
+
+  // Group status via groupStatusMessageV2 wrapper
+  const grpV2 = classifyIncomingStatus({
+    key: { remoteJid: '120363999@g.us', id: 'GS1', fromMe: false, participant: '234802@s.whatsapp.net' },
+    message: {
+      groupStatusMessageV2: {
+        message: { imageMessage: { caption: 'Group story' } },
+      },
+    },
+  });
+  assert.equal(grpV2?.kind, 'group_status');
+  assert.equal(grpV2?.statusId, 'GS1');
+  assert.equal(grpV2?.reactTargetJid, '120363999@g.us');
+  assert.equal(grpV2?.posterJid, '234802@s.whatsapp.net');
+  assert.ok('imageMessage' in (grpV2?.contentMessage ?? {}));
+
+  // Group status via Baileys decoded isGroupStatus flag
+  const grpFlag = classifyIncomingStatus({
+    key: { remoteJid: '120363999@g.us', id: 'GS2', fromMe: false, participant: '234803@s.whatsapp.net' },
+    isGroupStatus: true,
+    message: { extendedTextMessage: { text: 'Story update' } },
+  });
+  assert.equal(grpFlag?.kind, 'group_status');
+  assert.equal(grpFlag?.statusId, 'GS2');
+
+  // Group status via ephemeralMessage + contextInfo.isGroupStatus
+  const grpCtx = classifyIncomingStatus({
+    key: { remoteJid: '120363999@g.us', id: 'GS3', fromMe: false, participant: '234804@s.whatsapp.net' },
+    message: {
+      ephemeralMessage: {
+        message: {
+          videoMessage: { caption: 'clip', contextInfo: { isGroupStatus: true } },
+        },
+      },
+    },
+  });
+  assert.equal(grpCtx?.kind, 'group_status');
+  assert.equal(grpCtx?.statusId, 'GS3');
+
+  // Personal status mention
+  const mention = classifyIncomingStatus({
+    key: { remoteJid: '234805@s.whatsapp.net', id: 'M1', fromMe: false },
+    message: {
+      statusMentionMessage: {
+        message: {
+          protocolMessage: {
+            type: 25,
+            key: { remoteJid: 'status@broadcast', id: 'TARGET_S1', fromMe: false },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(mention?.kind, 'status_mention');
+  assert.equal(mention?.statusId, 'TARGET_S1');
+  assert.equal(mention?.posterJid, '234805@s.whatsapp.net');
+  assert.equal(mention?.isGroupMention, false);
+  assert.equal(mention?.reactTargetJid, 'status@broadcast');
+
+  // Group status mention
+  const grpMention = classifyIncomingStatus({
+    key: { remoteJid: '120363999@g.us', id: 'GM1', fromMe: false, participant: '234806@s.whatsapp.net' },
+    message: {
+      groupStatusMentionMessage: {
+        message: {
+          protocolMessage: {
+            type: 25,
+            key: { remoteJid: 'status@broadcast', id: 'TARGET_S2', fromMe: false },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(grpMention?.kind, 'status_mention');
+  assert.equal(grpMention?.statusId, 'TARGET_S2');
+  assert.equal(grpMention?.posterJid, '234806@s.whatsapp.net');
+  assert.equal(grpMention?.isGroupMention, true);
+
+  // Normal group text & own/protocol status messages return null
+  assert.equal(
+    classifyIncomingStatus({
+      key: { remoteJid: '120363999@g.us', id: 'TXT1', fromMe: false, participant: '234807@s.whatsapp.net' },
+      message: { conversation: 'Normal chat' },
+    }),
+    null
+  );
+  assert.equal(
+    classifyIncomingStatus({
+      key: { remoteJid: 'status@broadcast', id: 'OWN1', fromMe: true },
+      message: { conversation: 'My own status' },
+    }),
+    null
+  );
+  assert.equal(
+    classifyIncomingStatus({
+      key: { remoteJid: 'status@broadcast', id: 'PROT1', fromMe: false, participant: '234808@s.whatsapp.net' },
+      message: { protocolMessage: { type: 0 } },
+    }),
+    null
+  );
+});
+

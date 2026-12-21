@@ -237,12 +237,12 @@ export function PairTabView({
                 <WifiOff className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="text-xs sm:text-sm font-semibold text-amber-200">
-                    Server Unavailable — Bot Paused
+                    Server Down — Your Things Are Saved
                   </p>
                   <p className="text-[11px] text-amber-100/80 mt-1 leading-relaxed">
                     {hasValidReconnectableSession
-                      ? 'Railway / server is temporarily offline. Your WhatsApp session keys are safely kept here in your browser and will automatically be handed back to force-reconnect when the server returns. Do not pair again.'
-                      : 'Railway / server is temporarily offline. Waiting for the server to come back online automatically.'}
+                      ? 'Pairing is locked while the server is restarting. Your session keys and settings are safely saved and will reconnect automatically the moment the server wakes up — or tap Reconnect anytime.'
+                      : 'Pairing requires the server to be online. Waiting for the server to wake up automatically — tap Reconnect anytime to check again.'}
                   </p>
                   {localVaultSavedAt && (
                     <p className="text-[10px] font-mono text-amber-200/75 mt-1.5">
@@ -253,11 +253,16 @@ export function PairTabView({
               </div>
               <button
                 type="button"
+                data-testid="server-down-reconnect-button"
                 disabled={controlsDisabled}
-                onClick={onRefreshStatus}
-                className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors shrink-0"
+                onClick={onReconnect}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors shrink-0"
               >
-                Retry
+                <RotateCw
+                  className={`w-3.5 h-3.5 ${busyAction ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Reconnect
               </button>
             </div>
           </div>

@@ -68,6 +68,233 @@ export function isStatusBroadcastJid(jid?: string | null): boolean {
   return jid === 'status@broadcast';
 }
 
+export type IncomingStatusKind = 'broadcast' | 'group_status' | 'status_mention';
+
+export interface StatusMessageKeyLike {
+  remoteJid?: string | null;
+  fromMe?: boolean | null;
+  id?: string | null;
+  participant?: string | null;
+}
+
+export interface ClassifiedIncomingStatus {
+  kind: IncomingStatusKind;
+  /** Unique ID used for deduplicating reads/likes (for mentions, prefers the referenced status ID). */
+  statusId: string;
+  /** Original message key where the packet arrived. */
+  originKey: StatusMessageKeyLike;
+  /** Primary key passed to `sock.readMessages(...)`. */
+  readKey: StatusMessageKeyLike;
+  /** Chat JID to send the reaction to (`status@broadcast` for broadcast/mention, or group JID for group status). */
+  reactTargetJid: string;
+  /** Contact JID of the status author (used for hidden/exempted enforcement and `statusJidList`). */
+  posterJid: string;
+  /** Optional PN alias carried on the message key. */
+  posterPn?: string;
+  isGroupMention: boolean;
+  /** Inner message payload unwrapped from `groupStatusMessageV2` / `groupStatusMessage` when applicable. */
+  contentMessage: Record<string, unknown>;
+}
+
+const STATUS_WRAPPER_KEYS = [
+  'ephemeralMessage',
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'documentWithCaptionMessage',
+] as const;
+
+function unwrapGroupStatusContainer(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): Record<string, unknown> | null {
+  if (!message || typeof message !== 'object' || depth > 5) return null;
+  const v2 = message.groupStatusMessageV2 as { message?: Record<string, unknown> } | undefined;
+  if (v2?.message && typeof v2.message === 'object') {
+    return v2.message;
+  }
+  const v1 = message.groupStatusMessage as { message?: Record<string, unknown> } | undefined;
+  if (v1?.message && typeof v1.message === 'object') {
+    return v1.message;
+  }
+  for (const key of STATUS_WRAPPER_KEYS) {
+    const inner = (message[key] as { message?: Record<string, unknown> } | undefined)?.message;
+    if (inner && typeof inner === 'object') {
+      const found = unwrapGroupStatusContainer(inner, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function hasContextInfoGroupStatus(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): boolean {
+  if (!message || typeof message !== 'object' || depth > 5) return false;
+  for (const [key, val] of Object.entries(message)) {
+    if (!val || typeof val !== 'object') continue;
+    const obj = val as { contextInfo?: { isGroupStatus?: boolean }; message?: Record<string, unknown> };
+    if (obj.contextInfo?.isGroupStatus === true) return true;
+    if (
+      STATUS_WRAPPER_KEYS.includes(key as (typeof STATUS_WRAPPER_KEYS)[number]) &&
+      obj.message &&
+      hasContextInfoGroupStatus(obj.message, depth + 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isGroupStatusMessageLike(msg: {
+  key?: StatusMessageKeyLike | null;
+  message?: Record<string, unknown> | null;
+  isGroupStatus?: boolean | null;
+}): boolean {
+  const remoteJid = msg.key?.remoteJid || '';
+  if (!remoteJid.endsWith('@g.us')) return false;
+  if (msg.isGroupStatus === true) return true;
+  if (!msg.message || typeof msg.message !== 'object') return false;
+  return (
+    Boolean(unwrapGroupStatusContainer(msg.message)) ||
+    hasContextInfoGroupStatus(msg.message)
+  );
+}
+
+export function extractStatusMentionInfo(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): { statusId?: string; statusKey?: StatusMessageKeyLike; isGroupMention: boolean } | null {
+  if (!message || typeof message !== 'object' || depth > 5) return null;
+
+  const groupProto = (
+    message.groupStatusMentionMessage as
+      | { message?: { protocolMessage?: { type?: number | string; key?: StatusMessageKeyLike } } }
+      | undefined
+  )?.message?.protocolMessage;
+  const userProto = (
+    message.statusMentionMessage as
+      | { message?: { protocolMessage?: { type?: number | string; key?: StatusMessageKeyLike } } }
+      | undefined
+  )?.message?.protocolMessage;
+
+  const protocol = groupProto || userProto;
+  if (
+    protocol &&
+    (protocol.type === 25 || protocol.type === 'STATUS_MENTION_MESSAGE')
+  ) {
+    return {
+      statusId: typeof protocol.key?.id === 'string' && protocol.key.id.trim()
+        ? protocol.key.id.trim()
+        : undefined,
+      statusKey: protocol.key ?? undefined,
+      isGroupMention: Boolean(groupProto),
+    };
+  }
+
+  for (const key of STATUS_WRAPPER_KEYS) {
+    const inner = (message[key] as { message?: Record<string, unknown> } | undefined)?.message;
+    if (inner && typeof inner === 'object') {
+      const found = extractStatusMentionInfo(inner, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Classifies any incoming WhatsApp status packet:
+ * - personal broadcast status (`status@broadcast`)
+ * - group status (`isGroupStatus`, `groupStatusMessageV2`, `groupStatusMessage`, `contextInfo.isGroupStatus`)
+ * - status mention (`statusMentionMessage`, `groupStatusMentionMessage` with `STATUS_MENTION_MESSAGE`)
+ */
+export function classifyIncomingStatus(msg: {
+  key?: (StatusMessageKeyLike & { participantPn?: string | null; senderPn?: string | null }) | null;
+  message?: Record<string, unknown> | null;
+  isGroupStatus?: boolean | null;
+}): ClassifiedIncomingStatus | null {
+  const key = msg?.key;
+  const message = msg?.message;
+  const msgId = typeof key?.id === 'string' ? key.id.trim() : '';
+  if (!key || !msgId || !message || typeof message !== 'object' || key.fromMe) {
+    return null;
+  }
+
+  const remoteJid = typeof key.remoteJid === 'string' ? key.remoteJid : '';
+  const posterPn =
+    (typeof key.participantPn === 'string' && key.participantPn) ||
+    (typeof key.senderPn === 'string' && key.senderPn) ||
+    undefined;
+
+  // 1. Personal / Broadcast status (`status@broadcast`)
+  if (isStatusBroadcastJid(remoteJid)) {
+    if (message.protocolMessage) return null;
+    const posterJid = typeof key.participant === 'string' ? key.participant : '';
+    return {
+      kind: 'broadcast',
+      statusId: msgId,
+      originKey: key,
+      readKey: key,
+      reactTargetJid: 'status@broadcast',
+      posterJid,
+      posterPn,
+      isGroupMention: false,
+      contentMessage: message,
+    };
+  }
+
+  // 2. Status Mention (`statusMentionMessage` or `groupStatusMentionMessage`)
+  const mention = extractStatusMentionInfo(message);
+  if (mention?.statusId) {
+    const isGroupOrigin = remoteJid.endsWith('@g.us');
+    const posterJid =
+      (typeof mention.statusKey?.participant === 'string' && mention.statusKey.participant) ||
+      (typeof key.participant === 'string' && key.participant) ||
+      (!isGroupOrigin ? remoteJid : '');
+    const targetRemote =
+      (typeof mention.statusKey?.remoteJid === 'string' && mention.statusKey.remoteJid) ||
+      'status@broadcast';
+    const readKey: StatusMessageKeyLike = {
+      remoteJid: targetRemote,
+      id: mention.statusId,
+      fromMe: false,
+      ...(posterJid ? { participant: posterJid } : {}),
+    };
+    return {
+      kind: 'status_mention',
+      statusId: mention.statusId,
+      originKey: key,
+      readKey,
+      reactTargetJid: targetRemote,
+      posterJid,
+      posterPn,
+      isGroupMention: mention.isGroupMention || isGroupOrigin,
+      contentMessage: message,
+    };
+  }
+
+  // 3. Group Status (`@g.us` with `isGroupStatus` flag or `groupStatusMessageV2` / `groupStatusMessage`)
+  if (isGroupStatusMessageLike(msg)) {
+    if (message.protocolMessage) return null;
+    const inner = unwrapGroupStatusContainer(message) ?? message;
+    const posterJid = typeof key.participant === 'string' ? key.participant : '';
+    return {
+      kind: 'group_status',
+      statusId: msgId,
+      originKey: key,
+      readKey: key,
+      reactTargetJid: remoteJid,
+      posterJid,
+      posterPn,
+      isGroupMention: false,
+      contentMessage: inner,
+    };
+  }
+
+  return null;
+}
+
 export function sanitizeStatusAutomationConfig(
   patch: Partial<StatusAutomationConfig>,
   current: StatusAutomationConfig = DEFAULT_STATUS_AUTOMATION_CONFIG

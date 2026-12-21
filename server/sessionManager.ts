@@ -197,13 +197,29 @@ export class MultiCustomerSessionManager {
     }
   }
 
+  private isCloudBackupReady(): boolean {
+    if (!this.sessionBackups) return false;
+    const providerConfigured =
+      typeof this.sessionBackups.isProviderConfigured === 'function'
+        ? this.sessionBackups.isProviderConfigured()
+        : this.sessionBackups.getProviderKind() === 'mock';
+    if (!providerConfigured) return false;
+    return isEncryptionConfigured() || this.sessionBackups.getProviderKind() === 'mock';
+  }
+
   private async tryRestoreFromR2(
     uid: string,
     authDir: string
   ): Promise<{ outcome: 'restored' | 'revoked' | 'skipped' | 'none'; reason?: string | null }> {
     if (!this.sessionBackups) return { outcome: 'skipped' };
 
-    const meta = await this.sessionBackups.getSessionMetadata(uid).catch(() => null);
+    const meta = await this.sessionBackups.getSessionMetadata(uid).catch((err) => {
+      console.warn('[session-manager] failed to read session metadata before restore:', {
+        uid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    });
     if (meta?.sessionRevoked) {
       return {
         outcome: 'revoked',
@@ -218,25 +234,51 @@ export class MultiCustomerSessionManager {
       console.warn('[session-manager] skipping cloud session restore because SESSION_ENCRYPTION_KEY is not configured.');
       return { outcome: 'skipped' };
     }
-    try {
-      const result = await this.sessionBackups.restoreSessionToDir({
-        actorUid: uid,
-        targetUid: uid,
-        sessionId: 'primary',
-        targetDir: authDir,
-      });
-      if (result.restored) return { outcome: 'restored' };
-      if (result.reason === 'SESSION_REVOKED') {
-        return {
-          outcome: 'revoked',
-          reason:
-            'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
-        };
-      }
-      return { outcome: 'none' };
-    } catch {
-      return { outcome: 'none' };
+    if (!this.isCloudBackupReady()) {
+      console.warn('[session-manager] skipping cloud session restore because R2/B2 storage is not configured.');
+      return { outcome: 'skipped' };
     }
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const result = await this.sessionBackups.restoreSessionToDir({
+          actorUid: uid,
+          targetUid: uid,
+          sessionId: 'primary',
+          targetDir: authDir,
+        });
+        if (result.restored) {
+          console.log('[session-manager] restored session from cloud storage:', {
+            uid,
+            version: result.version,
+            files: result.fileCount,
+            provider: this.sessionBackups.getProviderKind(),
+          });
+          return { outcome: 'restored' };
+        }
+        if (result.reason === 'SESSION_REVOKED') {
+          return {
+            outcome: 'revoked',
+            reason:
+              'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
+          };
+        }
+        return { outcome: 'none', reason: result.reason ?? 'NO_BACKUP_FOUND' };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[session-manager] cloud session restore attempt failed:', {
+          uid,
+          attempt,
+          error: msg,
+        });
+        if (attempt === 1) {
+          await new Promise((r) => setTimeout(r, 600));
+        } else {
+          return { outcome: 'none', reason: msg };
+        }
+      }
+    }
+    return { outcome: 'none' };
   }
 
   private async evictIdleWorkers(forceDisconnected = false): Promise<number> {
@@ -370,6 +412,23 @@ export class MultiCustomerSessionManager {
             this.reconnectionQueue.markSuccess(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+              if (
+                this.isCloudBackupReady() &&
+                typeof this.sessionBackups.backupSessionFromDir === 'function'
+              ) {
+                void this.sessionBackups
+                  .backupSessionFromDir({
+                    uid: safeUid,
+                    sessionId: 'primary',
+                    authDir: worker.getAuthDir(),
+                  })
+                  .catch((err) => {
+                    console.warn('[session-manager] immediate post-connect cloud backup failed:', {
+                      uid: safeUid,
+                      error: err instanceof Error ? err.message : String(err),
+                    });
+                  });
+              }
             }
             // Background connection event: push alert only, do not clutter notification centre
             void sendPushOnlyToUser({
@@ -772,12 +831,23 @@ export class MultiCustomerSessionManager {
         await fs.rename(tmpPath, finalPath);
       }
 
-      if (this.sessionBackups && this.sessionBackups.isProviderConfigured()) {
-        this.sessionBackups.scheduleBackup({
-          uid: safeUid,
-          sessionId: 'primary',
-          authDir,
-        });
+      if (
+        this.isCloudBackupReady() &&
+        this.sessionBackups &&
+        typeof this.sessionBackups.backupSessionFromDir === 'function'
+      ) {
+        void this.sessionBackups
+          .backupSessionFromDir({
+            uid: safeUid,
+            sessionId: 'primary',
+            authDir,
+          })
+          .catch((err) => {
+            console.warn('[session-manager] vault-import cloud backup failed:', {
+              uid: safeUid,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
       }
 
       const worker = await this.getOrCreateWorker(safeUid);
@@ -933,6 +1003,13 @@ export class MultiCustomerSessionManager {
       this.autoReconnectInFlight = false;
     }
 
+    if (checked > 0 || reconnected > 0) {
+      console.log('[session-manager] auto-reconnect sweep:', {
+        checked,
+        reconnected,
+        skipped,
+      });
+    }
     return { checked, reconnected, skipped };
   }
 
@@ -1021,7 +1098,36 @@ export class MultiCustomerSessionManager {
       this.idleSweepTimer = null;
     }
     if (this.sessionBackups) {
-      await this.sessionBackups.flushPendingBackups(3500).catch(() => undefined);
+      await this.sessionBackups.flushPendingBackups(2500).catch(() => undefined);
+      if (
+        this.isCloudBackupReady() &&
+        typeof this.sessionBackups.backupSessionFromDir === 'function'
+      ) {
+        const snapshotEntries = Array.from(this.workers.values());
+        const backupAll = Promise.allSettled(
+          snapshotEntries.map(async (entry) => {
+            const hasLocal = await this.hasLocalRegisteredCredsFile(entry.worker.getAuthDir());
+            if (!hasLocal) return;
+            await this.sessionBackups!.backupSessionFromDir({
+              uid: entry.uid,
+              sessionId: 'primary',
+              authDir: entry.worker.getAuthDir(),
+            });
+          })
+        );
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            backupAll,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 4000);
+              if (typeof timer.unref === 'function') timer.unref();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
     }
     const uids = Array.from(this.workers.keys());
     await Promise.all(uids.map((uid) => this.stopWorker(uid)));

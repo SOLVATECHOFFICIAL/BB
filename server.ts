@@ -2536,15 +2536,31 @@ async function bootstrap() {
     } catch {
       // Non-fatal during shutdown
     }
-    void sessionManager
-      .shutdownAll()
-      .catch(() => undefined)
-      .finally(() => {
-        server.close(() => {
-          process.exit(0);
-        });
-        setTimeout(() => process.exit(0), 6000).unref();
+    const notifyAll =
+      signal === 'SIGTERM' || signal === 'SIGINT'
+        ? Promise.race([
+            createGlobalNotification({
+              adminUid: 'system-deploy',
+              title: 'Server Update Coming Soon',
+              message:
+                'An update is rolling out — the server may pause for a few seconds and reconnect automatically. Your WhatsApp session and settings are saved.',
+              severity: 'info',
+              linkTab: 'pair',
+            }).catch((err) => {
+              console.warn('[PHANTOM] Maintenance broadcast skipped:', err instanceof Error ? err.message : String(err));
+            }),
+            new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, 1500);
+              if (typeof t.unref === 'function') t.unref();
+            }),
+          ])
+        : Promise.resolve();
+    void Promise.allSettled([notifyAll, sessionManager.shutdownAll()]).finally(() => {
+      server.close(() => {
+        process.exit(0);
       });
+      setTimeout(() => process.exit(0), 8500).unref();
+    });
   };
   process.on('SIGINT', () => handleShutdown('SIGINT'));
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));

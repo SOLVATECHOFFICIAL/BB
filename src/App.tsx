@@ -1050,13 +1050,48 @@ export default function App() {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
+      // If we have saved keys in the browser vault and the server appears to have no saved session,
+      // hand the keys back first so Railway reconnects immediately without asking to pair again.
+      if (
+        !whatsappState.hasSavedSession &&
+        browserVaultRecord?.bundle &&
+        user?.uid &&
+        browserVaultRecord.uid === user.uid
+      ) {
+        const importRes = await apiFetch('/api/whatsapp/session-vault/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
+        });
+        if (importRes.ok) {
+          const imported = (await importRes.json()) as WhatsAppStateSnapshot;
+          setServerOnline(true);
+          setWhatsappState(imported);
+          return;
+        }
+      }
+
       const res = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
+        // One fallback attempt via browser vault if reconnect reported missing session
+        if (browserVaultRecord?.bundle && user?.uid && browserVaultRecord.uid === user.uid) {
+          const retryImport = await apiFetch('/api/whatsapp/session-vault/import', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
+          });
+          if (retryImport.ok) {
+            setServerOnline(true);
+            setWhatsappState((await retryImport.json()) as WhatsAppStateSnapshot);
+            return;
+          }
+        }
         setWhatsappActionError(data.error || 'Failed to reconnect WhatsApp session.');
         // Refresh full snapshot in case session was removed on phone
         const statusRes = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
         if (statusRes.ok) {
+          setServerOnline(true);
           setWhatsappState((await statusRes.json()) as WhatsAppStateSnapshot);
         }
       } else {
@@ -1065,11 +1100,13 @@ export default function App() {
       }
     } catch {
       setServerOnline(false);
-      setWhatsappActionError('Network error while reconnecting WhatsApp.');
+      setWhatsappActionError(
+        'Server is currently down. Your session is saved — tap Reconnect once it wakes up.'
+      );
     } finally {
       setWhatsappBusy(false);
     }
-  }, []);
+  }, [browserVaultRecord, user?.uid, whatsappState.hasSavedSession]);
 
   const handleDiscoverSessions = useCallback(async () => {
     setWhatsappActionError(null);
@@ -2358,16 +2395,16 @@ export default function App() {
                 <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
                 <span>
                   {browserVaultRecord || whatsappState.hasSavedSession || whatsappState.hasEverConnected
-                    ? 'Railway / server is unavailable — bot is paused. Your WhatsApp session keys are safely kept here and will reconnect automatically when the server returns.'
-                    : 'Railway / server is temporarily unavailable — waiting to reconnect automatically.'}
+                    ? 'Server is down — your session and settings are saved. Your bot will reconnect automatically when the server wakes up.'
+                    : 'Server is down — waiting to reconnect automatically.'}
                 </span>
               </div>
               <button
                 type="button"
-                onClick={() => void handleRefreshStatus()}
+                onClick={() => void handleReconnectWhatsApp()}
                 className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-[#1F1402] transition-colors shrink-0"
               >
-                Retry
+                Reconnect
               </button>
             </div>
           )}

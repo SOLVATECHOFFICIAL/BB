@@ -156,6 +156,7 @@ import {
   type StatusAutomationLogEntry,
   type UserStatusMuteMutationLike,
   buildHiddenStatusStateSummary,
+  classifyIncomingStatus,
   extractContactRecordsFromMutations,
   extractUserStatusMuteJidsFromMutations,
   isPendingStatusExpired,
@@ -3351,6 +3352,23 @@ export class BaileysManager {
             channelsChanged = true;
           }
         }
+        // Catch any unseen recent (<24h) status arriving via history sync when Auto-View is ON
+        if (this.statusAutomationConfig.autoViewEnabled) {
+          const statusMatch = classifyIncomingStatus(
+            m as unknown as {
+              key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
+              message?: Record<string, unknown> | null;
+              isGroupStatus?: boolean | null;
+            }
+          );
+          if (statusMatch) {
+            const tsSec = Number(m.messageTimestamp || 0);
+            const nowSec = Math.floor(Date.now() / 1000);
+            if (!tsSec || isWithinBackupWindowSeconds(tsSec, nowSec, Math.floor(STATUS_EXPIRY_MS / 1000))) {
+              this.dispatchBackground(m, () => this.handleIncomingStatus(sock, m));
+            }
+          }
+        }
       }
       if (channelsChanged) {
         this.schedulePersistChannels();
@@ -3864,9 +3882,24 @@ export class BaileysManager {
           if (oldest) this.processedMsgIds.delete(oldest);
         }
 
-        // 0. Status Automation (Auto-View + gated Auto-Like strictly under Auto-View)
-        if (type === 'notify' && isStatusBroadcastJid(msg.key.remoteJid)) {
-          void this.handleIncomingStatus(sock, msg);
+        // 0. Status Automation: personal broadcast, group status, and status mentions
+        // (parallel background lane — strictly obeys hidden/exempted + website Auto-View/Auto-Like rules)
+        const classifiedStatus = classifyIncomingStatus(
+          msg as unknown as {
+            key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
+            message?: Record<string, unknown> | null;
+            isGroupStatus?: boolean | null;
+          }
+        );
+        if (classifiedStatus) {
+          const tsSec = Number(msg.messageTimestamp || 0);
+          const within24h =
+            type === 'notify' ||
+            !tsSec ||
+            isWithinBackupWindowSeconds(tsSec, nowSec, Math.floor(STATUS_EXPIRY_MS / 1000));
+          if (within24h) {
+            this.dispatchBackground(msg, () => this.handleIncomingStatus(sock, msg));
+          }
           continue;
         }
 
@@ -9083,15 +9116,16 @@ export class BaileysManager {
     this.emitState();
 
     void (async () => {
-      for (const item of snapshotQueue) {
+      const CONCURRENCY = 12;
+      let cursor = 0;
+      const runItem = async (item: PendingStatusItem): Promise<void> => {
         if (this.pendingStatusAbort || !this.isSocketLive() || this.sock !== sock) {
-          break;
+          return;
         }
         this.pendingStatusProcessing = {
           ...this.pendingStatusProcessing,
           currentPosterName: item.posterName,
         };
-        this.emitState();
 
         const rawMsg = this.pendingStatusMessages.get(item.id);
         if (!rawMsg || isPendingStatusExpired(item)) {
@@ -9103,12 +9137,21 @@ export class BaileysManager {
           this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== item.id);
           this.pendingStatusMessages.delete(item.id);
           this.pendingStatusProcessing.remaining = this.pendingStatuses.length;
-          this.emitState();
-          continue;
+          return;
         }
 
+        const classified = classifyIncomingStatus(
+          rawMsg as unknown as {
+            key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
+            message?: Record<string, unknown> | null;
+            isGroupStatus?: boolean | null;
+          }
+        );
+        const posterJid = classified?.posterJid || item.posterJid;
+        const posterPn = classified?.posterPn;
+
         // Strict protection: never view or like a non-exempted WhatsApp-hidden status
-        if (this.isPosterStatusHidden(item.posterJid)) {
+        if (this.isPosterStatusHidden(posterJid, posterPn)) {
           this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== item.id);
           this.pendingStatusMessages.delete(item.id);
           this.pendingStatusProcessing = {
@@ -9116,18 +9159,26 @@ export class BaileysManager {
             processed: this.pendingStatusProcessing.processed + 1,
             remaining: this.pendingStatuses.length,
           };
-          this.emitState();
-          continue;
+          return;
         }
 
         let viewed = false;
         let liked = false;
         let error: string | undefined;
+        const readKey = (classified?.readKey ?? rawMsg.key) as WAMessageKey;
+        const keysToRead: WAMessageKey[] = [readKey];
+        if (
+          classified?.kind === 'status_mention' &&
+          rawMsg.key?.id &&
+          rawMsg.key.id !== readKey.id
+        ) {
+          keysToRead.push(rawMsg.key);
+        }
 
         try {
-          await sock.readMessages([rawMsg.key]);
+          await sock.readMessages(keysToRead);
           viewed = true;
-          this.statusProcessedIds.add(item.id);
+          this.statusProcessedIds.add(classified?.statusId || item.id);
           this.pendingStatusProcessing.viewed += 1;
         } catch (err) {
           error = err instanceof Error ? err.message : 'Status unavailable or expired.';
@@ -9135,21 +9186,23 @@ export class BaileysManager {
           this.pendingStatusProcessing.lastError = error;
         }
 
-        if (viewed && params.autoLike && item.posterJid) {
+        if (viewed && params.autoLike && posterJid) {
           try {
+            const reactTarget = classified?.reactTargetJid || 'status@broadcast';
+            const isGroupStatus = classified?.kind === 'group_status';
             await sock.sendMessage(
-              'status@broadcast',
+              reactTarget,
               {
                 react: {
                   text: STATUS_LIKE_EMOJI,
                   key: {
-                    ...rawMsg.key,
-                    remoteJid: 'status@broadcast',
-                    participant: item.posterJid,
+                    ...readKey,
+                    remoteJid: reactTarget,
+                    ...(posterJid ? { participant: posterJid } : {}),
                   },
                 },
               },
-              { statusJidList: [item.posterJid] }
+              isGroupStatus ? undefined : { statusJidList: [posterJid] }
             );
             liked = true;
             this.pendingStatusProcessing.liked += 1;
@@ -9159,7 +9212,7 @@ export class BaileysManager {
         }
 
         this.pushStatusAutomationLog({
-          posterJid: item.posterJid,
+          posterJid,
           posterName: item.posterName,
           statusType: item.statusType,
           viewed,
@@ -9175,9 +9228,21 @@ export class BaileysManager {
           processed: this.pendingStatusProcessing.processed + 1,
           remaining: this.pendingStatuses.length,
         };
-        this.emitState();
-        await new Promise((r) => setTimeout(r, 350));
-      }
+      };
+
+      const workers = Array.from(
+        { length: Math.min(CONCURRENCY, Math.max(1, snapshotQueue.length)) },
+        async () => {
+          while (cursor < snapshotQueue.length) {
+            if (this.pendingStatusAbort || !this.isSocketLive() || this.sock !== sock) break;
+            const next = snapshotQueue[cursor];
+            cursor += 1;
+            await runItem(next);
+            this.emitState();
+          }
+        }
+      );
+      await Promise.all(workers);
 
       this.pendingStatusProcessing = {
         ...this.pendingStatusProcessing,
@@ -9212,14 +9277,20 @@ export class BaileysManager {
   }
 
   private async handleIncomingStatus(sock: WASocket, msg: WAMessage): Promise<void> {
-    const msgId = msg.key?.id;
-    if (!msgId || !msg.message || msg.key.fromMe) return;
-    if (msg.message.protocolMessage) return;
+    const classified = classifyIncomingStatus(
+      msg as unknown as {
+        key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
+        message?: Record<string, unknown> | null;
+        isGroupStatus?: boolean | null;
+      }
+    );
+    if (!classified) return;
+
+    const msgId = classified.statusId;
     if (this.statusProcessedIds.has(msgId)) return;
 
-    const posterJid = msg.key.participant || '';
-    const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
-    const posterPn = keyExtra.participantPn || keyExtra.senderPn;
+    const posterJid = classified.posterJid;
+    const posterPn = classified.posterPn;
 
     // Strict hidden/muted status check: NEVER view, like, or queue statuses
     // from contacts hidden on WhatsApp unless the user explicitly exempted them.
@@ -9239,8 +9310,15 @@ export class BaileysManager {
       participantPn: posterPn,
       senderJid: posterJid,
     });
-    const content = extractDeletedContent(msg.message as Record<string, unknown>);
-    const statusType = content.messageType;
+    const content = extractDeletedContent(classified.contentMessage);
+    const statusType =
+      classified.kind === 'group_status'
+        ? `Group Status • ${content.messageType}`
+        : classified.kind === 'status_mention'
+          ? classified.isGroupMention
+            ? 'Group Mentioned Status'
+            : 'Mentioned Status'
+          : content.messageType;
 
     // When Auto View is OFF, store incoming statuses into Pending Status queue
     // and never like them (Auto-Like is strictly under Auto-View).
@@ -9269,7 +9347,7 @@ export class BaileysManager {
     }
 
     this.statusProcessedIds.add(msgId);
-    if (this.statusProcessedIds.size > 1000) {
+    if (this.statusProcessedIds.size > 2000) {
       const oldest = this.statusProcessedIds.values().next().value;
       if (oldest) this.statusProcessedIds.delete(oldest);
     }
@@ -9280,8 +9358,14 @@ export class BaileysManager {
     let liked = false;
     let error: string | undefined;
 
+    const readKey = classified.readKey as WAMessageKey;
+    const keysToRead: WAMessageKey[] = [readKey];
+    if (classified.kind === 'status_mention' && msg.key?.id && msg.key.id !== readKey.id) {
+      keysToRead.push(msg.key);
+    }
+
     try {
-      await sock.readMessages([msg.key]);
+      await sock.readMessages(keysToRead);
       viewed = true;
     } catch (err) {
       error = err instanceof Error ? err.message : 'Failed to view status.';
@@ -9298,21 +9382,21 @@ export class BaileysManager {
 
     if (shouldLike) {
       try {
+        const reactTarget = classified.reactTargetJid;
+        const isGroupStatus = classified.kind === 'group_status';
         await sock.sendMessage(
-          'status@broadcast',
+          reactTarget,
           {
             react: {
               text: emoji,
               key: {
-                ...msg.key,
-                remoteJid: 'status@broadcast',
-                participant: posterJid,
+                ...readKey,
+                remoteJid: reactTarget,
+                ...(posterJid ? { participant: posterJid } : {}),
               },
             },
           },
-          {
-            statusJidList: [posterJid],
-          }
+          isGroupStatus ? undefined : { statusJidList: [posterJid] }
         );
         liked = true;
       } catch (err) {
