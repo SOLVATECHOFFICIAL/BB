@@ -3,7 +3,6 @@ import {
   Check,
   Copy,
   KeyRound,
-  QrCode,
   RefreshCw,
   RotateCw,
   ShieldCheck,
@@ -43,15 +42,11 @@ export function PairTabView({
   busyAction,
   actionError,
   accountSuspended = false,
-  onConnectQr,
   onConnectPairing,
   onReconnect,
   onRefreshStatus,
 }: PairTabViewProps) {
-  const [authMode, setAuthMode] = useState<'pairing' | 'qr'>('pairing');
-  const [pairingProfile, setPairingProfile] = useState<DeviceProfile>('android');
   const [copiedCode, setCopiedCode] = useState(false);
-  const [confirmAndroidSwitch, setConfirmAndroidSwitch] = useState(false);
 
   const controlsDisabled = busyAction || accountSuspended;
   const isReallyConnected =
@@ -73,33 +68,13 @@ export function PairTabView({
       state.status === 'qr' ||
       state.status === 'pairing');
 
-  const isAndroidMode = state.deviceProfile === 'android';
-  const effectiveAuthMode: 'pairing' | 'qr' =
-    state.status === 'qr' && state.qrDataUrl
-      ? 'qr'
-      : state.status === 'pairing' && state.pairingCode
-      ? 'pairing'
-      : authMode;
-
-  const handleStartAndroidQr = () => {
-    if (controlsDisabled || !serverOnline) return;
-    setConfirmAndroidSwitch(false);
-    setAuthMode('qr');
-    onConnectQr('android');
-  };
-
-  const handleStartAndroidCode = () => {
-    if (controlsDisabled || !serverOnline) return;
-    setConfirmAndroidSwitch(false);
-    setPairingProfile('android');
-    setAuthMode('pairing');
-    onConnectPairing('android');
-  };
-
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (controlsDisabled) return;
-    onConnectPairing(pairingProfile);
+    if (controlsDisabled || !serverOnline) return;
+    // Universal Chrome companion profile works on WhatsApp Business, regular WhatsApp, Android, and iPhone.
+    // Browsers.android('Chrome') sends PlatformType.ANDROID_PHONE which WhatsApp Business rejects with
+    // "Use the same app on both devices".
+    onConnectPairing('ubuntu');
   };
 
   const handleCopyCode = async () => {
@@ -178,9 +153,7 @@ export function PairTabView({
                   Connected
                 </div>
                 <p className="text-[11px] text-zinc-400 mt-1">
-                  {isAndroidMode
-                    ? 'Android companion mode'
-                    : 'Chrome Web mode (View-Once may be blocked by WhatsApp)'}
+                  Linked via universal pairing code (WhatsApp &amp; WhatsApp Business)
                 </p>
               </div>
               <div className="text-right font-mono tabular-nums shrink-0">
@@ -216,59 +189,6 @@ export function PairTabView({
                 Refresh
               </button>
             </div>
-
-            {!isAndroidMode && (
-              <div className="rounded-xl bg-[#0A0A0F]/80 border border-white/[0.08] p-3.5 space-y-2.5">
-                {confirmAndroidSwitch ? (
-                  <div className="space-y-2.5">
-                    <p className="text-[11px] text-zinc-300 leading-relaxed">
-                      This will unlink your current Chrome Web session so you can re-link in Android companion mode (for View-Once). Your settings and saved history stay safe.
-                    </p>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        disabled={controlsDisabled || !serverOnline}
-                        onClick={handleStartAndroidCode}
-                        data-testid="confirm-android-code-button"
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
-                      >
-                        <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                        Android Code
-                      </button>
-                      <button
-                        type="button"
-                        disabled={controlsDisabled || !serverOnline}
-                        onClick={handleStartAndroidQr}
-                        data-testid="confirm-android-qr-button"
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-200 border border-zinc-700/80 transition-colors"
-                      >
-                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                        Android QR
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={controlsDisabled}
-                      onClick={() => setConfirmAndroidSwitch(false)}
-                      className="w-full min-h-[36px] inline-flex items-center justify-center px-3 text-xs font-medium rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={controlsDisabled || !serverOnline}
-                    onClick={() => setConfirmAndroidSwitch(true)}
-                    data-testid="switch-android-qr-button"
-                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors"
-                  >
-                    <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                    Switch to Android Mode (for View-Once)
-                  </button>
-                )}
-              </div>
-            )}
           </div>
         )}
 
@@ -305,157 +225,52 @@ export function PairTabView({
           </div>
         )}
 
-        {/* Pair mode — shown only when unlinked / no active session */}
+        {/* Pair mode — single universal pairing code flow (no QR clutter) */}
         {showPairMode && (
           <div className="space-y-4" data-testid="first-time-pair-panel">
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl phantom-inset">
-              <button
-                type="button"
-                disabled={controlsDisabled}
-                onClick={() => setAuthMode('pairing')}
-                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
-                  effectiveAuthMode === 'pairing'
-                    ? 'bg-[#8B5CF6] text-white font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-100'
-                }`}
-              >
-                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-                Code
-              </button>
-              <button
-                type="button"
-                disabled={controlsDisabled}
-                onClick={() => setAuthMode('qr')}
-                className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
-                  effectiveAuthMode === 'qr'
-                    ? 'bg-[#8B5CF6] text-white font-semibold'
-                    : 'text-zinc-400 hover:text-zinc-100'
-                }`}
-              >
-                <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                QR
-              </button>
-            </div>
-
-            {effectiveAuthMode === 'pairing' ? (
-              <form onSubmit={handlePairingSubmit} className="space-y-3.5">
-                <div className="grid grid-cols-2 gap-2">
+            <form onSubmit={handlePairingSubmit} className="space-y-3.5">
+              {state.pairingCode && (
+                <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
+                  <span
+                    data-testid="wa-pairing-code"
+                    className="font-mono text-2xl font-bold tracking-[0.18em] text-[#C4B5FD] tabular-nums"
+                  >
+                    {state.pairingCode}
+                  </span>
                   <button
                     type="button"
-                    disabled={controlsDisabled}
-                    onClick={() => setPairingProfile('android')}
-                    data-testid="pairing-profile-android"
-                    className={`min-h-[38px] text-xs font-medium rounded-lg border transition-colors disabled:opacity-50 ${
-                      pairingProfile === 'android'
-                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/60 text-[#DDD6FE] font-semibold'
-                        : 'bg-[#181824]/70 border-white/[0.08] text-zinc-400 hover:text-zinc-200'
-                    }`}
+                    disabled={accountSuspended}
+                    onClick={handleCopyCode}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-white border border-zinc-700"
                   >
-                    Android Code
-                  </button>
-                  <button
-                    type="button"
-                    disabled={controlsDisabled}
-                    onClick={() => setPairingProfile('ubuntu')}
-                    data-testid="pairing-profile-ubuntu"
-                    className={`min-h-[38px] text-xs font-medium rounded-lg border transition-colors disabled:opacity-50 ${
-                      pairingProfile === 'ubuntu'
-                        ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/60 text-[#DDD6FE] font-semibold'
-                        : 'bg-[#181824]/70 border-white/[0.08] text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    Web Code
+                    {copiedCode ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        Copy
+                      </>
+                    )}
                   </button>
                 </div>
+              )}
 
-                {state.pairingCode && (
-                  <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
-                    <span
-                      data-testid="wa-pairing-code"
-                      className="font-mono text-2xl font-bold tracking-[0.18em] text-[#C4B5FD] tabular-nums"
-                    >
-                      {state.pairingCode}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={accountSuspended}
-                      onClick={handleCopyCode}
-                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-white border border-zinc-700"
-                    >
-                      {copiedCode ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                          Copy
-                        </>
-                      )}
-                    </button>
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={controlsDisabled || !serverOnline}
-                  className="w-full min-h-[46px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
-                >
-                  <KeyRound className="w-4 h-4" aria-hidden="true" />
-                  {busyAction
-                    ? 'Getting Code...'
-                    : pairingProfile === 'android'
-                    ? 'Get Android Code'
-                    : 'Get Web Code'}
-                </button>
-                <p className="text-[11px] text-zinc-400 text-center">
-                  Android Code sends a verified pairing code using a WhatsApp-accepted handshake and registers as an Android companion for View-Once. Use Web Code if your phone rejects Android mode.
-                </p>
-              </form>
-            ) : (
-              <div className="space-y-3.5">
-                {state.qrDataUrl ? (
-                  <div className="flex flex-col items-center p-5 rounded-2xl phantom-inset border-[#8B5CF6]/25">
-                    <div className="phantom-qr-frame">
-                      <img
-                        src={state.qrDataUrl}
-                        alt="WhatsApp pairing QR code"
-                        referrerPolicy="no-referrer"
-                        className="w-52 h-52 sm:w-60 sm:h-60 rounded-lg block"
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center justify-center py-10 px-4 rounded-2xl phantom-inset">
-                    <QrCode className="w-8 h-8 text-[#A78BFA]/80" aria-hidden="true" />
-                  </div>
-                )}
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={controlsDisabled || !serverOnline}
-                    onClick={() => onConnectQr('ubuntu')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 disabled:opacity-50 transition-colors"
-                  >
-                    <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                    Web QR
-                  </button>
-                  <button
-                    type="button"
-                    disabled={controlsDisabled || !serverOnline}
-                    onClick={() => onConnectQr('android')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-50 transition-colors"
-                  >
-                    <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
-                    Android QR
-                  </button>
-                </div>
-                <p className="text-[11px] text-zinc-400 text-center">
-                  Android QR and Android Code both request Android companion mode for View-Once. WhatsApp may still withhold some View-Once keys on linked devices.
-                </p>
-              </div>
-            )}
+              <button
+                type="submit"
+                data-testid="get-pairing-code-button"
+                disabled={controlsDisabled || !serverOnline}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
+              >
+                <KeyRound className="w-4 h-4" aria-hidden="true" />
+                {busyAction ? 'Getting Code...' : 'Get Pairing Code'}
+              </button>
+              <p className="text-[11px] text-zinc-400 text-center leading-relaxed">
+                Works with WhatsApp and WhatsApp Business on both Android and iPhone. Open Linked devices &gt; Link a device &gt; Link with phone number instead, then enter your 8-character code.
+              </p>
+            </form>
           </div>
         )}
 

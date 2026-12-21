@@ -298,14 +298,16 @@ test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate
   assert.match(src, /reactAndDeleteCommand\(sock, msg\.key\)/);
 });
 
-test('Android pairing code uses canonical Browsers.android(Chrome) and respects deviceProfile', () => {
+test('Single pairing code flow uses universal Chrome profile for WhatsApp & WhatsApp Business compatibility', () => {
   const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
   const pairSrc = fs.readFileSync('src/components/PairTabView.tsx', 'utf8');
-  assert.match(bmSrc, /Browsers\.android\('Chrome'\)/);
-  assert.doesNotMatch(bmSrc, /Browsers\.android\(PHANTOM_BRAND\.productName\)/);
+  assert.match(bmSrc, /Browsers\.ubuntu\('Chrome'\)/);
   assert.match(bmSrc, /saveDeviceProfile\(deviceProfile === 'android' \? 'android' : 'ubuntu'\)/);
-  assert.match(pairSrc, /useState<DeviceProfile>\('android'\)/);
-  assert.match(pairSrc, /onConnectPairing\('android'\)/);
+  assert.match(pairSrc, /onConnectPairing\('ubuntu'\)/);
+  assert.match(pairSrc, /Get Pairing Code/);
+  assert.doesNotMatch(pairSrc, /data-testid="pairing-profile-android"/);
+  assert.doesNotMatch(pairSrc, /data-testid="confirm-android-qr-button"/);
+  assert.doesNotMatch(pairSrc, /data-testid="switch-android-qr-button"/);
 });
 
 test('Android pairing companion_hello uses canonical platform display and distinguishes 400 bad-request', () => {

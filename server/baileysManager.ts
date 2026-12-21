@@ -2740,10 +2740,7 @@ export class BaileysManager {
     const previousMe = creds.me;
     const previousPairingCode = creds.pairingCode;
     const jid = jidEncode(digits, 's.whatsapp.net');
-    const candidatePlatforms =
-      this.deviceProfile === 'android'
-        ? CANONICAL_PAIRING_PLATFORMS
-        : [CANONICAL_PAIRING_PLATFORMS[0]];
+    const candidatePlatforms = CANONICAL_PAIRING_PLATFORMS;
 
     let lastCode = '';
     let lastText = '';
@@ -4010,7 +4007,7 @@ export class BaileysManager {
           if (wasWithheldStub) {
             const detail =
               this.deviceProfile === 'ubuntu'
-                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the Chrome Web link and your phone did not return keys via PDO or history sync. Tap Link via View-Once QR (Android) to test Android companion mode.'
+                ? 'WhatsApp withheld this View-Once payload (view_once_unavailable_fanout) from the linked session and your phone did not return keys via PDO or history sync.'
                 : 'WhatsApp withheld the decryption key for this View-Once message (view_once_unavailable_fanout) before it reached your linked device.';
             steps.push(detail);
             this.pushVivLog({
@@ -4085,7 +4082,7 @@ export class BaileysManager {
           );
           const detail = wasBlockedByFanout
             ? this.deviceProfile === 'ubuntu'
-              ? `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) on Chrome Web link. Tap Link via View-Once QR (Android) on the left to test Android companion mode.`
+              ? `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) from the linked session.`
               : `WhatsApp withheld the decryption key for this View-Once ${media.mediaType} (view_once_unavailable_fanout) before it reached your linked device.`
             : `WhatsApp stripped the decryption key for this View-Once ${media.mediaType} (blocked on linked devices or already opened before capture).`;
           steps.push(detail);
@@ -4138,7 +4135,7 @@ export class BaileysManager {
     const isGroupChat = chatJid.endsWith('@g.us');
     const detail =
       this.deviceProfile === 'ubuntu'
-        ? 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) from the Chrome Web link. Trying phone recovery; if it fails, tap Link via View-Once QR (Android).'
+        ? 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) from the linked session. Trying automatic phone recovery (PDO + history sync).'
         : 'WhatsApp withheld this View-Once envelope (view_once_unavailable_fanout) without sending decryption keys to this linked device.';
 
     this.pushVivLog({
@@ -4193,9 +4190,9 @@ export class BaileysManager {
       void this.triggerPlaceholderResend(msg.key);
       const detail =
         this.deviceProfile === 'ubuntu'
-          ? `View-Once ${media.mediaType} arrived without decryption keys on Chrome Web link (${browserLabelFor(
+          ? `View-Once ${media.mediaType} arrived without decryption keys (${browserLabelFor(
               this.deviceProfile
-            )}). Trying phone PDO recovery; switch to Link via View-Once QR (Android) to test Android mode.`
+            )}). Trying automatic phone PDO recovery.`
           : `View-Once ${media.mediaType} arrived without decryption keys (stripped by WhatsApp server for linked devices).`;
       this.pushVivLog({
         status: 'error',
