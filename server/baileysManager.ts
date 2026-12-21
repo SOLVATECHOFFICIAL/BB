@@ -6563,8 +6563,8 @@ export class BaileysManager {
   }
 
   /**
-   * Read-only scan of WhatsApp's `regular_low` App State Sync collection to read
-   * `SyncActionValue.userStatusMuteAction` (real hidden/muted status contacts).
+   * Read-only scan of WhatsApp's App State Sync collections (`regular_high`, `regular_low`,
+   * and `regular`) to read `SyncActionValue.userStatusMuteAction` (index `userStatusMute`).
    * Never modifies Baileys' saved LTHash or app-state-sync-version.
    */
   public async scanHiddenStatuses(force = false): Promise<WhatsAppStateSnapshot> {
@@ -6591,82 +6591,150 @@ export class BaileysManager {
         const getAppStateSyncKey = async (id: string) => {
           const res = await authKeys.get('app-state-sync-key', [id]);
           const raw = res[id];
-          return raw ? proto.Message.AppStateSyncKeyData.fromObject(raw) : undefined;
+          if (!raw) return undefined;
+          if (raw instanceof proto.Message.AppStateSyncKeyData) return raw;
+          return proto.Message.AppStateSyncKeyData.fromObject(raw);
         };
 
-        const collectedMutations: UserStatusMuteMutationLike[] = [];
-        let version = 0;
-        let state = { version: 0, hash: Buffer.alloc(128), indexValueMap: {} as Record<string, { valueMac: Uint8Array }> };
+        const collectionsToScan = ['regular_high', 'regular_low', 'regular'] as const;
+        const discovered = new Set<string>();
+        const collectionErrors: string[] = [];
+        let collectionsWithData = 0;
 
-        for (let pageIdx = 0; pageIdx < 6; pageIdx++) {
-          const reply = await sock.query({
-            tag: 'iq',
-            attrs: { to: 's.whatsapp.net', xmlns: 'w:sync:app:state', type: 'set' },
-            content: [
-              {
-                tag: 'sync',
-                attrs: {},
+        for (const collectionName of collectionsToScan) {
+          try {
+            const collectedMutations: UserStatusMuteMutationLike[] = [];
+            let version = 0;
+            let state = {
+              version: 0,
+              hash: Buffer.alloc(128),
+              indexValueMap: {} as Record<string, { valueMac: Uint8Array }>,
+            };
+
+            for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+              const reply = await sock.query({
+                tag: 'iq',
+                attrs: { to: 's.whatsapp.net', xmlns: 'w:sync:app:state', type: 'set' },
                 content: [
                   {
-                    tag: 'collection',
-                    attrs: {
-                      name: 'regular_low',
-                      version: String(version),
-                      return_snapshot: String(pageIdx === 0 && version === 0),
-                    },
+                    tag: 'sync',
+                    attrs: {},
+                    content: [
+                      {
+                        tag: 'collection',
+                        attrs: {
+                          name: collectionName,
+                          version: String(version),
+                          return_snapshot: String(pageIdx === 0 && version === 0),
+                        },
+                      },
+                    ],
                   },
                 ],
-              },
-            ],
-          });
+              });
 
-          const extracted = await extractSyncdPatches(reply, {}, undefined);
-          const page = extracted?.regular_low;
-          if (!page) break;
+              // extractSyncdPatches does NOT throw on <collection type="error"> nodes
+              type SyncNodeLike = {
+                tag?: string;
+                attrs?: Record<string, string>;
+                content?: unknown;
+              };
+              const syncChildren: SyncNodeLike[] = Array.isArray(reply?.content)
+                ? (reply.content as SyncNodeLike[])
+                : [];
+              const syncNode = syncChildren.find((n) => n && typeof n === 'object' && n.tag === 'sync');
+              const colChildren: SyncNodeLike[] =
+                syncNode && typeof syncNode === 'object' && Array.isArray(syncNode.content)
+                  ? (syncNode.content as SyncNodeLike[])
+                  : [];
+              const colNode = colChildren.find(
+                (n) =>
+                  n &&
+                  typeof n === 'object' &&
+                  n.tag === 'collection' &&
+                  n.attrs?.name === collectionName
+              );
+              if (colNode?.attrs?.type === 'error') {
+                const errNode = Array.isArray(colNode.content)
+                  ? (colNode.content as SyncNodeLike[]).find(
+                      (c) => c && typeof c === 'object' && c.tag === 'error'
+                    )
+                  : null;
+                const code = errNode?.attrs?.code || 'unknown';
+                const text = errNode?.attrs?.text || 'error';
+                throw new Error(`${collectionName} sync rejected (${code}: ${text})`);
+              }
 
-          if (page.snapshot) {
-            const snapResult = await decodeSyncdSnapshot(
-              'regular_low',
-              page.snapshot,
-              getAppStateSyncKey,
-              undefined,
-              false
-            );
-            state = snapResult.state as typeof state;
-            version = state.version;
-            for (const mut of Object.values(snapResult.mutationMap)) {
-              collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+              const extracted = await extractSyncdPatches(reply, {}, undefined);
+              const page = extracted?.[collectionName];
+              if (!page) break;
+
+              if (page.snapshot) {
+                collectionsWithData++;
+                const snapResult = await decodeSyncdSnapshot(
+                  collectionName,
+                  page.snapshot,
+                  getAppStateSyncKey,
+                  undefined,
+                  false
+                );
+                state = snapResult.state as typeof state;
+                version = state.version;
+                for (const mut of Object.values(snapResult.mutationMap)) {
+                  collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+                }
+              }
+
+              if (Array.isArray(page.patches) && page.patches.length > 0) {
+                collectionsWithData++;
+                const patchResult = await decodePatches(
+                  collectionName,
+                  page.patches,
+                  state,
+                  getAppStateSyncKey,
+                  {},
+                  undefined,
+                  undefined,
+                  false
+                );
+                state = patchResult.state as typeof state;
+                version = state.version;
+                for (const mut of Object.values(patchResult.mutationMap)) {
+                  collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+                }
+              }
+
+              if (!page.hasMorePatches) break;
             }
-          }
 
-          if (Array.isArray(page.patches) && page.patches.length > 0) {
-            const patchResult = await decodePatches(
-              'regular_low',
-              page.patches,
-              state,
-              getAppStateSyncKey,
-              {},
-              undefined,
-              undefined,
-              false
-            );
-            state = patchResult.state as typeof state;
-            version = state.version;
-            for (const mut of Object.values(patchResult.mutationMap)) {
-              collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+            const mutedInCollection = extractUserStatusMuteJidsFromMutations(collectedMutations);
+            for (const jid of mutedInCollection) {
+              discovered.add(jid);
             }
+          } catch (colErr) {
+            const msg = colErr instanceof Error ? colErr.message : String(colErr);
+            collectionErrors.push(`${collectionName}: ${msg}`);
           }
-
-          if (!page.hasMorePatches) break;
         }
 
-        const discovered = extractUserStatusMuteJidsFromMutations(collectedMutations);
+        // Do not wipe previously discovered hidden contacts if every collection failed
+        if (discovered.size === 0 && collectionsWithData === 0 && collectionErrors.length > 0) {
+          this.rebuildHiddenStatusState({
+            scanning: false,
+            scanError: `Could not read hidden statuses from WhatsApp (${collectionErrors.join(' | ')}).`,
+          });
+          return;
+        }
+
         this.statusHiddenJids = discovered;
         this.pruneHiddenPendingStatuses();
         this.rebuildHiddenStatusState({
           scanning: false,
           lastScannedAt: new Date().toISOString(),
-          scanError: null,
+          scanError:
+            discovered.size === 0 && collectionErrors.length > 0
+              ? `Partial scan error (${collectionErrors.join(' | ')}).`
+              : null,
         });
       } catch (err) {
         const msg =

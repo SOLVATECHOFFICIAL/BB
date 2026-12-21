@@ -1,7 +1,10 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_STATUS_AUTOMATION_CONFIG,
+  HIDDEN_STATUS_APP_STATE_COLLECTIONS,
   STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
   buildHiddenStatusStateSummary,
@@ -86,38 +89,51 @@ test('normalizeStatusContactJid and sanitizeExemptedHiddenJids clean device suff
   );
 });
 
-test('extractUserStatusMuteJidsFromMutations tracks mute, unmute, and REMOVE actions', () => {
+test('extractUserStatusMuteJidsFromMutations tracks userStatusMute, Uint8Array indexes, unmute, and REMOVE actions', () => {
+  const enc = new TextEncoder();
   const hidden = extractUserStatusMuteJidsFromMutations([
     {
       operation: 0,
-      index: ['user_status_mute', '2348000000001@s.whatsapp.net'],
+      index: ['userStatusMute', '2348000000001@s.whatsapp.net'],
       syncAction: { value: { userStatusMuteAction: { muted: true } } },
     },
     {
       operation: 0,
       syncAction: {
-        index: ['user_status_mute', '2348000000002@s.whatsapp.net'],
+        index: enc.encode(JSON.stringify(['userStatusMute', '2348000000005@s.whatsapp.net'])),
+        value: { userStatusMuteAction: { muted: true } },
+      },
+    },
+    {
+      operation: 0,
+      index: ['user_status_mute', '2348000000006@s.whatsapp.net'],
+      syncAction: { value: { userStatusMuteAction: { muted: true } } },
+    },
+    {
+      operation: 0,
+      syncAction: {
+        index: ['userStatusMute', '2348000000002@s.whatsapp.net'],
         value: { userStatusMuteAction: { muted: true } },
       },
     },
     {
       operation: 0,
       syncAction: {
-        index: ['user_status_mute', '2348000000003@s.whatsapp.net'],
+        index: ['userStatusMute', '2348000000003@s.whatsapp.net'],
         value: { userStatusMuteAction: { muted: true } },
       },
     },
     {
       operation: 0,
       syncAction: {
-        index: ['user_status_mute', '2348000000002@s.whatsapp.net'],
+        index: ['userStatusMute', '2348000000002@s.whatsapp.net'],
         value: { userStatusMuteAction: { muted: false } },
       },
     },
     {
       operation: 1,
       syncAction: {
-        index: ['user_status_mute', '2348000000003@s.whatsapp.net'],
+        index: enc.encode(JSON.stringify(['userStatusMute', '2348000000003@s.whatsapp.net'])),
       },
     },
     {
@@ -129,7 +145,29 @@ test('extractUserStatusMuteJidsFromMutations tracks mute, unmute, and REMOVE act
     },
   ]);
 
-  assert.deepEqual([...hidden], ['2348000000001@s.whatsapp.net']);
+  assert.deepEqual(
+    [...hidden].sort(),
+    [
+      '2348000000001@s.whatsapp.net',
+      '2348000000005@s.whatsapp.net',
+      '2348000000006@s.whatsapp.net',
+    ].sort()
+  );
+  assert.equal(HIDDEN_STATUS_APP_STATE_COLLECTIONS[0], 'regular_high');
+});
+
+test('baileysManager scans regular_high first and checks collection error nodes', () => {
+  const source = fs.readFileSync(
+    path.resolve(process.cwd(), 'server/baileysManager.ts'),
+    'utf8'
+  );
+  const start = source.indexOf('public async scanHiddenStatuses(');
+  assert.ok(start >= 0);
+  const block = source.slice(start, start + 5000);
+  assert.ok(block.includes("'regular_high'"), 'must scan regular_high');
+  assert.ok(block.includes("'regular_low'"), 'must scan regular_low');
+  assert.ok(block.includes("'regular'"), 'must scan regular');
+  assert.ok(block.includes("colNode?.attrs?.type === 'error'"), 'must check error nodes');
 });
 
 test('isPosterHiddenFromAutomation respects LID/PN aliases and exemptions', () => {

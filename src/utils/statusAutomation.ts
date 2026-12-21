@@ -175,20 +175,60 @@ export function sanitizeExemptedHiddenJids(raw: unknown): string[] {
   return out;
 }
 
+/**
+ * WhatsApp stores `userStatusMute` inside `regular_high` (and older/alternate builds
+ * may place it in `regular_low` or `regular`). We scan all three in priority order.
+ */
+export const HIDDEN_STATUS_APP_STATE_COLLECTIONS = [
+  'regular_high',
+  'regular_low',
+  'regular',
+] as const;
+
 export interface UserStatusMuteMutationLike {
   operation?: number | string | null;
   index?: Array<unknown> | null;
   syncAction?: {
-    index?: Array<unknown> | null;
+    index?: Array<unknown> | Uint8Array | string | null;
     value?: {
       userStatusMuteAction?: { muted?: boolean | null } | null;
     } | null;
   } | null;
 }
 
+function parseMutationIndexParts(mutation: UserStatusMuteMutationLike): Array<unknown> | null {
+  if (Array.isArray(mutation?.index)) return mutation.index;
+  const raw = mutation?.syncAction?.index;
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object' && typeof (raw as Uint8Array).byteLength === 'number') {
+    try {
+      const text = new TextDecoder('utf-8').decode(raw as Uint8Array);
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isUserStatusMuteIndexName(name: unknown): boolean {
+  if (typeof name !== 'string') return false;
+  const lower = name.trim().toLowerCase();
+  return lower === 'userstatusmute' || lower === 'user_status_mute';
+}
+
 /**
- * Extracts currently hidden/muted WhatsApp status contact JIDs from `regular_low`
- * app-state sync mutations (`SyncActionValue.userStatusMuteAction`).
+ * Extracts currently hidden/muted WhatsApp status contact JIDs from WhatsApp
+ * app-state sync mutations (`SyncActionValue.userStatusMuteAction`, index `userStatusMute`).
  */
 export function extractUserStatusMuteJidsFromMutations(
   mutations: UserStatusMuteMutationLike[]
@@ -196,12 +236,8 @@ export function extractUserStatusMuteJidsFromMutations(
   const hidden = new Set<string>();
   for (const mutation of mutations) {
     const action = mutation?.syncAction?.value?.userStatusMuteAction;
-    const rawIndex = Array.isArray(mutation?.syncAction?.index)
-      ? mutation.syncAction.index
-      : Array.isArray(mutation?.index)
-        ? mutation.index
-        : null;
-    if (!action && rawIndex?.[0] !== 'user_status_mute') continue;
+    const rawIndex = parseMutationIndexParts(mutation);
+    if (!action && !isUserStatusMuteIndexName(rawIndex?.[0])) continue;
 
     const rawJid = typeof rawIndex?.[1] === 'string' ? rawIndex[1] : null;
     const normJid = normalizeStatusContactJid(rawJid);
