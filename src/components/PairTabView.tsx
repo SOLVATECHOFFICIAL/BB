@@ -50,6 +50,7 @@ export function PairTabView({
 }: PairTabViewProps) {
   const [authMode, setAuthMode] = useState<'pairing' | 'qr'>('pairing');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [confirmAndroidSwitch, setConfirmAndroidSwitch] = useState(false);
 
   const controlsDisabled = busyAction || accountSuspended;
   const isReallyConnected =
@@ -70,6 +71,17 @@ export function PairTabView({
       !hasValidReconnectableSession ||
       state.status === 'qr' ||
       state.status === 'pairing');
+
+  const isAndroidMode = state.deviceProfile === 'android';
+  const effectiveAuthMode: 'pairing' | 'qr' =
+    state.status === 'qr' && state.qrDataUrl ? 'qr' : authMode;
+
+  const handleStartAndroidQr = () => {
+    if (controlsDisabled || !serverOnline) return;
+    setConfirmAndroidSwitch(false);
+    setAuthMode('qr');
+    onConnectQr('android');
+  };
 
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -147,9 +159,16 @@ export function PairTabView({
         {isReallyConnected && (
           <div className="space-y-4" data-testid="connected-panel">
             <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25 p-4 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5 text-emerald-400 font-semibold text-sm">
-                <ShieldCheck className="w-5 h-5 shrink-0" aria-hidden="true" />
-                Connected
+              <div className="min-w-0">
+                <div className="flex items-center gap-2.5 text-emerald-400 font-semibold text-sm">
+                  <ShieldCheck className="w-5 h-5 shrink-0" aria-hidden="true" />
+                  Connected
+                </div>
+                <p className="text-[11px] text-zinc-400 mt-1">
+                  {isAndroidMode
+                    ? 'Android companion mode'
+                    : 'Chrome Web mode (View-Once may be blocked by WhatsApp)'}
+                </p>
               </div>
               <div className="text-right font-mono tabular-nums shrink-0">
                 <span className="text-white text-lg font-bold">{state.groups.length}</span>
@@ -184,6 +203,49 @@ export function PairTabView({
                 Refresh
               </button>
             </div>
+
+            {!isAndroidMode && (
+              <div className="rounded-xl bg-[#0A0A0F]/80 border border-white/[0.08] p-3.5 space-y-2.5">
+                {confirmAndroidSwitch ? (
+                  <div className="space-y-2.5">
+                    <p className="text-[11px] text-zinc-300 leading-relaxed">
+                      This will unlink your current Chrome Web session and show an Android QR code to scan from WhatsApp &gt; Linked Devices. Your settings and saved history stay safe.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={controlsDisabled || !serverOnline}
+                        onClick={handleStartAndroidQr}
+                        data-testid="confirm-android-qr-button"
+                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors"
+                      >
+                        <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                        Generate QR
+                      </button>
+                      <button
+                        type="button"
+                        disabled={controlsDisabled}
+                        onClick={() => setConfirmAndroidSwitch(false)}
+                        className="min-h-[40px] inline-flex items-center justify-center px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-zinc-300 border border-zinc-700/80 transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={controlsDisabled || !serverOnline}
+                    onClick={() => setConfirmAndroidSwitch(true)}
+                    data-testid="switch-android-qr-button"
+                    className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-3 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors"
+                  >
+                    <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+                    Switch to Android QR (for View-Once)
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -229,7 +291,7 @@ export function PairTabView({
                 disabled={controlsDisabled}
                 onClick={() => setAuthMode('pairing')}
                 className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
-                  authMode === 'pairing'
+                  effectiveAuthMode === 'pairing'
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-100'
                 }`}
@@ -242,7 +304,7 @@ export function PairTabView({
                 disabled={controlsDisabled}
                 onClick={() => setAuthMode('qr')}
                 className={`min-h-[40px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 ${
-                  authMode === 'qr'
+                  effectiveAuthMode === 'qr'
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-100'
                 }`}
@@ -252,7 +314,7 @@ export function PairTabView({
               </button>
             </div>
 
-            {authMode === 'pairing' ? (
+            {effectiveAuthMode === 'pairing' ? (
               <form onSubmit={handlePairingSubmit} className="space-y-3.5">
                 {state.pairingCode && (
                   <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
@@ -315,7 +377,7 @@ export function PairTabView({
                     type="button"
                     disabled={controlsDisabled || !serverOnline}
                     onClick={() => onConnectQr('ubuntu')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-50 transition-colors"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 disabled:opacity-50 transition-colors"
                   >
                     <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
                     Web QR
@@ -324,12 +386,15 @@ export function PairTabView({
                     type="button"
                     disabled={controlsDisabled || !serverOnline}
                     onClick={() => onConnectQr('android')}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-medium rounded-xl bg-[#181824] hover:bg-[#222233] text-zinc-200 border border-zinc-700/80 disabled:opacity-50 transition-colors"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-50 transition-colors"
                   >
-                    <QrCode className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                    <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
                     Android QR
                   </button>
                 </div>
+                <p className="text-[11px] text-zinc-400 text-center">
+                  Use Android QR for better View-Once compatibility (Code and Web QR link as Chrome Web).
+                </p>
               </div>
             )}
           </div>
