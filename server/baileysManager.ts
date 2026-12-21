@@ -23,6 +23,7 @@ import makeWASocket, {
   downloadMediaMessage,
   extractSyncdPatches,
   fetchLatestBaileysVersion,
+  getBinaryNodeChild,
   jidEncode,
   proto,
   useMultiFileAuthState,
@@ -3841,12 +3842,25 @@ export class BaileysManager {
           continue;
         }
 
+        // 0. Auto-react to live incoming channel posts (isolated from group auto-react)
+        if (isChannelJid(msg.key?.remoteJid)) {
+          if (type === 'notify') {
+            void this.handleChannelAutoReact(sock, msg);
+          } else {
+            const tsSec = Number(msg.messageTimestamp || 0);
+            const lastPostAt =
+              Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000).toISOString() : undefined;
+            if (this.recordFollowedChannel({ jid: msg.key.remoteJid, lastPostAt })) {
+              this.schedulePersistChannels();
+              this.emitState();
+            }
+          }
+          continue;
+        }
+
         // 0. Auto-react to live incoming group messages if enabled for that group
         if (type === 'notify') {
           void this.handleAutoReact(sock, msg);
-          if (isChannelJid(msg.key?.remoteJid)) {
-            void this.handleChannelAutoReact(sock, msg);
-          }
         }
 
         const text = extractMessageText(msg.message);
@@ -5309,6 +5323,76 @@ export class BaileysManager {
     this.channelsLoading = true;
     this.emitState();
     try {
+      // 1. Directly query WhatsApp for ALL subscribed channels (w:mex xwa2_newsletter_subscribed).
+      //    This never touches or resets any saved per-channel ON/OFF switch in channelAutoReactConfig.
+      const SUBSCRIBED_NEWSLETTERS_QUERY_ID = '6388546374527196';
+      if (this.isSocketLive() && this.sock === sock) {
+        try {
+          const iqResult = await sock.query({
+            tag: 'iq',
+            attrs: {
+              id: sock.generateMessageTag(),
+              type: 'get',
+              to: S_WHATSAPP_NET,
+              xmlns: 'w:mex',
+            },
+            content: [
+              {
+                tag: 'query',
+                attrs: { query_id: SUBSCRIBED_NEWSLETTERS_QUERY_ID },
+                content: Buffer.from(JSON.stringify({ variables: {} }), 'utf8'),
+              },
+            ],
+          });
+          const resultNode = getBinaryNodeChild(iqResult, 'result');
+          if (resultNode?.content) {
+            const rawText = Buffer.isBuffer(resultNode.content)
+              ? resultNode.content.toString('utf8')
+              : String(resultNode.content);
+            const parsed = JSON.parse(rawText) as {
+              data?: {
+                xwa2_newsletter_subscribed?: Array<{
+                  id?: string;
+                  thread_metadata?: {
+                    name?: { text?: string };
+                    description?: { text?: string };
+                    subscribers_count?: string | number;
+                    invite?: string;
+                    picture?: { direct_path?: string };
+                  };
+                  viewer_metadata?: { mute?: string };
+                }>;
+              };
+            };
+            const list = parsed?.data?.xwa2_newsletter_subscribed;
+            if (Array.isArray(list)) {
+              for (const item of list) {
+                const jid = normalizeChannelJid(item?.id);
+                if (!jid) continue;
+                const tm = item?.thread_metadata;
+                const subsNum = tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
+                const muteRaw = item?.viewer_metadata?.mute;
+                const didUpdate = this.recordFollowedChannel({
+                  jid,
+                  name: tm?.name?.text || undefined,
+                  description: tm?.description?.text || undefined,
+                  inviteCode: tm?.invite || undefined,
+                  subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+                  muted:
+                    typeof muteRaw === 'string'
+                      ? muteRaw.toUpperCase() === 'ON'
+                      : undefined,
+                });
+                if (didUpdate) changed = true;
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: continue with cached/discovered channels
+        }
+      }
+
+      // 2. Refresh metadata & subscribe to live updates for every discovered channel
       const jids = Array.from(this.channelMap.keys());
       for (const jid of jids) {
         if (!this.isSocketLive() || this.sock !== sock) break;
@@ -5348,7 +5432,7 @@ export class BaileysManager {
             if (didUpdate) changed = true;
           }
         } catch {
-          // Ignore individual metadata errors (e.g. unfollowed channel)
+          // Ignore individual metadata errors
         }
         if (!this.subscribedNewsletterJids.has(jid)) {
           try {
