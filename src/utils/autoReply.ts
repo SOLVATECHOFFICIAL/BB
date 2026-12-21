@@ -553,6 +553,33 @@ export function findAutoReplyRuleConflict(
   return null;
 }
 
+/**
+ * Removes leading/trailing WhatsApp @mention tokens (e.g. "@2348000000000 Wassup"
+ * or "Wassup @2348000000000") ONLY after real mentionedJid verification has
+ * confirmed the bot itself was tagged. Never used to detect mentions from text.
+ */
+export function stripLeadingTrailingMentionsForMatch(
+  text: string,
+  ownerDisplayNames?: string[]
+): string {
+  let cleaned = text.trim();
+  if (Array.isArray(ownerDisplayNames) && ownerDisplayNames.length > 0) {
+    for (const rawName of ownerDisplayNames) {
+      const name = rawName.trim();
+      if (!name) continue;
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      cleaned = cleaned
+        .replace(new RegExp(`^@${escaped}\\s+`, 'iu'), '')
+        .replace(new RegExp(`\\s+@${escaped}$`, 'iu'), '')
+        .trim();
+    }
+  }
+  return cleaned
+    .replace(/^(?:@\S+\s+)+/u, '')
+    .replace(/(?:\s+@\S+)+$/u, '')
+    .trim();
+}
+
 function evaluateKeywordMatch(
   rule: AutoReplyRule,
   trimmedText: string,
@@ -594,6 +621,7 @@ export function matchAutoReplyRule(params: {
   isFromMe: boolean;
   isOwnerTagged?: boolean;
   isReplyToOwner?: boolean;
+  ownerDisplayNames?: string[];
   nowMs?: number;
   cooldownMap?: Map<string, number>;
 }): AutoReplyMatchResult | null {
@@ -615,6 +643,14 @@ export function matchAutoReplyRule(params: {
 
   const isGroup = chatJid.endsWith('@g.us');
   const nowMs = params.nowMs ?? Date.now();
+  const mentionStripped =
+    isGroup && params.isOwnerTagged
+      ? stripLeadingTrailingMentionsForMatch(trimmed, params.ownerDisplayNames)
+      : '';
+  const allowStrippedCandidate =
+    Boolean(mentionStripped) &&
+    mentionStripped !== trimmed &&
+    !BOT_COMMAND_RE.test(mentionStripped);
 
   for (const rule of config.rules) {
     if (!rule.enabled) continue;
@@ -647,7 +683,10 @@ export function matchAutoReplyRule(params: {
 
     const keywords = splitTriggerKeywords(rule.trigger);
     for (const kw of keywords) {
-      const check = evaluateKeywordMatch(rule, trimmed, kw);
+      let check = evaluateKeywordMatch(rule, trimmed, kw);
+      if (!check.matched && allowStrippedCandidate && !kw.trim().startsWith('@')) {
+        check = evaluateKeywordMatch(rule, mentionStripped, kw);
+      }
       if (check.matched) {
         return {
           rule,

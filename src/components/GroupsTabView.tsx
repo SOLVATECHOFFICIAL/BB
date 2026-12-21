@@ -65,6 +65,15 @@ const STARTER_EMOJIS = [
 type GroupFilter = 'all' | 'admin' | 'member' | 'active';
 type GroupSort = 'smart' | 'admin' | 'members' | 'active' | 'name';
 
+export interface BulkGroupUpdateOutcome {
+  ok: boolean;
+  requested: number;
+  updated: number;
+  failedJids: string[];
+  warning?: string;
+  error?: string;
+}
+
 interface GroupsTabViewProps {
   connected: boolean;
   connectedAdminJid: string;
@@ -88,11 +97,17 @@ interface GroupsTabViewProps {
     jids: string[];
     enabled?: boolean;
     mode?: AutoReactMode;
-  }) => void;
+  }) => Promise<BulkGroupUpdateOutcome> | void;
   onUpdateAntiDeleteGroup: (jid: string, enabled: boolean) => void;
-  onBulkUpdateAntiDeleteGroups: (params: { jids: string[]; enabled: boolean }) => void;
+  onBulkUpdateAntiDeleteGroups: (params: {
+    jids: string[];
+    enabled: boolean;
+  }) => Promise<BulkGroupUpdateOutcome> | void;
   onUpdateAntiEditGroup: (jid: string, enabled: boolean) => void;
-  onBulkUpdateAntiEditGroups: (params: { jids: string[]; enabled: boolean }) => void;
+  onBulkUpdateAntiEditGroups: (params: {
+    jids: string[];
+    enabled: boolean;
+  }) => Promise<BulkGroupUpdateOutcome> | void;
   onUpdateGroupGreeting: (jid: string, patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
   onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
@@ -204,6 +219,11 @@ export function GroupsTabView({
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
   const [showBulk, setShowBulk] = useState(false);
+  const [bulkBusyKey, setBulkBusyKey] = useState<'react' | 'antiDelete' | 'antiEdit' | null>(null);
+  const [bulkFeedback, setBulkFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
   const GROUPS_PAGE_SIZE = 20;
   const [visibleCount, setVisibleCount] = useState(GROUPS_PAGE_SIZE);
 
@@ -496,55 +516,150 @@ export function GroupsTabView({
           )}
         </div>
 
-        {showBulk && shownJids.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-2.5">
-            <span className="text-[11px] font-mono text-zinc-500 px-1">
-              {shownJids.length} shown:
-            </span>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
+        {showBulk && shownJids.length > 0 && (() => {
+          const reactOnCount = shownJids.filter((jid) => Boolean(config.groups[jid]?.enabled)).length;
+          const delOnCount = shownJids.filter((jid) => Boolean(antiDeleteConfig.groups[jid])).length;
+          const editOnCount = shownJids.filter((jid) => Boolean(antiEditConfig.groups[jid])).length;
+          const allReactOn = reactOnCount === shownJids.length;
+          const allDelOn = delOnCount === shownJids.length;
+          const allEditOn = editOnCount === shownJids.length;
+
+          const runBulk = async (
+            key: 'react' | 'antiDelete' | 'antiEdit',
+            label: string,
+            nextEnabled: boolean,
+            action: () => Promise<BulkGroupUpdateOutcome> | void
+          ) => {
+            setBulkBusyKey(key);
+            setBulkFeedback(null);
+            try {
+              const outcome = await action();
+              if (!outcome) {
+                setBulkFeedback({
+                  tone: 'success',
+                  text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for ${shownJids.length} group${shownJids.length === 1 ? '' : 's'}.`,
+                });
+                return;
+              }
+              if (!outcome.ok) {
+                setBulkFeedback({
+                  tone: 'error',
+                  text: outcome.error || `Failed to update ${label} for shown groups.`,
+                });
+              } else if (outcome.failedJids.length > 0) {
+                setBulkFeedback({
+                  tone: 'warning',
+                  text:
+                    outcome.warning ||
+                    `${label}: ${outcome.updated}/${outcome.requested} synced (${outcome.failedJids.length} failed).`,
+                });
+              } else {
+                setBulkFeedback({
+                  tone: 'success',
+                  text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for ${outcome.updated}/${outcome.requested} group${outcome.requested === 1 ? '' : 's'}.`,
+                });
+              }
+            } finally {
+              setBulkBusyKey(null);
+            }
+          };
+
+          return (
+            <div
+              data-testid="bulk-controls-panel"
+              className="rounded-xl bg-[#12121A] border border-white/[0.08] p-3 space-y-2.5"
             >
-              React ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
-            >
-              React OFF
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
-            >
-              Anti-Del ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
-            >
-              Anti-Del OFF
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: true })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 transition-colors"
-            >
-              Anti-Edit ON
-            </button>
-            <button
-              type="button"
-              onClick={() => onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: false })}
-              className="px-2.5 py-1.5 min-h-[34px] text-[11px] font-semibold rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/35 transition-colors"
-            >
-              Anti-Edit OFF
-            </button>
-          </div>
-        )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-mono text-zinc-400">
+                  Bulk Controls · {shownJids.length} shown group{shownJids.length === 1 ? '' : 's'}
+                </span>
+                {bulkBusyKey && (
+                  <span className="text-[11px] font-mono text-[#C4B5FD]">Saving...</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-100 leading-tight">React</p>
+                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
+                      {reactOnCount}/{shownJids.length} ON
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={allReactOn}
+                    disabled={bulkBusyKey !== null}
+                    label="Bulk Auto-React"
+                    testId="bulk-toggle-react"
+                    size="sm"
+                    onChange={(next) =>
+                      void runBulk('react', 'React', next, () =>
+                        onBulkUpdateGroups({ jids: shownJids, enabled: next })
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-100 leading-tight">Anti-Delete</p>
+                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
+                      {delOnCount}/{shownJids.length} ON
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={allDelOn}
+                    disabled={bulkBusyKey !== null}
+                    label="Bulk Anti-Delete"
+                    testId="bulk-toggle-anti-delete"
+                    size="sm"
+                    onChange={(next) =>
+                      void runBulk('antiDelete', 'Anti-Delete', next, () =>
+                        onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: next })
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-100 leading-tight">Anti-Edit</p>
+                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
+                      {editOnCount}/{shownJids.length} ON
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={allEditOn}
+                    disabled={bulkBusyKey !== null}
+                    label="Bulk Anti-Edit"
+                    testId="bulk-toggle-anti-edit"
+                    size="sm"
+                    onChange={(next) =>
+                      void runBulk('antiEdit', 'Anti-Edit', next, () =>
+                        onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: next })
+                      )
+                    }
+                  />
+                </div>
+              </div>
+
+              {bulkFeedback && (
+                <p
+                  data-testid="bulk-feedback"
+                  className={`text-[11px] rounded-lg px-2.5 py-1.5 border ${
+                    bulkFeedback.tone === 'success'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                      : bulkFeedback.tone === 'warning'
+                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {bulkFeedback.text}
+                </p>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Collapsible Auto-React Emoji Pool Strip */}
@@ -680,10 +795,18 @@ export function GroupsTabView({
             const reactOn = Boolean(config.groups[group.jid]?.enabled);
             const delOn = Boolean(antiDeleteConfig.groups[group.jid]);
             const editOn = Boolean(antiEditConfig.groups[group.jid]);
-            const greetingOn = Boolean(
+            const greetCfg = groupGreetingsConfig.groups[group.jid];
+            const welcomeOn = Boolean(
               group.isAdmin &&
                 groupGreetingsConfig.masterEnabled &&
-                groupGreetingsConfig.groups[group.jid]?.enabled
+                greetCfg?.enabled &&
+                greetCfg?.welcomeEnabled !== false
+            );
+            const goodbyeOn = Boolean(
+              group.isAdmin &&
+                groupGreetingsConfig.masterEnabled &&
+                greetCfg?.enabled &&
+                greetCfg?.goodbyeEnabled !== false
             );
             const autoReplyOn = Boolean(autoReplyEnabled && autoReplyRuleCount > 0);
             const warnCount = Object.values(
@@ -697,7 +820,8 @@ export function GroupsTabView({
               { label: 'Anti-Delete', on: delOn },
               { label: 'Anti-Bot', on: Boolean(sec.antiBotEnabled) },
               { label: 'Anti-Status', on: Boolean(sec.antiStatusEnabled) },
-              { label: 'Welcome', on: greetingOn },
+              { label: 'Welcome', on: welcomeOn },
+              { label: 'Goodbye', on: goodbyeOn },
               { label: 'Auto-React', on: reactOn },
               { label: 'Auto-Reply', on: autoReplyOn },
             ];
@@ -738,15 +862,18 @@ export function GroupsTabView({
                       {group.participantCount} members
                     </span>
                     <RoleBadge group={group} />
+                    <span className="font-mono text-[10px] text-zinc-500">
+                      Max {sec.warnLimit} warn{sec.warnLimit === 1 ? '' : 's'}
+                    </span>
                     {warnCount > 0 && (
                       <span className="font-mono text-[10px] text-amber-300">
-                        {warnCount} warning{warnCount === 1 ? '' : 's'}
+                        {warnCount} active
                       </span>
                     )}
                   </div>
 
                   <div
-                    className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 pt-1"
+                    className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 pt-1"
                     data-testid={`group-card-indicators-${group.jid}`}
                   >
                     {indicators.map((item) => (

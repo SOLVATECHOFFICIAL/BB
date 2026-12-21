@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import {
   ReconnectionQueue,
@@ -14,6 +16,7 @@ import {
   normalizeParticipantId,
   resolveGroupReplyMode,
   sanitizeAutoReplyRule,
+  stripLeadingTrailingMentionsForMatch,
 } from './autoReply';
 import { type WhatsAppStateSnapshot, getConnectionSummary } from '../types/whatsapp';
 import {
@@ -24,6 +27,7 @@ import {
   invalidateSharedGroupCache,
   resetSharedStateForTests,
   saveSharedGroupPatch,
+  saveSharedGroupPatchDetailed,
   subscribeSharedGroupUpdates,
 } from '../../server/groupSharedStateService';
 import {
@@ -640,3 +644,141 @@ test('notification preferences sanitize cleanly and filter push types accurately
   assert.equal(isNotificationTypeAllowedByPrefs('push_test', prefs), true);
   assert.equal(isNotificationTypeAllowedByPrefs('license_expired', prefs), true);
 });
+
+// ---------------------------------------------------------------------------
+// 8. Final Polish Regression Tests
+// ---------------------------------------------------------------------------
+
+test('auto-reply matches triggers when bot is genuinely mentioned before message text', () => {
+  const exactRule = sanitizeAutoReplyRule({
+    id: 'r-exact',
+    trigger: 'wassup',
+    reply: 'Hey!',
+    matchMode: 'exact',
+    scope: 'groups',
+    groupReplyMode: 'mentioned_only',
+    cooldownSeconds: 0,
+    enabled: true,
+  });
+  const startsRule = sanitizeAutoReplyRule({
+    id: 'r-starts',
+    trigger: 'wassup',
+    reply: 'Hey there!',
+    matchMode: 'starts_with',
+    scope: 'groups',
+    groupReplyMode: 'mentioned_only',
+    cooldownSeconds: 0,
+    enabled: true,
+  });
+  assert.ok(exactRule && startsRule);
+
+  assert.equal(stripLeadingTrailingMentionsForMatch('@2348012345678 Wassup'), 'Wassup');
+  assert.equal(
+    stripLeadingTrailingMentionsForMatch('@Awoyinfa Solomon Wassup', ['Awoyinfa Solomon']),
+    'Wassup'
+  );
+
+  // Genuine phone mention before exact keyword
+  assert.ok(
+    matchAutoReplyRule({
+      config: { enabled: true, rules: [exactRule] },
+      text: '@2348012345678 Wassup',
+      chatJid: '12345@g.us',
+      isFromMe: false,
+      isOwnerTagged: true,
+    })
+  );
+
+  // Genuine multi-word display name mention before starts_with keyword
+  assert.ok(
+    matchAutoReplyRule({
+      config: { enabled: true, rules: [startsRule] },
+      text: '@Awoyinfa Solomon Wassup bro',
+      chatJid: '12345@g.us',
+      isFromMe: false,
+      isOwnerTagged: true,
+      ownerDisplayNames: ['Awoyinfa Solomon'],
+    })
+  );
+
+  // Unverified mention metadata must STILL return null
+  assert.equal(
+    matchAutoReplyRule({
+      config: { enabled: true, rules: [exactRule] },
+      text: '@2348012345678 Wassup',
+      chatJid: '12345@g.us',
+      isFromMe: false,
+      isOwnerTagged: false,
+    }),
+    null
+  );
+  assert.equal(
+    matchAutoReplyRule({
+      config: { enabled: true, rules: [startsRule] },
+      text: '@Awoyinfa Solomon Wassup bro',
+      chatJid: '12345@g.us',
+      isFromMe: false,
+      isOwnerTagged: false,
+      ownerDisplayNames: ['Awoyinfa Solomon'],
+    }),
+    null
+  );
+});
+
+test('saveSharedGroupPatchDetailed reports honest persistence outcomes and no-op skips', async () => {
+  resetSharedStateForTests();
+  const invalid = await saveSharedGroupPatchDetailed('not-a-group', { antiDeleteEnabled: true });
+  assert.equal(invalid.persisted, false);
+  assert.ok(invalid.error);
+
+  const first = await saveSharedGroupPatchDetailed('120363999000111@g.us', {
+    antiDeleteEnabled: true,
+  });
+  // Without live Firestore Admin in unit tests, persistence is honestly false
+  assert.equal(first.state.antiDeleteEnabled, true);
+  assert.equal(first.persisted, false);
+  assert.match(first.error ?? '', /not configured/i);
+
+  // Identical repeat is a safe no-op skip
+  const repeat = await saveSharedGroupPatchDetailed('120363999000111@g.us', {
+    antiDeleteEnabled: true,
+  });
+  assert.equal(repeat.skipped, true);
+  assert.equal(repeat.persisted, true);
+});
+
+test('GroupsTabView uses single sliding ToggleSwitch controls for bulk settings and exposes Goodbye + warn limit', () => {
+  const src = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/GroupsTabView.tsx'),
+    'utf8'
+  );
+  assert.ok(src.includes('testId="bulk-toggle-react"'));
+  assert.ok(src.includes('testId="bulk-toggle-anti-delete"'));
+  assert.ok(src.includes('testId="bulk-toggle-anti-edit"'));
+  assert.ok(src.includes("label: 'Goodbye'"));
+  assert.ok(src.includes('Max {sec.warnLimit}'));
+  for (const legacyLabel of [
+    'React ON',
+    'React OFF',
+    'Anti-Del ON',
+    'Anti-Del OFF',
+    'Anti-Edit ON',
+    'Anti-Edit OFF',
+  ]) {
+    assert.equal(
+      src.includes(legacyLabel),
+      false,
+      `Legacy split bulk button "${legacyLabel}" should be replaced with a ToggleSwitch`
+    );
+  }
+});
+
+test('server.ts registers unhandledRejection and uncaughtException safety handlers and pwa.ts reuses granted permission', () => {
+  const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'server.ts'), 'utf8');
+  assert.ok(serverSrc.includes("process.on('unhandledRejection'"));
+  assert.ok(serverSrc.includes("process.on('uncaughtException'"));
+
+  const pwaSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/utils/pwa.ts'), 'utf8');
+  assert.ok(pwaSrc.includes("if (permission !== 'granted')"));
+});
+

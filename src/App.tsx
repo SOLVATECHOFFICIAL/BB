@@ -1043,14 +1043,44 @@ export default function App() {
         });
         const data = await res.json();
         if (!res.ok) {
-          setWhatsappActionError(data.error || 'Failed to update groups.');
-        } else {
-          setServerOnline(true);
-          setWhatsappState(data as WhatsAppStateSnapshot);
+          const message = data.error || 'Failed to update groups.';
+          setWhatsappActionError(message);
+          return {
+            ok: false,
+            requested: params.jids.length,
+            updated: 0,
+            failedJids: params.jids,
+            error: message,
+          };
         }
+        const { bulkResult, ...snapshot } = data as WhatsAppStateSnapshot & {
+          bulkResult?: {
+            requested: number;
+            updated: number;
+            failedJids: string[];
+            warning?: string;
+          };
+        };
+        setServerOnline(true);
+        setWhatsappState(snapshot as WhatsAppStateSnapshot);
+        return {
+          ok: true,
+          requested: bulkResult?.requested ?? params.jids.length,
+          updated: bulkResult?.updated ?? params.jids.length,
+          failedJids: bulkResult?.failedJids ?? [],
+          ...(bulkResult?.warning ? { warning: bulkResult.warning } : {}),
+        };
       } catch {
         setServerOnline(false);
-        setWhatsappActionError('Network error while updating groups.');
+        const message = 'Network error while updating groups.';
+        setWhatsappActionError(message);
+        return {
+          ok: false,
+          requested: params.jids.length,
+          updated: 0,
+          failedJids: params.jids,
+          error: message,
+        };
       }
     },
     []
@@ -1112,14 +1142,44 @@ export default function App() {
         });
         const data = await res.json();
         if (!res.ok) {
-          setWhatsappActionError(data.error || 'Failed to update group anti-delete.');
-        } else {
-          setServerOnline(true);
-          setWhatsappState(data as WhatsAppStateSnapshot);
+          const message = data.error || 'Failed to update group anti-delete.';
+          setWhatsappActionError(message);
+          return {
+            ok: false,
+            requested: params.jids.length,
+            updated: 0,
+            failedJids: params.jids,
+            error: message,
+          };
         }
+        const { bulkResult, ...snapshot } = data as WhatsAppStateSnapshot & {
+          bulkResult?: {
+            requested: number;
+            updated: number;
+            failedJids: string[];
+            warning?: string;
+          };
+        };
+        setServerOnline(true);
+        setWhatsappState(snapshot as WhatsAppStateSnapshot);
+        return {
+          ok: true,
+          requested: bulkResult?.requested ?? params.jids.length,
+          updated: bulkResult?.updated ?? params.jids.length,
+          failedJids: bulkResult?.failedJids ?? [],
+          ...(bulkResult?.warning ? { warning: bulkResult.warning } : {}),
+        };
       } catch {
         setServerOnline(false);
-        setWhatsappActionError('Network error while updating group anti-delete.');
+        const message = 'Network error while updating group anti-delete.';
+        setWhatsappActionError(message);
+        return {
+          ok: false,
+          requested: params.jids.length,
+          updated: 0,
+          failedJids: params.jids,
+          error: message,
+        };
       }
     },
     []
@@ -1181,14 +1241,44 @@ export default function App() {
         });
         const data = await res.json();
         if (!res.ok) {
-          setWhatsappActionError(data.error || 'Failed to update group anti-edit.');
-        } else {
-          setServerOnline(true);
-          setWhatsappState(data as WhatsAppStateSnapshot);
+          const message = data.error || 'Failed to update group anti-edit.';
+          setWhatsappActionError(message);
+          return {
+            ok: false,
+            requested: params.jids.length,
+            updated: 0,
+            failedJids: params.jids,
+            error: message,
+          };
         }
+        const { bulkResult, ...snapshot } = data as WhatsAppStateSnapshot & {
+          bulkResult?: {
+            requested: number;
+            updated: number;
+            failedJids: string[];
+            warning?: string;
+          };
+        };
+        setServerOnline(true);
+        setWhatsappState(snapshot as WhatsAppStateSnapshot);
+        return {
+          ok: true,
+          requested: bulkResult?.requested ?? params.jids.length,
+          updated: bulkResult?.updated ?? params.jids.length,
+          failedJids: bulkResult?.failedJids ?? [],
+          ...(bulkResult?.warning ? { warning: bulkResult.warning } : {}),
+        };
       } catch {
         setServerOnline(false);
-        setWhatsappActionError('Network error while updating group anti-edit.');
+        const message = 'Network error while updating group anti-edit.';
+        setWhatsappActionError(message);
+        return {
+          ok: false,
+          requested: params.jids.length,
+          updated: 0,
+          failedJids: params.jids,
+          error: message,
+        };
       }
     },
     []

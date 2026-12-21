@@ -80,6 +80,7 @@ import {
   clampSpamDelayMs,
 } from '../utils/licenseConfig';
 import { formatShortTime } from '../types/whatsapp';
+import { ToggleSwitch } from './ToggleSwitch';
 
 type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
 
@@ -773,22 +774,14 @@ export function AutomationTabView({
                   <Eye className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
                   <h2 className="text-sm font-semibold text-zinc-100">Status Auto-View</h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateStatusAutomation({
-                      autoViewEnabled: !statusAutomationConfig.autoViewEnabled,
-                    })
+                <ToggleSwitch
+                  checked={statusAutomationConfig.autoViewEnabled}
+                  label="Status Auto-View"
+                  size="sm"
+                  onChange={(next) =>
+                    onUpdateStatusAutomation({ autoViewEnabled: next })
                   }
-                  aria-pressed={statusAutomationConfig.autoViewEnabled}
-                  className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border transition-colors ${
-                    statusAutomationConfig.autoViewEnabled
-                      ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                      : 'bg-[#0E0E15] text-zinc-400 border-white/[0.08]'
-                  }`}
-                >
-                  {statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}
-                </button>
+                />
               </div>
 
               <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
@@ -805,22 +798,14 @@ export function AutomationTabView({
                     Auto-Like (💚 independent)
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateStatusAutomation({
-                      autoLikeEnabled: !statusAutomationConfig.autoLikeEnabled,
-                    })
+                <ToggleSwitch
+                  checked={statusAutomationConfig.autoLikeEnabled}
+                  label="Status Auto-Like"
+                  size="sm"
+                  onChange={(next) =>
+                    onUpdateStatusAutomation({ autoLikeEnabled: next })
                   }
-                  aria-pressed={statusAutomationConfig.autoLikeEnabled}
-                  className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border ${
-                    statusAutomationConfig.autoLikeEnabled
-                      ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                      : 'bg-[#181824] text-zinc-400 border-white/[0.12]'
-                  }`}
-                >
-                  {statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'}
-                </button>
+                />
               </div>
 
               <button
@@ -851,42 +836,26 @@ export function AutomationTabView({
                 <h2 className="text-sm font-semibold text-zinc-100">1v1 Protection</h2>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateAntiDeleteDirect(!antiDeleteConfig.directChatsEnabled)
-                  }
-                  aria-pressed={antiDeleteConfig.directChatsEnabled}
-                  className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-medium border transition-colors ${
-                    antiDeleteConfig.directChatsEnabled
-                      ? 'bg-[#8B5CF6]/15 border-[#8B5CF6]/40 text-[#C4B5FD]'
-                      : 'bg-[#0E0E15] border-white/[0.08] text-zinc-400'
-                  }`}
-                >
-                  <span>Anti-Del</span>
-                  <span className="font-mono font-bold">
-                    {antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'}
-                  </span>
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                  <span className="text-xs font-medium text-zinc-200">Anti-Del</span>
+                  <ToggleSwitch
+                    checked={antiDeleteConfig.directChatsEnabled}
+                    label="1v1 Anti-Delete"
+                    size="sm"
+                    onChange={(next) => onUpdateAntiDeleteDirect(next)}
+                  />
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateAntiEditDirect(!antiEditConfig.directChatsEnabled)
-                  }
-                  aria-pressed={antiEditConfig.directChatsEnabled}
-                  className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 text-xs font-medium border transition-colors ${
-                    antiEditConfig.directChatsEnabled
-                      ? 'bg-amber-400/15 border-amber-400/40 text-amber-300'
-                      : 'bg-[#0E0E15] border-white/[0.08] text-zinc-400'
-                  }`}
-                >
-                  <span>Anti-Edit</span>
-                  <span className="font-mono font-bold">
-                    {antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'}
-                  </span>
-                </button>
+                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                  <span className="text-xs font-medium text-zinc-200">Anti-Edit</span>
+                  <ToggleSwitch
+                    checked={antiEditConfig.directChatsEnabled}
+                    label="1v1 Anti-Edit"
+                    size="sm"
+                    onChange={(next) => onUpdateAntiEditDirect(next)}
+                  />
+                </div>
               </div>
 
               <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
@@ -916,18 +885,12 @@ export function AutomationTabView({
                     />
                     {offlineBackup.inProgress ? 'Scanning' : 'Catch Up'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onUpdateOfflineBackupEnabled(!offlineBackup.enabled)}
-                    aria-pressed={offlineBackup.enabled}
-                    className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border transition-colors ${
-                      offlineBackup.enabled
-                        ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                        : 'bg-[#0E0E15] text-zinc-400 border-white/[0.08]'
-                    }`}
-                  >
-                    {offlineBackup.enabled ? 'ON' : 'OFF'}
-                  </button>
+                  <ToggleSwitch
+                    checked={offlineBackup.enabled}
+                    label="24h Backup and Catch-Up"
+                    size="sm"
+                    onChange={(next) => onUpdateOfflineBackupEnabled(next)}
+                  />
                 </div>
               </div>
 
@@ -956,18 +919,12 @@ export function AutomationTabView({
                     Group Greetings
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onUpdateGreetingsMaster(!groupGreetingsConfig.masterEnabled)}
-                  aria-pressed={groupGreetingsConfig.masterEnabled}
-                  className={`min-h-[32px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border transition-colors ${
-                    groupGreetingsConfig.masterEnabled
-                      ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                      : 'bg-[#0E0E15] text-zinc-400 border-white/[0.08]'
-                  }`}
-                >
-                  {groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'}
-                </button>
+                <ToggleSwitch
+                  checked={groupGreetingsConfig.masterEnabled}
+                  label="Group Greetings"
+                  size="sm"
+                  onChange={(next) => onUpdateGreetingsMaster(next)}
+                />
               </div>
               <p className="text-[11px] text-zinc-400">
                 {groupGreetingsConfig.masterEnabled
@@ -1327,19 +1284,13 @@ export function AutomationTabView({
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                 Rule
               </button>
-              <button
-                type="button"
-                data-testid="autoreply-master-toggle"
-                onClick={() => onUpdateAutoReplyEnabled(!autoReplyConfig.enabled)}
-                aria-pressed={autoReplyConfig.enabled}
-                className={`min-h-[34px] px-3 py-1 text-xs font-mono font-semibold rounded-lg border transition-colors ${
-                  autoReplyConfig.enabled
-                    ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                    : 'bg-[#0E0E15] text-zinc-400 border-white/[0.08]'
-                }`}
-              >
-                {autoReplyConfig.enabled ? 'ON' : 'OFF'}
-              </button>
+              <ToggleSwitch
+                checked={autoReplyConfig.enabled}
+                label="Auto-Reply Master"
+                testId="autoreply-master-toggle"
+                size="sm"
+                onChange={(next) => onUpdateAutoReplyEnabled(next)}
+              />
             </div>
           </section>
 
@@ -1772,26 +1723,16 @@ export function AutomationTabView({
                       >
                         <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
-                      <button
-                        type="button"
+                      <ToggleSwitch
+                        checked={autoReplyConfig.enabled && rule.enabled}
                         disabled={!autoReplyConfig.enabled}
-                        title={
-                          !autoReplyConfig.enabled
-                            ? 'Auto-Reply master is OFF — turn it ON to change rules'
-                            : `Turn rule ${rule.enabled ? 'OFF' : 'ON'}`
+                        label={`Rule ${rule.trigger}`}
+                        size="sm"
+                        showText={false}
+                        onChange={(next) =>
+                          onUpdateAutoReplyRule(rule.id, { enabled: next })
                         }
-                        onClick={() =>
-                          onUpdateAutoReplyRule(rule.id, { enabled: !rule.enabled })
-                        }
-                        aria-pressed={autoReplyConfig.enabled && rule.enabled}
-                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-mono font-semibold rounded-md border disabled:cursor-not-allowed ${
-                          autoReplyConfig.enabled && rule.enabled
-                            ? 'bg-[#8B5CF6] text-white border-[#A78BFA]'
-                            : 'bg-[#0E0E15] text-zinc-500 border-white/[0.08]'
-                        }`}
-                      >
-                        {rule.enabled ? 'ON' : 'OFF'}
-                      </button>
+                      />
                       <button
                         type="button"
                         aria-label={`Delete rule ${rule.trigger}`}

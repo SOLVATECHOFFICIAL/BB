@@ -555,7 +555,13 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                     ) : (
                       <Bell className="w-4 h-4" />
                     )}
-                    {busyPush ? 'Enabling...' : 'Enable Notifications'}
+                    {busyPush
+                      ? needsResync
+                        ? 'Registering...'
+                        : 'Enabling...'
+                      : needsResync
+                      ? 'Finish Registration'
+                      : 'Enable Notifications'}
                   </button>
                 )}
 

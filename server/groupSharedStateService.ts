@@ -367,7 +367,14 @@ export async function getSharedGroupStatesBatch(
   return out;
 }
 
-export async function saveSharedGroupPatch(
+export interface SharedGroupPatchResult {
+  state: SharedGroupState;
+  persisted: boolean;
+  skipped?: boolean;
+  error?: string;
+}
+
+export async function saveSharedGroupPatchDetailed(
   groupJid: string,
   patch: Partial<{
     security: GroupSecuritySettings;
@@ -376,9 +383,13 @@ export async function saveSharedGroupPatch(
     antiEditEnabled: boolean;
     autoReact: { enabled: boolean; mode: AutoReactMode };
   }>
-): Promise<SharedGroupState> {
+): Promise<SharedGroupPatchResult> {
   if (!groupJid || !groupJid.endsWith('@g.us')) {
-    return createEmptySharedGroupState(groupJid);
+    return {
+      state: createEmptySharedGroupState(groupJid),
+      persisted: false,
+      error: 'Invalid group JID.',
+    };
   }
   const current = await getSharedGroupState(groupJid);
   const nextSecurity =
@@ -411,7 +422,7 @@ export async function saveSharedGroupPatch(
 
   if (!changed) {
     costMetrics.skippedNoOpWrites += 1;
-    return current;
+    return { state: current, persisted: true, skipped: true };
   }
 
   const next: SharedGroupState = {
@@ -428,7 +439,13 @@ export async function saveSharedGroupPatch(
   notifyGroupPatchListeners(groupJid, next);
 
   const db = getAdminFirestore();
-  if (!db) return next;
+  if (!db) {
+    return {
+      state: next,
+      persisted: false,
+      error: 'Shared Firestore database is not configured.',
+    };
+  }
 
   try {
     const payload: Record<string, unknown> = {
@@ -443,13 +460,29 @@ export async function saveSharedGroupPatch(
 
     await db.collection('groupSharedConfigs').doc(groupDocId(groupJid)).set(payload, { merge: true });
     costMetrics.firestoreWrites += 1;
+    return { state: next, persisted: true };
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unknown error';
     console.warn('[group-shared] failed to persist group patch to Firestore:', {
       groupJid,
-      error: err instanceof Error ? err.message : 'Unknown error',
+      error: message,
     });
+    return { state: next, persisted: false, error: message };
   }
-  return next;
+}
+
+export async function saveSharedGroupPatch(
+  groupJid: string,
+  patch: Partial<{
+    security: GroupSecuritySettings;
+    greetings: GroupGreetingSettings;
+    antiDeleteEnabled: boolean;
+    antiEditEnabled: boolean;
+    autoReact: { enabled: boolean; mode: AutoReactMode };
+  }>
+): Promise<SharedGroupState> {
+  const result = await saveSharedGroupPatchDetailed(groupJid, patch);
+  return result.state;
 }
 
 /**

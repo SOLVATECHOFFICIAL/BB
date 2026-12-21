@@ -480,11 +480,13 @@ export async function enablePushNotifications(params: {
     };
   }
 
-  let permission: NotificationPermission;
-  try {
-    permission = await Notification.requestPermission();
-  } catch {
-    permission = Notification.permission;
+  let permission: NotificationPermission = Notification.permission;
+  if (permission !== 'granted') {
+    try {
+      permission = await Notification.requestPermission();
+    } catch {
+      permission = Notification.permission;
+    }
   }
 
   if (permission === 'denied') {

@@ -44,6 +44,7 @@ import {
   incrementSharedGroupWarning,
   loadUserBotConfig,
   saveSharedGroupPatch,
+  saveSharedGroupPatchDetailed,
   saveUserBotConfigPatch,
   subscribeSharedGroupUpdates,
 } from './groupSharedStateService.ts';
@@ -4347,15 +4348,90 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  private async persistBulkSharedGroupPatches(
+    items: Array<{
+      jid: string;
+      patch: Parameters<typeof saveSharedGroupPatchDetailed>[1];
+    }>
+  ): Promise<{
+    requested: number;
+    updated: number;
+    failedJids: string[];
+    warning?: string;
+  }> {
+    const failedJids: string[] = [];
+    let updated = 0;
+    let firstError: string | undefined;
+    const BATCH_SIZE = 10;
+
+    for (let i = 0; i < items.length; i += BATCH_SIZE) {
+      const slice = items.slice(i, i + BATCH_SIZE);
+      const settled = await Promise.all(
+        slice.map(async ({ jid, patch }) => {
+          try {
+            const res = await saveSharedGroupPatchDetailed(jid, patch);
+            return { jid, ...res };
+          } catch (err) {
+            return {
+              jid,
+              persisted: false,
+              error: err instanceof Error ? err.message : 'Failed to save group update.',
+            };
+          }
+        })
+      );
+      for (const r of settled) {
+        if (r.persisted) {
+          updated += 1;
+        } else {
+          failedJids.push(r.jid);
+          if (!firstError && r.error) firstError = r.error;
+        }
+      }
+    }
+
+    const warning =
+      failedJids.length > 0
+        ? firstError && firstError.includes('not configured')
+          ? `Applied locally to ${items.length} group${items.length === 1 ? '' : 's'}. Shared Firestore sync is not configured on this server.`
+          : `Synced ${updated}/${items.length} group${items.length === 1 ? '' : 's'}. ${failedJids.length} could not sync to Firestore${firstError ? `: ${firstError}` : '.'}`
+        : undefined;
+
+    return {
+      requested: items.length,
+      updated,
+      failedJids,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
   public async bulkUpdateAutoReactGroups(params: {
     jids: string[];
     enabled?: boolean;
     mode?: AutoReactMode;
-  }): Promise<WhatsAppStateSnapshot> {
+  }): Promise<
+    WhatsAppStateSnapshot & {
+      bulkResult: {
+        requested: number;
+        updated: number;
+        failedJids: string[];
+        warning?: string;
+      };
+    }
+  > {
+    const uniqueJids = Array.from(
+      new Set(
+        params.jids.filter(
+          (jid): jid is string => typeof jid === 'string' && jid.endsWith('@g.us')
+        )
+      )
+    );
     const nextGroups = { ...this.autoReactConfig.groups };
-    const touched: Array<[string, { enabled: boolean; mode: AutoReactMode }]> = [];
-    for (const jid of params.jids) {
-      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+    const touched: Array<{
+      jid: string;
+      patch: { autoReact: { enabled: boolean; mode: AutoReactMode } };
+    }> = [];
+    for (const jid of uniqueJids) {
       const existing = nextGroups[jid] ?? {
         enabled: false,
         mode: 'all' as AutoReactMode,
@@ -4369,18 +4445,16 @@ export class BaileysManager {
           : existing.mode) as AutoReactMode,
       };
       nextGroups[jid] = entry;
-      touched.push([jid, entry]);
+      touched.push({ jid, patch: { autoReact: entry } });
     }
     this.autoReactConfig = {
       ...this.autoReactConfig,
       groups: nextGroups,
     };
     await this.persistAutoReactConfig();
-    for (const [jid, entry] of touched) {
-      void saveSharedGroupPatch(jid, { autoReact: entry });
-    }
+    const bulkResult = await this.persistBulkSharedGroupPatches(touched);
     this.emitState();
-    return this.getSnapshot();
+    return { ...this.getSnapshot(), bulkResult };
   }
 
   private async handleAutoReact(sock: WASocket, msg: WAMessage): Promise<void> {
@@ -4815,24 +4889,37 @@ export class BaileysManager {
   public async bulkUpdateAntiDeleteGroups(params: {
     jids: string[];
     enabled: boolean;
-  }): Promise<WhatsAppStateSnapshot> {
+  }): Promise<
+    WhatsAppStateSnapshot & {
+      bulkResult: {
+        requested: number;
+        updated: number;
+        failedJids: string[];
+        warning?: string;
+      };
+    }
+  > {
+    const uniqueJids = Array.from(
+      new Set(
+        params.jids.filter(
+          (jid): jid is string => typeof jid === 'string' && jid.endsWith('@g.us')
+        )
+      )
+    );
     const nextGroups = { ...this.antiDeleteConfig.groups };
-    const touched: string[] = [];
-    for (const jid of params.jids) {
-      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+    const touched: Array<{ jid: string; patch: { antiDeleteEnabled: boolean } }> = [];
+    for (const jid of uniqueJids) {
       nextGroups[jid] = Boolean(params.enabled);
-      touched.push(jid);
+      touched.push({ jid, patch: { antiDeleteEnabled: Boolean(params.enabled) } });
     }
     this.antiDeleteConfig = {
       ...this.antiDeleteConfig,
       groups: nextGroups,
     };
     await this.persistAntiDeleteConfig();
-    for (const jid of touched) {
-      void saveSharedGroupPatch(jid, { antiDeleteEnabled: Boolean(params.enabled) });
-    }
+    const bulkResult = await this.persistBulkSharedGroupPatches(touched);
     this.emitState();
-    return this.getSnapshot();
+    return { ...this.getSnapshot(), bulkResult };
   }
 
   private async handleMenuCommand(sock: WASocket, msg: WAMessage): Promise<void> {
@@ -6181,24 +6268,37 @@ export class BaileysManager {
   public async bulkUpdateAntiEditGroups(params: {
     jids: string[];
     enabled: boolean;
-  }): Promise<WhatsAppStateSnapshot> {
+  }): Promise<
+    WhatsAppStateSnapshot & {
+      bulkResult: {
+        requested: number;
+        updated: number;
+        failedJids: string[];
+        warning?: string;
+      };
+    }
+  > {
+    const uniqueJids = Array.from(
+      new Set(
+        params.jids.filter(
+          (jid): jid is string => typeof jid === 'string' && jid.endsWith('@g.us')
+        )
+      )
+    );
     const nextGroups = { ...this.antiEditConfig.groups };
-    const touched: string[] = [];
-    for (const jid of params.jids) {
-      if (typeof jid !== 'string' || !jid.endsWith('@g.us')) continue;
+    const touched: Array<{ jid: string; patch: { antiEditEnabled: boolean } }> = [];
+    for (const jid of uniqueJids) {
       nextGroups[jid] = Boolean(params.enabled);
-      touched.push(jid);
+      touched.push({ jid, patch: { antiEditEnabled: Boolean(params.enabled) } });
     }
     this.antiEditConfig = {
       ...this.antiEditConfig,
       groups: nextGroups,
     };
     await this.persistAntiEditConfig();
-    for (const jid of touched) {
-      void saveSharedGroupPatch(jid, { antiEditEnabled: Boolean(params.enabled) });
-    }
+    const bulkResult = await this.persistBulkSharedGroupPatches(touched);
     this.emitState();
-    return this.getSnapshot();
+    return { ...this.getSnapshot(), bulkResult };
   }
 
   public async updateStatusAutomation(
@@ -7003,6 +7103,8 @@ export class BaileysManager {
       isOwnerTagged = isBotMentionedInJids(mentionedJids, ownerJids);
     }
 
+    const ownerDisplayNames =
+      isOwnerTagged && sock.user?.name ? [sock.user.name] : undefined;
     const hit = matchAutoReplyRule({
       config: this.autoReplyConfig,
       text,
@@ -7010,6 +7112,7 @@ export class BaileysManager {
       isFromMe: Boolean(msg.key?.fromMe),
       isOwnerTagged,
       isReplyToOwner,
+      ownerDisplayNames,
       cooldownMap: this.autoReplyCooldowns,
     });
     if (!hit) return;

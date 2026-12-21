@@ -2291,6 +2291,14 @@ async function bootstrap() {
   };
   process.on('SIGINT', () => handleShutdown('SIGINT'));
   process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    console.warn('[PHANTOM] Unhandled promise rejection (contained):', message);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[PHANTOM] Uncaught exception:', err instanceof Error ? err.message : String(err));
+    handleShutdown('uncaughtException');
+  });
 
   server.listen(PORT, '0.0.0.0', () => {
     const authHealth = getAuthHealth();
