@@ -227,13 +227,12 @@ describe('PHANTOM branded card builders', () => {
   });
 });
 
-describe('baileysManager branded image card wiring', () => {
-  it('routes .menu, .owner, .signature, .share, .plans, and .expire through sendBrandedCard with live Firestore queries', () => {
+describe('baileysManager branded card & in-place edit wiring', () => {
+  it('edits .menu, .owner, .signature, .share, .plans, and .expire in place with live Firestore queries', () => {
     const src = fs.readFileSync(path.join(ROOT, 'server/baileysManager.ts'), 'utf8');
+    assert.match(src, /private async editCommandReply\(/);
     assert.match(src, /private async sendBrandedCard\(/);
     assert.match(src, /private async getLiveUserLicenseSnapshot\(/);
-    assert.match(src, /externalAdReply/);
-    assert.match(src, /imageKind:\s*'og'/);
     assert.match(src, /getPlans\(false\)/);
     assert.match(src, /getBankPaymentDetails\(\)/);
     assert.match(src, /buildShareCardText\(siteUrl\)/);

@@ -6281,10 +6281,9 @@ export class BaileysManager {
       isGroupAdmin,
     });
 
-    if (fromOwner || botIsAdmin) {
-      void this.reactAndDeleteCommand(sock, msg.key);
-    }
-    await this.sendBrandedCard(sock, chatJid, menuText, { imageKind: 'logo' });
+    await this.editCommandReply(sock, chatJid, msg.key, menuText, {
+      trackMenuSent: true,
+    });
   }
 
   private async loadBrandImageBuffer(kind: 'logo' | 'og'): Promise<Buffer | null> {
@@ -9508,7 +9507,13 @@ export class BaileysManager {
     // Never forward status edits to Self DM — only groups or 1v1 chats
     if (!isAntiEditEnabledForChat(this.antiEditConfig, chatJid)) return;
     if (editFromMe) return;
-    if (this.tagAllProcessedIds.has(targetId) || this.tagAllSentIds.has(targetId)) return;
+    if (
+      this.tagAllProcessedIds.has(targetId) ||
+      this.tagAllSentIds.has(targetId) ||
+      this.menuSentIds.has(targetId)
+    ) {
+      return;
+    }
 
     const dedupeKey = `${targetId}::${newText}`;
     if (this.antiEditProcessedIds.has(dedupeKey)) return;
@@ -10827,6 +10832,59 @@ export class BaileysManager {
     }
   }
 
+  private async editCommandReply(
+    sock: WASocket,
+    chatJid: string,
+    key: WAMessageKey | undefined,
+    text: string,
+    options?: {
+      mentions?: string[];
+      trackMenuSent?: boolean;
+      fallbackSend?: boolean;
+    }
+  ): Promise<WAMessage | undefined> {
+    const mentions =
+      options?.mentions && options.mentions.length > 0 ? options.mentions : undefined;
+    const track = (sent: WAMessage | undefined, id?: string | null) => {
+      if (!options?.trackMenuSent) return;
+      const targetId = id || sent?.key?.id;
+      if (targetId) {
+        this.menuSentIds.add(targetId);
+        if (this.menuSentIds.size > 500) {
+          const oldest = this.menuSentIds.values().next().value;
+          if (oldest) this.menuSentIds.delete(oldest);
+        }
+      }
+    };
+
+    const payload = mentions ? { text, mentions } : { text };
+    if (key?.remoteJid && key?.id && key.fromMe) {
+      const editKey: WAMessageKey = {
+        remoteJid: key.remoteJid,
+        fromMe: true,
+        id: key.id,
+        ...(key.participant ? { participant: key.participant } : {}),
+      };
+      try {
+        const sent = await sock.sendMessage(chatJid, {
+          ...payload,
+          edit: editKey,
+        });
+        track(sent, key.id);
+        return sent;
+      } catch {
+        // Fall through to sending a normal message only if WhatsApp rejects editing
+      }
+    }
+
+    if (options?.fallbackSend === false) {
+      return undefined;
+    }
+    const sent = await sock.sendMessage(chatJid, payload);
+    track(sent);
+    return sent;
+  }
+
   private async handleScheduleStatusCommand(
     sock: WASocket,
     msg: WAMessage,
@@ -10835,13 +10893,15 @@ export class BaileysManager {
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
 
-    void this.reactAndDeleteCommand(sock, msg.key, '⏰');
-
     const quotedCtx = extractQuotedContext(msg.message);
     if (!quotedCtx.stanzaId || !quotedCtx.quotedMessage) {
-      await sock.sendMessage(chatJid, {
-        text: '⚠️ Reply to any video, photo, audio, or text message with *schedule* only.\n_Then open the website to set the exact date & time._',
-      });
+      await this.editCommandReply(
+        sock,
+        chatJid,
+        msg.key,
+        '⚠️ Reply to any video, photo, audio, or text message with *schedule* only.\n_Then open the website to set the exact date & time._',
+        { trackMenuSent: true }
+      );
       return;
     }
 
@@ -10898,11 +10958,15 @@ export class BaileysManager {
     const extraNote = hasExtraArgs
       ? '\n_Note: Time is not set from WhatsApp — set it on the website._'
       : '';
-    await sock.sendMessage(chatJid, {
-      text: `✅ *Scheduled* (#${item.id})\n• Type: *${mediaType}*${
+    await this.editCommandReply(
+      sock,
+      chatJid,
+      msg.key,
+      `✅ *Scheduled* (#${item.id})\n• Type: *${mediaType}*${
         item.captionPreview ? `\n• Preview: _${item.captionPreview.slice(0, 80)}_` : ''
       }\n• Next step: *Go to the website to set the exact date & time* (up to 7 days).${extraNote}\n_No photos or videos are saved on the website._`,
-    });
+      { trackMenuSent: true }
+    );
   }
 
   private async incrementMemberWarning(
@@ -11287,12 +11351,16 @@ export class BaileysManager {
       });
     }
 
+    const editReply = (text: string, mentions?: string[]) =>
+      this.editCommandReply(sock, chatJid, msg.key, text, {
+        mentions,
+        trackMenuSent: true,
+      });
+
     // Strict authoritative server-side permission gate (runs BEFORE everything else)
     const perm = evaluateGroupCommandPermission({ cmd, isGroup, roles });
     if (!perm.allowed) {
-      await sock
-        .sendMessage(chatJid, { text: perm.message })
-        .catch(() => undefined);
+      await editReply(perm.message).catch(() => undefined);
       return;
     }
 
@@ -11304,24 +11372,28 @@ export class BaileysManager {
         cmd.kind === 'spam' ||
         cmd.kind === 'stop_spam')
     ) {
-      await sock
-        .sendMessage(chatJid, {
-          text: '🚫 Only the connected PHANTOM account owner can manage private scheduled statuses or burst controls.',
-        })
-        .catch(() => undefined);
+      await editReply(
+        '🚫 Only the connected PHANTOM account owner can manage private scheduled statuses or burst controls.'
+      ).catch(() => undefined);
       return;
     }
 
-    // Only react/delete command trigger when authorized (owner or bot is verified admin)
-    if (fromOwner || roles.botIsAdmin) {
-      void this.reactAndDeleteCommand(sock, msg.key);
-    }
+    let triggerDeleted = false;
+    const deleteTriggerIfAllowed = () => {
+      if (triggerDeleted) return;
+      if (fromOwner || roles.botIsAdmin) {
+        triggerDeleted = true;
+        void this.reactAndDeleteCommand(sock, msg.key);
+      }
+    };
 
     try {
       switch (cmd.kind) {
         case 'ping': {
           const t0 = Date.now();
-          const sent = await sock.sendMessage(chatJid, { text: '🏓 Checking latency...' });
+          if (msg.key?.fromMe) {
+            await editReply('🏓 Checking latency...');
+          }
           const latencyMs = Date.now() - t0;
           const activeMods = [
             this.statusAutomationConfig.autoViewEnabled,
@@ -11340,11 +11412,7 @@ export class BaileysManager {
             `• Scheduled statuses: *${this.scheduledStatuses.filter((s) => s.status === 'pending').length}*`,
             `• Backup: _${this.offlineBackupConfig.lastSummary || '24h ready'}_`,
           ].join('\n');
-          if (sent?.key) {
-            await sock.sendMessage(chatJid, { text: summary, edit: sent.key });
-          } else {
-            await sock.sendMessage(chatJid, { text: summary });
-          }
+          await editReply(summary);
           break;
         }
 
@@ -11353,9 +11421,9 @@ export class BaileysManager {
           const linkedMs = this.lastConnectedAt
             ? Math.max(0, Date.now() - Date.parse(this.lastConnectedAt))
             : 0;
-          await sock.sendMessage(chatJid, {
-            text: `⏱️ *${PHANTOM_BRAND.productName} Uptime*\n• Account linked: *${linkedMs ? formatDurationMs(linkedMs) : 'Connecting'}*\n• Server uptime: *${formatDurationMs(serverMs)}*\n• Saved backups: *${this.savedSessions.length}*`,
-          });
+          await editReply(
+            `⏱️ *${PHANTOM_BRAND.productName} Uptime*\n• Account linked: *${linkedMs ? formatDurationMs(linkedMs) : 'Connecting'}*\n• Server uptime: *${formatDurationMs(serverMs)}*\n• Saved backups: *${this.savedSessions.length}*`
+          );
           break;
         }
 
@@ -11374,7 +11442,7 @@ export class BaileysManager {
             isCloudBacked: liveLicense.source === 'firestore',
             siteUrl,
           });
-          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
+          await editReply(cardText);
           break;
         }
 
@@ -11387,19 +11455,14 @@ export class BaileysManager {
             isAdmin: liveLicense.isAdmin,
             siteUrl,
           });
-          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
+          await editReply(cardText);
           break;
         }
 
         case 'share': {
           const siteUrl = resolvePhantomPublicUrl();
           const shareText = buildShareCardText(siteUrl);
-          await this.sendBrandedCard(sock, chatJid, shareText, {
-            imageKind: 'og',
-            externalAdReplyUrl: siteUrl,
-            externalAdReplyTitle: `${PHANTOM_BRAND.fullBrand} — WhatsApp Automation`,
-            externalAdReplyBody: PHANTOM_BRAND.description,
-          });
+          await editReply(shareText);
           break;
         }
 
@@ -11421,7 +11484,7 @@ export class BaileysManager {
             instructions: bankInfo?.details.instructions || this.licenseConfig.paymentNote,
             siteUrl,
           });
-          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
+          await editReply(cardText);
           break;
         }
 
@@ -11431,7 +11494,7 @@ export class BaileysManager {
             ...liveLicense,
             nowMs: Date.now(),
           });
-          await this.sendBrandedCard(sock, chatJid, cardText, { imageKind: 'logo' });
+          await editReply(cardText);
           break;
         }
 
@@ -11467,9 +11530,9 @@ export class BaileysManager {
           }
 
           if (!cmd.prompt && !quotedText && !imageBase64) {
-            await sock.sendMessage(chatJid, {
-              text: '💡 Usage: *.ai <your question>* (or reply to a text/image with *.ai*)',
-            });
+            await editReply(
+              '💡 Usage: *.ai <your question>* (or reply to a text/image with *.ai*)'
+            );
             return;
           }
 
@@ -11479,16 +11542,14 @@ export class BaileysManager {
             imageBase64,
             imageMimeType,
           });
-          await sock.sendMessage(chatJid, { text: answer });
+          await editReply(answer);
           break;
         }
 
         case 'read': {
           const quotedCtx = extractQuotedContext(msg.message);
           if (!quotedCtx.stanzaId || !quotedCtx.quotedMessage) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Reply to an image or sticker with *.read* to extract its text.',
-            });
+            await editReply('⚠️ Reply to an image or sticker with *.read* to extract its text.');
             return;
           }
           const stored = this.getStoredMessage(chatJid, quotedCtx.stanzaId) ?? {
@@ -11499,9 +11560,9 @@ export class BaileysManager {
             (stored.message ?? quotedCtx.quotedMessage) as Record<string, unknown>
           );
           if (!unwrappedQ?.imageMessage && !unwrappedQ?.stickerMessage) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ *.read* works on replied images, view-once photos, or static stickers.',
-            });
+            await editReply(
+              '⚠️ *.read* works on replied images, view-once photos, or static stickers.'
+            );
             return;
           }
           const buf = (await downloadMediaMessage(
@@ -11518,7 +11579,7 @@ export class BaileysManager {
             imageBase64: buf.toString('base64'),
             imageMimeType: mime,
           });
-          await sock.sendMessage(chatJid, { text: extracted });
+          await editReply(extracted);
           break;
         }
 
@@ -11527,7 +11588,7 @@ export class BaileysManager {
             (s) => s.status === 'awaiting_time' || s.status === 'pending'
           );
           if (queue.length === 0) {
-            await sock.sendMessage(chatJid, { text: '📭 No scheduled statuses in queue.' });
+            await editReply('📭 No scheduled statuses in queue.');
             return;
           }
           const lines = [
@@ -11544,7 +11605,7 @@ export class BaileysManager {
             '',
             '_Set or edit exact date & time on the website (max 7 days)._',
           ];
-          await sock.sendMessage(chatJid, { text: lines.join('\n') });
+          await editReply(lines.join('\n'));
           break;
         }
 
@@ -11556,21 +11617,17 @@ export class BaileysManager {
               (s.id === target || !target)
           );
           if (!match) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ No matching queued status schedule found.',
-            });
+            await editReply('⚠️ No matching queued status schedule found.');
             return;
           }
           await this.cancelScheduledStatus(match.id);
-          await sock.sendMessage(chatJid, {
-            text: `🗑️ Cancelled scheduled status *#${match.id}*.`,
-          });
+          await editReply(`🗑️ Cancelled scheduled status *#${match.id}*.`);
           break;
         }
 
         case 'link': {
           if (!isGroup) {
-            await sock.sendMessage(chatJid, { text: 'Groups only.' });
+            await editReply('Groups only.');
             return;
           }
           let meta;
@@ -11579,15 +11636,13 @@ export class BaileysManager {
             meta = await this.getCachedGroupMetadata(sock, chatJid);
             code = await sock.groupInviteCode(chatJid);
           } catch {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ WhatsApp blocked fetching the invite link — admin permission may be required in this group.',
-            });
+            await editReply(
+              '⚠️ WhatsApp blocked fetching the invite link — admin permission may be required in this group.'
+            );
             return;
           }
           if (!code) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Invite link is unavailable for this group.',
-            });
+            await editReply('⚠️ Invite link is unavailable for this group.');
             return;
           }
           const caption = [
@@ -11595,21 +11650,7 @@ export class BaileysManager {
             `• Members: *${meta.participants.length}*`,
             `• Invite: https://chat.whatsapp.com/${code}`,
           ].join('\n');
-          let picUrl: string | null = null;
-          try {
-            picUrl = (await sock.profilePictureUrl(chatJid, 'image')) || null;
-          } catch {
-            picUrl = null;
-          }
-          if (picUrl) {
-            await sock
-              .sendMessage(chatJid, { image: { url: picUrl }, caption })
-              .catch(async () => {
-                await sock.sendMessage(chatJid, { text: caption });
-              });
-          } else {
-            await sock.sendMessage(chatJid, { text: caption });
-          }
+          await editReply(caption);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -11622,7 +11663,7 @@ export class BaileysManager {
 
         case 'groupinfo': {
           if (!isGroup) {
-            await sock.sendMessage(chatJid, { text: 'Groups only.' });
+            await editReply('Groups only.');
             return;
           }
           const meta = await this.getCachedGroupMetadata(sock, chatJid);
@@ -11673,21 +11714,7 @@ export class BaileysManager {
               ...admins.slice(0, 15).map((p) => p.id),
             ])
           );
-          let picUrl: string | null = null;
-          try {
-            picUrl = (await sock.profilePictureUrl(chatJid, 'image')) || null;
-          } catch {
-            picUrl = null;
-          }
-          if (picUrl) {
-            await sock
-              .sendMessage(chatJid, { image: { url: picUrl }, caption: infoText, mentions })
-              .catch(async () => {
-                await sock.sendMessage(chatJid, { text: infoText, mentions });
-              });
-          } else {
-            await sock.sendMessage(chatJid, { text: infoText, mentions });
-          }
+          await editReply(infoText, mentions);
           break;
         }
 
@@ -11745,12 +11772,6 @@ export class BaileysManager {
           } catch {
             // Bio may be hidden by privacy settings
           }
-          let picUrl: string | null = null;
-          try {
-            picUrl = (await sock.profilePictureUrl(target, 'image')) || null;
-          } catch {
-            picUrl = null;
-          }
           const profileText = [
             `👤 *Profile*`,
             `• Name: *${displayName}*`,
@@ -11763,33 +11784,19 @@ export class BaileysManager {
           ]
             .filter(Boolean)
             .join('\n');
-          if (picUrl) {
-            await sock
-              .sendMessage(chatJid, {
-                image: { url: picUrl },
-                caption: profileText,
-                mentions: [target],
-              })
-              .catch(async () => {
-                await sock.sendMessage(chatJid, { text: profileText, mentions: [target] });
-              });
-          } else {
-            await sock.sendMessage(chatJid, {
-              text: profileText,
-              mentions: [target],
-            });
-          }
+          await editReply(profileText, [target]);
           break;
         }
 
         case 'pin': {
           const quotedCtx = extractQuotedContext(msg.message);
           if (!quotedCtx.stanzaId) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Reply to the message you want to pin with *.pin [24h|7d|30d]*.',
-            });
+            await editReply(
+              '⚠️ Reply to the message you want to pin with *.pin [24h|7d|30d]*.'
+            );
             return;
           }
+          deleteTriggerIfAllowed();
           const pinTime: 86400 | 604800 | 2592000 =
             cmd.durationSeconds === 86400
               ? 86400
@@ -11828,9 +11835,9 @@ export class BaileysManager {
                   ownerLidJid,
                 }));
             if (isGroup && !quotedIsOwn && !roles.botIsAdmin) {
-              await sock.sendMessage(chatJid, {
-                text: '⚠️ Cannot delete another member’s message — PHANTOM needs WhatsApp group admin permission.',
-              });
+              await editReply(
+                '⚠️ Cannot delete another member’s message — PHANTOM needs WhatsApp group admin permission.'
+              );
               this.pushGroupSecurityLog({
                 groupJid: chatJid,
                 groupName,
@@ -11846,9 +11853,9 @@ export class BaileysManager {
               participant: quotedCtx.participant ?? undefined,
             });
             if (!delRes.ok) {
-              await sock.sendMessage(chatJid, {
-                text: `⚠️ Could not delete message: ${delRes.error || 'insufficient WhatsApp permission.'}`,
-              });
+              await editReply(
+                `⚠️ Could not delete message: ${delRes.error || 'insufficient WhatsApp permission.'}`
+              );
               this.pushGroupSecurityLog({
                 groupJid: chatJid,
                 groupName,
@@ -11856,13 +11863,15 @@ export class BaileysManager {
                 action: 'del',
                 detail: `Deletion failed: ${delRes.error || 'permission denied'}`,
               });
+              return;
             }
+            deleteTriggerIfAllowed();
             return;
           }
           if (isGroup && !roles.botIsAdmin) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Bulk message deletion requires PHANTOM to be a WhatsApp group admin.',
-            });
+            await editReply(
+              '⚠️ Bulk message deletion requires PHANTOM to be a WhatsApp group admin.'
+            );
             this.pushGroupSecurityLog({
               groupJid: chatJid,
               groupName,
@@ -11884,9 +11893,11 @@ export class BaileysManager {
             else failedCount += 1;
           }
           if (failedCount > 0) {
-            await sock.sendMessage(chatJid, {
-              text: `⚠️ Deleted ${deletedCount}/${recent.length} message(s). ${failedCount} could not be deleted (missing permission or expired).`,
-            });
+            await editReply(
+              `⚠️ Deleted ${deletedCount}/${recent.length} message(s). ${failedCount} could not be deleted (missing permission or expired).`
+            );
+          } else {
+            deleteTriggerIfAllowed();
           }
           break;
         }
@@ -11897,12 +11908,12 @@ export class BaileysManager {
           const admins = meta.participants
             .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
             .map((p) => p.id);
-          await sock.sendMessage(chatJid, {
-            text: `👑 *Group Admins (${admins.length})*\n${admins
+          await editReply(
+            `👑 *Group Admins (${admins.length})*\n${admins
               .map((j) => `@${j.split('@')[0]}`)
               .join(' ')}`,
-            mentions: admins,
-          });
+            admins
+          );
           break;
         }
 
@@ -11910,11 +11921,10 @@ export class BaileysManager {
           if (!isGroup) return;
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Mention or reply to the user to kick.',
-            });
+            await editReply('⚠️ Mention or reply to the user to kick.');
             return;
           }
+          deleteTriggerIfAllowed();
           await sock.groupParticipantsUpdate(chatJid, targets, 'remove');
           this.pushGroupSecurityLog({
             groupJid: chatJid,
@@ -11928,6 +11938,7 @@ export class BaileysManager {
 
         case 'add': {
           if (!isGroup) return;
+          deleteTriggerIfAllowed();
           const jidToAdd = `${cmd.phone}@s.whatsapp.net`;
           await sock.groupParticipantsUpdate(chatJid, [jidToAdd], 'add');
           this.pushGroupSecurityLog({
@@ -11945,11 +11956,10 @@ export class BaileysManager {
           if (!isGroup) return;
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
-            await sock.sendMessage(chatJid, {
-              text: `⚠️ Mention or reply to the user to ${cmd.kind}.`,
-            });
+            await editReply(`⚠️ Mention or reply to the user to ${cmd.kind}.`);
             return;
           }
+          deleteTriggerIfAllowed();
           await sock.groupParticipantsUpdate(chatJid, targets, cmd.kind);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
@@ -11970,12 +11980,11 @@ export class BaileysManager {
             chatJid,
             cmd.kind === 'lock' ? 'announcement' : 'not_announcement'
           );
-          await sock.sendMessage(chatJid, {
-            text:
-              cmd.kind === 'lock'
-                ? '🔒 Group locked — only admins can send messages.'
-                : '🔓 Group unlocked — all members can send messages.',
-          });
+          await editReply(
+            cmd.kind === 'lock'
+              ? '🔒 Group locked — only admins can send messages.'
+              : '🔓 Group unlocked — all members can send messages.'
+          );
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -12007,9 +12016,9 @@ export class BaileysManager {
           ) {
             // Strict global guard: if general auto-greetings switch is OFF on website, refuse configuration
             if (!this.groupGreetingsConfig.masterEnabled) {
-              await sock.sendMessage(chatJid, {
-                text: '⚠️ *Group Greetings Disabled Globally*\nYou cannot configure *auto on*, *auto welcome*, or *auto goodbye* right now because the general switch is turned *OFF* on the website.\n\n_Go to Automation → Controls on the website and turn Group Greetings ON first._',
-              });
+              await editReply(
+                '⚠️ *Group Greetings Disabled Globally*\nYou cannot configure *auto on*, *auto welcome*, or *auto goodbye* right now because the general switch is turned *OFF* on the website.\n\n_Go to Automation → Controls on the website and turn Group Greetings ON first._'
+              );
               return;
             }
             if (cmd.feature === 'autowelcome') {
@@ -12034,23 +12043,19 @@ export class BaileysManager {
               });
             }
           }
-          await sock.sendMessage(chatJid, {
-            text: `🛡️ *${cmd.feature}* is now *${cmd.enabled ? 'ON' : 'OFF'}* in this group.`,
-          });
+          await editReply(
+            `🛡️ *${cmd.feature}* is now *${cmd.enabled ? 'ON' : 'OFF'}* in this group.`
+          );
           break;
         }
 
         case 'warnlimit': {
           if (!isGroup) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Use *.warnlimit <1-20>* inside a group chat.',
-            });
+            await editReply('⚠️ Use *.warnlimit <1-20>* inside a group chat.');
             return;
           }
           await this.updateGroupSecurity(chatJid, { warnLimit: cmd.limit });
-          await sock.sendMessage(chatJid, {
-            text: `⚙️ Max warnings for this group updated to *${cmd.limit}*.`,
-          });
+          await editReply(`⚙️ Max warnings for this group updated to *${cmd.limit}*.`);
           break;
         }
 
@@ -12071,7 +12076,7 @@ export class BaileysManager {
             security: this.groupSecurityConfig.groups[chatJid],
             greetings: this.groupGreetingsConfig.groups[chatJid],
           });
-          await sock.sendMessage(chatJid, { text: message });
+          await editReply(message);
           break;
         }
 
@@ -12079,9 +12084,7 @@ export class BaileysManager {
           if (!isGroup) return;
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Mention or reply to a user to warn.',
-            });
+            await editReply('⚠️ Mention or reply to a user to warn.');
             return;
           }
           // Delete replied-to message ONLY if bot has verified admin role
@@ -12133,10 +12136,7 @@ export class BaileysManager {
             maxWarnings: limit,
             outcome,
           });
-          await sock.sendMessage(chatJid, {
-            text: deleteNote ? `${notice}\n${deleteNote}` : notice,
-            mentions: [target],
-          });
+          await editReply(deleteNote ? `${notice}\n${deleteNote}` : notice, [target]);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -12161,18 +12161,18 @@ export class BaileysManager {
             DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           const entries = Object.entries(map);
           if (entries.length === 0) {
-            await sock.sendMessage(chatJid, {
-              text: `✅ No active warnings in this group (unified limit: ${limit}).`,
-            });
+            await editReply(
+              `✅ No active warnings in this group (unified limit: ${limit}).`
+            );
             return;
           }
-          await sock.sendMessage(chatJid, {
-            text: [
+          await editReply(
+            [
               `⚠️ *Group Warnings (limit ${limit})*`,
               ...entries.map(([j, c]) => `• @${j.split('@')[0]} — *${c}/${limit}*`),
             ].join('\n'),
-            mentions: entries.map(([j]) => j),
-          });
+            entries.map(([j]) => j)
+          );
           break;
         }
 
@@ -12181,10 +12181,9 @@ export class BaileysManager {
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) return;
           await this.clearGroupWarnings(chatJid, targets[0]);
-          await sock.sendMessage(chatJid, {
-            text: `✅ Cleared warnings for @${targets[0].split('@')[0]}.`,
-            mentions: [targets[0]],
-          });
+          await editReply(`✅ Cleared warnings for @${targets[0].split('@')[0]}.`, [
+            targets[0],
+          ]);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -12198,7 +12197,7 @@ export class BaileysManager {
         case 'resetwarns': {
           if (!isGroup) return;
           await this.clearGroupWarnings(chatJid);
-          await sock.sendMessage(chatJid, { text: '✅ All group warnings reset to 0.' });
+          await editReply('✅ All group warnings reset to 0.');
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -12210,11 +12209,13 @@ export class BaileysManager {
         }
 
         case 'stop_spam': {
+          deleteTriggerIfAllowed();
           this.stopActiveSpam();
           break;
         }
 
         case 'spam': {
+          deleteTriggerIfAllowed();
           const delayMs = clampSpamDelayMs(this.spamSettings.delayMs);
           this.spamActiveAbort = false;
           this.spamStatus = {
@@ -12246,11 +12247,12 @@ export class BaileysManager {
         }
       }
     } catch (err) {
-      await sock
-        .sendMessage(chatJid, {
-          text: `⚠️ ${err instanceof Error ? err.message : 'Command failed.'}`,
-        })
-        .catch(() => undefined);
+      const errText = `⚠️ ${err instanceof Error ? err.message : 'Command failed.'}`;
+      if (triggerDeleted) {
+        await sock.sendMessage(chatJid, { text: errText }).catch(() => undefined);
+      } else {
+        await editReply(errText).catch(() => undefined);
+      }
     }
   }
 }
