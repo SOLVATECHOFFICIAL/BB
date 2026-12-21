@@ -3,9 +3,29 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { getStickerFpsFromDelays } from '../src/utils/stickers.ts';
+import {
+  MAX_ANIMATED_STICKER_BYTES,
+  MAX_ANIMATED_STICKER_SECONDS,
+  MAX_STATIC_STICKER_BYTES,
+  MAX_STICKER_SOUND_SECONDS,
+  getStickerFpsFromDelays,
+  isSupportedStickerAudioBuffer,
+} from '../src/utils/stickers.ts';
 
-const execFileAsync = promisify(execFile);
+const execFileRaw = promisify(execFile);
+const EXEC_TIMEOUT_MS = 45_000;
+const EXEC_MAX_BUFFER = 8 * 1024 * 1024;
+
+async function execFileAsync(
+  file: string,
+  args: string[]
+): Promise<{ stdout: string; stderr: string }> {
+  const result = await execFileRaw(file, args, {
+    timeout: EXEC_TIMEOUT_MS,
+    maxBuffer: EXEC_MAX_BUFFER,
+  });
+  return { stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -19,35 +39,57 @@ export async function convertImageToFullSticker(
   inputBuffer: Buffer,
   ext = 'jpg'
 ): Promise<Buffer> {
+  if (!inputBuffer || inputBuffer.byteLength === 0) {
+    throw new Error('Image data is empty or unreadable.');
+  }
   const dir = await makeTempDir('cb-stk-img-');
-  const inputPath = path.join(dir, `in.${ext.replace(/[^a-z0-9]/gi, '') || 'jpg'}`);
+  const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  const inputPath = path.join(dir, `in.${safeExt}`);
   const outputPath = path.join(dir, 'out.webp');
   try {
     await fs.writeFile(inputPath, inputBuffer);
-    // Full square 512x512 edge-to-edge sticker like real WhatsApp stickers (zero side bars, zero skinny strip).
-    // The uncropped original photo is kept in the local vault so .antisticker restores it in full.
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      inputPath,
-      '-vf',
-      'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1',
-      '-vcodec',
-      'libwebp',
-      '-lossless',
-      '0',
-      '-compression_level',
-      '6',
-      '-q:v',
-      '84',
-      '-preset',
-      'picture',
-      '-an',
-      '-vsync',
-      '0',
-      outputPath,
-    ]);
-    return await fs.readFile(outputPath);
+    // Full square 512x512 edge-to-edge sticker matching WhatsApp's sticker spec.
+    // Step down quality if needed so static stickers reliably fit within 100 KB.
+    const qualityLadder = [84, 72, 60, 48, 36];
+    let best: Buffer = Buffer.alloc(0);
+    for (const q of qualityLadder) {
+      await execFileAsync('ffmpeg', [
+        '-y',
+        '-i',
+        inputPath,
+        '-vf',
+        'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,setsar=1',
+        '-vcodec',
+        'libwebp',
+        '-lossless',
+        '0',
+        '-compression_level',
+        '6',
+        '-q:v',
+        String(q),
+        '-preset',
+        'picture',
+        '-an',
+        '-vsync',
+        '0',
+        outputPath,
+      ]);
+      const candidate = await fs.readFile(outputPath);
+      if (candidate.byteLength === 0) continue;
+      if (best.byteLength === 0 || candidate.byteLength < best.byteLength) {
+        best = candidate;
+      }
+      if (candidate.byteLength <= MAX_STATIC_STICKER_BYTES) {
+        return candidate;
+      }
+    }
+    if (best.byteLength === 0) {
+      throw new Error('Could not convert this image into a WhatsApp WebP sticker.');
+    }
+    if (best.byteLength > MAX_ANIMATED_STICKER_BYTES) {
+      throw new Error('Image is too large even after compression to fit WhatsApp sticker limits.');
+    }
+    return best;
   } finally {
     await cleanupDir(dir);
   }
@@ -95,6 +137,7 @@ async function extractOggOpusSound(
   outputPath: string,
   durationSec: number
 ): Promise<Buffer | undefined> {
+  const safeDuration = Math.min(MAX_STICKER_SOUND_SECONDS, Math.max(0.1, durationSec));
   const encodeAt = async (bitrate: string) => {
     await execFileAsync('ffmpeg', [
       '-y',
@@ -102,7 +145,7 @@ async function extractOggOpusSound(
       inputPath,
       '-vn',
       '-t',
-      durationSec.toFixed(3),
+      safeDuration.toFixed(3),
       '-c:a',
       'libopus',
       '-b:a',
@@ -127,7 +170,8 @@ async function extractOggOpusSound(
     if (audio.byteLength > 950_000) {
       audio = await encodeAt('24k');
     }
-    if (audio.byteLength > 995_000 || audio.byteLength === 0) {
+    const formatCheck = isSupportedStickerAudioBuffer(audio);
+    if (!formatCheck.supported || audio.byteLength > 995_000 || audio.byteLength === 0) {
       return undefined;
     }
     return audio;
@@ -135,10 +179,6 @@ async function extractOggOpusSound(
     return undefined;
   }
 }
-
-const MAX_ANIMATED_STICKER_SECONDS = 10;
-const MAX_STICKER_SOUND_SECONDS = 30;
-const MAX_STICKER_WEBP_BYTES = 480 * 1024;
 
 export async function convertVideoToAnimatedSticker(
   inputBuffer: Buffer,
@@ -151,8 +191,12 @@ export async function convertVideoToAnimatedSticker(
   soundDurationSec: number;
   sourceDurationSec: number | null;
 }> {
+  if (!inputBuffer || inputBuffer.byteLength === 0) {
+    throw new Error('Video or GIF data is empty or unreadable.');
+  }
   const dir = await makeTempDir('cb-stk-vid-');
-  const inputPath = path.join(dir, `in.${ext.replace(/[^a-z0-9]/gi, '') || 'mp4'}`);
+  const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp4';
+  const inputPath = path.join(dir, `in.${safeExt}`);
   const outputPath = path.join(dir, 'out.webp');
   const soundPath = path.join(dir, 'sound.ogg');
 
@@ -202,7 +246,7 @@ export async function convertVideoToAnimatedSticker(
       return fs.readFile(outputPath);
     };
 
-    // Duration-first ladder: preserve the FULL clip (up to 10s) by tuning fps/quality before ever shortening duration
+    // Duration-first ladder: preserve full clip (up to 10s) by tuning fps/quality before shortening
     const attempts: Array<{ dur: number; fps: number; q: number }> = [
       { dur: maxStickerDur, fps: 12, q: 58 },
       { dur: maxStickerDur, fps: 10, q: 48 },
@@ -213,6 +257,7 @@ export async function convertVideoToAnimatedSticker(
       ...(maxStickerDur > 8 ? [{ dur: 8, fps: 8, q: 22 }] : []),
       ...(maxStickerDur > 6 ? [{ dur: 6, fps: 8, q: 20 }] : []),
       ...(maxStickerDur > 5 ? [{ dur: 5, fps: 6, q: 16 }] : []),
+      ...(maxStickerDur > 3 ? [{ dur: 3, fps: 6, q: 14 }] : []),
     ];
 
     let durationSec = maxStickerDur;
@@ -220,9 +265,18 @@ export async function convertVideoToAnimatedSticker(
     for (const attempt of attempts) {
       durationSec = attempt.dur;
       webp = await runPass(attempt.dur, attempt.fps, attempt.q);
-      if (webp.byteLength <= MAX_STICKER_WEBP_BYTES) {
+      if (webp.byteLength > 0 && webp.byteLength <= MAX_ANIMATED_STICKER_BYTES) {
         break;
       }
+    }
+
+    if (webp.byteLength === 0) {
+      throw new Error('Could not encode this video/GIF into an animated WhatsApp sticker.');
+    }
+    if (webp.byteLength > 500 * 1024) {
+      throw new Error(
+        'Clip could not be compressed under WhatsApp’s 500 KB animated sticker limit. Try a shorter clip.'
+      );
     }
 
     const soundOgg = hadAudio
@@ -234,12 +288,47 @@ export async function convertVideoToAnimatedSticker(
       hadAudio,
       soundOgg,
       durationSec,
-      soundDurationSec: maxSoundDur,
+      soundDurationSec: soundOgg ? maxSoundDur : 0,
       sourceDurationSec,
     };
   } finally {
     await cleanupDir(dir);
   }
+}
+
+/**
+ * Re-encodes an existing animated or static WebP sticker into a WhatsApp-compatible
+ * 512x512 WebP sticker. Coalesces animated frames via ImageMagick because FFmpeg 4.4
+ * cannot decode animated WebP ANIM/ANMF chunks directly.
+ */
+export async function repackStickerWebp(
+  inputBuffer: Buffer,
+  isAnimated: boolean
+): Promise<Buffer> {
+  if (!isAnimated) {
+    const dir = await makeTempDir('cb-stk-repack-static-');
+    const inWebp = path.join(dir, 'in.webp');
+    const tmpPng = path.join(dir, 'in.png');
+    try {
+      await fs.writeFile(inWebp, inputBuffer);
+      try {
+        await execFileAsync('ffmpeg', ['-y', '-i', inWebp, tmpPng]);
+      } catch {
+        await execFileAsync('convert', [inWebp, tmpPng]);
+      }
+      const pngBuf = await fs.readFile(tmpPng);
+      return await convertImageToFullSticker(pngBuf, 'png');
+    } finally {
+      await cleanupDir(dir);
+    }
+  }
+
+  const converted = await convertStickerToMedia(inputBuffer, true);
+  if (converted.type === 'image') {
+    return convertImageToFullSticker(converted.buffer, 'png');
+  }
+  const repacked = await convertVideoToAnimatedSticker(converted.buffer, 'mp4');
+  return repacked.webp;
 }
 
 async function detectAlphaTrimGeometry(

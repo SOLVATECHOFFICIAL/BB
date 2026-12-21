@@ -369,7 +369,9 @@ export function buildBotMenuText(params: {
   greetingEnabledGroups?: number;
   backupEnabled?: boolean;
   deviceProfileLabel?: string;
+  isGroupAdmin?: boolean;
 }): string {
+  const isAdmin = params.isGroupAdmin !== false;
   const autoEditText = `1v1 ${params.antiEditDirectEnabled ? 'ON' : 'OFF'} · ${
     params.antiEditEnabledGroups ?? 0
   }/${params.totalGroups} groups ON`;
@@ -384,7 +386,7 @@ export function buildBotMenuText(params: {
     '╭━━━〔 ⚡ *PHANTOM MENU* 〕━━━╮',
     '',
     '┃ _PHANTOM by PSYCHO_',
-    '┃ _Auto-React · Auto-Delete Commands_',
+    isAdmin ? '┃ _Full Admin Command Directory_' : '┃ _Member Command Directory_',
     '┃ _Encrypted Cloud Backup Ready_',
     '',
     '╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯',
@@ -420,16 +422,16 @@ export function buildBotMenuText(params: {
     '  _List queued & timed status countdowns_',
     '',
     '• *.cancelstatus [id]*',
-    '  _Cancel a queued status (>10s remaining)_',
+    '  _Cancel your queued status (>10s remaining)_',
     '',
     '• *.send*',
     '  _Reply to status for clean lossless repost_',
     '',
     '• *.sticker*',
-    '  _Convert photo or video to 512×512 sticker_',
+    '  _Convert photo, GIF, video, or sticker (audio ≤30s if supported)_',
     '',
     '• *.antisticker*',
-    '  _Restore sticker back to photo or MP4 video_',
+    '  _Convert sticker back to image or MP4 (when recoverable)_',
     '',
     '• *open* / *.open* / *.vv*',
     '  _Save View-Once privately to Vault & DM_',
@@ -445,93 +447,111 @@ export function buildBotMenuText(params: {
     '  _Mention all group administrators_',
     '',
     '• *.link*',
-    '  _Fetch the group invite link_',
+    '  _Fetch group invite link (subject to group permissions)_',
     '',
     '• *.groupinfo*',
-    '  _Full group member, admin & shield audit_',
+    '  _Group members, admins & status summary_',
     '',
     '• *.profile [@user]*',
-    '  _Inspect bio, role & warning count_',
-    '',
-    '• *.pin [24h|7d|30d]*',
-    '  _Pin the replied message in chat_',
-    '',
-    '• *.del [count]*',
-    '  _Delete replied or last N messages_',
-    '',
-    '• *.kick @user*',
-    '  _Remove member from group_',
+    '  _Inspect bio, role & status_',
     '',
     '• *.add <phone>*',
-    '  _Add phone number to group_',
-    '',
-    '• *.promote @user*',
-    '  _Promote member to admin_',
-    '',
-    '• *.demote @user*',
-    '  _Demote admin back to member_',
-    '',
-    '• *.lock*',
-    '  _Restrict group chat to admins only_',
-    '',
-    '• *.unlock*',
-    '  _Allow all members to chat_',
+    '  _Add phone number (subject to group permissions)_',
     '',
     '• *.anti*',
-    '  _View active group protections & warn limit_',
-    '',
-    '• *.antilink on/off*',
-    '  _Auto-remove unauthorized external links_',
-    '',
-    '• *.antibot on/off*',
-    '  _Auto-remove rogue automated bots_',
-    '',
-    '• *.antistatus on/off*',
-    '  _Auto-remove group status mentions_',
-    '',
-    '• *.antispam on/off*',
-    '  _Unified repeat & burst spam shield_',
-    '',
-    '• *.antidelete on/off*',
-    '  _Toggle silent deleted-message recovery_',
-    '',
-    '• *.antiedit on/off*',
-    '  _Toggle silent edited-message recovery_',
-    '',
-    '• *.warnlimit <1-20>*',
-    '  _Set shared max warning limit (default 3)_',
-    '',
-    '• *.autowelcome on/off*',
-    '  _Toggle welcome messages (needs master ON)_',
-    '',
-    '• *.autogoodbye on/off*',
-    '  _Toggle goodbye messages (needs master ON)_',
-    '',
-    '• *.autoon on/off*',
-    '  _Toggle welcome & goodbye together_',
-    '',
-    '• *.warn @user*',
-    '  _Issue an official warning_',
-    '',
-    '• *.warns*',
-    '  _List active member warnings_',
-    '',
-    '• *.clearwarns @user*',
-    '  _Clear warnings for one member_',
-    '',
-    '• *.resetwarns*',
-    '  _Reset all group warnings to zero_',
+    isAdmin
+      ? '  _View active group protections & warn limit_'
+      : '  _View Anti-Delete & Anti-Edit status_',
+  ];
+
+  if (isAdmin) {
+    lines.push(
+      '',
+      '• *.pin [24h|7d|30d]*',
+      '  _Pin the replied message in chat_',
+      '',
+      '• *.del [count]*',
+      '  _Delete replied or last N messages_',
+      '',
+      '• *.kick @user*',
+      '  _Remove member from group_',
+      '',
+      '• *.promote @user*',
+      '  _Promote member to admin_',
+      '',
+      '• *.demote @user*',
+      '  _Demote admin back to member_',
+      '',
+      '• *.lock*',
+      '  _Restrict group chat to admins only_',
+      '',
+      '• *.unlock*',
+      '  _Allow all members to chat_',
+      '',
+      '• *.antilink on/off*',
+      '  _Auto-remove unauthorized external links_',
+      '',
+      '• *.antibot on/off*',
+      '  _Auto-remove rogue automated bots_',
+      '',
+      '• *.antistatus on/off*',
+      '  _Auto-remove group status mentions_',
+      '',
+      '• *.antispam on/off*',
+      '  _Unified repeat & burst spam shield_',
+      '',
+      '• *.antidelete on/off*',
+      '  _Toggle silent deleted-message recovery_',
+      '',
+      '• *.antiedit on/off*',
+      '  _Toggle silent edited-message recovery_',
+      '',
+      '• *.warnlimit <1-20>*',
+      '  _Set shared max warning limit (default 3)_',
+      '',
+      '• *.autowelcome on/off*',
+      '  _Toggle welcome messages (needs master ON)_',
+      '',
+      '• *.autogoodbye on/off*',
+      '  _Toggle goodbye messages (needs master ON)_',
+      '',
+      '• *.autoon on/off*',
+      '  _Toggle welcome & goodbye together_',
+      '',
+      '• *.warn @user*',
+      '  _Issue an official warning_',
+      '',
+      '• *.warns*',
+      '  _List active member warnings_',
+      '',
+      '• *.clearwarns @user*',
+      '  _Clear warnings for one member_',
+      '',
+      '• *.resetwarns*',
+      '  _Reset all group warnings to zero_'
+    );
+  }
+
+  lines.push(
     '',
     '╰──────────────────────────────╯',
     '',
-    '╭──〔 👑 *BURST & ACCESS* 〕──╮',
-    '',
-    '• *.spam [msg] [count]*',
-    '  _Fast burst (1–100 ms speed on website)_',
-    '',
-    '• *.stop*',
-    '  _Terminate active burst immediately_',
-    '',
+    isAdmin ? '╭──〔 👑 *BURST & ACCESS* 〕──╮' : '╭──〔 👑 *PLANS & ACCESS* 〕──╮',
+    ''
+  );
+
+  if (isAdmin) {
+    lines.push(
+      '• *.spam [msg] [count]*',
+      '  _Fast burst (1–100 ms speed on website)_',
+      '',
+      '• *.stop*',
+      '  _Terminate active burst immediately_',
+      ''
+    );
+  }
+
+  lines.push(
     '• *.plan / .plans*',
     '  _View live license packages & prices_',
     '',
@@ -553,17 +573,27 @@ export function buildBotMenuText(params: {
     '╰────────────────────────────╯',
     '',
     '╭──〔 📊 *LIVE STATUS* 〕──╮',
-    '',
-    `• *Auto-React:* _${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups_`,
-    `• *Auto-Reply:* _${autoReplyText}_`,
-    `• *Greetings:* _${params.greetingEnabledGroups ?? 0} admin group${(params.greetingEnabledGroups ?? 0) === 1 ? '' : 's'} ON_`,
-    `• *24h Backup:* _${params.backupEnabled === false ? 'OFF' : 'ON'}_`,
-    `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
-    `• *Anti-Edit:* _${autoEditText}_`,
-    `• *Status:* _${statusText}_`,
-    '',
-    '╰─────────────────────────╯',
-  ];
+    ''
+  );
+
+  if (isAdmin) {
+    lines.push(
+      `• *Auto-React:* _${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups_`,
+      `• *Auto-Reply:* _${autoReplyText}_`,
+      `• *Greetings:* _${params.greetingEnabledGroups ?? 0} admin group${(params.greetingEnabledGroups ?? 0) === 1 ? '' : 's'} ON_`,
+      `• *24h Backup:* _${params.backupEnabled === false ? 'OFF' : 'ON'}_`,
+      `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
+      `• *Anti-Edit:* _${autoEditText}_`,
+      `• *Status:* _${statusText}_`
+    );
+  } else {
+    lines.push(
+      `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
+      `• *Anti-Edit:* _${autoEditText}_`
+    );
+  }
+
+  lines.push('', '╰─────────────────────────╯');
 
   if (params.deviceProfileLabel) {
     lines.push('', `_Link mode: ${params.deviceProfileLabel}_`);

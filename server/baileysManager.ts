@@ -144,10 +144,20 @@ import {
   type StickerOriginalRecord,
   canChatCarryStickerSound,
   findStickerOriginal,
+  isAnimatedGifMedia,
+  isSupportedStickerAudioBuffer,
   normalizeFileSha256Hex,
   parseStickerCommand,
+  resolveMediaExtFromMime,
   validateStickerTarget,
 } from '../src/utils/stickers.ts';
+import {
+  evaluateGroupCommandPermission,
+  formatAntiStatusMessage,
+  isJidAdminInParticipants,
+  resolveLiveGroupRoles,
+  type LiveGroupRoleSnapshot,
+} from '../src/utils/commandPermissions.ts';
 import {
   DEFAULT_GROUP_GREETINGS_CONFIG,
   type GreetingAction,
@@ -184,6 +194,7 @@ import {
   convertImageToFullSticker,
   convertStickerToMedia,
   convertVideoToAnimatedSticker,
+  repackStickerWebp,
 } from './mediaConverter.ts';
 import { runAiAssistant, runImageOcr } from './geminiService.ts';
 import {
@@ -3342,12 +3353,27 @@ export class BaileysManager {
           }) &&
           !hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId);
 
-        // 0a. .menu command — connected account only
-        if ((type === 'notify' || allowOfflineCommandReplay) && !this.menuSentIds.has(msgId) && parseMenuCommand(text)) {
-          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
-          else this.markHandledCommand(msgId);
-          void this.handleMenuCommand(sock, msg);
-          continue;
+        const msgChatJid = msg.key?.remoteJid || '';
+        const msgIsGroup = msgChatJid.endsWith('@g.us');
+
+        // 0a. .menu / .help command — dynamic by verified group admin role
+        if (
+          (type === 'notify' || allowOfflineCommandReplay) &&
+          !this.menuSentIds.has(msgId) &&
+          parseMenuCommand(text)
+        ) {
+          const fromOwner = isFromConnectedAccount({
+            fromMe: msg.key?.fromMe,
+            participant: msg.key?.participant || msg.key?.remoteJid,
+            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
+            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
+          });
+          if (fromOwner || msgIsGroup) {
+            if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+            else this.markHandledCommand(msgId);
+            void this.handleMenuCommand(sock, msg);
+            continue;
+          }
         }
 
         // 0b. .send command — clean lossless status repost into chat, deletes .send instantly
@@ -3358,17 +3384,33 @@ export class BaileysManager {
           continue;
         }
 
-        // 0c. .sticker / .antisticker commands — connected account only, deletes trigger instantly
+        // 0c. .sticker / .antisticker commands — available to group members & connected account
         const stickerCmd = parseStickerCommand(text);
-        if ((type === 'notify' || allowOfflineCommandReplay) && !this.stickerSentIds.has(msgId) && stickerCmd) {
-          if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
-          else this.markHandledCommand(msgId);
-          void this.handleStickerCommand(sock, msg, stickerCmd);
-          continue;
+        if (
+          (type === 'notify' || allowOfflineCommandReplay) &&
+          !this.stickerSentIds.has(msgId) &&
+          stickerCmd
+        ) {
+          const fromOwner = isFromConnectedAccount({
+            fromMe: msg.key?.fromMe,
+            participant: msg.key?.participant || msg.key?.remoteJid,
+            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
+            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
+          });
+          if (fromOwner || msgIsGroup) {
+            if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
+            else this.markHandledCommand(msgId);
+            void this.handleStickerCommand(sock, msg, stickerCmd);
+            continue;
+          }
         }
 
-        // 0d. Silent .tagall (hidetag) command — groups only, connected account only
-        if ((type === 'notify' || allowOfflineCommandReplay) && !this.tagAllSentIds.has(msgId) && parseTagAllCommand(text)) {
+        // 0d. Silent .tagall (hidetag) command — groups only (respects group lock & live role)
+        if (
+          (type === 'notify' || allowOfflineCommandReplay) &&
+          !this.tagAllSentIds.has(msgId) &&
+          parseTagAllCommand(text)
+        ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
           void this.handleTagAllCommand(sock, msg, text);
@@ -3381,11 +3423,10 @@ export class BaileysManager {
         }
 
         // 0f. Group Activity tracking + Security enforcement (Anti-Link / Anti-Spam / Anti-Bot / Anti-Status)
-        if (type === 'notify' && (msg.key.remoteJid || '').endsWith('@g.us')) {
-          const gJid = msg.key.remoteJid || '';
-          const prevAct = this.groupActivityMap.get(gJid);
+        if (type === 'notify' && msgIsGroup) {
+          const prevAct = this.groupActivityMap.get(msgChatJid);
           const nowIso = new Date().toISOString();
-          this.groupActivityMap.set(gJid, {
+          this.groupActivityMap.set(msgChatJid, {
             score: (prevAct?.score ?? 0) + 1,
             lastAt: nowIso,
           });
@@ -3417,7 +3458,7 @@ export class BaileysManager {
             ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
             ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
           });
-          if (fromOwner || extCmd.kind === 'link') {
+          if (fromOwner || msgIsGroup) {
             this.markHandledCommand(msgId);
             void this.handleExtendedCommand(sock, msg, extCmd);
             continue;
@@ -4562,17 +4603,12 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-
-    if (
-      !isFromConnectedAccount({
-        fromMe: msg.key.fromMe,
-        participant: msg.key.participant,
-        ownerDmJid,
-        ownerLidJid,
-      })
-    ) {
-      return;
-    }
+    const fromOwner = isFromConnectedAccount({
+      fromMe: msg.key.fromMe,
+      participant: msg.key.participant,
+      ownerDmJid,
+      ownerLidJid,
+    });
 
     if (this.tagAllProcessedIds.has(msgId)) return;
     this.tagAllProcessedIds.add(msgId);
@@ -4582,9 +4618,6 @@ export class BaileysManager {
     }
 
     let chatLabel = this.groupNames.get(chatJid) || chatJid;
-    // React then delete the .tagall command message
-    const triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
-
     const quotedCtx = extractQuotedContext(msg.message);
     const hasQuoted = Boolean(quotedCtx.stanzaId && quotedCtx.quotedMessage);
     const mode: TagAllLogEntry['mode'] = parsed.text
@@ -4605,7 +4638,7 @@ export class BaileysManager {
         chatJid,
         chatLabel,
         taggedCount: 0,
-        triggerDeleted,
+        triggerDeleted: false,
         mode,
         status: 'error',
         error:
@@ -4617,24 +4650,41 @@ export class BaileysManager {
     }
 
     const participants = metadata.participants || [];
-    const ownerIsAdmin = isOwnerAdminInParticipants(
-      participants,
-      ownerDmJid,
-      ownerLidJid
-    );
+    const ownerRole = isJidAdminInParticipants(participants, [ownerDmJid, ownerLidJid]);
+    const senderRole = fromOwner
+      ? ownerRole
+      : isJidAdminInParticipants(participants, [msg.key.participant]);
 
-    if (metadata.announce && !ownerIsAdmin) {
+    if (metadata.announce && !ownerRole.isAdmin) {
+      await sock
+        .sendMessage(chatJid, {
+          text: '⚠️ This group is locked to admins only — PHANTOM cannot send *.tagall* without admin permission.',
+        })
+        .catch(() => undefined);
       this.pushTagAllLog({
         chatJid,
         chatLabel,
         taggedCount: 0,
-        triggerDeleted,
+        triggerDeleted: false,
         mode,
         status: 'error',
         error: 'Group is set to Admins Only — WhatsApp blocks non-admins from sending.',
       });
       return;
     }
+    if (metadata.announce && !senderRole.isAdmin) {
+      await sock
+        .sendMessage(chatJid, {
+          text: '🚫 Only group admins can use *.tagall* while this group is locked.',
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const triggerDeleted =
+      fromOwner || ownerRole.isAdmin
+        ? await this.reactAndDeleteCommand(sock, msg.key)
+        : false;
 
     const mentions = buildTagAllMentions(participants, ownerDmJid, ownerLidJid);
     if (mentions.length === 0) {
@@ -4931,23 +4981,32 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-
-    if (
-      !isFromConnectedAccount({
-        fromMe: msg.key.fromMe,
-        participant: msg.key.participant,
-        ownerDmJid,
-        ownerLidJid,
-      })
-    ) {
-      return;
-    }
+    const fromOwner = isFromConnectedAccount({
+      fromMe: msg.key.fromMe,
+      participant: msg.key.participant,
+      ownerDmJid,
+      ownerLidJid,
+    });
+    const isGroup = chatJid.endsWith('@g.us');
+    if (!fromOwner && !isGroup) return;
 
     if (this.menuProcessedIds.has(msgId)) return;
     this.menuProcessedIds.add(msgId);
     if (this.menuProcessedIds.size > 500) {
       const oldest = this.menuProcessedIds.values().next().value;
       if (oldest) this.menuProcessedIds.delete(oldest);
+    }
+
+    let isGroupAdmin = !isGroup && fromOwner;
+    let botIsAdmin = false;
+    if (isGroup) {
+      const roles = await resolveLiveGroupRoles({
+        fetchMetadata: () => sock.groupMetadata(chatJid),
+        senderJids: fromOwner ? [ownerDmJid, ownerLidJid] : [msg.key.participant],
+        botJids: [ownerDmJid, ownerLidJid],
+      });
+      isGroupAdmin = roles.metadataOk && roles.senderIsAdmin;
+      botIsAdmin = roles.metadataOk && roles.botIsAdmin;
     }
 
     const autoReactEnabledGroups = this.groups.filter(
@@ -4978,9 +5037,12 @@ export class BaileysManager {
       ).length,
       backupEnabled: this.offlineBackupConfig.enabled,
       deviceProfileLabel: browserLabelFor(this.deviceProfile),
+      isGroupAdmin,
     });
 
-    await this.reactAndDeleteCommand(sock, msg.key);
+    if (fromOwner || botIsAdmin) {
+      await this.reactAndDeleteCommand(sock, msg.key);
+    }
     await this.sendBrandedCard(sock, chatJid, menuText, { imageKind: 'logo' });
   }
 
@@ -7779,17 +7841,14 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-
-    if (
-      !isFromConnectedAccount({
-        fromMe: msg.key.fromMe,
-        participant: msg.key.participant,
-        ownerDmJid,
-        ownerLidJid,
-      })
-    ) {
-      return;
-    }
+    const fromOwner = isFromConnectedAccount({
+      fromMe: msg.key.fromMe,
+      participant: msg.key.participant,
+      ownerDmJid,
+      ownerLidJid,
+    });
+    const isGroup = chatJid.endsWith('@g.us');
+    if (!fromOwner && !isGroup) return;
 
     if (this.stickerProcessedIds.has(msgId)) return;
     this.stickerProcessedIds.add(msgId);
@@ -7798,15 +7857,27 @@ export class BaileysManager {
       if (oldest) this.stickerProcessedIds.delete(oldest);
     }
 
-    const chatLabel = chatJid.endsWith('@g.us')
+    const chatLabel = isGroup
       ? this.groupNames.get(chatJid) || chatJid
       : resolveSenderDisplay({
           contact: this.lookupContactForSender(chatJid, null),
           senderJid: chatJid,
         }).displayName;
 
-    // React then delete trigger command
-    const triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
+    // Only delete someone else's command if bot is live-verified group admin
+    let triggerDeleted = false;
+    if (fromOwner) {
+      triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
+    } else if (isGroup) {
+      const roles = await resolveLiveGroupRoles({
+        fetchMetadata: () => sock.groupMetadata(chatJid),
+        senderJids: [msg.key.participant],
+        botJids: [ownerDmJid, ownerLidJid],
+      });
+      if (roles.metadataOk && roles.botIsAdmin) {
+        triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
+      }
+    }
 
     const quotedCtx = extractQuotedContext(msg.message);
     const hasQuotedReply = Boolean(quotedCtx.stanzaId || quotedCtx.quotedMessage);
@@ -7835,6 +7906,18 @@ export class BaileysManager {
       : null;
 
     const content = extractDeletedContent(targetMessage);
+    const docMime = (content.mimetype || '').split(';')[0].trim().toLowerCase();
+    const documentMediaKind: 'image' | 'video' | 'gif' | 'unsupported' | undefined =
+      content.downloadableType === 'document'
+        ? docMime === 'image/gif'
+          ? 'gif'
+          : docMime.startsWith('image/')
+          ? 'image'
+          : docMime.startsWith('video/')
+          ? 'video'
+          : 'unsupported'
+        : undefined;
+
     const sourceMsg: WAMessage = stored?.message
       ? stored
       : {
@@ -7863,6 +7946,8 @@ export class BaileysManager {
         command,
         hasQuotedReply,
         sourceType: content.downloadableType || 'other',
+        allowStickerSource: true,
+        documentMediaKind,
       });
       if (!validation.ok) {
         throw new Error(validation.error);
@@ -7880,8 +7965,90 @@ export class BaileysManager {
           content.mediaNode
         );
 
-        if (content.downloadableType === 'image') {
-          const ext = content.mimetype?.includes('png') ? 'png' : 'jpg';
+        const isStickerInput = content.downloadableType === 'sticker';
+        const isGif = isAnimatedGifMedia({
+          mimetype: content.mimetype,
+          gifPlayback: Boolean(content.mediaNode?.gifPlayback),
+        });
+        const isVideoInput =
+          content.downloadableType === 'video' || documentMediaKind === 'video';
+        const isImageInput =
+          content.downloadableType === 'image' || documentMediaKind === 'image';
+
+        if (isStickerInput) {
+          const isAnimated =
+            Boolean(content.mediaNode.isAnimated) || buffer.includes(Buffer.from('ANIM'));
+          const stickerAudioNode = content.stickerAudioNode || storedExtracted?.stickerAudioNode;
+          let validatedSound: Buffer | undefined;
+          let soundCheckNote: string | undefined;
+
+          if (stickerAudioNode && canChatCarryStickerSound(chatJid)) {
+            try {
+              const rawAudio = await this.downloadAnyMediaBuffer(
+                sock,
+                sourceMsg,
+                'audio',
+                'audioMessage',
+                stickerAudioNode
+              );
+              const fmt = isSupportedStickerAudioBuffer(rawAudio);
+              if (fmt.supported) {
+                validatedSound = rawAudio;
+              } else {
+                soundCheckNote =
+                  'Attached audio format is unsupported by WhatsApp Sound Stickers; sent sticker without sound.';
+              }
+            } catch {
+              soundCheckNote =
+                'WhatsApp did not expose the sticker audio track; sent sticker without sound.';
+            }
+          }
+
+          const webp = await repackStickerWebp(buffer, isAnimated);
+          let sent: WAMessage | undefined;
+          let sentWithSound = false;
+          if (validatedSound) {
+            try {
+              sent = await sock.sendMessage(chatJid, {
+                sticker: webp,
+                sound: validatedSound,
+              } as Parameters<WASocket['sendMessage']>[1]);
+              sentWithSound = true;
+            } catch {
+              sent = await sock.sendMessage(chatJid, { sticker: webp });
+              soundCheckNote =
+                'WhatsApp rejected the sound payload; sent animated sticker without sound.';
+            }
+          } else {
+            sent = await sock.sendMessage(chatJid, { sticker: webp });
+          }
+
+          recordSent(sent);
+          this.pushStickerLog({
+            command,
+            chatJid,
+            chatLabel,
+            sourceType: 'sticker',
+            outputType: sentWithSound
+              ? 'sound-sticker'
+              : isAnimated
+              ? 'animated-sticker'
+              : 'sticker',
+            triggerDeleted,
+            note:
+              soundCheckNote ||
+              (sentWithSound
+                ? 'Re-encoded animated sound sticker.'
+                : isAnimated
+                ? 'Re-encoded animated WhatsApp sticker.'
+                : 'Re-encoded static 512×512 WhatsApp sticker.'),
+            status: 'sent',
+          });
+          return;
+        }
+
+        if (isImageInput && !isGif) {
+          const ext = resolveMediaExtFromMime(content.mimetype, 'jpg');
           const origMime = content.mimetype || (ext === 'png' ? 'image/png' : 'image/jpeg');
           const webp = await convertImageToFullSticker(buffer, ext);
           const sent = await sock.sendMessage(chatJid, { sticker: webp });
@@ -7901,18 +8068,26 @@ export class BaileysManager {
             sourceType: 'image',
             outputType: 'sticker',
             triggerDeleted,
-            note: 'Square sticker sent; full original saved for .antisticker.',
+            note: '512×512 sticker sent; original saved for .antisticker.',
             status: 'sent',
           });
-        } else {
+        } else if (isVideoInput || isGif || documentMediaKind === 'gif') {
+          const ext = resolveMediaExtFromMime(
+            content.mimetype,
+            isGif || documentMediaKind === 'gif' ? 'gif' : 'mp4'
+          );
           const {
             webp,
             hadAudio,
             soundOgg,
             durationSec,
             soundDurationSec,
-          } = await convertVideoToAnimatedSticker(buffer, 'mp4');
-          const supportsSound = Boolean(soundOgg && canChatCarryStickerSound(chatJid));
+          } = await convertVideoToAnimatedSticker(buffer, ext);
+          const supportsSound = Boolean(
+            soundOgg &&
+              isSupportedStickerAudioBuffer(soundOgg).supported &&
+              canChatCarryStickerSound(chatJid)
+          );
 
           let sent: WAMessage | undefined;
           let sentWithSound = false;
@@ -7927,23 +8102,24 @@ export class BaileysManager {
               sentWithSound = true;
               note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s video · ${soundDurationSec
                 .toFixed(1)
-                .replace(/\.0$/, '')}s sound · full original saved`;
+                .replace(/\.0$/, '')}s sound (≤30s) · original saved`;
             } catch (soundErr) {
-              // Fallback to silent sticker only if WhatsApp rejects the sound payload
               sent = await sock.sendMessage(chatJid, { sticker: webp });
               note =
                 soundErr instanceof Error
-                  ? `Sound track rejected (${soundErr.message}); sent animated sticker.`
-                  : 'Sound track rejected; sent animated sticker.';
+                  ? `Sound track rejected (${soundErr.message}); sent silent animated sticker.`
+                  : 'Sound track rejected; sent silent animated sticker.';
             }
           } else {
             sent = await sock.sendMessage(chatJid, { sticker: webp });
             if (hadAudio && !canChatCarryStickerSound(chatJid)) {
-              note = 'This chat type does not support WhatsApp Sound Stickers; sent silent sticker.';
+              note =
+                'This chat type does not support WhatsApp Sound Stickers; sent silent animated sticker.';
             } else if (hadAudio && !soundOgg) {
-              note = 'Could not extract audio track cleanly; sent animated sticker.';
+              note =
+                'Audio could not be encoded within WhatsApp limits (Ogg Opus, ≤30s, ≤1 MB); sent silent animated sticker.';
             } else {
-              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s animated sticker · full original saved`;
+              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s animated sticker · original saved`;
             }
           }
 
@@ -7951,8 +8127,8 @@ export class BaileysManager {
           await this.saveStickerOriginal({
             originalBuffer: buffer,
             sourceType: 'video',
-            mimetype: content.mimetype || 'video/mp4',
-            ext: 'mp4',
+            mimetype: content.mimetype || (isGif ? 'image/gif' : 'video/mp4'),
+            ext,
             webpBuffer: webp,
             sentMsg: sent,
           });
@@ -7960,12 +8136,16 @@ export class BaileysManager {
             command,
             chatJid,
             chatLabel,
-            sourceType: 'video',
+            sourceType: isVideoInput ? 'video' : 'image',
             outputType: sentWithSound ? 'sound-sticker' : 'animated-sticker',
             triggerDeleted,
             ...(note ? { note } : {}),
             status: 'sent',
           });
+        } else {
+          throw new Error(
+            'Unsupported media format for .sticker. Reply to a picture, animated GIF, short video, or sticker.'
+          );
         }
         return;
       }
@@ -8025,7 +8205,7 @@ export class BaileysManager {
         content.mediaNode
       );
 
-      // Second lookup by exact WebP SHA-256 (works even if saved to Favorites or forwarded to another chat!)
+      // Second lookup by exact WebP SHA-256 (works even if saved to Favorites or forwarded!)
       const webpSha256 = crypto.createHash('sha256').update(stickerBuf).digest('hex');
       const shaOriginal = findStickerOriginal(this.stickerOriginals, {
         msgId: quotedCtx.stanzaId,
@@ -8050,7 +8230,8 @@ export class BaileysManager {
             stickerAudioNode
           );
         } catch {
-          note = 'Sticker sound could not be downloaded; converted visual only.';
+          note =
+            'WhatsApp did not expose the sticker audio track; recovered visual only (sound could not be restored).';
         }
       }
 
@@ -8064,10 +8245,12 @@ export class BaileysManager {
           ? await sock.sendMessage(chatJid, {
               video: converted.buffer,
               mimetype: converted.mimetype,
+              ...(note ? { caption: `ℹ️ ${note}` } : {}),
             })
           : await sock.sendMessage(chatJid, {
               image: converted.buffer,
               mimetype: converted.mimetype,
+              ...(note ? { caption: `ℹ️ ${note}` } : {}),
             });
       recordSent(sent);
 
@@ -8079,13 +8262,19 @@ export class BaileysManager {
         outputType: converted.type,
         triggerDeleted,
         ...(converted.hasSound
-          ? { note: 'Converted external sticker with original sound.' }
+          ? { note: 'Converted sticker with recoverable WhatsApp audio.' }
           : note
           ? { note }
-          : {}),
+          : {
+              note: isAnimated
+                ? 'Converted animated sticker to MP4 (no original audio/quality metadata stored by WhatsApp).'
+                : 'Converted static sticker to PNG image.',
+            }),
         status: 'sent',
       });
     } catch (err) {
+      const errorMessage =
+        err instanceof Error ? err.message : 'Sticker conversion failed.';
       this.pushStickerLog({
         command,
         chatJid,
@@ -8098,8 +8287,11 @@ export class BaileysManager {
             : 'other',
         triggerDeleted,
         status: 'error',
-        error: err instanceof Error ? err.message : 'Sticker conversion failed.',
+        error: errorMessage,
       });
+      await sock
+        .sendMessage(chatJid, { text: `⚠️ ${errorMessage}` })
+        .catch(() => undefined);
     }
   }
 
@@ -8762,13 +8954,22 @@ export class BaileysManager {
     this.emitState();
   }
 
-  private async safeDeleteMessage(sock: WASocket, key: WAMessageKey | undefined): Promise<void> {
-    if (!key?.remoteJid || !key?.id) return;
+  private async safeDeleteMessage(
+    sock: WASocket,
+    key: WAMessageKey | undefined
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!key?.remoteJid || !key?.id) {
+      return { ok: false, error: 'Missing message reference.' };
+    }
     this.trackBotDeletedId(key.id);
     try {
       await sock.sendMessage(key.remoteJid, { delete: key });
-    } catch {
-      // Ignore delete failures (e.g. missing admin permission)
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Delete failed (missing permission).',
+      };
     }
   }
 
@@ -9009,17 +9210,15 @@ export class BaileysManager {
       return;
     }
 
-    // Require connected bot account to be an admin/owner in this group before moderating
-    const botIsAdmin = await this.isMemberAdminInGroup(
-      sock,
-      groupJid,
-      ownerDm || ownerLid || ''
-    );
-    if (!botIsAdmin) return;
-
-    // Respect admin/owner exemptions
-    const senderIsAdmin = await this.isMemberAdminInGroup(sock, groupJid, senderJid);
-    if (senderIsAdmin) return;
+    // Single fresh live role lookup — bot must be admin AND sender must NOT be admin
+    const roles = await resolveLiveGroupRoles({
+      fetchMetadata: () => sock.groupMetadata(groupJid),
+      senderJids: [senderJid],
+      botJids: [ownerDm, ownerLid],
+    });
+    if (!roles.metadataOk) return;
+    if (!roles.botIsAdmin) return;
+    if (roles.senderIsAdmin) return;
 
     const groupName = this.groupNames.get(groupJid) || groupJid;
     const policy =
@@ -9095,17 +9294,29 @@ export class BaileysManager {
     }
 
     // Delete offending message (and associated spam messages when Anti-Spam triggers)
+    let deleteFailed = false;
     if (violation === 'antispam' && spamKeysToDelete.length > 0) {
       this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, true);
       try {
         for (const k of spamKeysToDelete) {
-          await this.safeDeleteMessage(sock, k);
+          const delRes = await this.safeDeleteMessage(sock, k);
+          if (!delRes.ok) deleteFailed = true;
         }
       } finally {
         this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, false);
       }
     } else {
-      await this.safeDeleteMessage(sock, msg.key);
+      const delRes = await this.safeDeleteMessage(sock, msg.key);
+      if (!delRes.ok) deleteFailed = true;
+    }
+    if (deleteFailed) {
+      this.pushGroupSecurityLog({
+        groupJid,
+        groupName,
+        actorJid: senderJid,
+        action: violation,
+        detail: `${reason} · message deletion failed (insufficient WhatsApp admin permission)`,
+      });
     }
 
     const tag = `@${senderJid.split('@')[0]}`;
@@ -9199,11 +9410,67 @@ export class BaileysManager {
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
     const isGroup = chatJid.endsWith('@g.us');
-    const ownerJid = normalizeOwnerDmJid(sock.user?.id) || chatJid;
+    const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidJid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+    const fromOwner = isFromConnectedAccount({
+      fromMe: msg.key?.fromMe,
+      participant: msg.key?.participant || msg.key?.remoteJid,
+      ownerDmJid,
+      ownerLidJid,
+    });
+    const actorJid = fromOwner
+      ? ownerDmJid || ownerLidJid || chatJid
+      : normalizeOwnerDmJid(msg.key?.participant ?? undefined) || msg.key?.participant || chatJid;
+    const ownerJid = ownerDmJid || ownerLidJid || chatJid;
     const groupName = isGroup ? this.groupNames.get(chatJid) || chatJid : chatJid;
 
-    // Auto-react then delete EVERY command so no command remains visible in chat
-    await this.reactAndDeleteCommand(sock, msg.key);
+    // Fresh live WhatsApp group role lookup BEFORE any action, DB write, warning, or deletion
+    let roles: LiveGroupRoleSnapshot = {
+      metadataOk: !isGroup,
+      senderIsAdmin: !isGroup && fromOwner,
+      senderIsSuperAdmin: !isGroup && fromOwner,
+      botIsAdmin: !isGroup && fromOwner,
+      botIsSuperAdmin: !isGroup && fromOwner,
+    };
+    if (isGroup) {
+      roles = await resolveLiveGroupRoles({
+        fetchMetadata: () => sock.groupMetadata(chatJid),
+        senderJids: fromOwner ? [ownerDmJid, ownerLidJid] : [msg.key?.participant],
+        botJids: [ownerDmJid, ownerLidJid],
+      });
+    }
+
+    // Strict authoritative server-side permission gate (runs BEFORE everything else)
+    const perm = evaluateGroupCommandPermission({ cmd, isGroup, roles });
+    if (!perm.allowed) {
+      await sock
+        .sendMessage(chatJid, { text: perm.message })
+        .catch(() => undefined);
+      return;
+    }
+
+    // Protect owner-private scheduled status queue & spam burst controls from non-owner callers
+    if (
+      !fromOwner &&
+      (cmd.kind === 'schedules' ||
+        cmd.kind === 'cancel_schedule' ||
+        cmd.kind === 'spam' ||
+        cmd.kind === 'stop_spam')
+    ) {
+      await sock
+        .sendMessage(chatJid, {
+          text: '🚫 Only the connected PHANTOM account owner can manage private scheduled statuses or burst controls.',
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    // Only react/delete command trigger when authorized (owner or bot is verified admin)
+    if (fromOwner || roles.botIsAdmin) {
+      await this.reactAndDeleteCommand(sock, msg.key);
+    }
 
     try {
       switch (cmd.kind) {
@@ -9461,15 +9728,23 @@ export class BaileysManager {
             await sock.sendMessage(chatJid, { text: 'Groups only.' });
             return;
           }
-          const isAuthorized = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
-          if (!isAuthorized) {
+          let meta;
+          let code: string | undefined;
+          try {
+            meta = await sock.groupMetadata(chatJid);
+            code = await sock.groupInviteCode(chatJid);
+          } catch {
             await sock.sendMessage(chatJid, {
-              text: '⚠️ Only group admins can request the invite link.',
+              text: '⚠️ WhatsApp blocked fetching the invite link — admin permission may be required in this group.',
             });
             return;
           }
-          const meta = await sock.groupMetadata(chatJid);
-          const code = await sock.groupInviteCode(chatJid);
+          if (!code) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Invite link is unavailable for this group.',
+            });
+            return;
+          }
           const caption = [
             `🔗 *${meta.subject}*`,
             `• Members: *${meta.participants.length}*`,
@@ -9493,7 +9768,7 @@ export class BaileysManager {
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
-            actorJid: ownerJid,
+            actorJid,
             action: 'link',
             detail: 'Fetched group invite link',
           });
@@ -9539,7 +9814,9 @@ export class BaileysManager {
             `• Join Approval: *${joinApproval ? 'ON' : 'OFF'}* · Disappearing: *${ephemeralSec}*`,
             `• Protections: Link *${sec.antiLinkEnabled ? 'ON' : 'OFF'}* · Spam *${sec.antiSpamEnabled ? 'ON' : 'OFF'}* · Bot *${sec.antiBotEnabled ? 'ON' : 'OFF'}* · Status *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
             `• Recovery: Anti-Delete *${delOn ? 'ON' : 'OFF'}* · Anti-Edit *${editOn ? 'ON' : 'OFF'}*`,
-            `• Group Warnings: *${warnTotal}* active (max *${warnLimit}*)`,
+            roles.senderIsAdmin
+              ? `• Group Warnings: *${warnTotal}* active (max *${warnLimit}*)`
+              : null,
             adminTags.length > 0 ? `• Admins: ${adminTags.join(' ')}` : null,
             meta.desc ? `\n_${meta.desc.slice(0, 260)}_` : null,
           ]
@@ -9635,7 +9912,7 @@ export class BaileysManager {
             `• Tag: @${target.split('@')[0]}`,
             `• Phone: *${phoneReadable}*`,
             isGroup ? `• Role: *${roleText}*` : null,
-            isGroup ? `• Warnings: *${warnCount}/${warnLimit}*` : null,
+            isGroup && roles.senderIsAdmin ? `• Warnings: *${warnCount}/${warnLimit}*` : null,
             `• About: _${bio}_`,
             bioSetAt ? `• About updated: *${bioSetAt}*` : null,
           ]
@@ -9696,10 +9973,57 @@ export class BaileysManager {
         case 'del': {
           const quotedCtx = extractQuotedContext(msg.message);
           if (quotedCtx.stanzaId && cmd.count === 1) {
-            await this.safeDeleteMessage(sock, {
+            const quotedIsOwn =
+              fromOwner &&
+              (!quotedCtx.participant ||
+                isFromConnectedAccount({
+                  fromMe: false,
+                  participant: quotedCtx.participant,
+                  ownerDmJid,
+                  ownerLidJid,
+                }));
+            if (isGroup && !quotedIsOwn && !roles.botIsAdmin) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Cannot delete another member’s message — PHANTOM needs WhatsApp group admin permission.',
+              });
+              this.pushGroupSecurityLog({
+                groupJid: chatJid,
+                groupName,
+                actorJid,
+                action: 'del',
+                detail: 'Deletion blocked (bot is not group admin)',
+              });
+              return;
+            }
+            const delRes = await this.safeDeleteMessage(sock, {
               remoteJid: chatJid,
               id: quotedCtx.stanzaId,
               participant: quotedCtx.participant ?? undefined,
+            });
+            if (!delRes.ok) {
+              await sock.sendMessage(chatJid, {
+                text: `⚠️ Could not delete message: ${delRes.error || 'insufficient WhatsApp permission.'}`,
+              });
+              this.pushGroupSecurityLog({
+                groupJid: chatJid,
+                groupName,
+                actorJid,
+                action: 'del',
+                detail: `Deletion failed: ${delRes.error || 'permission denied'}`,
+              });
+            }
+            return;
+          }
+          if (isGroup && !roles.botIsAdmin) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Bulk message deletion requires PHANTOM to be a WhatsApp group admin.',
+            });
+            this.pushGroupSecurityLog({
+              groupJid: chatJid,
+              groupName,
+              actorJid,
+              action: 'del',
+              detail: 'Bulk deletion blocked (bot is not group admin)',
             });
             return;
           }
@@ -9707,8 +10031,17 @@ export class BaileysManager {
             .filter((m) => m.key?.remoteJid === chatJid && m.key?.id && m.key.id !== msg.key?.id)
             .sort((a, b) => Number(b.messageTimestamp || 0) - Number(a.messageTimestamp || 0))
             .slice(0, cmd.count);
+          let deletedCount = 0;
+          let failedCount = 0;
           for (const targetMsg of recent) {
-            await this.safeDeleteMessage(sock, targetMsg.key);
+            const delRes = await this.safeDeleteMessage(sock, targetMsg.key);
+            if (delRes.ok) deletedCount += 1;
+            else failedCount += 1;
+          }
+          if (failedCount > 0) {
+            await sock.sendMessage(chatJid, {
+              text: `⚠️ Deleted ${deletedCount}/${recent.length} message(s). ${failedCount} could not be deleted (missing permission or expired).`,
+            });
           }
           break;
         }
@@ -9810,20 +10143,6 @@ export class BaileysManager {
 
         case 'toggle_security': {
           if (!isGroup) return;
-          if (
-            cmd.feature === 'antilink' ||
-            cmd.feature === 'antispam' ||
-            cmd.feature === 'antibot' ||
-            cmd.feature === 'antistatus'
-          ) {
-            const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
-            if (!isOwnerAdmin) {
-              await sock.sendMessage(chatJid, {
-                text: `⚠️ Only group admins can change *${cmd.feature}* for this group.`,
-              });
-              return;
-            }
-          }
           if (cmd.feature === 'antilink') {
             await this.updateGroupSecurity(chatJid, { antiLinkEnabled: cmd.enabled });
           } else if (cmd.feature === 'antispam') {
@@ -9883,13 +10202,6 @@ export class BaileysManager {
             });
             return;
           }
-          const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
-          if (!isOwnerAdmin) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Only group admins can set max warnings for this group.',
-            });
-            return;
-          }
           await this.updateGroupSecurity(chatJid, { warnLimit: cmd.limit });
           await sock.sendMessage(chatJid, {
             text: `⚙️ Max warnings for this group updated to *${cmd.limit}*.`,
@@ -9898,37 +10210,28 @@ export class BaileysManager {
         }
 
         case 'anti_status': {
-          if (!isGroup) return;
-          const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-          const gr = this.groupGreetingsConfig.groups[chatJid];
-          const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
-          const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
-          const maxWarnings = sec.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
-          await sock.sendMessage(chatJid, {
-            text: [
-              '🛡️ *Group Protections & Recovery*',
-              `• Anti-Link: *${sec.antiLinkEnabled ? 'ON' : 'OFF'}*`,
-              `• Anti-Spam: *${sec.antiSpamEnabled ? 'ON' : 'OFF'}*`,
-              `• Anti-Bot: *${sec.antiBotEnabled ? 'ON' : 'OFF'}*`,
-              `• Anti-Status: *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
-              `• Anti-Delete (Private): *${delOn ? 'ON' : 'OFF'}*`,
-              `• Anti-Edit (Private): *${editOn ? 'ON' : 'OFF'}*`,
-              `• Welcome: *${gr?.welcomeEnabled ? 'ON' : 'OFF'}* · Goodbye: *${gr?.goodbyeEnabled ? 'ON' : 'OFF'}*`,
-              `• Group Max Warnings: *${maxWarnings}*`,
-            ].join('\n'),
+          const isAdminForView = isGroup
+            ? roles.metadataOk && roles.senderIsAdmin
+            : true;
+          const antiDeleteOn = isGroup
+            ? Boolean(this.antiDeleteConfig.groups[chatJid])
+            : Boolean(this.antiDeleteConfig.directChatsEnabled);
+          const antiEditOn = isGroup
+            ? Boolean(this.antiEditConfig.groups[chatJid])
+            : Boolean(this.antiEditConfig.directChatsEnabled);
+          const message = formatAntiStatusMessage({
+            isAdmin: isAdminForView,
+            antiDeleteEnabled: antiDeleteOn,
+            antiEditEnabled: antiEditOn,
+            security: this.groupSecurityConfig.groups[chatJid],
+            greetings: this.groupGreetingsConfig.groups[chatJid],
           });
+          await sock.sendMessage(chatJid, { text: message });
           break;
         }
 
         case 'warn': {
           if (!isGroup) return;
-          const isOwnerAdmin = await this.isMemberAdminInGroup(sock, chatJid, ownerJid);
-          if (!isOwnerAdmin) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Only group admins can warn members in this group.',
-            });
-            return;
-          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await sock.sendMessage(chatJid, {
@@ -9936,14 +10239,22 @@ export class BaileysManager {
             });
             return;
           }
-          // Delete replied-to message when permitted (privacy-safe: never repost content)
+          // Delete replied-to message ONLY if bot has verified admin role
           const quotedCtx = extractQuotedContext(msg.message);
+          let deleteNote: string | null = null;
           if (quotedCtx.stanzaId) {
-            await this.safeDeleteMessage(sock, {
-              remoteJid: chatJid,
-              id: quotedCtx.stanzaId,
-              participant: quotedCtx.participant ?? undefined,
-            });
+            if (!roles.botIsAdmin) {
+              deleteNote = '_Replied message was not deleted (PHANTOM is not a group admin)._';
+            } else {
+              const delRes = await this.safeDeleteMessage(sock, {
+                remoteJid: chatJid,
+                id: quotedCtx.stanzaId,
+                participant: quotedCtx.participant ?? undefined,
+              });
+              if (!delRes.ok) {
+                deleteNote = '_Could not delete replied message (WhatsApp permission error)._';
+              }
+            }
           }
           const target = targets[0];
           const policy =
@@ -9951,13 +10262,15 @@ export class BaileysManager {
           const { count, limit } = await this.incrementMemberWarning(chatJid, target, {
             source: 'manual',
             reason: cmd.reason || 'Manual warning by admin',
-            actorJid: ownerJid,
-            actorLabel: sock.user?.name || 'Admin',
+            actorJid,
+            actorLabel: fromOwner ? sock.user?.name || 'Admin' : `@${actorJid.split('@')[0]}`,
           });
           let outcome: WarningHistoryEntry['outcome'] = 'warned';
           if (count >= limit) {
             if (policy.escalationAction === 'warn_only') {
               outcome = 'limit_reached_warn_only';
+            } else if (!roles.botIsAdmin) {
+              outcome = 'limit_reached_no_perm';
             } else {
               try {
                 await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
@@ -9968,14 +10281,15 @@ export class BaileysManager {
               }
             }
           }
+          const notice = buildModerationNotice({
+            source: 'manual',
+            memberTag: `@${target.split('@')[0]}`,
+            count,
+            maxWarnings: limit,
+            outcome,
+          });
           await sock.sendMessage(chatJid, {
-            text: buildModerationNotice({
-              source: 'manual',
-              memberTag: `@${target.split('@')[0]}`,
-              count,
-              maxWarnings: limit,
-              outcome,
-            }),
+            text: deleteNote ? `${notice}\n${deleteNote}` : notice,
             mentions: [target],
           });
           this.pushGroupSecurityLog({
@@ -9984,8 +10298,12 @@ export class BaileysManager {
             actorJid: target,
             action: 'warn',
             detail: `${
-              outcome === 'removed' ? `Removed at ${count}/${limit}` : `Warned ${count}/${limit}`
-            }${cmd.reason ? ` (${cmd.reason})` : ''}`,
+              outcome === 'removed'
+                ? `Removed at ${count}/${limit}`
+                : outcome === 'limit_reached_no_perm'
+                ? `Limit ${count}/${limit} reached (bot lacks admin permission to remove)`
+                : `Warned ${count}/${limit}`
+            }${cmd.reason ? ` (${cmd.reason})` : ''}${deleteNote ? ' · delete skipped/failed' : ''}`,
           });
           break;
         }
