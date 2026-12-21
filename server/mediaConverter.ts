@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,74 @@ async function execFileAsync(
     maxBuffer: EXEC_MAX_BUFFER,
   });
   return { stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
+}
+
+let cachedFfmpegPathPromise: Promise<string> | null = null;
+let cachedFfprobePathPromise: Promise<string> | null = null;
+
+async function resolveBundledFfmpeg(): Promise<string> {
+  try {
+    const mod = await import('ffmpeg-static');
+    const candidate = (mod.default ?? mod) as unknown;
+    if (typeof candidate === 'string' && candidate && existsSync(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // Fall back to system ffmpeg on PATH
+  }
+  return 'ffmpeg';
+}
+
+async function resolveBundledFfprobe(): Promise<string> {
+  try {
+    const mod = await import('ffprobe-static');
+    const pkg = (mod.default ?? mod) as unknown as { path?: string };
+    if (typeof pkg?.path === 'string' && pkg.path && existsSync(pkg.path)) {
+      return pkg.path;
+    }
+  } catch {
+    // Fall back to system ffprobe on PATH
+  }
+  return 'ffprobe';
+}
+
+export async function getFfmpegBinary(): Promise<string> {
+  if (!cachedFfmpegPathPromise) {
+    cachedFfmpegPathPromise = resolveBundledFfmpeg();
+  }
+  return cachedFfmpegPathPromise;
+}
+
+export async function getFfprobeBinary(): Promise<string> {
+  if (!cachedFfprobePathPromise) {
+    cachedFfprobePathPromise = resolveBundledFfprobe();
+  }
+  return cachedFfprobePathPromise;
+}
+
+async function runFfmpeg(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const bin = await getFfmpegBinary();
+  try {
+    return await execFileAsync(bin, args);
+  } catch (err) {
+    // If bundled binary unexpectedly failed to spawn, try system PATH ffmpeg once
+    if (bin !== 'ffmpeg' && (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return execFileAsync('ffmpeg', args);
+    }
+    throw err;
+  }
+}
+
+async function runFfprobe(args: string[]): Promise<{ stdout: string; stderr: string }> {
+  const bin = await getFfprobeBinary();
+  try {
+    return await execFileAsync(bin, args);
+  } catch (err) {
+    if (bin !== 'ffprobe' && (err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return execFileAsync('ffprobe', args);
+    }
+    throw err;
+  }
 }
 
 interface ImageMagickFlavor {
@@ -186,7 +255,7 @@ export async function convertImageToFullSticker(
     let ffmpegFailed = false;
     for (const q of qualityLadder) {
       try {
-        await execFileAsync('ffmpeg', [
+        await runFfmpeg([
           '-y',
           '-i',
           inputPath,
@@ -254,7 +323,7 @@ export async function convertImageToFullSticker(
 
 async function videoHasAudioStream(inputPath: string): Promise<boolean> {
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
+    const { stdout } = await runFfprobe([
       '-v',
       'error',
       '-select_streams',
@@ -273,7 +342,7 @@ async function videoHasAudioStream(inputPath: string): Promise<boolean> {
 
 async function probeDurationSec(inputPath: string): Promise<number | null> {
   try {
-    const { stdout } = await execFileAsync('ffprobe', [
+    const { stdout } = await runFfprobe([
       '-v',
       'error',
       '-show_entries',
@@ -294,9 +363,10 @@ async function extractOggOpusSound(
   outputPath: string,
   durationSec: number
 ): Promise<Buffer | undefined> {
-  const safeDuration = Math.min(MAX_STICKER_SOUND_SECONDS, Math.max(0.1, durationSec));
+  // Leave 0.5s headroom under 30s so Opus packet framing never pushes a 30s clip past Baileys' strict <= 30s limit
+  const safeDuration = Math.min(MAX_STICKER_SOUND_SECONDS - 0.5, Math.max(0.1, durationSec));
   const encodeAt = async (bitrate: string) => {
-    await execFileAsync('ffmpeg', [
+    await runFfmpeg([
       '-y',
       '-i',
       inputPath,
@@ -375,7 +445,7 @@ export async function convertVideoToAnimatedSticker(
       : MAX_STICKER_SOUND_SECONDS;
 
     const runPass = async (durationSec: number, fps: number, quality: number) => {
-      await execFileAsync('ffmpeg', [
+      await runFfmpeg([
         '-y',
         '-i',
         inputPath,
@@ -469,7 +539,7 @@ export async function repackStickerWebp(
       await fs.writeFile(inWebp, inputBuffer);
       let decoded = false;
       try {
-        await execFileAsync('ffmpeg', ['-y', '-i', inWebp, tmpPng]);
+        await runFfmpeg(['-y', '-i', inWebp, tmpPng]);
         decoded = true;
       } catch {
         // Fallback below
@@ -609,7 +679,7 @@ async function extractStaticWebpToPng(
   outputPath: string
 ): Promise<void> {
   try {
-    await execFileAsync('ffmpeg', ['-y', '-i', inputPath, outputPath]);
+    await runFfmpeg(['-y', '-i', inputPath, outputPath]);
     return;
   } catch {
     // Fallback to sharp
@@ -888,7 +958,7 @@ export async function convertStickerToMedia(
       });
 
       const targetSec = Math.min(MAX_STICKER_SOUND_SECONDS, Math.max(0.5, soundDurationSec ?? 5));
-      await execFileAsync('ffmpeg', [
+      await runFfmpeg([
         '-y',
         '-loop',
         '1',
@@ -1036,7 +1106,7 @@ export async function convertStickerToMedia(
             outputMp4,
           ];
 
-      await execFileAsync('ffmpeg', ffmpegArgs);
+      await runFfmpeg(ffmpegArgs);
 
       return {
         buffer: await fs.readFile(outputMp4),
@@ -1104,7 +1174,7 @@ export async function convertStickerToMedia(
         ];
 
     try {
-      await execFileAsync('ffmpeg', directArgs);
+      await runFfmpeg(directArgs);
     } catch {
       throw new Error(
         'Could not decode this animated sticker. Ensure sharp or ImageMagick (magick/convert) is available on the server.'
