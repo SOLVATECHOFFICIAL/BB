@@ -31,6 +31,7 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
+import { KeyedLaneDispatcher, resolveCommandLaneKey } from '../src/utils/commandDispatch.ts';
 import { GroupMetadataCache } from '../src/utils/groupMetadataCache.ts';
 import {
   buildExpireCardText,
@@ -648,6 +649,13 @@ export class BaileysManager {
   private pairingConfirmedByServer = false;
   private connectedUser: { jid: string; name: string } | null = null;
   private hasSavedSession = false;
+  private readonly commandDispatcher = new KeyedLaneDispatcher({
+    onError: (laneKey, err) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn('[command-lane] task failed:', { laneKey, detail });
+    },
+  });
+  private readonly brandImageCache = new Map<'logo' | 'og', Buffer>();
   private authStateUpdateListener: (() => void) | null = null;
   private sessionLifecycleListener: {
     onRevoked?: (reason: string) => void;
@@ -662,6 +670,24 @@ export class BaileysManager {
     listener: { onRevoked?: (reason: string) => void; onConnected?: () => void } | null
   ): void {
     this.sessionLifecycleListener = listener;
+  }
+
+  private dispatchForUser(msg: WAMessage, task: () => Promise<void> | void): void {
+    const laneKey = resolveCommandLaneKey({
+      chatJid: msg.key?.remoteJid,
+      senderJid: msg.key?.participant || msg.key?.remoteJid,
+      scope: 'command',
+    });
+    void this.commandDispatcher.dispatch(laneKey, task);
+  }
+
+  private dispatchBackground(msg: WAMessage, task: () => Promise<void> | void): void {
+    const laneKey = resolveCommandLaneKey({
+      chatJid: msg.key?.remoteJid,
+      messageId: msg.key?.id,
+      scope: 'background',
+    });
+    void this.commandDispatcher.dispatch(laneKey, task);
   }
 
   public async hasLocalRegisteredCreds(): Promise<boolean> {
@@ -741,6 +767,8 @@ export class BaileysManager {
     for (const timer of this.greetingFlushTimers.values()) clearTimeout(timer);
     this.greetingFlushTimers.clear();
     this.listeners.clear();
+    this.commandDispatcher.clear();
+    this.brandImageCache.clear();
     this.authStateUpdateListener = null;
     await this.teardownSocket(true).catch(() => undefined);
   }
@@ -3889,7 +3917,7 @@ export class BaileysManager {
           ownerLidJid,
         });
 
-        // 0a. .menu / .help command — strictly owner-only (never answer non-owners or other bots)
+        // 0a. .menu / .help command — strictly owner-only (isolated per-user lane, never queues other users)
         if (
           fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
@@ -3898,7 +3926,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          void this.handleMenuCommand(sock, msg);
+          this.dispatchForUser(msg, () => this.handleMenuCommand(sock, msg));
           continue;
         }
 
@@ -3911,7 +3939,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          void this.handleSendStatusCommand(sock, msg);
+          this.dispatchForUser(msg, () => this.handleSendStatusCommand(sock, msg));
           continue;
         }
 
@@ -3925,7 +3953,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          void this.handleStickerCommand(sock, msg, stickerCmd);
+          this.dispatchForUser(msg, () => this.handleStickerCommand(sock, msg, stickerCmd));
           continue;
         }
 
@@ -3938,13 +3966,13 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          void this.handleTagAllCommand(sock, msg, text);
+          this.dispatchForUser(msg, () => this.handleTagAllCommand(sock, msg, text));
           continue;
         }
 
-        // 0e. Keyword Auto-Reply (ignores self, statuses, channels, bot commands, and other bots)
+        // 0e. Keyword Auto-Reply (isolated per-user lane; ignores self, statuses, channels, bot commands, and other bots)
         if (type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
-          void this.handleAutoReply(sock, msg, text);
+          this.dispatchForUser(msg, () => this.handleAutoReply(sock, msg, text));
         }
 
         // 0f. Group Activity tracking + Security enforcement (Anti-Link / Anti-Spam / Anti-Bot / Anti-Status)
@@ -3955,14 +3983,16 @@ export class BaileysManager {
             score: (prevAct?.score ?? 0) + 1,
             lastAt: nowIso,
           });
-          void this.enforceGroupSecurity(sock, msg, text);
+          this.dispatchForUser(msg, () => this.enforceGroupSecurity(sock, msg, text));
         }
 
         // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue
         const scheduleCmd = parseScheduleCommand(text);
         if (fromOwner && type === 'notify' && scheduleCmd) {
           this.markHandledCommand(msgId);
-          void this.handleScheduleStatusCommand(sock, msg, scheduleCmd.hasExtraArgs);
+          this.dispatchForUser(msg, () =>
+            this.handleScheduleStatusCommand(sock, msg, scheduleCmd.hasExtraArgs)
+          );
           continue;
         }
 
@@ -3970,12 +4000,12 @@ export class BaileysManager {
         const extCmd = parseExtendedCommand(text);
         if (fromOwner && type === 'notify' && extCmd) {
           this.markHandledCommand(msgId);
-          void this.handleExtendedCommand(sock, msg, extCmd);
+          this.dispatchForUser(msg, () => this.handleExtendedCommand(sock, msg, extCmd));
           continue;
         }
 
-        // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (live or 24h append)
-        await this.handleIncomingViewOnceAutoCapture(sock, msg, false);
+        // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (background lane so commands never wait)
+        this.dispatchBackground(msg, () => this.handleIncomingViewOnceAutoCapture(sock, msg, false));
 
         // 2. Manual open / .open / vv / .vv trigger — strictly owner-only; deletes trigger and DMs update notice
         if (!isVivCommand(text) || !fromOwner) continue;
@@ -3988,17 +4018,19 @@ export class BaileysManager {
           this.markHandledCommand(msgId);
         }
 
+        // Run .vv / .open inside this user's isolated lane so it never blocks other users in the batch
+        this.dispatchForUser(msg, async () => {
         const triggerWord = text.trim().split(/\s+/)[0].toLowerCase();
         const chatJid = msg.key.remoteJid || 'unknown';
         const senderJid = msg.key.participant || msg.key.remoteJid || 'unknown';
-        const chatLabel = await this.resolveGroupLabel(sock, chatJid);
         const isGroupChat = chatJid.endsWith('@g.us');
 
-        // Auto-react then disappear the open/.open/vv/.vv command (notice goes privately to owner's DM)
-        const triggerDeleted =
+        // Start trigger react+delete in parallel with chat label lookup & Vault check
+        const triggerDeletePromise: Promise<boolean> =
           msg.key?.remoteJid && msg.key?.id
-            ? await this.reactAndDeleteCommand(sock, msg.key)
-            : false;
+            ? this.reactAndDeleteCommand(sock, msg.key).catch(() => false)
+            : Promise.resolve(false);
+        const chatLabel = await this.resolveGroupLabel(sock, chatJid);
 
         const quotedCtx = extractQuotedContext(msg.message);
         const targetSender = quotedCtx.participant || senderJid;
@@ -4064,7 +4096,7 @@ export class BaileysManager {
             this.pushVivLog({
               status: 'decrypted',
               triggerWord,
-              triggerDeleted,
+              triggerDeleted: await triggerDeletePromise,
               mediaType: existing.mediaType,
               sizeBytes: buf.byteLength,
               chatJid,
@@ -4087,8 +4119,10 @@ export class BaileysManager {
         };
 
         if (await tryForwardFromVault()) {
-          continue;
+          return;
         }
+
+        const triggerDeleted = await triggerDeletePromise;
 
         // Live View-Once / quoted media recovery:
         // 1) Merge quoted payload with any cached message in voVault/msgStore
@@ -4162,7 +4196,7 @@ export class BaileysManager {
             ].join('\n'),
             `Trigger "${triggerWord}" had no quoted message to recover.`
           );
-          continue;
+          return;
         }
 
         let storedTarget = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
@@ -4311,7 +4345,7 @@ export class BaileysManager {
               if (oldest) this.autoCapturedSuccessIds.delete(oldest);
             }
           }
-          continue;
+          return;
         }
 
         const withheldReason = !unwrapped
@@ -4330,6 +4364,7 @@ export class BaileysManager {
           viewOnceNotice,
           `${withheldReason} Trigger deleted and diagnostic notice sent to your DM.`
         );
+        });
       }
     });
   }
@@ -5832,10 +5867,10 @@ export class BaileysManager {
       }
     }
 
-    const triggerDeleted =
+    const triggerDeletePromise: Promise<boolean> =
       fromOwner || ownerRole.isAdmin
-        ? await this.reactAndDeleteCommand(sock, msg.key)
-        : false;
+        ? this.reactAndDeleteCommand(sock, msg.key).catch(() => false)
+        : Promise.resolve(false);
 
     try {
       const sent = await sock.sendMessage(
@@ -5851,6 +5886,7 @@ export class BaileysManager {
           if (oldest) this.tagAllSentIds.delete(oldest);
         }
       }
+      const triggerDeleted = await triggerDeletePromise;
       this.pushTagAllLog({
         chatJid,
         chatLabel,
@@ -5862,6 +5898,7 @@ export class BaileysManager {
         preview: cleanedPreview,
       });
     } catch (err) {
+      const triggerDeleted = await triggerDeletePromise;
       this.pushTagAllLog({
         chatJid,
         chatLabel,
@@ -6146,12 +6183,14 @@ export class BaileysManager {
     });
 
     if (fromOwner || botIsAdmin) {
-      await this.reactAndDeleteCommand(sock, msg.key);
+      void this.reactAndDeleteCommand(sock, msg.key);
     }
     await this.sendBrandedCard(sock, chatJid, menuText, { imageKind: 'logo' });
   }
 
   private async loadBrandImageBuffer(kind: 'logo' | 'og'): Promise<Buffer | null> {
+    const cached = this.brandImageCache.get(kind);
+    if (cached && cached.length > 0) return cached;
     const candidates =
       kind === 'og'
         ? [
@@ -6167,7 +6206,10 @@ export class BaileysManager {
     for (const filePath of candidates) {
       try {
         const buf = await fs.readFile(filePath);
-        if (buf.length > 0) return buf;
+        if (buf.length > 0) {
+          this.brandImageCache.set(kind, buf);
+          return buf;
+        }
       } catch {
         // Try next candidate
       }
@@ -10625,7 +10667,7 @@ export class BaileysManager {
     } catch {
       // Continue deleting even if reaction fails
     }
-    await new Promise((r) => setTimeout(r, 220));
+    await new Promise((r) => setTimeout(r, 80));
     this.trackBotDeletedId(key.id);
     try {
       await sock.sendMessage(key.remoteJid, { delete: key });
@@ -10643,7 +10685,7 @@ export class BaileysManager {
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
 
-    await this.reactAndDeleteCommand(sock, msg.key, '⏰');
+    void this.reactAndDeleteCommand(sock, msg.key, '⏰');
 
     const quotedCtx = extractQuotedContext(msg.message);
     if (!quotedCtx.stanzaId || !quotedCtx.quotedMessage) {
@@ -11122,7 +11164,7 @@ export class BaileysManager {
 
     // Only react/delete command trigger when authorized (owner or bot is verified admin)
     if (fromOwner || roles.botIsAdmin) {
-      await this.reactAndDeleteCommand(sock, msg.key);
+      void this.reactAndDeleteCommand(sock, msg.key);
     }
 
     try {
