@@ -233,7 +233,7 @@ export class MultiCustomerSessionManager {
     }
   }
 
-  private async evictIdleWorkers(): Promise<number> {
+  private async evictIdleWorkers(forceDisconnected = false): Promise<number> {
     const now = Date.now();
     let evicted = 0;
     for (const [uid, entry] of Array.from(this.workers.entries())) {
@@ -246,7 +246,7 @@ export class MultiCustomerSessionManager {
         snap.status === 'qr' ||
         snap.status === 'pairing' ||
         (snap.hasSavedSession && !snap.removedFromPhone);
-      if (!isBusy && idleFor >= this.idleTimeoutMs) {
+      if (!isBusy && (forceDisconnected || idleFor >= this.idleTimeoutMs)) {
         await this.stopWorker(uid);
         evicted += 1;
       }
@@ -282,7 +282,10 @@ export class MultiCustomerSessionManager {
       }
 
       if (this.workers.size >= this.maxConcurrentWorkers) {
-        await this.evictIdleWorkers();
+        await this.evictIdleWorkers(false);
+        if (this.workers.size >= this.maxConcurrentWorkers) {
+          await this.evictIdleWorkers(true);
+        }
         if (this.workers.size >= this.maxConcurrentWorkers) {
           throw new WorkerManagerError(
             503,
@@ -423,20 +426,92 @@ export class MultiCustomerSessionManager {
     await entry.worker.updateLicenseConfig(config).catch(() => undefined);
   }
 
-  public async reconnectCustomerIfLoaded(uid: string): Promise<boolean> {
+  /**
+   * Immediately updates a customer's live licence config and restores/reconnects
+   * their WhatsApp bot from local storage or encrypted cloud backup — even if
+   * the worker is not currently loaded in memory (e.g., after a Railway restart,
+   * expiry, or reinstatement). Resets any pending reconnect backoff so activation
+   * takes effect instantaneously.
+   */
+  public async ensureCustomerReconnected(
+    uid: string,
+    licenseConfig?: Record<string, unknown>
+  ): Promise<boolean> {
+    if (this.shuttingDown) return false;
     const safeUid = assertValidUid(uid);
-    const entry = this.workers.get(safeUid);
-    if (!entry) return false;
-    const snap = entry.worker.getSnapshot();
-    if (!snap.socketLive && snap.hasSavedSession && !snap.removedFromPhone) {
-      try {
-        await entry.worker.reconnect();
+    this.reconnectionQueue.remove(safeUid);
+
+    const existing = this.workers.get(safeUid);
+    if (existing) {
+      if (licenseConfig) {
+        await existing.worker.updateLicenseConfig(licenseConfig).catch(() => undefined);
+      }
+      const snap = existing.worker.getSnapshot();
+      if (snap.socketLive && snap.status === 'connected') {
         return true;
-      } catch {
+      }
+      if (snap.removedFromPhone) {
+        return false;
+      }
+      const hasLocalReg = existing.worker.hasLocalRegisteredCreds
+        ? await existing.worker.hasLocalRegisteredCreds()
+        : snap.hasSavedSession;
+      if (!hasLocalReg && this.sessionBackups) {
+        const meta = await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null);
+        if (!meta || meta.sessionRevoked || meta.backupVersion <= 0) {
+          return false;
+        }
+      } else if (!hasLocalReg && !snap.hasSavedSession) {
+        return false;
+      }
+      try {
+        await this.reconnectWithR2Restore(safeUid);
+        this.reconnectionQueue.markSuccess(safeUid);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Reconnect failed';
+        const isRevoked =
+          err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED';
+        if (!isRevoked) {
+          this.reconnectionQueue.markFailure(safeUid, msg, 'network_interruption');
+        }
         return false;
       }
     }
-    return false;
+
+    // Worker not in memory yet — check if a non-revoked saved session exists locally or in cloud backup
+    const authDir = this.getCustomerAuthDir(safeUid);
+    const hasLocal = await this.hasLocalRegisteredCredsFile(authDir);
+    const meta = this.sessionBackups
+      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      : null;
+    if (meta?.sessionRevoked) return false;
+    const hasCloudBackup = Boolean(meta && !meta.sessionRevoked && meta.backupVersion > 0);
+    if (!hasLocal && !hasCloudBackup) {
+      return false;
+    }
+
+    try {
+      const worker = await this.getOrCreateWorker(safeUid);
+      if (licenseConfig) {
+        await worker.updateLicenseConfig(licenseConfig).catch(() => undefined);
+      }
+      await this.reconnectWithR2Restore(safeUid);
+      this.reconnectionQueue.markSuccess(safeUid);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Restore and reconnect failed';
+      const isRevoked =
+        err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED';
+      if (!isRevoked) {
+        this.reconnectionQueue.markFailure(safeUid, msg, 'network_interruption');
+      }
+      return false;
+    }
+  }
+
+  public async reconnectCustomerIfLoaded(uid: string): Promise<boolean> {
+    return this.ensureCustomerReconnected(uid);
   }
 
   /**
@@ -660,11 +735,15 @@ export class MultiCustomerSessionManager {
         if (!revokedUids.has(uid)) candidateUids.add(uid);
       }
 
-      for (const uid of candidateUids) {
-        if (this.shuttingDown) break;
+      const queue = Array.from(candidateUids);
+      const processCandidate = async (uid: string): Promise<void> => {
+        if (this.shuttingDown) return;
         if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
-          skipped += 1;
-          continue;
+          await this.evictIdleWorkers(true);
+          if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
+            skipped += 1;
+            return;
+          }
         }
         checked += 1;
 
@@ -680,7 +759,7 @@ export class MultiCustomerSessionManager {
             snap.removedFromPhone
           ) {
             skipped += 1;
-            continue;
+            return;
           }
         }
 
@@ -688,17 +767,17 @@ export class MultiCustomerSessionManager {
           const eligible = await canReconnectUid(uid).catch(() => false);
           if (!eligible) {
             skipped += 1;
-            continue;
+            return;
           }
         }
 
         if (!this.reconnectionQueue.isDue(uid)) {
           skipped += 1;
-          continue;
+          return;
         }
         if (!this.reconnectionQueue.markInFlight(uid)) {
           skipped += 1;
-          continue;
+          return;
         }
 
         try {
@@ -714,7 +793,7 @@ export class MultiCustomerSessionManager {
             if (!hasLocal && !hasMeta) {
               this.reconnectionQueue.releaseInFlight(uid);
               skipped += 1;
-              continue;
+              return;
             }
           }
           await this.reconnectWithR2Restore(uid);
@@ -731,6 +810,13 @@ export class MultiCustomerSessionManager {
           }
           skipped += 1;
         }
+      };
+
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < queue.length; i += BATCH_SIZE) {
+        if (this.shuttingDown) break;
+        const batch = queue.slice(i, i + BATCH_SIZE);
+        await Promise.allSettled(batch.map((uid) => processCandidate(uid)));
       }
     } finally {
       this.autoReconnectInFlight = false;

@@ -208,7 +208,7 @@ async function bootstrap() {
     updateCustomerLicenseIfLoaded: (uid, config) =>
       sessionManager.updateCustomerLicenseIfLoaded(uid, config),
     reconnectCustomerIfLoaded: (uid) =>
-      sessionManager.reconnectCustomerIfLoaded(uid),
+      sessionManager.ensureCustomerReconnected(uid),
   };
 
   // --- Public Readiness, Auth Health, Safe Diagnostics & SEO Crawlers ---
@@ -2338,12 +2338,12 @@ async function bootstrap() {
     }
   };
 
-  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows + bot auto-reconnect watchdog
+  // Background server-side sweep: licence expiry + expired 5-minute OPay payment windows + fast bot auto-reconnect watchdog
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
-  }, 60_000);
+  }, 30_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
   }
@@ -2351,12 +2351,14 @@ async function bootstrap() {
   // Graceful controlled shutdown preserving customer credentials & R2 backup state
   let shuttingDown = false;
   let startupReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
   const handleShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
+    if (startupRetryTimer) clearTimeout(startupRetryTimer);
     try {
       for (const client of wss.clients) {
         if (client.readyState === WebSocket.OPEN) {
@@ -2417,9 +2419,18 @@ async function bootstrap() {
       if (!shuttingDown) {
         void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
       }
-    }, 3000);
+    }, 1500);
     if (typeof startupReconnectTimer.unref === 'function') {
       startupReconnectTimer.unref();
+    }
+    // Second safety sweep shortly after boot to catch any transient storage/network warm-up failures
+    startupRetryTimer = setTimeout(() => {
+      if (!shuttingDown) {
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+      }
+    }, 15_000);
+    if (typeof startupRetryTimer.unref === 'function') {
+      startupRetryTimer.unref();
     }
   });
 }

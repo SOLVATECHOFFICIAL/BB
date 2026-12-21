@@ -458,7 +458,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const needsResync = permission === 'granted' && pushStatus.loaded && pushStatus.deviceCount === 0;
 
   return (
-    <div className="max-w-3xl mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
+    <div className="max-w-[1280px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

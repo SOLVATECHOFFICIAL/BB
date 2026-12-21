@@ -1886,7 +1886,7 @@ export default function App() {
           onNavigateTab={setActiveTab}
         />
 
-        <main className="flex-1 w-full max-w-6xl mx-auto px-3.5 sm:px-6 lg:px-8 pt-4 sm:pt-6 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-[1600px] mx-auto px-3.5 sm:px-6 lg:px-8 xl:px-10 pt-4 sm:pt-6 pb-24 lg:pb-10">
           {effectivelySuspended && (
             <div
               role="alert"

@@ -120,7 +120,15 @@ export function DesktopSidebar({
     return null;
   };
 
-  const renderItem = (item: NavItemConfig, compact = false) => {
+  const getToolTint = (id: AppTabId): string => {
+    if (id === 'automation') return 'bg-[#8B5CF6]/15 text-[#A78BFA]';
+    if (id === 'security') return 'bg-sky-500/15 text-sky-400';
+    if (id === 'vault') return 'bg-amber-500/15 text-amber-400';
+    if (id === 'subscription') return 'bg-emerald-500/15 text-emerald-400';
+    return 'bg-zinc-800/80 text-zinc-400';
+  };
+
+  const renderItem = (item: NavItemConfig, isTool = false) => {
     const Icon = item.icon;
     const isActive = activeTab === item.id;
     const counter = getCounter(item.id);
@@ -134,22 +142,30 @@ export function DesktopSidebar({
         aria-current={isActive ? 'page' : undefined}
         onClick={() => onChangeTab(item.id === 'subscription' && isAdmin ? 'admin' : item.id)}
         className={`w-full ${
-          compact ? 'min-h-[38px] py-1.5 text-[12.5px]' : 'min-h-[42px] py-2 text-[13px]'
-        } flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-colors ${
+          isTool ? 'min-h-[42px] py-2 text-[13px]' : 'min-h-[42px] py-2 text-[13px]'
+        } flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all ${
           isActive
-            ? 'bg-[#8B5CF6]/15 text-white border border-[#8B5CF6]/40'
-            : compact
-            ? 'text-zinc-400/90 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
-            : 'text-zinc-300 hover:text-white hover:bg-[#181824] border border-transparent'
+            ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+            : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
         }`}
       >
         <span className="flex items-center gap-2.5 min-w-0">
-          <Icon
-            className={`w-4 h-4 shrink-0 ${
-              isActive ? 'text-[#A78BFA]' : 'text-zinc-500'
-            }`}
-            aria-hidden="true"
-          />
+          {isTool ? (
+            <span
+              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-transform ${getToolTint(
+                item.id
+              )}`}
+            >
+              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+            </span>
+          ) : (
+            <Icon
+              className={`w-4 h-4 shrink-0 ${
+                isActive ? 'text-[#A78BFA]' : 'text-zinc-400'
+              }`}
+              aria-hidden="true"
+            />
+          )}
           <span className="truncate whitespace-nowrap">{displayLabel}</span>
         </span>
 
@@ -157,8 +173,8 @@ export function DesktopSidebar({
           {item.id === 'pair' && (
             <span
               aria-label={connected ? 'Connected' : 'Disconnected'}
-              className={`w-1.5 h-1.5 rounded-full ${
-                connected ? 'bg-emerald-400' : 'bg-zinc-500'
+              className={`w-2 h-2 rounded-full ${
+                connected ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]' : 'bg-zinc-500'
               }`}
             />
           )}
@@ -168,8 +184,8 @@ export function DesktopSidebar({
                 item.id === 'notifications' && unreadNotificationCount > 0
                   ? 'px-1.5 py-0.5 rounded-full bg-[#8B5CF6] text-white text-[10px] font-bold leading-none'
                   : isActive
-                  ? 'text-[#A78BFA]'
-                  : 'text-zinc-500'
+                  ? 'text-[#C4B5FD]'
+                  : 'text-zinc-400'
               }`}
             >
               {counter}
@@ -183,7 +199,7 @@ export function DesktopSidebar({
   return (
     <aside
       aria-label="PHANTOM sidebar navigation"
-      className="hidden lg:flex lg:flex-col lg:w-[244px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen bg-[#0D0D14] border-r border-zinc-800/80 z-30"
+      className="hidden lg:flex lg:flex-col lg:w-[256px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen bg-[#0D0D14] border-r border-zinc-800/80 z-30"
     >
       {/* Brand Lockup */}
       <div className="h-16 px-5 flex items-center gap-3 border-b border-zinc-800/80">
@@ -210,10 +226,10 @@ export function DesktopSidebar({
           {PHANTOM_PRIMARY_TABS.map((item) => renderItem(item, false))}
         </div>
 
-        {/* Quiet Desktop Tools Group */}
-        <div className="pt-3 border-t border-zinc-800/80 space-y-1">
-          <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-zinc-500">
-            Tools
+        {/* Prominent Desktop Quick Tools */}
+        <div className="pt-4 border-t border-zinc-800/80 space-y-1.5">
+          <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-400">
+            Bot Tools
           </p>
           {PHANTOM_SECONDARY_TOOLS.filter((t) => !(isAdmin && t.id === 'subscription')).map(
             (item) => renderItem(item, true)
@@ -224,18 +240,15 @@ export function DesktopSidebar({
               data-testid="sidebar-tab-admin"
               aria-current={activeTab === 'admin' ? 'page' : undefined}
               onClick={() => onChangeTab('admin')}
-              className={`w-full min-h-[38px] flex items-center gap-2.5 px-3 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors ${
+              className={`w-full min-h-[42px] flex items-center gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium transition-all ${
                 activeTab === 'admin'
-                  ? 'bg-[#8B5CF6]/15 text-white border border-[#8B5CF6]/40'
-                  : 'text-zinc-400/90 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
+                  ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+                  : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
               }`}
             >
-              <ShieldCheck
-                className={`w-4 h-4 shrink-0 ${
-                  activeTab === 'admin' ? 'text-[#A78BFA]' : 'text-zinc-500'
-                }`}
-                aria-hidden="true"
-              />
+              <span className="w-7 h-7 rounded-lg bg-[#8B5CF6]/15 text-[#A78BFA] flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              </span>
               <span className="truncate whitespace-nowrap">Admin Console</span>
             </button>
           )}

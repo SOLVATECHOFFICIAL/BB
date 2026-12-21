@@ -8,6 +8,7 @@ import makeWASocket, {
   BufferJSON,
   DisconnectReason,
   type DownloadableMessage,
+  type GroupMetadata,
   S_WHATSAPP_NET,
   type WAMessage,
   type WAMessageKey,
@@ -29,6 +30,7 @@ import makeWASocket, {
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
+import { GroupMetadataCache } from '../src/utils/groupMetadataCache.ts';
 import {
   buildExpireCardText,
   buildOwnerCardText,
@@ -853,6 +855,10 @@ export class BaileysManager {
   private stubKeys = new Map<string, WAMessageKey>();
   private pdoWaiters = new Map<string, Array<(msg: WAMessage) => void>>();
   private groupNames = new Map<string, string>();
+  private readonly groupMetadataCache = new GroupMetadataCache<GroupMetadata>({
+    defaultTtlMs: 60_000,
+    maxEntries: 300,
+  });
   private pendingPairingPhone: string | null = null;
   private pendingPairingResolve: ((snapshot: WhatsAppStateSnapshot) => void) | null = null;
   private pendingPairingReject: ((err: Error) => void) | null = null;
@@ -1523,22 +1529,38 @@ export class BaileysManager {
     });
   }
 
+  private async getCachedGroupMetadata(
+    sock: WASocket,
+    chatJid: string,
+    options?: { ttlMs?: number; forceRefresh?: boolean }
+  ): Promise<GroupMetadata> {
+    const metadata = await this.groupMetadataCache.getOrFetch(
+      chatJid,
+      () => sock.groupMetadata(chatJid),
+      options
+    );
+    const subject = metadata?.subject?.trim();
+    if (subject) {
+      this.groupNames.set(chatJid, subject);
+      if (this.groupNames.size > 300) {
+        const oldest = this.groupNames.keys().next().value;
+        if (oldest) this.groupNames.delete(oldest);
+      }
+    }
+    return metadata;
+  }
+
   private async resolveGroupLabel(sock: WASocket, chatJid: string): Promise<string> {
     if (!chatJid.endsWith('@g.us')) return chatJid;
     const cached = this.groupNames.get(chatJid);
     if (cached) return `${cached} (${chatJid})`;
     try {
       const metadata = await Promise.race([
-        sock.groupMetadata(chatJid),
+        this.getCachedGroupMetadata(sock, chatJid),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
       ]);
       const subject = metadata?.subject?.trim();
       if (subject) {
-        this.groupNames.set(chatJid, subject);
-        if (this.groupNames.size > 300) {
-          const oldest = this.groupNames.keys().next().value;
-          if (oldest) this.groupNames.delete(oldest);
-        }
         return `${subject} (${chatJid})`;
       }
     } catch {
@@ -3261,6 +3283,7 @@ export class BaileysManager {
       let changed = false;
       for (const update of updates) {
         if (!update.id) continue;
+        this.groupMetadataCache.invalidate(update.id);
         if (update.subject) {
           this.groupNames.set(update.id, update.subject);
           const idx = this.groups.findIndex((g) => g.jid === update.id);
@@ -3277,6 +3300,9 @@ export class BaileysManager {
 
     sock.ev.on('group-participants.update', (event) => {
       if (mySeq !== this.sessionSeq) return;
+      if (event?.id) {
+        this.groupMetadataCache.invalidate(event.id);
+      }
       if (event?.id && Array.isArray(event.participants) && event.participants.length > 0) {
         const action = event.action;
         if (action === 'add' || action === 'remove') {
@@ -4376,6 +4402,7 @@ export class BaileysManager {
       const list: WhatsAppGroupSummary[] = [];
       for (const metadata of Object.values(participating)) {
         if (!metadata?.id || !metadata.id.endsWith('@g.us')) continue;
+        this.groupMetadataCache.set(metadata.id, metadata);
         const subject = metadata.subject?.trim() || metadata.id;
         this.groupNames.set(metadata.id, subject);
         const participants = Array.isArray(metadata.participants)
@@ -4860,10 +4887,9 @@ export class BaileysManager {
 
     let metadata;
     try {
-      metadata = await sock.groupMetadata(chatJid);
+      metadata = await this.getCachedGroupMetadata(sock, chatJid);
       if (metadata?.subject) {
         chatLabel = metadata.subject;
-        this.groupNames.set(chatJid, metadata.subject);
       }
     } catch (err) {
       this.pushTagAllLog({
@@ -5279,7 +5305,7 @@ export class BaileysManager {
     let botIsAdmin = false;
     if (isGroup) {
       const roles = await resolveLiveGroupRoles({
-        fetchMetadata: () => sock.groupMetadata(chatJid),
+        fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
         senderJids: fromOwner ? [ownerDmJid, ownerLidJid] : [msg.key.participant],
         botJids: [ownerDmJid, ownerLidJid],
       });
@@ -8067,7 +8093,7 @@ export class BaileysManager {
     }
 
     try {
-      const metadata = await sock.groupMetadata(groupJid);
+      const metadata = await this.getCachedGroupMetadata(sock, groupJid, { forceRefresh });
       const participants = Array.isArray(metadata.participants) ? metadata.participants : [];
       const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
       const ownerLidJid = normalizeOwnerDmJid(
@@ -8635,7 +8661,7 @@ export class BaileysManager {
       triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
     } else if (isGroup) {
       const roles = await resolveLiveGroupRoles({
-        fetchMetadata: () => sock.groupMetadata(chatJid),
+        fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
         senderJids: [msg.key.participant],
         botJids: [ownerDmJid, ownerLidJid],
       });
@@ -9925,7 +9951,7 @@ export class BaileysManager {
     memberJid: string
   ): Promise<boolean> {
     try {
-      const meta = await sock.groupMetadata(groupJid);
+      const meta = await this.getCachedGroupMetadata(sock, groupJid);
       const norm = normalizeOwnerDmJid(memberJid);
       return meta.participants.some((p) => {
         const match =
@@ -9977,7 +10003,7 @@ export class BaileysManager {
 
     // Single fresh live role lookup — bot must be admin AND sender must NOT be admin
     const roles = await resolveLiveGroupRoles({
-      fetchMetadata: () => sock.groupMetadata(groupJid),
+      fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
       senderJids: [senderJid],
       botJids: [ownerDm, ownerLid],
     });
@@ -10215,7 +10241,7 @@ export class BaileysManager {
     };
     if (isGroup) {
       roles = await resolveLiveGroupRoles({
-        fetchMetadata: () => sock.groupMetadata(chatJid),
+        fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
         senderJids: fromOwner ? [ownerDmJid, ownerLidJid] : [msg.key?.participant],
         botJids: [ownerDmJid, ownerLidJid],
       });
@@ -10510,7 +10536,7 @@ export class BaileysManager {
           let meta;
           let code: string | undefined;
           try {
-            meta = await sock.groupMetadata(chatJid);
+            meta = await this.getCachedGroupMetadata(sock, chatJid);
             code = await sock.groupInviteCode(chatJid);
           } catch {
             await sock.sendMessage(chatJid, {
@@ -10559,7 +10585,7 @@ export class BaileysManager {
             await sock.sendMessage(chatJid, { text: 'Groups only.' });
             return;
           }
-          const meta = await sock.groupMetadata(chatJid);
+          const meta = await this.getCachedGroupMetadata(sock, chatJid);
           const admins = meta.participants.filter(
             (p) => p.admin === 'admin' || p.admin === 'superadmin'
           );
@@ -10640,7 +10666,7 @@ export class BaileysManager {
           let roleText = 'Direct Chat';
           if (isGroup) {
             try {
-              const meta = await sock.groupMetadata(chatJid);
+              const meta = await this.getCachedGroupMetadata(sock, chatJid);
               const found = meta.participants.find(
                 (p) =>
                   p.id === target ||
@@ -10827,7 +10853,7 @@ export class BaileysManager {
 
         case 'admins': {
           if (!isGroup) return;
-          const meta = await sock.groupMetadata(chatJid);
+          const meta = await this.getCachedGroupMetadata(sock, chatJid);
           const admins = meta.participants
             .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
             .map((p) => p.id);

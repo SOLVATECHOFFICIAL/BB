@@ -149,7 +149,7 @@ export function AppHeader({
 
   return (
     <header className="sticky top-0 z-30 h-14 lg:h-16 bg-[#0D0D14]/95 backdrop-blur-md border-b border-zinc-800/80 pt-safe">
-      <div className="w-full max-w-6xl mx-auto h-full px-3.5 sm:px-6 flex items-center justify-between gap-4">
+      <div className="w-full max-w-[1600px] mx-auto h-full px-3.5 sm:px-6 lg:px-8 xl:px-10 flex items-center justify-between gap-4">
         {/* Mobile/Tablet Brand + Desktop Contextual Title */}
         <div className="flex items-center gap-3 min-w-0">
           <button

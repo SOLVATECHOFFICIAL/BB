@@ -145,18 +145,55 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
   };
 
   return (
-    <div className="max-w-4xl mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-6">
+    <div className="max-w-[1520px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-6">
       <div>
-        <h2 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-zinc-100">
-          Settings
+        <h2 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-zinc-100">
+          Settings &amp; Bot Tools
         </h2>
         <p className="text-[13px] text-zinc-400 mt-0.5">
-          Your account, bot tools, app install, and notification controls in one place.
+          Open your 4 main bot tools quickly, then manage your account, install, and alerts below.
         </p>
       </div>
 
+      {/* Primary Quick-Access 4 Core Tools */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold uppercase tracking-[0.08em] text-[#C4B5FD]">
+            Core Bot Tools
+          </h3>
+          <span className="text-[11px] text-zinc-500">Tap any card to open</span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+          {tools.map((tool) => (
+            <button
+              key={tool.title}
+              type="button"
+              onClick={tool.onClick || (() => onNavigateTab(tool.id))}
+              className="group text-left rounded-2xl border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/55 p-4 sm:p-5 transition-all flex flex-col justify-between gap-4 cursor-pointer hover:-translate-y-0.5 shadow-sm hover:shadow-[0_12px_30px_-18px_rgba(139,92,246,0.75)]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div
+                  className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${tool.accent}`}
+                >
+                  {tool.icon}
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-[#C4B5FD] group-hover:translate-x-0.5 shrink-0 transition" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[15px] font-semibold text-zinc-100 leading-tight group-hover:text-white">
+                  {tool.title}
+                </p>
+                <p className="text-[12.5px] text-zinc-400 mt-1 leading-snug">
+                  {tool.subtitle}
+                </p>
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
       {/* Account Summary */}
-      <section className="rounded-xl border border-zinc-800 bg-[#11111A] p-4 sm:p-5">
+      <section className="rounded-2xl border border-zinc-800 bg-[#11111A] p-4 sm:p-5">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="min-w-0">
             <p className="text-[11px] text-zinc-500">Account</p>
@@ -197,36 +234,6 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
               {isAdmin ? 'Never expires' : 'Tap Subscription to manage'}
             </p>
           </div>
-        </div>
-      </section>
-
-      {/* Secondary Tools Grid */}
-      <section className="space-y-2.5">
-        <h3 className="text-[13px] font-semibold text-zinc-300">Tools & Controls</h3>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          {tools.map((tool) => (
-            <button
-              key={tool.title}
-              type="button"
-              onClick={tool.onClick || (() => onNavigateTab(tool.id))}
-              className="group text-left rounded-xl border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/40 p-4 transition flex items-center gap-3.5 cursor-pointer"
-            >
-              <div
-                className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${tool.accent}`}
-              >
-                {tool.icon}
-              </div>
-              <div className="flex-1 min-w-0">
-                <p className="text-[14px] font-semibold text-zinc-100 leading-tight">
-                  {tool.title}
-                </p>
-                <p className="text-[12px] text-zinc-400 mt-0.5 leading-snug truncate">
-                  {tool.subtitle}
-                </p>
-              </div>
-              <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-zinc-100 shrink-0 transition" />
-            </button>
-          ))}
         </div>
       </section>
 

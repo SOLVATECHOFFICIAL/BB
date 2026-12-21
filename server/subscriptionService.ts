@@ -845,7 +845,14 @@ export async function submitBankTransferPayment(
 
 async function tryReconnectAfterRenewal(baileys: BaileysManager): Promise<boolean> {
   const snap = baileys.getSnapshot();
-  if (!snap.socketLive && snap.hasSavedSession && !snap.removedFromPhone) {
+  if (snap.socketLive && snap.status === 'connected') {
+    return true;
+  }
+  const hasLocal =
+    typeof baileys.hasLocalRegisteredCreds === 'function'
+      ? await baileys.hasLocalRegisteredCreds().catch(() => false)
+      : false;
+  if (!snap.socketLive && !snap.removedFromPhone && (snap.hasSavedSession || hasLocal)) {
     try {
       await baileys.reconnect();
       return true;

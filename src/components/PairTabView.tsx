@@ -1,11 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  Bot,
   Check,
+  ChevronRight,
   Copy,
+  CreditCard,
+  Eye,
   KeyRound,
   RefreshCw,
   RotateCw,
+  Shield,
   ShieldCheck,
+  Users,
   WifiOff,
 } from 'lucide-react';
 import {
@@ -47,6 +53,7 @@ export function PairTabView({
   onConnectPairing,
   onReconnect,
   onRefreshStatus,
+  onNavigateTab,
 }: PairTabViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
 
@@ -110,15 +117,84 @@ export function PairTabView({
       ? 'text-amber-300'
       : 'text-zinc-400';
 
+  const autoReplyCount = state.autoReplyConfig?.rules?.filter((r) => r.enabled).length ?? 0;
+  const protectedGroupsCount = Object.values(state.groupSecurityConfig?.groups ?? {}).filter(
+    (g) =>
+      Boolean(g?.antiLinkEnabled) ||
+      Boolean(g?.antiSpamEnabled) ||
+      Boolean(g?.antiBotEnabled) ||
+      Boolean(g?.antiStatusEnabled)
+  ).length;
+  const quickTools: Array<{
+    id: AppTabId;
+    title: string;
+    subtitle: string;
+    stat: string;
+    icon: typeof Bot;
+    accent: string;
+    borderHover: string;
+  }> = [
+    {
+      id: 'automation',
+      title: 'Automation & Auto-Reply',
+      subtitle: 'Status view/like, auto-reply rules, and smart schedules',
+      stat:
+        state.statusAutomationConfig?.autoViewEnabled &&
+        state.statusAutomationConfig?.autoLikeEnabled
+          ? 'View + Like ON'
+          : state.statusAutomationConfig?.autoViewEnabled
+          ? 'Auto-View ON'
+          : autoReplyCount > 0
+          ? `${autoReplyCount} rule${autoReplyCount === 1 ? '' : 's'} ON`
+          : 'Tap to configure',
+      icon: Bot,
+      accent: 'bg-[#8B5CF6]/15 text-[#A78BFA]',
+      borderHover: 'hover:border-[#8B5CF6]/55',
+    },
+    {
+      id: 'security',
+      title: 'Security & Moderation',
+      subtitle: 'Anti-link, anti-bot, anti-delete, and anti-edit',
+      stat:
+        protectedGroupsCount > 0
+          ? `${protectedGroupsCount} group${protectedGroupsCount === 1 ? '' : 's'} guarded`
+          : 'Protection ready',
+      icon: Shield,
+      accent: 'bg-sky-500/15 text-sky-400',
+      borderHover: 'hover:border-sky-500/50',
+    },
+    {
+      id: 'vault',
+      title: 'View-Once Vault',
+      subtitle: 'Saved View-Once photos, videos, and event log',
+      stat:
+        state.decryptedMedia.length > 0
+          ? `${state.decryptedMedia.length} saved`
+          : 'No items yet',
+      icon: Eye,
+      accent: 'bg-amber-500/15 text-amber-400',
+      borderHover: 'hover:border-amber-500/50',
+    },
+    {
+      id: 'subscription',
+      title: 'Plans & Licence',
+      subtitle: 'Check remaining time, renew, or redeem a code',
+      stat: 'Manage access',
+      icon: CreditCard,
+      accent: 'bg-emerald-500/15 text-emerald-400',
+      borderHover: 'hover:border-emerald-500/50',
+    },
+  ];
+
   return (
-    <div className="max-w-lg mx-auto space-y-5 phantom-view-enter">
+    <div className="max-w-[1520px] mx-auto space-y-6 phantom-view-enter">
       {/* Header */}
       <div className="flex items-center justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold tracking-tight text-white">
-            {showPairMode ? 'Pair' : 'Connection'}
+          <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white">
+            {showPairMode ? 'Pair & Quick Controls' : 'Connection & Quick Controls'}
           </h1>
-          <p className={`text-xs font-mono ${statusColor} truncate`}>
+          <p className={`text-xs sm:text-[13px] font-mono ${statusColor} truncate mt-0.5`}>
             {connection.label}
           </p>
         </div>
@@ -137,8 +213,10 @@ export function PairTabView({
         </button>
       </div>
 
+      {/* Stretched 2-Column Laptop Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">
       {/* Main Card */}
-      <section className="rounded-2xl phantom-panel-accent p-5 sm:p-6 space-y-4">
+      <section className="lg:col-span-5 rounded-2xl phantom-panel-accent p-5 sm:p-6 space-y-4">
         {!serverOnline && (
           <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-amber-300 font-medium">
@@ -366,6 +444,66 @@ export function PairTabView({
           </div>
         )}
       </section>
+
+      {/* Right Column: Instant 1-Click Access to the 4 Core Bot Tools */}
+      <section className="lg:col-span-7 space-y-3.5">
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-100">Quick Bot Controls</h2>
+            <p className="text-xs text-zinc-400">
+              Jump straight to Auto-Reply, Security, Vault, or Plans without digging in Settings.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('groups')}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#141420] hover:bg-[#1E1E30] border border-zinc-800 text-xs font-medium text-zinc-200 transition-colors shrink-0"
+          >
+            <Users className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+            Groups ({state.groups.length})
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          {quickTools.map((tool) => {
+            const Icon = tool.icon;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                data-testid={`quick-tool-${tool.id}`}
+                onClick={() => onNavigateTab(tool.id)}
+                className={`group text-left rounded-2xl border border-zinc-800/90 bg-[#11111A] hover:bg-[#171526] ${tool.borderHover} p-4 sm:p-5 transition-all hover:-translate-y-0.5 flex flex-col justify-between gap-4 cursor-pointer`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div
+                    className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${tool.accent}`}
+                  >
+                    <Icon className="w-5 h-5" aria-hidden="true" />
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-zinc-100 group-hover:translate-x-0.5 transition shrink-0" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-[15px] font-semibold text-zinc-100 group-hover:text-white leading-tight">
+                    {tool.title}
+                  </p>
+                  <p className="text-[12.5px] text-zinc-400 leading-snug">
+                    {tool.subtitle}
+                  </p>
+                  <p className="text-[11px] font-mono text-[#C4B5FD] pt-1">{tool.stat}</p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="rounded-2xl border border-zinc-800/80 bg-[#0F0F18] px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-zinc-400">
+          <span>
+            <strong className="text-zinc-200">Always-on bot:</strong> Signing out of this browser never stops your WhatsApp bot. It only stops if your licence expires, your account is suspended, or you unlink it from WhatsApp.
+          </span>
+        </div>
+      </section>
+      </div>
     </div>
   );
 }
