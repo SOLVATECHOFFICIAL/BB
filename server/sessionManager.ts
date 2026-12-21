@@ -267,6 +267,7 @@ export class MultiCustomerSessionManager {
           targetUid: uid,
           sessionId: 'primary',
           targetDir: authDir,
+          forceTakeover: true,
         });
         if (result.restored) {
           if (meta?.sessionRevoked) {
@@ -287,6 +288,14 @@ export class MultiCustomerSessionManager {
               'Your previous WhatsApp session was logged out or removed from Linked Devices and cannot be restored. Start a fresh pairing using your registered phone number or QR code.',
           };
         }
+        console.warn('[session-manager] cloud restore returned no backup:', {
+          uid,
+          reason: result.reason ?? 'NO_BACKUP_FOUND',
+          provider: this.sessionBackups.getProviderKind(),
+          backupVersion: meta?.backupVersion ?? 0,
+          hasLatestKey: Boolean(meta?.latestObjectKey),
+          hasObjectKey: Boolean(meta?.objectKey),
+        });
         return { outcome: 'none', reason: result.reason ?? 'NO_BACKUP_FOUND' };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -737,30 +746,106 @@ export class MultiCustomerSessionManager {
       : await this.hasLocalRegisteredCredsFile(authDir);
     let restoredFromCloud = false;
 
+    let restoreError: { status: number; code: string; message: string } | null = null;
+    let restoreReason: string | null = null;
+    const isBackupExpected = this.hasRecoverableMeta(meta);
+
     // Always attempt R2/B2 restore when local credentials are missing/unregistered
-    if (!hasLocalReg && this.sessionBackups && this.isCloudBackupReady()) {
-      try {
-        const restored = await this.sessionBackups.restoreSessionToDir({
-          actorUid: safeUid,
-          targetUid: safeUid,
-          sessionId: 'primary',
-          targetDir: authDir,
+    if (!hasLocalReg && this.sessionBackups) {
+      if (!this.isCloudBackupReady()) {
+        const providerConfigured =
+          typeof this.sessionBackups.isProviderConfigured === 'function'
+            ? this.sessionBackups.isProviderConfigured()
+            : this.sessionBackups.getProviderKind() === 'mock';
+        const code = !providerConfigured ? 'STORAGE_NOT_CONFIGURED' : 'MISSING_ENCRYPTION_KEY';
+        const message = !providerConfigured
+          ? 'Cloud backup storage (B2/R2) is not configured on the server. Restore cannot run until storage credentials are set.'
+          : 'SESSION_ENCRYPTION_KEY is missing on the server. Restore cannot decrypt your saved session until it is set.';
+        console.error('[session-manager] cloud restore skipped — configuration missing:', {
+          uid: safeUid,
+          code,
+          provider: this.sessionBackups.getProviderKind(),
+          backupExpected: isBackupExpected,
         });
-        if (restored.restored) {
-          restoredFromCloud = true;
-          hasLocalReg = true;
-          if (meta?.sessionRevoked) {
-            void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+        restoreError = { status: 503, code, message };
+      } else {
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          try {
+            const restored = await this.sessionBackups.restoreSessionToDir({
+              actorUid: safeUid,
+              targetUid: safeUid,
+              sessionId: 'primary',
+              targetDir: authDir,
+              forceTakeover: true,
+            });
+            if (restored.restored) {
+              restoredFromCloud = true;
+              hasLocalReg = true;
+              restoreError = null;
+              restoreReason = null;
+              if (meta?.sessionRevoked) {
+                void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
+              }
+              break;
+            }
+            if (restored.reason === 'SESSION_REVOKED') {
+              const reason =
+                'WhatsApp unlinked this device from your phone. Pair again to reconnect.';
+              worker.markRevokedFromMetadata?.(reason);
+              throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
+            }
+            restoreReason = restored.reason ?? 'NO_BACKUP_FOUND';
+            console.warn('[session-manager] cloud restore returned no backup during reconnect:', {
+              uid: safeUid,
+              reason: restoreReason,
+              provider: this.sessionBackups.getProviderKind(),
+              backupVersion: meta?.backupVersion ?? 0,
+              latestObjectKey: meta?.latestObjectKey ?? null,
+              objectKey: meta?.objectKey ?? null,
+            });
+            break;
+          } catch (err) {
+            if (err instanceof WorkerManagerError) throw err;
+            const errObj = err as { statusCode?: number; status?: number; code?: string; name?: string; message?: string };
+            const status =
+              typeof errObj?.statusCode === 'number'
+                ? errObj.statusCode
+                : typeof errObj?.status === 'number'
+                  ? errObj.status
+                  : 503;
+            const code =
+              typeof errObj?.code === 'string' && errObj.code.trim()
+                ? errObj.code.trim()
+                : typeof errObj?.name === 'string' && errObj.name.trim()
+                  ? errObj.name.trim()
+                  : 'RESTORE_FAILED';
+            const message =
+              err instanceof Error && err.message.trim()
+                ? err.message.trim()
+                : 'Failed to restore saved session from cloud storage.';
+            restoreError = { status, code, message };
+            console.error('[session-manager] cloud session restore failed:', {
+              uid: safeUid,
+              attempt,
+              status,
+              code,
+              message,
+              provider: this.sessionBackups.getProviderKind(),
+            });
+            const isPermanent =
+              code === 'DECRYPTION_FAILED' ||
+              code === 'CORRUPTED_BACKUP' ||
+              code === 'INVALID_SESSION_BUNDLE' ||
+              code === 'MISSING_ENCRYPTION_KEY' ||
+              code === 'STORAGE_NOT_CONFIGURED' ||
+              code === 'FORBIDDEN_NAMESPACE';
+            if (attempt === 1 && !isPermanent) {
+              await new Promise((r) => setTimeout(r, 600));
+            } else {
+              break;
+            }
           }
-        } else if (restored.reason === 'SESSION_REVOKED') {
-          const reason =
-            'WhatsApp unlinked this device from your phone. Pair again to reconnect.';
-          worker.markRevokedFromMetadata?.(reason);
-          throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
         }
-      } catch (err) {
-        if (err instanceof WorkerManagerError) throw err;
-        // Continue so local archives are still attempted
       }
     }
 
@@ -774,6 +859,27 @@ export class MultiCustomerSessionManager {
       const snap = worker.getSnapshot();
       const hasArchive = snap.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired');
       if (!hasArchive) {
+        if (restoreError) {
+          throw new WorkerManagerError(
+            restoreError.status >= 400 && restoreError.status < 600 ? restoreError.status : 503,
+            restoreError.code,
+            `Could not restore your saved session (${restoreError.code}): ${restoreError.message}`
+          );
+        }
+        if (isBackupExpected && restoreReason === 'NO_BACKUP_FOUND') {
+          throw new WorkerManagerError(
+            503,
+            'NO_BACKUP_FOUND',
+            `Cloud metadata shows backup v${meta?.backupVersion ?? 0} (${this.sessionBackups?.getProviderKind() ?? 'unknown'}), but no readable backup object was found in storage.`
+          );
+        }
+        if (restoreReason && restoreReason !== 'NO_BACKUP_FOUND') {
+          throw new WorkerManagerError(
+            503,
+            'BACKUP_UNAVAILABLE',
+            `Could not restore your saved session: ${restoreReason}`
+          );
+        }
         throw new WorkerManagerError(
           503,
           'BACKUP_UNAVAILABLE',
@@ -794,6 +900,7 @@ export class MultiCustomerSessionManager {
             targetUid: safeUid,
             sessionId: 'primary',
             targetDir: authDir,
+            forceTakeover: true,
           });
           if (restored.restored) {
             if (meta?.sessionRevoked) {
@@ -812,6 +919,17 @@ export class MultiCustomerSessionManager {
           }
         } catch (restoreErr) {
           if (restoreErr instanceof WorkerManagerError) throw restoreErr;
+          const errObj = restoreErr as { statusCode?: number; code?: string; message?: string };
+          console.error('[session-manager] retry cloud session restore failed:', {
+            uid: safeUid,
+            code: errObj?.code || 'RESTORE_FAILED',
+            message: errObj?.message || String(restoreErr),
+          });
+          throw new WorkerManagerError(
+            typeof errObj?.statusCode === 'number' ? errObj.statusCode : 503,
+            typeof errObj?.code === 'string' && errObj.code ? errObj.code : 'RESTORE_FAILED',
+            `Could not restore your saved session (${errObj?.code || 'RESTORE_FAILED'}): ${errObj?.message || String(restoreErr)}`
+          );
         }
       }
       throw firstErr;

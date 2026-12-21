@@ -508,8 +508,14 @@ export class S3SessionStorageProvider implements SessionStorageProvider {
         },
       };
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      const s3Err = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (
+        s3Err?.name === 'NoSuchKey' ||
+        s3Err?.name === 'NotFound' ||
+        s3Err?.$metadata?.httpStatusCode === 404
+      ) {
+        return null;
+      }
       storageMetrics.failures += 1;
       storageMetrics.lastErrorAt = new Date().toISOString();
       throw err;
@@ -531,8 +537,14 @@ export class S3SessionStorageProvider implements SessionStorageProvider {
         metadata: result.Metadata,
       };
     } catch (err) {
-      const name = (err as { name?: string })?.name;
-      if (name === 'NoSuchKey' || name === 'NotFound') return null;
+      const s3Err = err as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (
+        s3Err?.name === 'NoSuchKey' ||
+        s3Err?.name === 'NotFound' ||
+        s3Err?.$metadata?.httpStatusCode === 404
+      ) {
+        return null;
+      }
       throw err;
     }
   }

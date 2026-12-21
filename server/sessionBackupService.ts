@@ -1121,17 +1121,35 @@ export class SessionBackupService {
       }
 
       const keyRing = this.loadKeyRingOrThrow();
-      let plaintext: Buffer;
-      try {
-        plaintext = decryptSessionEnvelope({
-          envelope,
-          uid: safeTarget,
-          sessionId: metadata?.sessionId || safeSession,
-          keyRing,
-        });
-      } catch (err) {
-        const code = err instanceof SessionEncryptionError ? err.code : 'DECRYPTION_FAILED';
-        const msg = err instanceof Error ? err.message : 'Failed to decrypt session backup.';
+      const sessionIdCandidates = Array.from(
+        new Set(
+          [metadata?.sessionId, safeSession, 'primary'].filter(
+            (val): val is string => typeof val === 'string' && val.trim().length > 0
+          )
+        )
+      );
+      let plaintext: Buffer | null = null;
+      let resolvedSessionId = metadata?.sessionId || safeSession;
+      let lastEncErr: unknown = null;
+      for (const candidateSessionId of sessionIdCandidates) {
+        try {
+          plaintext = decryptSessionEnvelope({
+            envelope,
+            uid: safeTarget,
+            sessionId: candidateSessionId,
+            keyRing,
+          });
+          resolvedSessionId = candidateSessionId;
+          break;
+        } catch (err) {
+          lastEncErr = err;
+        }
+      }
+      if (!plaintext) {
+        const code =
+          lastEncErr instanceof SessionEncryptionError ? lastEncErr.code : 'DECRYPTION_FAILED';
+        const msg =
+          lastEncErr instanceof Error ? lastEncErr.message : 'Failed to decrypt session backup.';
         throw new SessionStorageHttpError(500, code, msg);
       }
 
@@ -1149,7 +1167,7 @@ export class SessionBackupService {
       const validated = validateSessionBundlePayload(
         parsedBundle,
         safeTarget,
-        metadata?.sessionId || safeSession
+        resolvedSessionId
       );
       if (!validated.valid) {
         throw new SessionStorageHttpError(500, 'INVALID_SESSION_BUNDLE', validated.error);
@@ -1180,23 +1198,41 @@ export class SessionBackupService {
 
     // Fallback: scan versioned backups newest-first if latest.enc.json was missing or corrupt
     if (!params.objectKey) {
-      const versionPrefix = assertKeyOwnedByUid(`sessions/${safeTarget}/${safeSession}/v`, safeTarget);
-      const versionObjs = await this.provider.listObjects(versionPrefix).catch(() => []);
-      const newestFirst = [...versionObjs].sort((a, b) => {
-        const aVer = Number(a.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
-        const bVer = Number(b.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
-        if (bVer !== aVer) return bVer - aVer;
-        return b.key.localeCompare(a.key);
-      });
-      for (const obj of newestFirst) {
-        if (seenKeys.has(obj.key)) continue;
-        try {
-          const safeKey = assertKeyOwnedByUid(obj.key, safeTarget);
-          const found = await tryDecryptKey(safeKey);
-          if (found) return found;
-        } catch (err) {
-          if (err instanceof SessionStorageHttpError) {
-            lastDecryptError = err;
+      const scanPrefixes = Array.from(
+        new Set([
+          assertKeyOwnedByUid(`sessions/${safeTarget}/${safeSession}/v`, safeTarget),
+          getCustomerNamespacePrefix(safeTarget),
+        ])
+      );
+      for (const prefix of scanPrefixes) {
+        const versionObjs = await this.provider.listObjects(prefix).catch((err) => {
+          console.warn('[session-backup] fallback listObjects failed:', {
+            uid: safeTarget,
+            prefix,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          return [];
+        });
+        const newestFirst = [...versionObjs].sort((a, b) => {
+          const aLatest = /\/latest\.enc\.json$/i.test(a.key) ? 1 : 0;
+          const bLatest = /\/latest\.enc\.json$/i.test(b.key) ? 1 : 0;
+          if (bLatest !== aLatest) return bLatest - aLatest;
+          const aVer = Number(a.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+          const bVer = Number(b.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+          if (bVer !== aVer) return bVer - aVer;
+          return b.key.localeCompare(a.key);
+        });
+        for (const obj of newestFirst) {
+          if (seenKeys.has(obj.key)) continue;
+          seenKeys.add(obj.key);
+          try {
+            const safeKey = assertKeyOwnedByUid(obj.key, safeTarget);
+            const found = await tryDecryptKey(safeKey);
+            if (found) return found;
+          } catch (err) {
+            if (err instanceof SessionStorageHttpError) {
+              lastDecryptError = err;
+            }
           }
         }
       }
@@ -1218,6 +1254,7 @@ export class SessionBackupService {
     targetUid: string;
     sessionId?: string;
     targetDir: string;
+    forceTakeover?: boolean;
   }): Promise<RestoreResult> {
     const safeTarget = assertValidUid(params.targetUid);
     if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
@@ -1238,7 +1275,9 @@ export class SessionBackupService {
       };
     }
 
-    await this.acquireWorkerLease(safeTarget, safeSession);
+    await this.acquireWorkerLease(safeTarget, safeSession, Date.now(), {
+      forceTakeover: params.forceTakeover ?? true,
+    });
 
     const retrieved = await this.retrieveAndDecryptBackup({
       actorUid: params.actorUid,

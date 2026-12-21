@@ -411,3 +411,288 @@ test('autoReconnectSavedSessions caches Firestore/storage discovery across repea
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('reconnectWithR2Restore surfaces real cloud restore error instead of swallowing it', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-real-error-'));
+  const uid = 'user-decrypt-fail';
+
+  const mockBackups = {
+    getProviderKind: () => 'mock',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => ({
+      uid,
+      backupVersion: 4,
+      sessionRevoked: false,
+      backupStatus: 'verified',
+    }),
+    listAllSessionMetadata: async () => [],
+    restoreSessionToDir: async () => {
+      const err = new Error('AES-GCM tag verification failed') as Error & {
+        statusCode?: number;
+        code?: string;
+      };
+      err.statusCode = 500;
+      err.code = 'DECRYPTION_FAILED';
+      throw err;
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => ({
+      ownerUid: wUid,
+      getAuthDir: () => authDir,
+      getSnapshot: () => makeSnapshot({ hasSavedSession: false, removedFromPhone: false }),
+      subscribe: () => () => undefined,
+      setAuthStateUpdateListener: () => undefined,
+      hasLocalRegisteredCreds: async () => false,
+      disconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      reconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      updateLicenseConfig: async () => undefined,
+      shutdown: async () => undefined,
+    }),
+  });
+
+  try {
+    await assert.rejects(
+      () => manager.reconnectWithR2Restore(uid),
+      (err: unknown) => {
+        if (!(err instanceof Error)) return false;
+        const code = (err as { code?: string }).code;
+        return (
+          code === 'DECRYPTION_FAILED' &&
+          err.message.includes('DECRYPTION_FAILED') &&
+          err.message.includes('AES-GCM tag verification failed')
+        );
+      }
+    );
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('reconnectWithR2Restore retries transient restore failure once and surfaces NO_BACKUP_FOUND details', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-retry-restore-'));
+  const uidRetry = 'user-transient-retry';
+  const uidMissing = 'user-meta-missing-obj';
+  let retryAttempts = 0;
+
+  const mockBackups = {
+    getProviderKind: () => 'mock',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async (targetUid: string) => ({
+      uid: targetUid,
+      backupVersion: targetUid === uidMissing ? 7 : 2,
+      sessionRevoked: false,
+      backupStatus: 'verified',
+    }),
+    listAllSessionMetadata: async () => [],
+    restoreSessionToDir: async ({
+      targetUid,
+      targetDir,
+      forceTakeover,
+    }: {
+      targetUid: string;
+      targetDir: string;
+      forceTakeover?: boolean;
+    }) => {
+      assert.equal(forceTakeover, true);
+      if (targetUid === uidMissing) {
+        return { restored: false, reason: 'NO_BACKUP_FOUND' };
+      }
+      retryAttempts += 1;
+      if (retryAttempts === 1) {
+        throw new Error('Temporary network timeout');
+      }
+      await fs.mkdir(targetDir, { recursive: true });
+      await fs.writeFile(path.join(targetDir, 'creds.json'), JSON.stringify({ registered: true }));
+      return { restored: true, version: 2, fileCount: 1 };
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => {
+      let connected = false;
+      return {
+        ownerUid: wUid,
+        getAuthDir: () => authDir,
+        getSnapshot: () =>
+          makeSnapshot({
+            status: connected ? 'connected' : 'disconnected',
+            socketLive: connected,
+            hasSavedSession: connected,
+          }),
+        subscribe: () => () => undefined,
+        setAuthStateUpdateListener: () => undefined,
+        hasLocalRegisteredCreds: async () => {
+          try {
+            const raw = await fs.readFile(path.join(authDir, 'creds.json'), 'utf8');
+            return Boolean((JSON.parse(raw) as { registered?: boolean }).registered);
+          } catch {
+            return false;
+          }
+        },
+        disconnect: async () => makeSnapshot({ hasSavedSession: false }),
+        reconnect: async () => {
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        forceReconnectWithAuthOnDisk: async () => {
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        updateLicenseConfig: async () => undefined,
+        shutdown: async () => undefined,
+      };
+    },
+  });
+
+  try {
+    const snap = await manager.reconnectWithR2Restore(uidRetry);
+    assert.equal(snap.status, 'connected');
+    assert.equal(retryAttempts, 2);
+
+    await assert.rejects(
+      () => manager.reconnectWithR2Restore(uidMissing),
+      (err: unknown) => {
+        if (!(err instanceof Error)) return false;
+        return (
+          (err as { code?: string }).code === 'NO_BACKUP_FOUND' &&
+          err.message.includes('v7')
+        );
+      }
+    );
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('reconnectWithR2Restore reports STORAGE_NOT_CONFIGURED when backup exists but provider is unavailable', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-storage-unconf-'));
+  const uid = 'user-unconfigured';
+
+  const mockBackups = {
+    getProviderKind: () => 'unconfigured',
+    isProviderConfigured: () => false,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => ({
+      uid,
+      backupVersion: 3,
+      sessionRevoked: false,
+      backupStatus: 'verified',
+    }),
+    listAllSessionMetadata: async () => [],
+    restoreSessionToDir: async () => {
+      throw new Error('Should not be called when unconfigured');
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => ({
+      ownerUid: wUid,
+      getAuthDir: () => authDir,
+      getSnapshot: () => makeSnapshot({ hasSavedSession: false, removedFromPhone: false }),
+      subscribe: () => () => undefined,
+      setAuthStateUpdateListener: () => undefined,
+      hasLocalRegisteredCreds: async () => false,
+      disconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      reconnect: async () => makeSnapshot({ hasSavedSession: false }),
+      updateLicenseConfig: async () => undefined,
+      shutdown: async () => undefined,
+    }),
+  });
+
+  try {
+    await assert.rejects(
+      () => manager.reconnectWithR2Restore(uid),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === 'STORAGE_NOT_CONFIGURED'
+    );
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('SessionBackupService.restoreSessionToDir takes over stale lease from previous container', async () => {
+  const { MemorySessionMetadataStore, SessionBackupService: RealService } = await import(
+    '../../server/sessionBackupService.ts'
+  );
+  const { MockR2StorageProvider } = await import('../../server/r2StorageProvider.ts');
+  const { loadEncryptionKeyRing } = await import('../../server/sessionEncryption.ts');
+  const cryptoMod = await import('node:crypto');
+
+  const provider = new MockR2StorageProvider();
+  const metadataStore = new MemorySessionMetadataStore();
+  const keyRing = loadEncryptionKeyRing({
+    SESSION_ENCRYPTION_KEY: cryptoMod.randomBytes(32).toString('hex'),
+    SESSION_ENCRYPTION_KEY_ID: 'v1',
+  });
+
+  const oldWorker = new RealService({
+    provider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+    workerId: 'railway-old-container',
+    leaseTtlMs: 60_000,
+  });
+  const newWorker = new RealService({
+    provider,
+    metadataStore,
+    keyRingLoader: () => keyRing,
+    workerId: 'railway-new-container',
+    leaseTtlMs: 60_000,
+  });
+
+  const credsBuf = Buffer.from(JSON.stringify({ registered: true, registrationId: 99 }), 'utf8');
+  await oldWorker.backupSessionBundle({
+    uid: 'cust_stale_lease',
+    sessionId: 'primary',
+    bundle: {
+      schemaVersion: 1,
+      uid: 'cust_stale_lease',
+      sessionId: 'primary',
+      capturedAt: new Date().toISOString(),
+      files: [{ relativePath: 'creds.json', contentBase64: credsBuf.toString('base64'), bytes: credsBuf.length }],
+    },
+  });
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-stale-lease-'));
+  try {
+    const res = await newWorker.restoreSessionToDir({
+      actorUid: 'cust_stale_lease',
+      targetUid: 'cust_stale_lease',
+      sessionId: 'primary',
+      targetDir: tmpDir,
+    });
+    assert.equal(res.restored, true);
+    const saved = JSON.parse(await fs.readFile(path.join(tmpDir, 'creds.json'), 'utf8'));
+    assert.equal(saved.registrationId, 99);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
