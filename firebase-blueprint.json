@@ -27,7 +27,8 @@
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "phoneNumberNormalized": { "type": "string", "pattern": "^\\+[1-9][0-9]{6,14}$" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "phoneNumberNormalized", "createdAt"]
     },
@@ -144,7 +145,7 @@
     },
     "PaymentAuditLog": {
       "title": "PaymentAuditLog",
-      "description": "Immutable server-only audit trail for payments, subscriptions, plans, and licence events.",
+      "description": "Immutable server-only audit trail for payments, subscriptions, plans, licence revocations, phone changes, account deletions, and admin actions.",
       "type": "object",
       "properties": {
         "action": { "type": "string" },
@@ -274,16 +275,30 @@
       "type": "object",
       "properties": {
         "recipientUid": { "type": "string" },
-        "recipientRole": { "type": "string", "enum": ["customer", "admin"] },
-        "type": { "type": "string" },
+        "recipientRole": { "type": "string", "enum": ["customer", "admin", "all"] },
+        "isGlobal": { "type": "boolean" },
+        "type": { "type": "string", "maxLength": 64 },
         "title": { "type": "string", "maxLength": 120 },
         "message": { "type": "string", "maxLength": 500 },
         "severity": { "type": "string", "enum": ["info", "important"] },
         "read": { "type": "boolean" },
+        "dismissed": { "type": "boolean" },
         "linkTab": { "type": "string" },
+        "createdBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["recipientRole", "type", "title", "message", "severity", "read", "createdAt"]
+    },
+    "NotificationState": {
+      "title": "NotificationState",
+      "description": "Server-only per-user read and dismiss tracking for global broadcast notifications.",
+      "type": "object",
+      "properties": {
+        "readGlobalIds": { "type": "array" },
+        "dismissedGlobalIds": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updatedAt"]
     },
     "NameRegistryEntry": {
       "title": "NameRegistryEntry",
@@ -381,7 +396,8 @@
     "/whatsappSessions/{uid}": { "schema": { "$ref": "#/entities/WhatsAppSessionMetadata" }, "description": "Encrypted Backblaze B2 / R2 backup metadata and worker leases (read-only for owner/admin; zero unencrypted secrets)." },
     "/activationHistory/{entryId}": { "schema": { "$ref": "#/entities/ActivationHistoryEntry" }, "description": "Immutable permanent activation and purchase history readable by owner/admin; writable only by trusted backend." },
     "/suspensionHistory/{entryId}": { "schema": { "$ref": "#/entities/SuspensionHistoryEntry" }, "description": "Immutable suspension and reinstatement history readable by owner/admin; writable only by trusted backend." },
-    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer and admin notifications readable by recipient/admin; writable only by trusted backend." },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer, admin, and global broadcast notifications readable by recipient/admin; writable only by trusted backend." },
+    "/notificationStates/{uid}": { "schema": { "$ref": "#/entities/NotificationState" }, "description": "Server-only per-user read/dismiss state for global broadcast notifications." },
     "/groupSharedConfigs/{groupDocId}": { "schema": { "$ref": "#/entities/GroupSharedConfig" }, "description": "Server-only shared WhatsApp group settings and persistent member warnings." },
     "/groupEventClaims/{claimId}": { "schema": { "$ref": "#/entities/GroupEventClaim" }, "description": "Server-only atomic claims for random single-admin group action execution." },
     "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Server-only persistent per-user bot configuration toggles." },

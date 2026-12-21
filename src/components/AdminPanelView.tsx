@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
+import { showErrorPopup } from '../utils/errorPopup';
 import {
   EMPTY_BANK_DETAILS,
   LIFETIME_PLAN_ID,
@@ -210,6 +211,17 @@ export function AdminPanelView({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!error) return;
+    showErrorPopup(error, 'Admin Console Error');
+  }, [error]);
+
+  useEffect(() => {
+    if (notice?.tone !== 'error') return;
+    showErrorPopup(notice.text, 'Admin Action Failed');
+    setNotice(null);
+  }, [notice]);
 
   const [counts, setCounts] = useState<OverviewCounts>({
     pendingPayments: 0,
@@ -1061,19 +1073,9 @@ export function AdminPanelView({
         </section>
       )}
 
-      {notice && (
-        <div
-          className={`rounded-xl p-3.5 flex items-start gap-2.5 text-xs border ${
-            notice.tone === 'ok'
-              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-              : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-          }`}
-        >
-          {notice.tone === 'ok' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-          ) : (
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-          )}
+      {notice && notice.tone === 'ok' && (
+        <div className="rounded-xl p-3.5 flex items-start gap-2.5 text-xs border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
           <span>{notice.text}</span>
         </div>
       )}

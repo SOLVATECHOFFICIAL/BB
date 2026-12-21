@@ -31,6 +31,7 @@ import {
   validateRegistrationInput,
   type RegistrationInput,
 } from '../utils/phoneAuth';
+import { showErrorPopup } from '../utils/errorPopup';
 
 export interface CustomerProfile {
   uid: string;
@@ -252,6 +253,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         const friendly = mapFirebaseAuthError(err);
         setProfileError(friendly);
+        showErrorPopup(friendly, 'Profile Load Error');
         try {
           handleFirestoreError(err, OperationType.GET, profilePath);
         } catch {

@@ -57,6 +57,7 @@ import {
   DEFAULT_SPAM_SETTINGS,
   type LicenseConfig,
 } from './utils/licenseConfig';
+import { showErrorPopup } from './utils/errorPopup';
 const STORAGE_TAB_KEY = 'phantom_active_tab_v1';
 
 const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
@@ -252,6 +253,24 @@ export default function App() {
     },
     []
   );
+
+  // Always surface action, toggle, update, and licence errors in a centered popup modal
+  useEffect(() => {
+    if (!whatsappActionError) return;
+    showErrorPopup(whatsappActionError, 'Action Failed');
+    setWhatsappActionError(null);
+  }, [whatsappActionError]);
+
+  useEffect(() => {
+    if (updateNotice?.tone === 'warn' && updateNotice.text) {
+      showErrorPopup(updateNotice.text, 'Bot Update Failed');
+    }
+  }, [updateNotice]);
+
+  useEffect(() => {
+    if (!licenseNotice) return;
+    showErrorPopup(licenseNotice, 'Licence Required');
+  }, [licenseNotice]);
 
   // Clear in-memory WhatsApp state whenever the user logs out
   useEffect(() => {

@@ -63,6 +63,9 @@ service cloud.firestore {
           'phoneNumberNormalized',
           'role',
           'accountStatus',
+          'suspensionReason',
+          'suspendedAt',
+          'suspendedBy',
           'createdAt',
           'updatedAt'
         ])
@@ -73,19 +76,23 @@ service cloud.firestore {
         && isValidE164(data.phoneNumberNormalized)
         && (data.role == 'customer' || data.role == 'admin')
         && (data.accountStatus == 'active' || data.accountStatus == 'pending_verification' || data.accountStatus == 'suspended')
+        && (!('suspensionReason' in data) || data.suspensionReason == null || (data.suspensionReason is string && data.suspensionReason.size() <= 500))
+        && (!('suspendedAt' in data) || data.suspendedAt == null || data.suspendedAt is timestamp)
+        && (!('suspendedBy' in data) || data.suspendedBy == null || (data.suspendedBy is string && data.suspendedBy.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    // --- Customer Profiles (PII Isolated) ---
+    // --- Customer Profiles (PII Isolated; phone edits, suspensions & deletions are backend-only) ---
     match /users/{uid} {
       allow get: if isValidId(uid) && isEmailVerified() && (isOwner(uid) || isAdmin());
       allow list: if false;
       allow create: if false;
-      allow update: if isValidId(uid)
-        && isEmailVerified()
+      allow update: if isEmailVerified()
         && isOwner(uid)
+        && isValidId(uid)
         && isValidUserProfile(incoming())
+        && existing().accountStatus != 'suspended'
         && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'updatedAt'])
         && incoming().uid == existing().uid
         && incoming().email == existing().email
@@ -127,10 +134,10 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // --- Phase 3: Customer Payment Submissions (Backend Writes Only) ---
+    // --- Phase 3: Customer Payment Submissions (Owner & Admin Reads; Backend Writes Only) ---
     match /paymentSubmissions/{paymentId} {
       allow get: if isValidId(paymentId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow list: if isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
       allow write: if false;
     }
 
@@ -155,35 +162,39 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // --- Phase 5: Permanent Licence & Trial Activation History (Backend Writes Only) ---
+    // --- Phase 5: Permanent Licence & Trial Activation History (Owner & Admin Reads; Backend Writes Only) ---
     match /activationHistory/{entryId} {
       allow get: if isValidId(entryId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow list: if isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
       allow write: if false;
     }
 
-    // --- Phase 5: OPay Payment Orders with 5-Minute Server Window (Backend Writes Only) ---
+    // --- Phase 5: OPay Payment Orders with 5-Minute Server Window (Owner & Admin Reads; Backend Writes Only) ---
     match /paymentOrders/{orderId} {
       allow get: if isValidId(orderId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow list: if isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
       allow write: if false;
     }
 
-    // --- Phase 5: Account Suspension & Reinstatement Audit History (Backend Writes Only) ---
+    // --- Phase 5: Account Suspension & Reinstatement Audit History (Owner & Admin Reads; Backend Writes Only) ---
     match /suspensionHistory/{entryId} {
       allow get: if isValidId(entryId) && isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
-      allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+      allow list: if isEmailVerified() && (existing().uid == request.auth.uid || isAdmin());
       allow write: if false;
     }
 
-    // --- Phase 5: Persistent Customer & Admin Notifications (Backend Writes Only) ---
+    // --- Phase 5: Persistent Customer, Admin & Global Broadcast Notifications (Backend Writes Only) ---
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && isEmailVerified() && (
         existing().recipientRole == 'all'
         || (existing().recipientRole == 'customer' && existing().recipientUid == request.auth.uid)
         || (existing().recipientRole == 'admin' && isAdmin())
       );
-      allow list: if isEmailVerified() && existing().recipientUid == request.auth.uid;
+      allow list: if isEmailVerified() && (
+        existing().recipientUid == request.auth.uid
+        || existing().recipientRole == 'all'
+        || isAdmin()
+      );
       allow write: if false;
     }
 

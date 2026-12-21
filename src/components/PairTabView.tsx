@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Check,
   Copy,
@@ -16,6 +16,7 @@ import {
   getConnectionSummary,
 } from '../types/whatsapp';
 import { formatFailureCategoryLabel } from '../utils/connectionRecovery';
+import { showErrorPopup } from '../utils/errorPopup';
 
 interface PairTabViewProps {
   state: WhatsAppStateSnapshot;
@@ -53,7 +54,18 @@ export function PairTabView({
   const isReallyConnected =
     serverOnline && state.status === 'connected' && state.socketLive;
   const connection = getConnectionSummary(state, serverOnline);
-  const displayError = actionError || state.lastError;
+  const lastPoppedErrorRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!state.lastError) {
+      lastPoppedErrorRef.current = null;
+      return;
+    }
+    if (lastPoppedErrorRef.current !== state.lastError) {
+      lastPoppedErrorRef.current = state.lastError;
+      showErrorPopup(state.lastError, 'WhatsApp Connection Error');
+    }
+  }, [state.lastError]);
 
   const hasValidReconnectableSession =
     !state.removedFromPhone &&
@@ -287,15 +299,6 @@ export function PairTabView({
               </p>
             </form>
           </div>
-        )}
-
-        {displayError && (
-          <p
-            role="alert"
-            className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3.5 py-2.5"
-          >
-            {displayError}
-          </p>
         )}
 
         {(state.failureCategory ||

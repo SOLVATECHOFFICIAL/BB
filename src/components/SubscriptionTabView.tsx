@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
+import { showErrorPopup } from '../utils/errorPopup';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
@@ -121,6 +122,23 @@ export function SubscriptionTabView({
     tone: 'ok' | 'error';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!loadError) return;
+    showErrorPopup(loadError, 'Billing Load Failed');
+  }, [loadError]);
+
+  useEffect(() => {
+    if (!orderError) return;
+    showErrorPopup(orderError, 'Payment Error');
+    setOrderError(null);
+  }, [orderError]);
+
+  useEffect(() => {
+    if (licenseMessage?.tone !== 'error') return;
+    showErrorPopup(licenseMessage.text, 'Licence Error');
+    setLicenseMessage(null);
+  }, [licenseMessage]);
 
   const [copiedAccount, setCopiedAccount] = useState(false);
   const orderPanelRef = useRef<HTMLDivElement | null>(null);
@@ -553,9 +571,15 @@ export function SubscriptionTabView({
       </div>
 
       {loadError && (
-        <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 p-4 flex items-start gap-3">
-          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <p className="text-sm text-rose-200">{loadError}</p>
+        <div className="rounded-2xl bg-rose-500/10 border border-rose-500/30 p-4 flex items-center justify-between gap-3">
+          <p className="text-sm text-rose-200">Unable to load billing data.</p>
+          <button
+            type="button"
+            onClick={() => showErrorPopup(loadError, 'Billing Load Failed')}
+            className="text-xs font-semibold text-rose-300 hover:text-white underline shrink-0"
+          >
+            View Error
+          </button>
         </div>
       )}
 
@@ -1009,13 +1033,6 @@ export function SubscriptionTabView({
                   </label>
                 </div>
 
-                {orderError && (
-                  <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 p-3 flex items-start gap-2 text-xs text-rose-200">
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>{orderError}</span>
-                  </div>
-                )}
-
                 <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="submit"
@@ -1104,19 +1121,9 @@ export function SubscriptionTabView({
               />
             </label>
 
-            {licenseMessage && (
-              <div
-                className={`rounded-xl p-3 flex items-start gap-2 text-xs border ${
-                  licenseMessage.tone === 'ok'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
-                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
-                }`}
-              >
-                {licenseMessage.tone === 'ok' ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-                ) : (
-                  <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                )}
+            {licenseMessage && licenseMessage.tone === 'ok' && (
+              <div className="rounded-xl p-3 flex items-start gap-2 text-xs border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{licenseMessage.text}</span>
               </div>
             )}

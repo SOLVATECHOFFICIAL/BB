@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -19,6 +19,7 @@ import {
   validateEmail,
   validateRegistrationInput,
 } from '../utils/phoneAuth';
+import { showErrorPopup } from '../utils/errorPopup';
 
 type AuthMode = 'login' | 'register' | 'forgot';
 
@@ -38,6 +39,18 @@ export function AuthScreen() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resetSent, setResetSent] = useState(false);
+
+  useEffect(() => {
+    if (!error) return;
+    showErrorPopup(error, mode === 'register' ? 'Sign Up Error' : mode === 'forgot' ? 'Reset Password Error' : 'Sign In Error');
+    setError(null);
+  }, [error, mode]);
+
+  useEffect(() => {
+    if (!sessionNotice) return;
+    showErrorPopup(sessionNotice, 'Session Notice');
+    clearSessionNotice();
+  }, [sessionNotice, clearSessionNotice]);
 
   const selectedCountry = useMemo(
     () => ALL_COUNTRIES.find((c) => c.iso === countryIso) || ALL_COUNTRIES[0],
@@ -242,16 +255,6 @@ export function AuthScreen() {
               </p>
             </div>
 
-            {sessionNotice && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-3 text-xs text-amber-200"
-              >
-                <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{sessionNotice}</span>
-              </div>
-            )}
-
             {mode === 'register' && authHealth && !authHealth.adminConfigured && (
               <div
                 role="status"
@@ -264,17 +267,6 @@ export function AuthScreen() {
                   <span className="font-mono text-[11px]">GOOGLE_APPLICATION_CREDENTIALS</span>
                   ). New registrations will be paused until configured.
                 </span>
-              </div>
-            )}
-
-            {error && (
-              <div
-                role="alert"
-                data-testid="auth-error"
-                className="flex items-start gap-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 px-3.5 py-3 text-xs text-rose-200"
-              >
-                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{error}</span>
               </div>
             )}
 

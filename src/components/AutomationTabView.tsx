@@ -27,6 +27,7 @@ import {
   type AntiDeleteConfig,
   type AntiDeleteLogEntry,
 } from '../utils/antiDelete';
+import { showErrorPopup } from '../utils/errorPopup';
 import {
   type AntiEditConfig,
   type AntiEditLogEntry,
@@ -240,6 +241,11 @@ export function AutomationTabView({
   const [hiddenSearch, setHiddenSearch] = useState('');
   const [hiddenBusyJid, setHiddenBusyJid] = useState<string | null>(null);
   const [hiddenActionError, setHiddenActionError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!hiddenActionError) return;
+    showErrorPopup(hiddenActionError, 'Hidden Status Error');
+    setHiddenActionError(null);
+  }, [hiddenActionError]);
   const hiddenState = statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE;
   const filteredHiddenContacts = useMemo(() => {
     const q = hiddenSearch.trim().toLowerCase();
@@ -761,9 +767,16 @@ export function AutomationTabView({
               </button>
             </div>
 
-            {(hiddenState.scanError || hiddenActionError) && (
-              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-200 shrink-0">
-                {hiddenActionError || hiddenState.scanError}
+            {hiddenState.scanError && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 flex items-center justify-between gap-2 text-xs text-rose-200 shrink-0">
+                <span>Hidden status scan failed.</span>
+                <button
+                  type="button"
+                  onClick={() => showErrorPopup(hiddenState.scanError, 'Hidden Status Scan Failed')}
+                  className="text-rose-300 hover:text-white underline font-semibold shrink-0"
+                >
+                  View Error
+                </button>
               </div>
             )}
 
@@ -2296,6 +2309,12 @@ function ScheduledStatusRow({
   const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!localError) return;
+    showErrorPopup(localError, 'Schedule Error');
+    setLocalError(null);
+  }, [localError]);
+
+  useEffect(() => {
     if (item.scheduledFor && !editing) {
       setDraftValue(toDateTimeLocalWithSeconds(Date.parse(item.scheduledFor)));
     }
@@ -2486,9 +2505,6 @@ function ScheduledStatusRow({
             </button>
           </div>
 
-          {localError && (
-            <p className="text-[11px] font-mono text-rose-400">{localError}</p>
-          )}
           <p className="text-[10px] font-mono text-zinc-500">
             Roll exact year, date, hour, minute &amp; second · Max 7 days · Locks at 10s left
           </p>

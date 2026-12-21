@@ -19,6 +19,7 @@ import {
   useNotificationSupport,
 } from '../utils/pwa';
 import { ToggleSwitch } from './ToggleSwitch';
+import { showErrorPopup } from '../utils/errorPopup';
 
 interface NotificationsViewProps {
   uid?: string | null;
@@ -276,6 +277,12 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [savingPrefKey, setSavingPrefKey] = useState<string | null>(null);
   const [prefsError, setPrefsError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!prefsError) return;
+    showErrorPopup(prefsError, 'Notification Error');
+    setPrefsError(null);
+  }, [prefsError]);
 
   const {
     supported,
@@ -635,9 +642,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         </button>
         {prefsOpen && (
           <div className="border-t border-zinc-800 divide-y divide-zinc-800/80 px-4 sm:px-5">
-            {prefsError && (
-              <p className="py-2 text-[11px] text-rose-300">{prefsError}</p>
-            )}
             {PREF_ITEMS.map((item) => (
               <div
                 key={item.key}

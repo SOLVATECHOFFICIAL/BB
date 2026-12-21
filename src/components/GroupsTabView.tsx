@@ -436,12 +436,6 @@ export function GroupsTabView({
         </button>
       </div>
 
-      {actionError && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 text-xs text-rose-200">
-          {actionError}
-        </div>
-      )}
-
       {/* Search + Sort + Filter Toolbar */}
       <section className="space-y-2.5">
         <div className="flex items-center gap-2">
@@ -1041,12 +1035,6 @@ function GroupDetailsPage({
           Refresh Live
         </button>
       </div>
-
-      {actionError && (
-        <div className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-4 py-2.5 text-xs text-rose-200">
-          {actionError}
-        </div>
-      )}
 
       {/* Hero Group Information Card */}
       <section className="rounded-2xl bg-[#12121A] border border-white/[0.08] transition-colors p-5 space-y-4">

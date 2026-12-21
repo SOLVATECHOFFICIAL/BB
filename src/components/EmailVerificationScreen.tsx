@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { PhantomLogo } from './PhantomBrand';
 import { useAuth } from '../contexts/AuthContext';
+import { showErrorPopup } from '../utils/errorPopup';
 
 export function EmailVerificationScreen() {
   const { user, resendVerification, refreshVerification, signOutUser } = useAuth();
@@ -17,6 +18,12 @@ export function EmailVerificationScreen() {
   const [cooldown, setCooldown] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!error) return;
+    showErrorPopup(error, 'Verification Error');
+    setError(null);
+  }, [error]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -89,16 +96,6 @@ export function EmailVerificationScreen() {
             </span>
           </div>
         </div>
-
-        {error && (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 px-3.5 py-3 text-xs text-rose-200"
-          >
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{error}</span>
-          </div>
-        )}
 
         {notice && (
           <div
