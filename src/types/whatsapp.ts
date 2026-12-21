@@ -15,6 +15,7 @@ import {
   type AntiEditLogEntry,
 } from '../utils/antiEdit';
 import {
+  type HiddenStatusState,
   type PendingStatusItem,
   type PendingStatusProgress,
   type StatusAutomationConfig,
@@ -169,6 +170,7 @@ export interface WhatsAppStateSnapshot {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
+  statusHiddenState: HiddenStatusState;
   pendingStatuses: PendingStatusItem[];
   pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;

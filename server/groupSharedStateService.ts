@@ -18,6 +18,7 @@ import {
 import { type AutoReactMode } from '../src/utils/autoReact.ts';
 import {
   DEFAULT_STATUS_AUTOMATION_CONFIG,
+  sanitizeExemptedHiddenJids,
   sanitizeStatusAutomationConfig,
   type StatusAutomationConfig,
 } from '../src/utils/statusAutomation.ts';
@@ -52,6 +53,7 @@ export interface PersistedUserBotConfig {
   antiEditDirectEnabled?: boolean;
   autoReactEmojis?: string[];
   statusAutomationConfig?: StatusAutomationConfig;
+  statusHiddenExemptions?: string[];
   autoReplyConfig?: AutoReplyConfig;
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
@@ -795,6 +797,11 @@ export async function loadUserBotConfig(
               data.statusAutomationConfig as Partial<StatusAutomationConfig>,
               DEFAULT_STATUS_AUTOMATION_CONFIG
             ),
+          }
+        : {}),
+      ...(Array.isArray(data.statusHiddenExemptions)
+        ? {
+            statusHiddenExemptions: sanitizeExemptedHiddenJids(data.statusHiddenExemptions),
           }
         : {}),
       ...(data.autoReplyConfig && typeof data.autoReplyConfig === 'object'

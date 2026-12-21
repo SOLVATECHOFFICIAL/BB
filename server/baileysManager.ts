@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import makeWASocket, {
+  type AuthenticationState,
   type BinaryNode,
   Browsers,
   BufferJSON,
@@ -11,8 +12,11 @@ import makeWASocket, {
   type WAMessageKey,
   WAMessageStubType,
   type WASocket,
+  decodePatches,
+  decodeSyncdSnapshot,
   downloadContentFromMessage,
   downloadMediaMessage,
+  extractSyncdPatches,
   fetchLatestBaileysVersion,
   proto,
   useMultiFileAuthState,
@@ -112,19 +116,29 @@ import {
   isAntiEditEnabledForChat,
 } from '../src/utils/antiEdit.ts';
 import {
+  DEFAULT_HIDDEN_STATUS_STATE,
   DEFAULT_PENDING_STATUS_PROGRESS,
   DEFAULT_STATUS_AUTOMATION_CONFIG,
   MAX_PENDING_STATUSES,
   STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
+  type HiddenStatusContact,
+  type HiddenStatusState,
   type PendingStatusItem,
   type PendingStatusProgress,
   type StatusAutomationConfig,
   type StatusAutomationLogEntry,
+  type UserStatusMuteMutationLike,
+  buildHiddenStatusStateSummary,
+  extractUserStatusMuteJidsFromMutations,
   isPendingStatusExpired,
+  isPosterHiddenFromAutomation,
   isStatusBroadcastJid,
+  normalizeStatusContactJid,
   prunePendingStatuses,
+  sanitizeExemptedHiddenJids,
   sanitizeStatusAutomationConfig,
+  validateHiddenStatusExemptionUpdate,
 } from '../src/utils/statusAutomation.ts';
 import {
   DEFAULT_AUTO_REPLY_CONFIG,
@@ -364,6 +378,7 @@ export interface WhatsAppStateSnapshot {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
+  statusHiddenState: HiddenStatusState;
   pendingStatuses: PendingStatusItem[];
   pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
@@ -420,6 +435,7 @@ interface BaileysPaths {
   ANTI_EDIT_CONFIG_PATH: string;
   ANTI_EDIT_LOGS_PATH: string;
   STATUS_AUTOMATION_CONFIG_PATH: string;
+  STATUS_HIDDEN_EXEMPTIONS_PATH: string;
   AUTO_REPLY_CONFIG_PATH: string;
   GROUP_GREETINGS_CONFIG_PATH: string;
   GROUP_PARTICIPANTS_SNAPSHOT_PATH: string;
@@ -459,6 +475,7 @@ function createBaileysPaths(baseDir?: string): BaileysPaths {
     ANTI_EDIT_CONFIG_PATH: path.resolve(authDir, 'anti-edit.json'),
     ANTI_EDIT_LOGS_PATH: path.resolve(authDir, 'anti-edit-logs.json'),
     STATUS_AUTOMATION_CONFIG_PATH: path.resolve(authDir, 'status-automation.json'),
+    STATUS_HIDDEN_EXEMPTIONS_PATH: path.resolve(authDir, 'status-hidden-exemptions.json'),
     AUTO_REPLY_CONFIG_PATH: path.resolve(authDir, 'auto-reply.json'),
     GROUP_GREETINGS_CONFIG_PATH: path.resolve(authDir, 'group-greetings.json'),
     GROUP_PARTICIPANTS_SNAPSHOT_PATH: path.resolve(authDir, 'group-participants-snapshot.json'),
@@ -739,6 +756,11 @@ export class BaileysManager {
     ...DEFAULT_STATUS_AUTOMATION_CONFIG,
   };
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
+  private statusHiddenJids = new Set<string>();
+  private statusHiddenExemptedJids = new Set<string>();
+  private statusHiddenState: HiddenStatusState = { ...DEFAULT_HIDDEN_STATUS_STATE };
+  private statusHiddenScanPromise: Promise<void> | null = null;
+  private authKeys: AuthenticationState['keys'] | null = null;
   private pendingStatuses: PendingStatusItem[] = [];
   private pendingStatusMessages = new Map<string, WAMessage>();
   private pendingStatusAbort = false;
@@ -2101,6 +2123,7 @@ export class BaileysManager {
       antiEditLogs: this.antiEditLogs,
       statusAutomationConfig: this.statusAutomationConfig,
       statusAutomationLogs: this.statusAutomationLogs,
+      statusHiddenState: this.statusHiddenState,
       pendingStatuses: prunePendingStatuses(this.pendingStatuses),
       pendingStatusProcessing: this.pendingStatusProcessing,
       autoReplyConfig: this.autoReplyConfig,
@@ -2838,6 +2861,7 @@ export class BaileysManager {
 
     await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.paths.AUTH_DIR);
+    this.authKeys = state.keys;
     this.hasSavedSession = Boolean(state.creds?.registered);
 
     let version: [number, number, number] | undefined;
@@ -2940,6 +2964,35 @@ export class BaileysManager {
           continue;
         }
         if (key?.id && update?.message) {
+          // Baileys 7 converts MESSAGE_EDIT & encrypted messageEdit addons into messages.update
+          // with `{ editedMessage: { message: ... } }`. Check BEFORE overwriting stored original text!
+          const editEvent = extractMessageEditEvent(
+            update.message as Record<string, unknown>,
+            {
+              id: key.id,
+              remoteJid: key.remoteJid ?? undefined,
+              participant: key.participant ?? undefined,
+            }
+          );
+          if (editEvent) {
+            const editChatJid = editEvent.remoteJid || key.remoteJid;
+            if (editChatJid && !isStatusBroadcastJid(editChatJid)) {
+              const keyExtra = key as { participantPn?: string; senderPn?: string };
+              void this.handleMessageEdit(sock, {
+                chatJid: editChatJid,
+                targetId: editEvent.targetId,
+                editFromMe: Boolean(key.fromMe),
+                editParticipant:
+                  key.participant || editEvent.participant || undefined,
+                editParticipantPn:
+                  keyExtra.participantPn || keyExtra.senderPn || undefined,
+                newText: editEvent.newText,
+                newMessage: editEvent.newMessage,
+              });
+            }
+            continue;
+          }
+
           const updatedMsg = {
             key,
             message: update.message,
@@ -3087,6 +3140,9 @@ export class BaileysManager {
             void this.runOfflineBackupCatchUp(sock);
           }
         });
+
+        // Scan real WhatsApp hidden/muted statuses right after connect (read-only app state)
+        void this.scanHiddenStatuses(false);
 
         // Keep-alive check: detect silent drops without spawning overlapping sockets
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
@@ -5692,6 +5748,17 @@ export class BaileysManager {
     }
 
     try {
+      if (await fileExists(this.paths.STATUS_HIDDEN_EXEMPTIONS_PATH)) {
+        const rawEx = await fs.readFile(this.paths.STATUS_HIDDEN_EXEMPTIONS_PATH, 'utf8');
+        const parsedEx = sanitizeExemptedHiddenJids(JSON.parse(rawEx));
+        this.statusHiddenExemptedJids = new Set(parsedEx);
+        this.rebuildHiddenStatusState();
+      }
+    } catch {
+      // Ignore corrupt hidden status exemptions cache
+    }
+
+    try {
       if (await fileExists(this.paths.AUTO_REPLY_CONFIG_PATH)) {
         const rawAr = await fs.readFile(this.paths.AUTO_REPLY_CONFIG_PATH, 'utf8');
         this.autoReplyConfig = sanitizeAutoReplyConfig(JSON.parse(rawAr));
@@ -5787,6 +5854,12 @@ export class BaileysManager {
       }
       if (remoteUserConfig.statusAutomationConfig) {
         this.statusAutomationConfig = remoteUserConfig.statusAutomationConfig;
+      }
+      if (Array.isArray(remoteUserConfig.statusHiddenExemptions)) {
+        this.statusHiddenExemptedJids = new Set(
+          sanitizeExemptedHiddenJids(remoteUserConfig.statusHiddenExemptions)
+        );
+        this.rebuildHiddenStatusState();
       }
       if (remoteUserConfig.autoReplyConfig) {
         this.autoReplyConfig = remoteUserConfig.autoReplyConfig;
@@ -6366,6 +6439,8 @@ export class BaileysManager {
   public async updateStatusAutomation(
     patch: Partial<StatusAutomationConfig>
   ): Promise<WhatsAppStateSnapshot> {
+    const prevView = this.statusAutomationConfig.autoViewEnabled;
+    const prevLike = this.statusAutomationConfig.autoLikeEnabled;
     this.statusAutomationConfig = sanitizeStatusAutomationConfig(
       patch,
       this.statusAutomationConfig
@@ -6374,6 +6449,273 @@ export class BaileysManager {
     void saveUserBotConfigPatch(this.ownerUid, {
       statusAutomationConfig: this.statusAutomationConfig,
     });
+
+    // Whenever user turns Auto-View or Auto-Like ON, immediately scan real WhatsApp hidden statuses
+    const turnedOn =
+      (!prevView && this.statusAutomationConfig.autoViewEnabled) ||
+      (!prevLike && this.statusAutomationConfig.autoLikeEnabled);
+    if (turnedOn && this.isSocketLive()) {
+      void this.scanHiddenStatuses(true);
+    }
+
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private getContactAliases(jid: string, extraPn?: string | null): string[] {
+    const out = new Set<string>();
+    const norm = normalizeStatusContactJid(jid);
+    if (norm) out.add(norm);
+    const normPn = normalizeStatusContactJid(extraPn);
+    if (normPn) out.add(normPn);
+    for (const candidate of [...out]) {
+      const mappedPn = this.lidToPn.get(candidate);
+      if (mappedPn) {
+        const mp = normalizeStatusContactJid(mappedPn);
+        if (mp) out.add(mp);
+      }
+      for (const [lid, pn] of this.lidToPn.entries()) {
+        if (normalizeStatusContactJid(pn) === candidate) {
+          const ml = normalizeStatusContactJid(lid);
+          if (ml) out.add(ml);
+        }
+      }
+    }
+    return [...out];
+  }
+
+  private isPosterStatusHidden(posterJid: string, posterPn?: string | null): boolean {
+    if (!posterJid || this.statusHiddenJids.size === 0) return false;
+    return isPosterHiddenFromAutomation({
+      candidateJids: this.getContactAliases(posterJid, posterPn),
+      whatsappHiddenJids: this.statusHiddenJids,
+      exemptedJids: this.statusHiddenExemptedJids,
+    });
+  }
+
+  private rebuildHiddenStatusState(
+    overrides?: Partial<Pick<HiddenStatusState, 'scanning' | 'lastScannedAt' | 'scanError'>>
+  ): void {
+    const contacts: HiddenStatusContact[] = [];
+    const seen = new Set<string>();
+
+    for (const rawJid of this.statusHiddenJids) {
+      const norm = normalizeStatusContactJid(rawJid);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+
+      const aliases = this.getContactAliases(norm);
+      const phoneJid = aliases.find((a) => a.endsWith('@s.whatsapp.net'));
+      const lidJid = aliases.find((a) => a.endsWith('@lid'));
+      const contact = this.lookupContactForSender(norm, phoneJid ?? null);
+      const display = resolveSenderDisplay({
+        contact,
+        participantPn: phoneJid ?? null,
+        senderJid: norm,
+      });
+      const exempted = aliases.some((a) => this.statusHiddenExemptedJids.has(a));
+
+      contacts.push({
+        jid: norm,
+        ...(phoneJid ? { phoneJid } : {}),
+        ...(lidJid ? { lidJid } : {}),
+        displayName: display.displayName,
+        ...(display.phoneDisplay ? { phoneDisplay: display.phoneDisplay } : {}),
+        exempted,
+      });
+    }
+
+    this.statusHiddenState = buildHiddenStatusStateSummary({
+      contacts,
+      exemptedJids: [...this.statusHiddenExemptedJids],
+      scanning: overrides?.scanning ?? this.statusHiddenState.scanning,
+      lastScannedAt: overrides?.lastScannedAt ?? this.statusHiddenState.lastScannedAt,
+      scanError: overrides?.scanError !== undefined ? overrides.scanError : this.statusHiddenState.scanError,
+    });
+  }
+
+  private async persistStatusHiddenExemptions(): Promise<void> {
+    const list = sanitizeExemptedHiddenJids([...this.statusHiddenExemptedJids]);
+    try {
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        this.paths.STATUS_HIDDEN_EXEMPTIONS_PATH,
+        JSON.stringify(list, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Non-fatal disk cache write failure
+    }
+    await saveUserBotConfigPatch(this.ownerUid, { statusHiddenExemptions: list });
+  }
+
+  private pruneHiddenPendingStatuses(): void {
+    if (this.statusHiddenJids.size === 0 || this.pendingStatuses.length === 0) return;
+    const kept: PendingStatusItem[] = [];
+    for (const item of this.pendingStatuses) {
+      if (this.isPosterStatusHidden(item.posterJid)) {
+        this.pendingStatusMessages.delete(item.id);
+        continue;
+      }
+      kept.push(item);
+    }
+    this.pendingStatuses = kept;
+  }
+
+  /**
+   * Read-only scan of WhatsApp's `regular_low` App State Sync collection to read
+   * `SyncActionValue.userStatusMuteAction` (real hidden/muted status contacts).
+   * Never modifies Baileys' saved LTHash or app-state-sync-version.
+   */
+  public async scanHiddenStatuses(force = false): Promise<WhatsAppStateSnapshot> {
+    if (this.statusHiddenScanPromise && !force) {
+      await this.statusHiddenScanPromise;
+      return this.getSnapshot();
+    }
+    const sock = this.sock;
+    const authKeys = this.authKeys;
+    if (!sock || !this.isSocketLive() || !authKeys) {
+      this.rebuildHiddenStatusState({
+        scanning: false,
+        scanError: force ? 'Connect WhatsApp first to scan hidden statuses.' : this.statusHiddenState.scanError,
+      });
+      this.emitState();
+      return this.getSnapshot();
+    }
+
+    const run = async () => {
+      this.rebuildHiddenStatusState({ scanning: true, scanError: null });
+      this.emitState();
+
+      try {
+        const getAppStateSyncKey = async (id: string) => {
+          const res = await authKeys.get('app-state-sync-key', [id]);
+          const raw = res[id];
+          return raw ? proto.Message.AppStateSyncKeyData.fromObject(raw) : undefined;
+        };
+
+        const collectedMutations: UserStatusMuteMutationLike[] = [];
+        let version = 0;
+        let state = { version: 0, hash: Buffer.alloc(128), indexValueMap: {} as Record<string, { valueMac: Uint8Array }> };
+
+        for (let pageIdx = 0; pageIdx < 6; pageIdx++) {
+          const reply = await sock.query({
+            tag: 'iq',
+            attrs: { to: 's.whatsapp.net', xmlns: 'w:sync:app:state', type: 'set' },
+            content: [
+              {
+                tag: 'sync',
+                attrs: {},
+                content: [
+                  {
+                    tag: 'collection',
+                    attrs: {
+                      name: 'regular_low',
+                      version: String(version),
+                      return_snapshot: String(pageIdx === 0 && version === 0),
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+
+          const extracted = await extractSyncdPatches(reply, {}, undefined);
+          const page = extracted?.regular_low;
+          if (!page) break;
+
+          if (page.snapshot) {
+            const snapResult = await decodeSyncdSnapshot(
+              'regular_low',
+              page.snapshot,
+              getAppStateSyncKey,
+              undefined,
+              false
+            );
+            state = snapResult.state as typeof state;
+            version = state.version;
+            for (const mut of Object.values(snapResult.mutationMap)) {
+              collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+            }
+          }
+
+          if (Array.isArray(page.patches) && page.patches.length > 0) {
+            const patchResult = await decodePatches(
+              'regular_low',
+              page.patches,
+              state,
+              getAppStateSyncKey,
+              {},
+              undefined,
+              undefined,
+              false
+            );
+            state = patchResult.state as typeof state;
+            version = state.version;
+            for (const mut of Object.values(patchResult.mutationMap)) {
+              collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+            }
+          }
+
+          if (!page.hasMorePatches) break;
+        }
+
+        const discovered = extractUserStatusMuteJidsFromMutations(collectedMutations);
+        this.statusHiddenJids = discovered;
+        this.pruneHiddenPendingStatuses();
+        this.rebuildHiddenStatusState({
+          scanning: false,
+          lastScannedAt: new Date().toISOString(),
+          scanError: null,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Could not scan hidden statuses from WhatsApp right now.';
+        this.rebuildHiddenStatusState({
+          scanning: false,
+          scanError: msg,
+        });
+      } finally {
+        this.statusHiddenScanPromise = null;
+        this.emitState();
+      }
+    };
+
+    this.statusHiddenScanPromise = run();
+    await this.statusHiddenScanPromise;
+    return this.getSnapshot();
+  }
+
+  public async setHiddenStatusExemption(
+    targetJid: string,
+    exempted: boolean
+  ): Promise<WhatsAppStateSnapshot> {
+    const aliases = this.getContactAliases(targetJid);
+    const check = validateHiddenStatusExemptionUpdate({
+      targetJid,
+      aliases,
+      exempted,
+      whatsappHiddenJids: this.statusHiddenJids,
+      currentExemptedJids: this.statusHiddenExemptedJids,
+    });
+    if (!check.ok) {
+      throw new Error(check.error);
+    }
+
+    if (exempted) {
+      this.statusHiddenExemptedJids.add(check.canonicalJid);
+    } else {
+      for (const alias of aliases) {
+        this.statusHiddenExemptedJids.delete(alias);
+      }
+      this.statusHiddenExemptedJids.delete(check.canonicalJid);
+    }
+
+    this.pruneHiddenPendingStatuses();
+    await this.persistStatusHiddenExemptions();
+    this.rebuildHiddenStatusState();
     this.emitState();
     return this.getSnapshot();
   }
@@ -7426,6 +7768,19 @@ export class BaileysManager {
           continue;
         }
 
+        // Strict protection: never view or like a non-exempted WhatsApp-hidden status
+        if (this.isPosterStatusHidden(item.posterJid)) {
+          this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== item.id);
+          this.pendingStatusMessages.delete(item.id);
+          this.pendingStatusProcessing = {
+            ...this.pendingStatusProcessing,
+            processed: this.pendingStatusProcessing.processed + 1,
+            remaining: this.pendingStatuses.length,
+          };
+          this.emitState();
+          continue;
+        }
+
         let viewed = false;
         let liked = false;
         let error: string | undefined;
@@ -7525,14 +7880,19 @@ export class BaileysManager {
 
     const posterJid = msg.key.participant || '';
     const keyExtra = msg.key as { participantPn?: string; senderPn?: string };
-    const contact = this.lookupContactForSender(
-      posterJid,
-      keyExtra.participantPn || keyExtra.senderPn
-    );
+    const posterPn = keyExtra.participantPn || keyExtra.senderPn;
+
+    // Strict hidden/muted status check: NEVER view, like, or queue statuses
+    // from contacts hidden on WhatsApp unless the user explicitly exempted them.
+    if (this.isPosterStatusHidden(posterJid, posterPn)) {
+      return;
+    }
+
+    const contact = this.lookupContactForSender(posterJid, posterPn);
     const posterInfo = resolveSenderDisplay({
       contact,
       pushName: msg.pushName,
-      participantPn: keyExtra.participantPn || keyExtra.senderPn,
+      participantPn: posterPn,
       senderJid: posterJid,
     });
     const content = extractDeletedContent(msg.message as Record<string, unknown>);
@@ -7706,9 +8066,11 @@ export class BaileysManager {
       );
     }
 
-    if (beforeText === null || beforeText === newText) {
+    if (beforeText !== null && beforeText === newText) {
       return;
     }
+    const displayBeforeText =
+      beforeText ?? '(Original message unavailable — sent before PHANTOM captured it)';
 
     const isGroup = chatJid.endsWith('@g.us');
     if (isGroup) {
@@ -7756,7 +8118,7 @@ export class BaileysManager {
       senderUsername: senderInfo.username,
       isGroup,
       groupName,
-      beforeText,
+      beforeText: displayBeforeText,
       afterText: newText,
       sentAtLabel,
       editedAtLabel,
@@ -7778,7 +8140,7 @@ export class BaileysManager {
         senderName: senderInfo.displayName,
         senderPhone: senderInfo.phoneDisplay,
         senderJid,
-        beforeText,
+        beforeText: displayBeforeText,
         afterText: newText,
         dmStatus: 'skipped',
         dmError: 'Owner Self DM JID unavailable.',
@@ -7804,7 +8166,7 @@ export class BaileysManager {
         senderName: senderInfo.displayName,
         senderPhone: senderInfo.phoneDisplay,
         senderJid,
-        beforeText,
+        beforeText: displayBeforeText,
         afterText: newText,
         dmStatus: 'sent',
         status: 'recovered',
@@ -7818,7 +8180,7 @@ export class BaileysManager {
         senderName: senderInfo.displayName,
         senderPhone: senderInfo.phoneDisplay,
         senderJid,
-        beforeText,
+        beforeText: displayBeforeText,
         afterText: newText,
         dmStatus: 'failed',
         dmError,

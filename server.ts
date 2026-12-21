@@ -1758,6 +1758,38 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/whatsapp/status-automation/hidden/refresh', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.scanHiddenStatuses(true);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to scan hidden WhatsApp statuses.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/status-automation/hidden/exemption', async (req, res) => {
+    if (typeof req.body?.jid !== 'string' || typeof req.body?.exempted !== 'boolean') {
+      res.status(400).json({ error: 'Provide a valid contact jid and boolean exempted flag.' });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.setHiddenStatusExemption(req.body.jid, req.body.exempted);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update hidden status exemption.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/auto-reply/enabled', async (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') {
       res.status(400).json({ error: 'Provide a boolean enabled flag.' });

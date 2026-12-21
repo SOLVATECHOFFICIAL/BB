@@ -115,3 +115,194 @@ export function prunePendingStatuses(
   }
   return kept;
 }
+
+export const MAX_HIDDEN_STATUS_EXEMPTIONS = 500;
+
+export interface HiddenStatusContact {
+  jid: string;
+  phoneJid?: string;
+  lidJid?: string;
+  displayName: string;
+  phoneDisplay?: string;
+  exempted: boolean;
+}
+
+export interface HiddenStatusState {
+  scanning: boolean;
+  lastScannedAt: string | null;
+  scanError: string | null;
+  contacts: HiddenStatusContact[];
+  exemptedJids: string[];
+  totalHiddenCount: number;
+  blockedCount: number;
+  exemptedCount: number;
+}
+
+export const DEFAULT_HIDDEN_STATUS_STATE: HiddenStatusState = {
+  scanning: false,
+  lastScannedAt: null,
+  scanError: null,
+  contacts: [],
+  exemptedJids: [],
+  totalHiddenCount: 0,
+  blockedCount: 0,
+  exemptedCount: 0,
+};
+
+export function normalizeStatusContactJid(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !trimmed.includes('@')) return null;
+  const [userRaw, domainRaw] = trimmed.split('@');
+  const user = userRaw.split(':')[0].trim();
+  const domain = domainRaw.trim().toLowerCase();
+  if (!user || !domain) return null;
+  if (domain === 'g.us' || domain === 'broadcast' || domain === 'newsletter') return null;
+  return `${user}@${domain}`;
+}
+
+export function sanitizeExemptedHiddenJids(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const norm = normalizeStatusContactJid(typeof item === 'string' ? item : null);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+    if (out.length >= MAX_HIDDEN_STATUS_EXEMPTIONS) break;
+  }
+  return out;
+}
+
+export interface UserStatusMuteMutationLike {
+  operation?: number | string | null;
+  index?: Array<unknown> | null;
+  syncAction?: {
+    index?: Array<unknown> | null;
+    value?: {
+      userStatusMuteAction?: { muted?: boolean | null } | null;
+    } | null;
+  } | null;
+}
+
+/**
+ * Extracts currently hidden/muted WhatsApp status contact JIDs from `regular_low`
+ * app-state sync mutations (`SyncActionValue.userStatusMuteAction`).
+ */
+export function extractUserStatusMuteJidsFromMutations(
+  mutations: UserStatusMuteMutationLike[]
+): Set<string> {
+  const hidden = new Set<string>();
+  for (const mutation of mutations) {
+    const action = mutation?.syncAction?.value?.userStatusMuteAction;
+    const rawIndex = Array.isArray(mutation?.syncAction?.index)
+      ? mutation.syncAction.index
+      : Array.isArray(mutation?.index)
+        ? mutation.index
+        : null;
+    if (!action && rawIndex?.[0] !== 'user_status_mute') continue;
+
+    const rawJid = typeof rawIndex?.[1] === 'string' ? rawIndex[1] : null;
+    const normJid = normalizeStatusContactJid(rawJid);
+    if (!normJid) continue;
+
+    // SyncdOperation.REMOVE is 1 in WAProto
+    const isRemove = mutation?.operation === 1 || mutation?.operation === 'REMOVE';
+    if (isRemove || action?.muted === false) {
+      hidden.delete(normJid);
+    } else if (action?.muted === true) {
+      hidden.add(normJid);
+    }
+  }
+  return hidden;
+}
+
+export function isPosterHiddenFromAutomation(params: {
+  candidateJids: Array<string | null | undefined>;
+  whatsappHiddenJids: ReadonlySet<string>;
+  exemptedJids: ReadonlySet<string>;
+}): boolean {
+  const normalizedCandidates = params.candidateJids
+    .map((j) => normalizeStatusContactJid(j))
+    .filter((j): j is string => Boolean(j));
+  if (normalizedCandidates.length === 0) return false;
+
+  const isHiddenInWhatsApp = normalizedCandidates.some((jid) =>
+    params.whatsappHiddenJids.has(jid)
+  );
+  if (!isHiddenInWhatsApp) return false;
+
+  const isExempted = normalizedCandidates.some((jid) =>
+    params.exemptedJids.has(jid)
+  );
+  return !isExempted;
+}
+
+export function validateHiddenStatusExemptionUpdate(params: {
+  targetJid: string;
+  aliases?: Array<string | null | undefined>;
+  exempted: boolean;
+  whatsappHiddenJids: ReadonlySet<string>;
+  currentExemptedJids: ReadonlySet<string>;
+}): { ok: true; canonicalJid: string } | { ok: false; error: string } {
+  const canonicalJid = normalizeStatusContactJid(params.targetJid);
+  if (!canonicalJid) {
+    return { ok: false, error: 'Invalid WhatsApp contact JID.' };
+  }
+  const candidates = [
+    canonicalJid,
+    ...(params.aliases ?? [])
+      .map((a) => normalizeStatusContactJid(a))
+      .filter((a): a is string => Boolean(a)),
+  ];
+  const isRealHidden = candidates.some((j) => params.whatsappHiddenJids.has(j));
+  const isAlreadyExempt = candidates.some((j) => params.currentExemptedJids.has(j));
+
+  if (params.exempted) {
+    if (!isRealHidden) {
+      return {
+        ok: false,
+        error:
+          'Only contacts hidden on WhatsApp can be exempted. Hide this contact on WhatsApp first, then tap Refresh.',
+      };
+    }
+    return { ok: true, canonicalJid };
+  }
+
+  // Returning to hidden is only permitted for real WhatsApp-hidden contacts or previously exempted ones
+  if (!isRealHidden && !isAlreadyExempt) {
+    return {
+      ok: false,
+      error:
+        'Normal contacts cannot be hidden from the bot. Hide this contact in WhatsApp, then tap Refresh.',
+    };
+  }
+  return { ok: true, canonicalJid };
+}
+
+export function buildHiddenStatusStateSummary(params: {
+  contacts: HiddenStatusContact[];
+  exemptedJids: string[];
+  scanning: boolean;
+  lastScannedAt: string | null;
+  scanError: string | null;
+}): HiddenStatusState {
+  const sorted = [...params.contacts].sort((a, b) => {
+    if (a.exempted !== b.exempted) return a.exempted ? 1 : -1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+  const exemptedCount = sorted.filter((c) => c.exempted).length;
+  const totalHiddenCount = sorted.length;
+  return {
+    scanning: params.scanning,
+    lastScannedAt: params.lastScannedAt,
+    scanError: params.scanError,
+    contacts: sorted,
+    exemptedJids: [...params.exemptedJids],
+    totalHiddenCount,
+    blockedCount: Math.max(0, totalHiddenCount - exemptedCount),
+    exemptedCount,
+  };
+}
+

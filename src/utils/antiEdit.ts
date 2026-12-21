@@ -68,13 +68,42 @@ export function extractEditedMessageText(
   return null;
 }
 
+function peelNonEditWrappers(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): Record<string, unknown> | null {
+  if (!message || depth > 6) return null;
+  const nonEditWrappers = [
+    'deviceSentMessage',
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'documentWithCaptionMessage',
+    'associatedChildMessage',
+    'groupStatusMessage',
+    'groupStatusMessageV2',
+    'botInvokeMessage',
+  ];
+  for (const key of nonEditWrappers) {
+    const inner = message[key] as { message?: Record<string, unknown> } | undefined;
+    if (inner?.message && typeof inner.message === 'object') {
+      return peelNonEditWrappers(inner.message, depth + 1);
+    }
+  }
+  return message;
+}
+
 export function extractMessageEditEvent(
-  rawMessage: Record<string, unknown> | null | undefined
+  rawMessage: Record<string, unknown> | null | undefined,
+  fallbackKey?: { id?: string | null; remoteJid?: string | null; participant?: string | null }
 ): ExtractedEditEvent | null {
   if (!rawMessage) return null;
-  const unwrapped = unwrapContainer(rawMessage) ?? rawMessage;
+  const unwrapped = peelNonEditWrappers(rawMessage) ?? rawMessage;
 
   let protoMsg = unwrapped.protocolMessage as Record<string, unknown> | undefined;
+  let directEditedPayload: Record<string, unknown> | null = null;
+
   if (!protoMsg && unwrapped.editedMessage && typeof unwrapped.editedMessage === 'object') {
     const editedWrap = unwrapped.editedMessage as { message?: Record<string, unknown> };
     const editedInner = editedWrap.message
@@ -82,34 +111,77 @@ export function extractMessageEditEvent(
       : null;
     if (editedInner?.protocolMessage && typeof editedInner.protocolMessage === 'object') {
       protoMsg = editedInner.protocolMessage as Record<string, unknown>;
+    } else if (editedInner) {
+      // Baileys 7 emits messages.update with `{ editedMessage: { message: <innerContent> } }`
+      directEditedPayload = editedInner;
     }
   }
 
-  if (!protoMsg) return null;
-  if (protoMsg.type !== MESSAGE_EDIT_TYPE && protoMsg.type !== 'MESSAGE_EDIT') {
-    return null;
+  if (protoMsg) {
+    if (protoMsg.type !== MESSAGE_EDIT_TYPE && protoMsg.type !== 'MESSAGE_EDIT') {
+      return null;
+    }
+
+    const key = protoMsg.key as
+      | { id?: string; remoteJid?: string; participant?: string }
+      | undefined;
+    const targetId =
+      (typeof key?.id === 'string' && key.id) ||
+      (typeof fallbackKey?.id === 'string' && fallbackKey.id) ||
+      null;
+    const newMessage =
+      protoMsg.editedMessage && typeof protoMsg.editedMessage === 'object'
+        ? (protoMsg.editedMessage as Record<string, unknown>)
+        : null;
+    if (!targetId || !newMessage) return null;
+
+    const newText = extractEditedMessageText(newMessage);
+    if (newText === null) return null;
+
+    const remoteJid =
+      (typeof key?.remoteJid === 'string' && key.remoteJid) ||
+      (typeof fallbackKey?.remoteJid === 'string' && fallbackKey.remoteJid) ||
+      undefined;
+    const participant =
+      (typeof key?.participant === 'string' && key.participant) ||
+      (typeof fallbackKey?.participant === 'string' && fallbackKey.participant) ||
+      undefined;
+
+    return {
+      targetId,
+      ...(remoteJid ? { remoteJid } : {}),
+      ...(participant ? { participant } : {}),
+      newText,
+      newMessage,
+    };
   }
 
-  const key = protoMsg.key as
-    | { id?: string; remoteJid?: string; participant?: string }
-    | undefined;
-  const targetId = typeof key?.id === 'string' && key.id ? key.id : null;
-  const newMessage =
-    protoMsg.editedMessage && typeof protoMsg.editedMessage === 'object'
-      ? (protoMsg.editedMessage as Record<string, unknown>)
-      : null;
-  if (!targetId || !newMessage) return null;
+  if (directEditedPayload) {
+    const targetId =
+      typeof fallbackKey?.id === 'string' && fallbackKey.id ? fallbackKey.id : null;
+    if (!targetId) return null;
+    const newText = extractEditedMessageText(directEditedPayload);
+    if (newText === null) return null;
 
-  const newText = extractEditedMessageText(newMessage);
-  if (newText === null) return null;
+    const remoteJid =
+      typeof fallbackKey?.remoteJid === 'string' && fallbackKey.remoteJid
+        ? fallbackKey.remoteJid
+        : undefined;
+    const participant =
+      typeof fallbackKey?.participant === 'string' && fallbackKey.participant
+        ? fallbackKey.participant
+        : undefined;
 
-  return {
-    targetId,
-    ...(typeof key?.remoteJid === 'string' ? { remoteJid: key.remoteJid } : {}),
-    ...(typeof key?.participant === 'string' ? { participant: key.participant } : {}),
-    newText,
-    newMessage,
-  };
+    return {
+      targetId,
+      ...(remoteJid ? { remoteJid } : {}),
+      ...(participant ? { participant } : {}),
+      newText,
+      newMessage: directEditedPayload,
+    };
+  }
+
+  return null;
 }
 
 export function buildAntiEditReport(params: {

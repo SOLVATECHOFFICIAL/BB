@@ -31,6 +31,7 @@ import {
 } from './utils/subscription';
 import { type AutoReactMode } from './utils/autoReact';
 import {
+  DEFAULT_HIDDEN_STATUS_STATE,
   DEFAULT_PENDING_STATUS_PROGRESS,
   DEFAULT_STATUS_AUTOMATION_CONFIG,
   type StatusAutomationConfig,
@@ -93,6 +94,7 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   antiEditLogs: [],
   statusAutomationConfig: DEFAULT_STATUS_AUTOMATION_CONFIG,
   statusAutomationLogs: [],
+  statusHiddenState: DEFAULT_HIDDEN_STATUS_STATE,
   pendingStatuses: [],
   pendingStatusProcessing: { ...DEFAULT_PENDING_STATUS_PROGRESS },
   autoReplyConfig: { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] },
@@ -1308,6 +1310,56 @@ export default function App() {
     []
   );
 
+  const handleRefreshHiddenStatuses = useCallback(async () => {
+    setWhatsappActionError(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/status-automation/hidden/refresh', {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to scan hidden statuses.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while scanning hidden statuses.');
+    }
+  }, []);
+
+  const handleSetHiddenStatusExemption = useCallback(
+    async (jid: string, exempted: boolean): Promise<string | null> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/status-automation/hidden/exemption', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, exempted }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg =
+            typeof data?.error === 'string' && data.error
+              ? data.error
+              : 'Failed to update hidden status exemption.';
+          setWhatsappActionError(msg);
+          return msg;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return null;
+      } catch {
+        setServerOnline(false);
+        const msg = 'Network error while updating hidden status exemption.';
+        setWhatsappActionError(msg);
+        return msg;
+      }
+    },
+    []
+  );
+
   const handleUpdateAutoReplyEnabled = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
@@ -2044,6 +2096,7 @@ export default function App() {
               antiEditLogs={whatsappState.antiEditLogs}
               statusAutomationConfig={whatsappState.statusAutomationConfig}
               statusAutomationLogs={whatsappState.statusAutomationLogs}
+              statusHiddenState={whatsappState.statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE}
               pendingStatuses={whatsappState.pendingStatuses}
               pendingStatusProcessing={whatsappState.pendingStatusProcessing}
               autoReplyConfig={whatsappState.autoReplyConfig}
@@ -2063,6 +2116,8 @@ export default function App() {
               onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
               onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
+              onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
+              onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
               onProcessPendingStatuses={handleProcessPendingStatuses}
               onStopPendingStatuses={handleStopPendingStatuses}
               onClearPendingStatuses={handleClearPendingStatuses}

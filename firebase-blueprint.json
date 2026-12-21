@@ -336,6 +336,7 @@
         "antiEditDirectEnabled": { "type": "boolean" },
         "autoReactEmojis": { "type": "array" },
         "statusAutomationConfig": { "type": "object" },
+        "statusHiddenExemptions": { "type": "array" },
         "autoReplyConfig": { "type": "object" },
         "greetingsMasterEnabled": { "type": "boolean" },
         "offlineBackupConfig": { "type": "object" },

@@ -4,6 +4,7 @@ import {
   BellOff,
   CalendarClock,
   Eye,
+  EyeOff,
   Heart,
   History,
   Info,
@@ -13,6 +14,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Search,
   Shield,
   ShieldAlert,
   Square,
@@ -30,6 +32,8 @@ import {
   type AntiEditLogEntry,
 } from '../utils/antiEdit';
 import {
+  DEFAULT_HIDDEN_STATUS_STATE,
+  type HiddenStatusState,
   type PendingStatusItem,
   type PendingStatusProgress,
   type StatusAutomationConfig,
@@ -97,6 +101,7 @@ interface AutomationTabViewProps {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
+  statusHiddenState: HiddenStatusState;
   pendingStatuses: PendingStatusItem[];
   pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
@@ -116,6 +121,8 @@ interface AutomationTabViewProps {
   onUpdateAntiDeleteDirect: (enabled: boolean) => void;
   onUpdateAntiEditDirect: (enabled: boolean) => void;
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
+  onRefreshHiddenStatuses: () => Promise<void>;
+  onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
   onProcessPendingStatuses: (autoLike: boolean) => Promise<void>;
   onStopPendingStatuses: () => Promise<void>;
   onClearPendingStatuses: () => Promise<void>;
@@ -183,6 +190,7 @@ export function AutomationTabView({
   antiEditLogs,
   statusAutomationConfig,
   statusAutomationLogs,
+  statusHiddenState,
   pendingStatuses,
   pendingStatusProcessing,
   autoReplyConfig,
@@ -202,6 +210,8 @@ export function AutomationTabView({
   onUpdateAntiDeleteDirect,
   onUpdateAntiEditDirect,
   onUpdateStatusAutomation,
+  onRefreshHiddenStatuses,
+  onSetHiddenStatusExemption,
   onProcessPendingStatuses,
   onStopPendingStatuses,
   onClearPendingStatuses,
@@ -226,6 +236,21 @@ export function AutomationTabView({
   );
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
+  const [hiddenModalOpen, setHiddenModalOpen] = useState(false);
+  const [hiddenSearch, setHiddenSearch] = useState('');
+  const [hiddenBusyJid, setHiddenBusyJid] = useState<string | null>(null);
+  const [hiddenActionError, setHiddenActionError] = useState<string | null>(null);
+  const hiddenState = statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE;
+  const filteredHiddenContacts = useMemo(() => {
+    const q = hiddenSearch.trim().toLowerCase();
+    if (!q) return hiddenState.contacts;
+    return hiddenState.contacts.filter(
+      (c) =>
+        c.displayName.toLowerCase().includes(q) ||
+        c.jid.toLowerCase().includes(q) ||
+        (c.phoneDisplay ?? '').toLowerCase().includes(q)
+    );
+  }, [hiddenState.contacts, hiddenSearch]);
   const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
   const warningHistory = useMemo(
     () => normalizeWarningHistory(groupSecurityConfig.warningHistory),
@@ -649,6 +674,182 @@ export function AutomationTabView({
         </div>
       )}
 
+      {/* Hidden (Muted) WhatsApp Statuses Modal */}
+      {hiddenModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Hidden WhatsApp Statuses"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl max-h-[88vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
+                  <EyeOff className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+                  Hidden Statuses
+                </h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Contacts muted/hidden inside WhatsApp. PHANTOM skips them unless exempted here.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setHiddenActionError(null);
+                  setHiddenModalOpen(false);
+                }}
+                className="px-2.5 py-1 text-xs rounded-lg bg-[#181824] text-zinc-300 hover:text-white shrink-0"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 text-center shrink-0">
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2.5">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Hidden on WA</p>
+                <p className="text-lg font-semibold text-zinc-100 tabular-nums">
+                  {hiddenState.totalHiddenCount}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2.5">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Skipped</p>
+                <p className="text-lg font-semibold text-rose-300 tabular-nums">
+                  {hiddenState.blockedCount}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] p-2.5">
+                <p className="text-[10px] font-mono text-zinc-500 uppercase">Exempted</p>
+                <p className="text-lg font-semibold text-[#A78BFA] tabular-nums">
+                  {hiddenState.exemptedCount}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] px-3 py-2 text-[11px] text-zinc-400 leading-relaxed shrink-0">
+              <strong className="text-zinc-200">One-way rule:</strong> Normal contacts cannot be hidden from the website. Hide someone in WhatsApp first, then tap <strong className="text-zinc-200">Refresh</strong>. Exempted contacts stay hidden on WhatsApp while PHANTOM views &amp; likes their status, and exemptions persist in Firebase across disconnects.
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="relative flex-1">
+                <Search
+                  className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={hiddenSearch}
+                  onChange={(e) => setHiddenSearch(e.target.value)}
+                  placeholder="Search hidden contacts..."
+                  className="w-full min-h-[36px] pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={!connected || hiddenState.scanning}
+                onClick={() => {
+                  setHiddenActionError(null);
+                  void onRefreshHiddenStatuses();
+                }}
+                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-45 disabled:cursor-not-allowed text-[#C4B5FD] border border-white/[0.12] shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${hiddenState.scanning ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {hiddenState.scanning ? 'Scanning' : 'Refresh'}
+              </button>
+            </div>
+
+            {(hiddenState.scanError || hiddenActionError) && (
+              <div className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3 py-2 text-xs text-rose-200 shrink-0">
+                {hiddenActionError || hiddenState.scanError}
+              </div>
+            )}
+
+            <div className="flex-1 min-h-[140px] max-h-72 overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.08]">
+              {filteredHiddenContacts.length === 0 ? (
+                <div className="px-4 py-8 text-center text-xs text-zinc-500 space-y-1">
+                  <p>
+                    {hiddenState.scanning
+                      ? 'Scanning your real WhatsApp hidden status list...'
+                      : hiddenState.totalHiddenCount === 0
+                        ? connected
+                          ? 'No hidden/muted WhatsApp statuses found yet. Tap Refresh to re-scan.'
+                          : 'Connect WhatsApp to scan your hidden statuses.'
+                        : 'No hidden contacts match your search.'}
+                  </p>
+                </div>
+              ) : (
+                filteredHiddenContacts.map((contact) => {
+                  const busy = hiddenBusyJid === contact.jid;
+                  return (
+                    <div
+                      key={contact.jid}
+                      className="px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <p className="text-xs font-medium text-zinc-100 truncate">
+                            {contact.displayName}
+                          </p>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${
+                              contact.exempted
+                                ? 'bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35'
+                                : 'bg-zinc-800 text-zinc-400 border border-white/[0.08]'
+                            }`}
+                          >
+                            {contact.exempted ? 'Exempted' : 'Skipped'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                          {contact.phoneDisplay || contact.jid}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={async () => {
+                          setHiddenActionError(null);
+                          setHiddenBusyJid(contact.jid);
+                          try {
+                            const err = await onSetHiddenStatusExemption(
+                              contact.jid,
+                              !contact.exempted
+                            );
+                            if (err) setHiddenActionError(err);
+                          } finally {
+                            setHiddenBusyJid(null);
+                          }
+                        }}
+                        className={`min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
+                          contact.exempted
+                            ? 'bg-[#181824] hover:bg-[#222233] text-zinc-300 border border-white/[0.12]'
+                            : 'bg-[#8B5CF6] hover:bg-[#7C3AED] text-white'
+                        }`}
+                      >
+                        {busy
+                          ? 'Saving...'
+                          : contact.exempted
+                            ? 'Return to Hidden'
+                            : 'Exempt'}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {hiddenState.lastScannedAt && (
+              <p className="text-[10px] font-mono text-zinc-500 text-right shrink-0">
+                Last scanned: {formatShortTime(hiddenState.lastScannedAt)}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Sub-Tab: Anti Protection & Unified Moderation */}
       {subTab === 'protections' && (
         <div className="space-y-4">
@@ -825,6 +1026,44 @@ export function AutomationTabView({
                 </div>
                 <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 tabular-nums shrink-0">
                   {pendingStatuses.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setHiddenActionError(null);
+                  setHiddenModalOpen(true);
+                }}
+                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <EyeOff className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-zinc-200">
+                      Hidden Statuses
+                    </p>
+                    <p className="text-[11px] text-zinc-500 truncate">
+                      {hiddenState.scanning
+                        ? 'Scanning WhatsApp hidden status list...'
+                        : hiddenState.scanError
+                          ? 'Scan error — tap to inspect or retry'
+                          : hiddenState.totalHiddenCount > 0
+                            ? `${hiddenState.blockedCount} skipped · ${hiddenState.exemptedCount} exempted`
+                            : 'Protected muted statuses synced from WhatsApp'}
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-md text-xs font-mono font-semibold tabular-nums shrink-0 ${
+                    hiddenState.blockedCount > 0
+                      ? 'bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35'
+                      : 'bg-zinc-800/80 text-zinc-300 border border-white/[0.1]'
+                  }`}
+                >
+                  {hiddenState.exemptedCount > 0
+                    ? `${hiddenState.blockedCount} · ${hiddenState.exemptedCount} ex`
+                    : hiddenState.totalHiddenCount}
                 </span>
               </button>
             </section>
