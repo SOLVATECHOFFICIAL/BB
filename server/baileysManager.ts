@@ -587,6 +587,9 @@ export function formatWhatsAppPairingError(code: string, text: string): string {
   if (normalizedCode === '405' || normalizedCode === '406') {
     return 'WhatsApp blocked this pairing attempt. Wait a moment and try again or use QR Code.';
   }
+  if (normalizedCode === '408' || normalizedText.includes('timed out')) {
+    return 'WhatsApp servers took too long to respond. Wait a moment and try again.';
+  }
   return `WhatsApp rejected the pairing request (${normalizedCode || 'server error'}${text ? `: ${text}` : ''}).`;
 }
 
@@ -4872,7 +4875,27 @@ export class BaileysManager {
     this.emitState();
 
     try {
-      const participating = await sock.groupFetchAllParticipating();
+      let participating: Awaited<ReturnType<WASocket['groupFetchAllParticipating']>>;
+      try {
+        participating = await sock.groupFetchAllParticipating();
+      } catch (firstErr) {
+        const firstCode = (firstErr as { output?: { statusCode?: number } } | undefined)?.output
+          ?.statusCode;
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        const isTimeout =
+          firstCode === DisconnectReason.timedOut ||
+          firstCode === 408 ||
+          /timed out waiting for response to query/i.test(firstMsg);
+        if (isTimeout && this.sock === sock && this.isSocketLive()) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (this.sock !== sock || !this.isSocketLive()) {
+            return this.getSnapshot();
+          }
+          participating = await sock.groupFetchAllParticipating();
+        } else {
+          throw firstErr;
+        }
+      }
       const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
       const ownerLidJid = normalizeOwnerDmJid(
         (sock.user as { lid?: string } | undefined)?.lid
@@ -5045,6 +5068,14 @@ export class BaileysManager {
 
       this.groups = list;
       this.groupsLastUpdatedAt = new Date().toISOString();
+      if (
+        this.lastError &&
+        /timed out waiting for response to query|temporary whatsapp sync error while loading groups/i.test(
+          this.lastError
+        )
+      ) {
+        this.lastError = null;
+      }
       void this.persistGroupParticipantsSnapshot();
     } catch (err) {
       const errStatusCode = (err as { output?: { statusCode?: number }; data?: number } | undefined)
@@ -5054,6 +5085,10 @@ export class BaileysManager {
         errStatusCode === DisconnectReason.loggedOut ||
         errStatusCode === 401 ||
         /logged out|connection closed.*401|not authorized/i.test(errMsg);
+      const isQueryTimeout =
+        errStatusCode === DisconnectReason.timedOut ||
+        errStatusCode === 408 ||
+        /timed out waiting for response to query/i.test(errMsg);
       if (looksUnlinked) {
         this.groupFetchAuthFailCount += 1;
         this.lastError =
@@ -5062,6 +5097,18 @@ export class BaileysManager {
         this.disconnectReason = errMsg;
         // Never permanently revoke a session or mark removedFromPhone from a group fetch error;
         // only WhatsApp's authoritative HTTP 401 loggedOut connection close event may revoke keys.
+      } else if (isQueryTimeout) {
+        console.warn('[PHANTOM][groups] group sync query timed out; keeping bot live and retrying:', {
+          uid: this.ownerUid,
+          cachedGroups: this.groups.length,
+          error: errMsg,
+        });
+        if (this.isSocketLive()) {
+          // Bot is still connected — do not flash a false connection error popup for a slow group list query.
+          this.scheduleGroupRefresh(15_000);
+        } else {
+          this.lastError = 'WhatsApp servers took too long to respond while syncing groups. Retrying automatically...';
+        }
       } else {
         this.lastError = errMsg;
       }

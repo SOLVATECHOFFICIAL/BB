@@ -74,11 +74,17 @@ export function PairTabView({
       lastPoppedErrorRef.current = null;
       return;
     }
+    const isTransientLiveTimeout =
+      isReallyConnected &&
+      /timed out waiting for response to query/i.test(state.lastError);
+    if (isTransientLiveTimeout) {
+      return;
+    }
     if (lastPoppedErrorRef.current !== state.lastError) {
       lastPoppedErrorRef.current = state.lastError;
       showErrorPopup(state.lastError, 'WhatsApp Connection Error');
     }
-  }, [state.lastError]);
+  }, [state.lastError, isReallyConnected]);
 
   const isConfirmedPhoneUnlink =
     state.failureCategory === 'auth_revoked' &&
