@@ -124,6 +124,8 @@ export interface HiddenStatusContact {
   lidJid?: string;
   displayName: string;
   phoneDisplay?: string;
+  hasSavedName?: boolean;
+  hasActiveStatus?: boolean;
   exempted: boolean;
 }
 
@@ -134,6 +136,7 @@ export interface HiddenStatusState {
   contacts: HiddenStatusContact[];
   exemptedJids: string[];
   totalHiddenCount: number;
+  activeStatusCount?: number;
   blockedCount: number;
   exemptedCount: number;
 }
@@ -145,6 +148,7 @@ export const DEFAULT_HIDDEN_STATUS_STATE: HiddenStatusState = {
   contacts: [],
   exemptedJids: [],
   totalHiddenCount: 0,
+  activeStatusCount: 0,
   blockedCount: 0,
   exemptedCount: 0,
 };
@@ -185,6 +189,14 @@ export const HIDDEN_STATUS_APP_STATE_COLLECTIONS = [
   'regular',
 ] as const;
 
+export interface SyncedContactRecord {
+  id?: string;
+  lid?: string;
+  phoneNumber?: string;
+  name?: string;
+  username?: string;
+}
+
 export interface UserStatusMuteMutationLike {
   operation?: number | string | null;
   index?: Array<unknown> | null;
@@ -192,6 +204,18 @@ export interface UserStatusMuteMutationLike {
     index?: Array<unknown> | Uint8Array | string | null;
     value?: {
       userStatusMuteAction?: { muted?: boolean | null } | null;
+      contactAction?: {
+        fullName?: string | null;
+        firstName?: string | null;
+        username?: string | null;
+        lidJid?: string | null;
+        pnJid?: string | null;
+      } | null;
+      lidContactAction?: {
+        fullName?: string | null;
+        firstName?: string | null;
+        username?: string | null;
+      } | null;
     } | null;
   } | null;
 }
@@ -252,6 +276,63 @@ export function extractUserStatusMuteJidsFromMutations(
     }
   }
   return hidden;
+}
+
+/**
+ * Extracts saved WhatsApp address-book contact names and LID↔PN mappings from
+ * `contactAction` (`critical_unblock_low`) and `lidContactAction` app-state sync mutations.
+ */
+export function extractContactRecordsFromMutations(
+  mutations: UserStatusMuteMutationLike[]
+): SyncedContactRecord[] {
+  const out: SyncedContactRecord[] = [];
+  const cleanStr = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const t = v.trim();
+    return t.length > 0 ? t : undefined;
+  };
+
+  for (const mutation of mutations) {
+    const isRemove = mutation?.operation === 1 || mutation?.operation === 'REMOVE';
+    if (isRemove) continue;
+
+    const value = mutation?.syncAction?.value;
+    if (!value) continue;
+    const parts = parseMutationIndexParts(mutation);
+    const id = normalizeStatusContactJid(typeof parts?.[1] === 'string' ? parts[1] : null);
+
+    if (value.contactAction) {
+      const ca = value.contactAction;
+      const lid = normalizeStatusContactJid(ca.lidJid);
+      const pn =
+        (id && id.endsWith('@s.whatsapp.net') ? id : null) ||
+        normalizeStatusContactJid(ca.pnJid);
+      const name = cleanStr(ca.fullName) || cleanStr(ca.firstName);
+      const username = cleanStr(ca.username);
+      if (id || lid || pn) {
+        out.push({
+          ...(id ? { id } : {}),
+          ...(lid ? { lid } : {}),
+          ...(pn ? { phoneNumber: pn } : {}),
+          ...(name ? { name } : {}),
+          ...(username ? { username } : {}),
+        });
+      }
+    }
+
+    if (value.lidContactAction && id) {
+      const lca = value.lidContactAction;
+      const name = cleanStr(lca.fullName) || cleanStr(lca.firstName);
+      const username = cleanStr(lca.username);
+      out.push({
+        id,
+        ...(id.endsWith('@lid') ? { lid: id } : {}),
+        ...(name ? { name } : {}),
+        ...(username ? { username } : {}),
+      });
+    }
+  }
+  return out;
 }
 
 export function isPosterHiddenFromAutomation(params: {
@@ -326,9 +407,16 @@ export function buildHiddenStatusStateSummary(params: {
 }): HiddenStatusState {
   const sorted = [...params.contacts].sort((a, b) => {
     if (a.exempted !== b.exempted) return a.exempted ? 1 : -1;
+    const aActive = Boolean(a.hasActiveStatus);
+    const bActive = Boolean(b.hasActiveStatus);
+    if (aActive !== bActive) return aActive ? -1 : 1;
+    const aNamed = a.hasSavedName !== false;
+    const bNamed = b.hasSavedName !== false;
+    if (aNamed !== bNamed) return aNamed ? -1 : 1;
     return a.displayName.localeCompare(b.displayName);
   });
   const exemptedCount = sorted.filter((c) => c.exempted).length;
+  const activeStatusCount = sorted.filter((c) => c.hasActiveStatus).length;
   const totalHiddenCount = sorted.length;
   return {
     scanning: params.scanning,
@@ -337,6 +425,7 @@ export function buildHiddenStatusStateSummary(params: {
     contacts: sorted,
     exemptedJids: [...params.exemptedJids],
     totalHiddenCount,
+    activeStatusCount,
     blockedCount: Math.max(0, totalHiddenCount - exemptedCount),
     exemptedCount,
   };

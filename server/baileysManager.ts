@@ -130,6 +130,7 @@ import {
   type StatusAutomationLogEntry,
   type UserStatusMuteMutationLike,
   buildHiddenStatusStateSummary,
+  extractContactRecordsFromMutations,
   extractUserStatusMuteJidsFromMutations,
   isPendingStatusExpired,
   isPosterHiddenFromAutomation,
@@ -758,6 +759,7 @@ export class BaileysManager {
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
   private statusHiddenJids = new Set<string>();
   private statusHiddenExemptedJids = new Set<string>();
+  private statusHiddenLastSeenAtMs = new Map<string, number>();
   private statusHiddenState: HiddenStatusState = { ...DEFAULT_HIDDEN_STATUS_STATE };
   private statusHiddenScanPromise: Promise<void> | null = null;
   private authKeys: AuthenticationState['keys'] | null = null;
@@ -6493,34 +6495,106 @@ export class BaileysManager {
     });
   }
 
+  private mergeContactEntriesForAliases(aliases: string[]): ContactDirectoryEntry | null {
+    let name: string | undefined;
+    let verifiedName: string | undefined;
+    let notify: string | undefined;
+    let username: string | undefined;
+    let phoneNumber: string | undefined;
+    let lid: string | undefined;
+    let found = false;
+
+    for (const alias of aliases) {
+      const entry = this.contactDirectory.get(alias);
+      if (!entry) continue;
+      found = true;
+      if (!name && entry.name) name = entry.name;
+      if (!verifiedName && entry.verifiedName) verifiedName = entry.verifiedName;
+      if (!notify && entry.notify) notify = entry.notify;
+      if (!username && entry.username) username = entry.username;
+      if (!phoneNumber && entry.phoneNumber) phoneNumber = entry.phoneNumber;
+      if (!lid && entry.lid) lid = entry.lid;
+    }
+
+    if (!found) return null;
+    return {
+      ...(name ? { name } : {}),
+      ...(verifiedName ? { verifiedName } : {}),
+      ...(notify ? { notify } : {}),
+      ...(username ? { username } : {}),
+      ...(phoneNumber ? { phoneNumber } : {}),
+      ...(lid ? { lid } : {}),
+    };
+  }
+
+  private recordHiddenStatusActivity(posterJid: string, posterPn?: string | null): void {
+    const now = Date.now();
+    for (const alias of this.getContactAliases(posterJid, posterPn)) {
+      this.statusHiddenLastSeenAtMs.set(alias, now);
+    }
+    if (this.statusHiddenLastSeenAtMs.size > 1000) {
+      const cutoff = now - STATUS_EXPIRY_MS;
+      for (const [k, ts] of this.statusHiddenLastSeenAtMs.entries()) {
+        if (ts < cutoff) this.statusHiddenLastSeenAtMs.delete(k);
+      }
+    }
+  }
+
   private rebuildHiddenStatusState(
     overrides?: Partial<Pick<HiddenStatusState, 'scanning' | 'lastScannedAt' | 'scanError'>>
   ): void {
     const contacts: HiddenStatusContact[] = [];
     const seen = new Set<string>();
+    const now = Date.now();
 
     for (const rawJid of this.statusHiddenJids) {
       const norm = normalizeStatusContactJid(rawJid);
       if (!norm || seen.has(norm)) continue;
-      seen.add(norm);
 
       const aliases = this.getContactAliases(norm);
+      if (aliases.some((a) => seen.has(a))) continue;
+      // Mark ALL PN/LID aliases as seen so the same contact never appears twice
+      for (const a of aliases) seen.add(a);
+
       const phoneJid = aliases.find((a) => a.endsWith('@s.whatsapp.net'));
       const lidJid = aliases.find((a) => a.endsWith('@lid'));
-      const contact = this.lookupContactForSender(norm, phoneJid ?? null);
+      const contact =
+        this.mergeContactEntriesForAliases(aliases) ??
+        this.lookupContactForSender(norm, phoneJid ?? null);
       const display = resolveSenderDisplay({
         contact,
         participantPn: phoneJid ?? null,
-        senderJid: norm,
+        senderJid: phoneJid ?? null,
+      });
+
+      const hasSavedName = Boolean(
+        contact?.name?.trim() ||
+          contact?.verifiedName?.trim() ||
+          contact?.notify?.trim() ||
+          contact?.username?.trim()
+      );
+      // Never leak raw @lid / internal numeric IDs as displayName or phoneDisplay
+      const safePhoneDisplay =
+        display.phoneDisplay && display.phoneDisplay.startsWith('+')
+          ? display.phoneDisplay
+          : undefined;
+      const safeDisplayName = hasSavedName
+        ? display.displayName
+        : safePhoneDisplay || 'Hidden contact';
+      const hasActiveStatus = aliases.some((a) => {
+        const ts = this.statusHiddenLastSeenAtMs.get(a);
+        return typeof ts === 'number' && now - ts < STATUS_EXPIRY_MS;
       });
       const exempted = aliases.some((a) => this.statusHiddenExemptedJids.has(a));
 
       contacts.push({
-        jid: norm,
+        jid: phoneJid ?? norm,
         ...(phoneJid ? { phoneJid } : {}),
         ...(lidJid ? { lidJid } : {}),
-        displayName: display.displayName,
-        ...(display.phoneDisplay ? { phoneDisplay: display.phoneDisplay } : {}),
+        displayName: safeDisplayName,
+        ...(safePhoneDisplay ? { phoneDisplay: safePhoneDisplay } : {}),
+        hasSavedName,
+        hasActiveStatus,
         exempted,
       });
     }
@@ -6596,10 +6670,16 @@ export class BaileysManager {
           return proto.Message.AppStateSyncKeyData.fromObject(raw);
         };
 
-        const collectionsToScan = ['regular_high', 'regular_low', 'regular'] as const;
+        const collectionsToScan = [
+          'regular_high',
+          'regular_low',
+          'regular',
+          'critical_unblock_low',
+        ] as const;
         const discovered = new Set<string>();
         const collectionErrors: string[] = [];
         let collectionsWithData = 0;
+        let syncedContactsCount = 0;
 
         for (const collectionName of collectionsToScan) {
           try {
@@ -6707,14 +6787,52 @@ export class BaileysManager {
               if (!page.hasMorePatches) break;
             }
 
-            const mutedInCollection = extractUserStatusMuteJidsFromMutations(collectedMutations);
-            for (const jid of mutedInCollection) {
-              discovered.add(jid);
+            // Hydrate exact saved WhatsApp contact names & LID↔PN pairs from contactAction/lidContactAction
+            const contactRecords = extractContactRecordsFromMutations(collectedMutations);
+            for (const rec of contactRecords) {
+              this.recordContactEntry(rec);
+              syncedContactsCount++;
+            }
+
+            if (collectionName !== 'critical_unblock_low') {
+              const mutedInCollection = extractUserStatusMuteJidsFromMutations(collectedMutations);
+              for (const jid of mutedInCollection) {
+                discovered.add(jid);
+              }
             }
           } catch (colErr) {
             const msg = colErr instanceof Error ? colErr.message : String(colErr);
             collectionErrors.push(`${collectionName}: ${msg}`);
           }
+        }
+
+        // Resolve any remaining @lid JIDs via Baileys' internal LID↔PN mapping store
+        const lidMapping = (
+          sock as unknown as {
+            signalRepository?: {
+              lidMapping?: {
+                getPNForLID?: (lid: string) => Promise<string | null | undefined>;
+              };
+            };
+          }
+        )?.signalRepository?.lidMapping;
+        if (lidMapping?.getPNForLID) {
+          for (const jid of discovered) {
+            if (!jid.endsWith('@lid') || this.lidToPn.has(jid)) continue;
+            try {
+              const pn = await lidMapping.getPNForLID(jid);
+              if (pn) {
+                this.recordLidPnMapping(jid, pn);
+                syncedContactsCount++;
+              }
+            } catch {
+              // Ignore per-LID lookup failures
+            }
+          }
+        }
+
+        if (syncedContactsCount > 0) {
+          this.schedulePersistContacts();
         }
 
         // Do not wipe previously discovered hidden contacts if every collection failed
@@ -7953,6 +8071,11 @@ export class BaileysManager {
     // Strict hidden/muted status check: NEVER view, like, or queue statuses
     // from contacts hidden on WhatsApp unless the user explicitly exempted them.
     if (this.isPosterStatusHidden(posterJid, posterPn)) {
+      // Only refresh contact display/active status metadata — never read, like, or queue
+      this.recordMessageContactMeta(msg);
+      this.recordHiddenStatusActivity(posterJid, posterPn);
+      this.rebuildHiddenStatusState();
+      this.emitState();
       return;
     }
 

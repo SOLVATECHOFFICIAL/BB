@@ -727,7 +727,7 @@ export function AutomationTabView({
             </div>
 
             <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] px-3 py-2 text-[11px] text-zinc-400 leading-relaxed shrink-0">
-              <strong className="text-zinc-200">One-way rule:</strong> Normal contacts cannot be hidden from the website. Hide someone in WhatsApp first, then tap <strong className="text-zinc-200">Refresh</strong>. Exempted contacts stay hidden on WhatsApp while PHANTOM views &amp; likes their status, and exemptions persist in Firebase across disconnects.
+              <strong className="text-zinc-200">Note:</strong> WhatsApp keeps <em>all</em> contacts you have ever muted in your hidden list (even ones without a status posted today). Your phone&apos;s &ldquo;Hidden updates&rdquo; screen only shows muted contacts with an active update in the last 24h. Exempted contacts stay hidden on WhatsApp while PHANTOM views &amp; likes them, and exemptions persist in Firebase.
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -783,16 +783,24 @@ export function AutomationTabView({
               ) : (
                 filteredHiddenContacts.map((contact) => {
                   const busy = hiddenBusyJid === contact.jid;
+                  const showPhone =
+                    Boolean(contact.phoneDisplay) &&
+                    contact.phoneDisplay !== contact.displayName;
                   return (
                     <div
                       key={contact.jid}
                       className="px-3.5 py-2.5 flex items-center justify-between gap-3"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
                           <p className="text-xs font-medium text-zinc-100 truncate">
                             {contact.displayName}
                           </p>
+                          {contact.hasActiveStatus && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              Active
+                            </span>
+                          )}
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${
                               contact.exempted
@@ -803,9 +811,11 @@ export function AutomationTabView({
                             {contact.exempted ? 'Exempted' : 'Skipped'}
                           </span>
                         </div>
-                        <p className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
-                          {contact.phoneDisplay || contact.jid}
-                        </p>
+                        {showPhone && (
+                          <p className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                            {contact.phoneDisplay}
+                          </p>
+                        )}
                       </div>
                       <button
                         type="button"

@@ -8,6 +8,7 @@ import {
   STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
   buildHiddenStatusStateSummary,
+  extractContactRecordsFromMutations,
   extractUserStatusMuteJidsFromMutations,
   isPendingStatusExpired,
   isPosterHiddenFromAutomation,
@@ -156,18 +157,73 @@ test('extractUserStatusMuteJidsFromMutations tracks userStatusMute, Uint8Array i
   assert.equal(HIDDEN_STATUS_APP_STATE_COLLECTIONS[0], 'regular_high');
 });
 
-test('baileysManager scans regular_high first and checks collection error nodes', () => {
+test('baileysManager scans regular_high and critical_unblock_low, checks error nodes, and deduplicates aliases', () => {
   const source = fs.readFileSync(
     path.resolve(process.cwd(), 'server/baileysManager.ts'),
     'utf8'
   );
   const start = source.indexOf('public async scanHiddenStatuses(');
   assert.ok(start >= 0);
-  const block = source.slice(start, start + 5000);
+  const block = source.slice(start, start + 6500);
   assert.ok(block.includes("'regular_high'"), 'must scan regular_high');
   assert.ok(block.includes("'regular_low'"), 'must scan regular_low');
   assert.ok(block.includes("'regular'"), 'must scan regular');
+  assert.ok(block.includes("'critical_unblock_low'"), 'must scan critical_unblock_low for contact names');
   assert.ok(block.includes("colNode?.attrs?.type === 'error'"), 'must check error nodes');
+  assert.ok(block.includes('extractContactRecordsFromMutations('), 'must extract contact names');
+  const rebuildStart = source.indexOf('private rebuildHiddenStatusState(');
+  const rebuildBlock = source.slice(rebuildStart, rebuildStart + 2500);
+  assert.ok(
+    rebuildBlock.includes('for (const a of aliases) seen.add(a);'),
+    'must deduplicate across all PN/LID aliases'
+  );
+});
+
+test('extractContactRecordsFromMutations parses contactAction and lidContactAction saved WhatsApp names', () => {
+  const enc = new TextEncoder();
+  const records = extractContactRecordsFromMutations([
+    {
+      operation: 0,
+      index: ['contact', '2348012345678@s.whatsapp.net'],
+      syncAction: {
+        value: {
+          contactAction: {
+            fullName: 'Big Bro ❤️💯',
+            lidJid: '1234567890@lid',
+          },
+        },
+      },
+    },
+    {
+      operation: 0,
+      syncAction: {
+        index: enc.encode(JSON.stringify(['lid_contact', '9876543210@lid'])),
+        value: {
+          lidContactAction: {
+            fullName: 'Layothriftwear',
+          },
+        },
+      },
+    },
+    {
+      operation: 1,
+      index: ['contact', '2348099999999@s.whatsapp.net'],
+      syncAction: { value: { contactAction: { fullName: 'Removed Contact' } } },
+    },
+  ]);
+
+  assert.equal(records.length, 2);
+  assert.deepEqual(records[0], {
+    id: '2348012345678@s.whatsapp.net',
+    lid: '1234567890@lid',
+    phoneNumber: '2348012345678@s.whatsapp.net',
+    name: 'Big Bro ❤️💯',
+  });
+  assert.deepEqual(records[1], {
+    id: '9876543210@lid',
+    lid: '9876543210@lid',
+    name: 'Layothriftwear',
+  });
 });
 
 test('isPosterHiddenFromAutomation respects LID/PN aliases and exemptions', () => {
