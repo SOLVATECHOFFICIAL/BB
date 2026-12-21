@@ -17,6 +17,7 @@ import {
   validateRegistrationInput,
   type RegistrationInput,
 } from '../src/utils/phoneAuth.ts';
+import { deleteUserMongoState } from './mongoAppStateStore.ts';
 
 function sanitizeProjectId(raw?: string | null): string {
   const cleaned = String(raw ?? '')
@@ -1322,6 +1323,9 @@ export async function deleteCustomerAccountByAdmin(params: {
       deletedRecords += 1;
     }
   }
+
+  // Also purge mirrored bot config and cached access entry from MongoDB
+  await deleteUserMongoState(cleanUid).catch(() => undefined);
 
   // Attempt to delete Firebase Auth user so the email cannot sign in again
   let authDeleted = false;

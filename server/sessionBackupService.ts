@@ -80,9 +80,17 @@ export function isSessionEffectivelyRevoked(
 
 export function isStorageQuotaOrAuthError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: string; code?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const e = err as { name?: string; code?: unknown; message?: string; details?: string; $metadata?: { httpStatusCode?: number } };
   const code = String(e.code || e.name || '');
-  const msg = String(e.message || '');
+  const msg = String(e.message || e.details || '');
+  // Firestore gRPC RESOURCE_EXHAUSTED (code 8) must never be misclassified as a B2/R2/Mongo storage cap
+  if (
+    e.code === 8 ||
+    /resource[-_ ]exhausted/i.test(code) ||
+    /RESOURCE_EXHAUSTED/i.test(msg)
+  ) {
+    return false;
+  }
   if (
     /AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|QuotaExceeded|SlowDown|BandwidthLimitExceeded/i.test(
       code

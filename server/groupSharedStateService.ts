@@ -36,6 +36,18 @@ import {
   sanitizeOfflineBackupConfig,
   type OfflineBackupConfig,
 } from '../src/utils/offlineBackup.ts';
+import type { ScheduledStatusItem } from '../src/utils/statusScheduler.ts';
+import {
+  capWarningHistoryForMongo,
+  isFirestoreQuotaLikeError,
+  isMongoAppStateConfigured,
+  mongoGetBotConfigDoc,
+  mongoGetGroupSharedDoc,
+  mongoGetGroupSharedDocsBatch,
+  mongoUpsertBotConfigDoc,
+  mongoUpsertGroupSharedDoc,
+  sanitizeScheduledStatusesForMongo,
+} from './mongoAppStateStore.ts';
 
 export interface SharedGroupState {
   groupJid: string;
@@ -63,6 +75,8 @@ export interface PersistedUserBotConfig {
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
   spamDelayMs?: number;
+  scheduledStatuses?: ScheduledStatusItem[];
+  notificationPreferences?: Record<string, unknown>;
   updatedAt?: string;
 }
 
@@ -182,10 +196,24 @@ function notifyGroupPatchListeners(groupJid: string, state: SharedGroupState): v
 const costMetrics = {
   firestoreReads: 0,
   firestoreWrites: 0,
+  mongoReads: 0,
+  mongoWrites: 0,
   cacheHits: 0,
   cacheMisses: 0,
   skippedNoOpWrites: 0,
 };
+
+let localQuotaCooldownUntilMs = 0;
+
+function isLocalQuotaCooldownActive(): boolean {
+  return Date.now() < localQuotaCooldownUntilMs;
+}
+
+function noteQuotaError(err: unknown): void {
+  if (isFirestoreQuotaLikeError(err)) {
+    localQuotaCooldownUntilMs = Date.now() + 10 * 60_000;
+  }
+}
 
 export function getFirestoreCostMetrics() {
   let activeWarningsTotal = 0;
@@ -200,6 +228,7 @@ export function getFirestoreCostMetrics() {
     cachedUserConfigs: memoryUserConfigs.size,
     activeEventClaims: memoryEventClaims.size,
     activeWarningsTotal,
+    mongoPrimary: isMongoAppStateConfigured(),
     cacheHitRatePct:
       costMetrics.cacheHits + costMetrics.cacheMisses > 0
         ? Math.round(
@@ -224,8 +253,11 @@ export function resetSharedStateForTests(): void {
   memoryEventClaims.clear();
   memoryUserConfigs.clear();
   memoryUserConfigMeta.clear();
+  localQuotaCooldownUntilMs = 0;
   costMetrics.firestoreReads = 0;
   costMetrics.firestoreWrites = 0;
+  costMetrics.mongoReads = 0;
+  costMetrics.mongoWrites = 0;
   costMetrics.cacheHits = 0;
   costMetrics.cacheMisses = 0;
   costMetrics.skippedNoOpWrites = 0;
@@ -272,6 +304,20 @@ export function stableJsonEqual(a: unknown, b: unknown): boolean {
   }
 }
 
+function sharedGroupStateToRecord(state: SharedGroupState): Record<string, unknown> {
+  return {
+    groupJid: state.groupJid,
+    security: state.security,
+    greetings: state.greetings,
+    antiDeleteEnabled: state.antiDeleteEnabled,
+    antiEditEnabled: state.antiEditEnabled,
+    autoReact: state.autoReact,
+    warnings: sanitizeWarningsMap(state.warnings),
+    warningHistory: capWarningHistoryForMongo(state.warningHistory),
+    updatedAt: state.updatedAt,
+  };
+}
+
 export async function getSharedGroupState(
   groupJid: string,
   opts?: { forceRefresh?: boolean; cacheTtlMs?: number }
@@ -289,7 +335,46 @@ export async function getSharedGroupState(
     return structuredClone(cached);
   }
 
-  const db = getAdminFirestore();
+  costMetrics.cacheMisses += 1;
+  const docId = groupDocId(groupJid);
+
+  // 1) MongoDB-first (zero Firebase quota)
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoReads += 1;
+    const mongoData = await mongoGetGroupSharedDoc(docId);
+    if (mongoData) {
+      const mapped = mapSharedGroupDoc(groupJid, mongoData);
+      setBoundedGroupCache(groupJid, mapped, nowMs);
+      return mapped;
+    }
+
+    // One-time lazy migration from Firestore if present and not in quota cooldown
+    const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+    if (db) {
+      costMetrics.firestoreReads += 1;
+      try {
+        const snap = await db.collection('groupSharedConfigs').doc(docId).get();
+        const mapped = snap.exists
+          ? mapSharedGroupDoc(groupJid, snap.data() as Record<string, unknown>)
+          : createEmptySharedGroupState(groupJid);
+        setBoundedGroupCache(groupJid, mapped, nowMs);
+        if (snap.exists) {
+          costMetrics.mongoWrites += 1;
+          void mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(mapped));
+        }
+        return mapped;
+      } catch (err) {
+        noteQuotaError(err);
+      }
+    }
+    if (cached) return structuredClone(cached);
+    const empty = createEmptySharedGroupState(groupJid);
+    setBoundedGroupCache(groupJid, empty, nowMs);
+    return empty;
+  }
+
+  // 2) Legacy Firestore-only path (when MONGODB_URI is not configured)
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
   if (!db) {
     if (cached) {
       costMetrics.cacheHits += 1;
@@ -298,16 +383,16 @@ export async function getSharedGroupState(
     return createEmptySharedGroupState(groupJid);
   }
 
-  costMetrics.cacheMisses += 1;
   costMetrics.firestoreReads += 1;
   try {
-    const snap = await db.collection('groupSharedConfigs').doc(groupDocId(groupJid)).get();
+    const snap = await db.collection('groupSharedConfigs').doc(docId).get();
     const mapped = snap.exists
       ? mapSharedGroupDoc(groupJid, snap.data() as Record<string, unknown>)
       : createEmptySharedGroupState(groupJid);
     setBoundedGroupCache(groupJid, mapped, nowMs);
     return mapped;
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     return cached ? structuredClone(cached) : createEmptySharedGroupState(groupJid);
   }
 }
@@ -337,19 +422,44 @@ export async function getSharedGroupStatesBatch(
 
   if (toFetch.length === 0) return out;
 
-  const db = getAdminFirestore();
-  if (!db) {
+  let remainingForFirestore = toFetch;
+
+  // 1) MongoDB-first batch lookup (zero Firebase quota)
+  if (isMongoAppStateConfigured()) {
+    const docIds = toFetch.map(groupDocId);
+    costMetrics.mongoReads += toFetch.length;
+    const mongoMap = await mongoGetGroupSharedDocsBatch(docIds);
+    const missingFromMongo: string[] = [];
     for (const jid of toFetch) {
+      const id = groupDocId(jid);
+      const raw = mongoMap.get(id);
+      if (raw) {
+        const mapped = mapSharedGroupDoc(jid, raw);
+        setBoundedGroupCache(jid, mapped, nowMs);
+        out.set(jid, mapped);
+      } else {
+        missingFromMongo.push(jid);
+      }
+    }
+    remainingForFirestore = missingFromMongo;
+  }
+
+  if (remainingForFirestore.length === 0) return out;
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+  if (!db) {
+    for (const jid of remainingForFirestore) {
       const existing = memoryGroupStates.get(jid);
       if (existing) out.set(jid, structuredClone(existing));
     }
     return out;
   }
 
+  const migrateToMongo = isMongoAppStateConfigured();
   try {
     const chunkSize = 100;
-    for (let i = 0; i < toFetch.length; i += chunkSize) {
-      const chunk = toFetch.slice(i, i + chunkSize);
+    for (let i = 0; i < remainingForFirestore.length; i += chunkSize) {
+      const chunk = remainingForFirestore.slice(i, i + chunkSize);
       const refs = chunk.map((jid) => db.collection('groupSharedConfigs').doc(groupDocId(jid)));
       costMetrics.cacheMisses += chunk.length;
       costMetrics.firestoreReads += chunk.length;
@@ -363,10 +473,15 @@ export async function getSharedGroupStatesBatch(
         const mapped = mapSharedGroupDoc(jid, snap.data() as Record<string, unknown>);
         setBoundedGroupCache(jid, mapped, nowMs);
         out.set(jid, mapped);
+        if (migrateToMongo) {
+          costMetrics.mongoWrites += 1;
+          void mongoUpsertGroupSharedDoc(groupDocId(jid), sharedGroupStateToRecord(mapped));
+        }
       });
     }
-  } catch {
-    for (const jid of toFetch) {
+  } catch (err) {
+    noteQuotaError(err);
+    for (const jid of remainingForFirestore) {
       const existing = memoryGroupStates.get(jid);
       if (existing) out.set(jid, structuredClone(existing));
     }
@@ -445,12 +560,25 @@ export async function saveSharedGroupPatchDetailed(
   setBoundedGroupCache(groupJid, next);
   notifyGroupPatchListeners(groupJid, next);
 
-  const db = getAdminFirestore();
+  const docId = groupDocId(groupJid);
+
+  // MongoDB-first persistence (zero Firebase writes)
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoWrites += 1;
+    const saved = await mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(next));
+    return {
+      state: next,
+      persisted: saved,
+      ...(saved ? {} : { error: 'MongoDB write failed; kept in memory.' }),
+    };
+  }
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
   if (!db) {
     return {
       state: next,
       persisted: false,
-      error: 'Shared Firestore database is not configured.',
+      error: 'Shared database is not configured or temporarily paused.',
     };
   }
 
@@ -465,10 +593,11 @@ export async function saveSharedGroupPatchDetailed(
     if (patch.antiEditEnabled !== undefined) payload.antiEditEnabled = next.antiEditEnabled;
     if (patch.autoReact !== undefined) payload.autoReact = next.autoReact;
 
-    await db.collection('groupSharedConfigs').doc(groupDocId(groupJid)).set(payload, { merge: true });
+    await db.collection('groupSharedConfigs').doc(docId).set(payload, { merge: true });
     costMetrics.firestoreWrites += 1;
     return { state: next, persisted: true };
   } catch (err) {
+    noteQuotaError(err);
     const message = err instanceof Error ? err.message : 'Unknown error';
     console.warn('[group-shared] failed to persist group patch to Firestore:', {
       groupJid,
@@ -503,16 +632,43 @@ export async function incrementSharedGroupWarning(params: {
   defaultLimit: number;
 }): Promise<{ count: number; limit: number; warnings: Record<string, number>; warningHistory: WarningHistoryEntry[] }> {
   const { groupJid, memberJid, historyEntry, defaultLimit } = params;
-  const db = getAdminFirestore();
+
+  // MongoDB-first warning increment (zero Firebase reads/writes, capped history)
+  if (isMongoAppStateConfigured()) {
+    const current = await getSharedGroupState(groupJid);
+    const limit = current.security.warnLimit || defaultLimit;
+    const count = (current.warnings[memberJid] || 0) + 1;
+    const warnings = sanitizeWarningsMap({ ...current.warnings, [memberJid]: count });
+    const warningHistory = capWarningHistoryForMongo(
+      mergeWarningHistory([{ ...historyEntry, totalWarnings: count, maxWarnings: limit }], {
+        raw: current.warningHistory,
+        fallbackGroupJid: groupJid,
+      })
+    );
+    const updated: SharedGroupState = {
+      ...current,
+      warnings,
+      warningHistory,
+      updatedAt: new Date().toISOString(),
+    };
+    setBoundedGroupCache(groupJid, updated);
+    costMetrics.mongoWrites += 1;
+    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    return { count, limit, warnings, warningHistory };
+  }
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
 
   if (!db) {
     const current = memoryGroupStates.get(groupJid) ?? createEmptySharedGroupState(groupJid);
     const limit = current.security.warnLimit || defaultLimit;
     const count = (current.warnings[memberJid] || 0) + 1;
     const warnings = { ...current.warnings, [memberJid]: count };
-    const warningHistory = mergeWarningHistory(
-      [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
-      { raw: current.warningHistory, fallbackGroupJid: groupJid }
+    const warningHistory = capWarningHistoryForMongo(
+      mergeWarningHistory([{ ...historyEntry, totalWarnings: count, maxWarnings: limit }], {
+        raw: current.warningHistory,
+        fallbackGroupJid: groupJid,
+      })
     );
     memoryGroupStates.set(groupJid, {
       ...current,
@@ -533,10 +689,12 @@ export async function incrementSharedGroupWarning(params: {
         : createEmptySharedGroupState(groupJid);
       const limit = current.security.warnLimit || defaultLimit;
       const count = (current.warnings[memberJid] || 0) + 1;
-      const warnings = { ...current.warnings, [memberJid]: count };
-      const warningHistory = mergeWarningHistory(
-        [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
-        { raw: current.warningHistory, fallbackGroupJid: groupJid }
+      const warnings = sanitizeWarningsMap({ ...current.warnings, [memberJid]: count });
+      const warningHistory = capWarningHistoryForMongo(
+        mergeWarningHistory([{ ...historyEntry, totalWarnings: count, maxWarnings: limit }], {
+          raw: current.warningHistory,
+          fallbackGroupJid: groupJid,
+        })
       );
       const skipHistoryOverwrite =
         rawData !== null &&
@@ -561,14 +719,17 @@ export async function incrementSharedGroupWarning(params: {
       });
       return { count, limit, warnings, warningHistory };
     });
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     const current = memoryGroupStates.get(groupJid) ?? createEmptySharedGroupState(groupJid);
     const limit = current.security.warnLimit || defaultLimit;
     const count = (current.warnings[memberJid] || 0) + 1;
     const warnings = { ...current.warnings, [memberJid]: count };
-    const warningHistory = mergeWarningHistory(
-      [{ ...historyEntry, totalWarnings: count, maxWarnings: limit }],
-      { raw: current.warningHistory, fallbackGroupJid: groupJid }
+    const warningHistory = capWarningHistoryForMongo(
+      mergeWarningHistory([{ ...historyEntry, totalWarnings: count, maxWarnings: limit }], {
+        raw: current.warningHistory,
+        fallbackGroupJid: groupJid,
+      })
     );
     memoryGroupStates.set(groupJid, {
       ...current,
@@ -593,14 +754,21 @@ export async function clearSharedGroupWarnings(
   } else {
     for (const k of Object.keys(nextWarnings)) delete nextWarnings[k];
   }
-  memoryGroupStates.set(groupJid, {
+  const updated: SharedGroupState = {
     ...current,
-    warnings: nextWarnings,
+    warnings: sanitizeWarningsMap(nextWarnings),
     updatedAt: new Date().toISOString(),
-  });
+  };
+  setBoundedGroupCache(groupJid, updated);
 
-  const db = getAdminFirestore();
-  if (!db) return nextWarnings;
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoWrites += 1;
+    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    return updated.warnings;
+  }
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+  if (!db) return updated.warnings;
 
   try {
     await db
@@ -609,15 +777,16 @@ export async function clearSharedGroupWarnings(
       .set(
         {
           groupJid,
-          warnings: nextWarnings,
+          warnings: updated.warnings,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     // Non-fatal fallback retained in memory
   }
-  return nextWarnings;
+  return updated.warnings;
 }
 
 export async function appendSharedWarningHistory(
@@ -625,17 +794,26 @@ export async function appendSharedWarningHistory(
   entry: WarningHistoryEntry
 ): Promise<WarningHistoryEntry[]> {
   const current = await getSharedGroupState(groupJid);
-  const warningHistory = mergeWarningHistory([entry], {
-    raw: current.warningHistory,
-    fallbackGroupJid: groupJid,
-  });
-  memoryGroupStates.set(groupJid, {
+  const warningHistory = capWarningHistoryForMongo(
+    mergeWarningHistory([entry], {
+      raw: current.warningHistory,
+      fallbackGroupJid: groupJid,
+    })
+  );
+  const updated: SharedGroupState = {
     ...current,
     warningHistory,
     updatedAt: new Date().toISOString(),
-  });
+  };
+  setBoundedGroupCache(groupJid, updated);
 
-  const db = getAdminFirestore();
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoWrites += 1;
+    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    return warningHistory;
+  }
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
   if (!db) return warningHistory;
 
   try {
@@ -646,10 +824,12 @@ export async function appendSharedWarningHistory(
       const existingNormalized = rawData
         ? normalizeWarningHistory(rawData.warningHistory, groupJid)
         : [];
-      const merged = mergeWarningHistory([entry], {
-        raw: existingNormalized,
-        fallbackGroupJid: groupJid,
-      });
+      const merged = capWarningHistoryForMongo(
+        mergeWarningHistory([entry], {
+          raw: existingNormalized,
+          fallbackGroupJid: groupJid,
+        })
+      );
       const skipOverwrite =
         rawData !== null &&
         hasUnparsedWarningHistoryData(rawData.warningHistory, existingNormalized);
@@ -671,7 +851,8 @@ export async function appendSharedWarningHistory(
         updatedAt: new Date().toISOString(),
       });
     });
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     // Non-fatal
   }
   return memoryGroupStates.get(groupJid)?.warningHistory ?? warningHistory;
@@ -760,6 +941,68 @@ export async function claimRandomGroupAction(params: {
   }
 }
 
+function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotConfig {
+  return {
+    ...(typeof data.antiDeleteDirectEnabled === 'boolean'
+      ? { antiDeleteDirectEnabled: data.antiDeleteDirectEnabled }
+      : {}),
+    ...(typeof data.antiEditDirectEnabled === 'boolean'
+      ? { antiEditDirectEnabled: data.antiEditDirectEnabled }
+      : {}),
+    ...(Array.isArray(data.autoReactEmojis)
+      ? {
+          autoReactEmojis: data.autoReactEmojis.filter(
+            (v): v is string => typeof v === 'string'
+          ),
+        }
+      : {}),
+    ...(data.channelAutoReactConfig && typeof data.channelAutoReactConfig === 'object'
+      ? {
+          channelAutoReactConfig: sanitizeChannelAutoReactConfig(
+            data.channelAutoReactConfig
+          ),
+        }
+      : {}),
+    ...(data.statusAutomationConfig && typeof data.statusAutomationConfig === 'object'
+      ? {
+          statusAutomationConfig: sanitizeStatusAutomationConfig(
+            data.statusAutomationConfig as Partial<StatusAutomationConfig>,
+            DEFAULT_STATUS_AUTOMATION_CONFIG
+          ),
+        }
+      : {}),
+    ...(Array.isArray(data.statusHiddenExemptions)
+      ? {
+          statusHiddenExemptions: sanitizeExemptedHiddenJids(data.statusHiddenExemptions),
+        }
+      : {}),
+    ...(data.autoReplyConfig && typeof data.autoReplyConfig === 'object'
+      ? {
+          autoReplyConfig: sanitizeAutoReplyConfig(
+            data.autoReplyConfig as Partial<AutoReplyConfig>
+          ),
+        }
+      : {}),
+    ...(typeof data.greetingsMasterEnabled === 'boolean'
+      ? { greetingsMasterEnabled: data.greetingsMasterEnabled }
+      : {}),
+    ...(data.offlineBackupConfig && typeof data.offlineBackupConfig === 'object'
+      ? {
+          offlineBackupConfig: sanitizeOfflineBackupConfig(
+            data.offlineBackupConfig as Partial<OfflineBackupConfig>
+          ),
+        }
+      : {}),
+    ...(typeof data.spamDelayMs === 'number' ? { spamDelayMs: data.spamDelayMs } : {}),
+    ...(Array.isArray(data.scheduledStatuses)
+      ? { scheduledStatuses: sanitizeScheduledStatusesForMongo(data.scheduledStatuses) }
+      : {}),
+    ...(data.notificationPreferences && typeof data.notificationPreferences === 'object'
+      ? { notificationPreferences: data.notificationPreferences as Record<string, unknown> }
+      : {}),
+  };
+}
+
 export async function loadUserBotConfig(
   uid: string,
   opts?: { forceRefresh?: boolean; cacheTtlMs?: number }
@@ -775,73 +1018,52 @@ export async function loadUserBotConfig(
     return structuredClone(cached);
   }
 
-  const db = getAdminFirestore();
+  costMetrics.cacheMisses += 1;
+
+  // 1) MongoDB-first (zero Firebase quota)
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoReads += 1;
+    const mongoData = await mongoGetBotConfigDoc(uid);
+    if (mongoData) {
+      const config = mapUserBotConfigData(mongoData);
+      setBoundedUserCache(uid, config, nowMs);
+      return config;
+    }
+
+    // One-time lazy migration from Firestore userBotConfigs if present
+    const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+    if (db) {
+      costMetrics.firestoreReads += 1;
+      try {
+        const snap = await db.collection('userBotConfigs').doc(uid).get();
+        if (!snap.exists) return null;
+        const config = mapUserBotConfigData(snap.data() as Record<string, unknown>);
+        setBoundedUserCache(uid, config, nowMs);
+        costMetrics.mongoWrites += 1;
+        void mongoUpsertBotConfigDoc(uid, config as Record<string, unknown>);
+        return config;
+      } catch (err) {
+        noteQuotaError(err);
+      }
+    }
+    return cached ? structuredClone(cached) : null;
+  }
+
+  // 2) Legacy Firestore-only path (when MONGODB_URI is not configured)
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
   if (!db) {
     return cached ? structuredClone(cached) : null;
   }
 
-  costMetrics.cacheMisses += 1;
   costMetrics.firestoreReads += 1;
   try {
     const snap = await db.collection('userBotConfigs').doc(uid).get();
     if (!snap.exists) return null;
-    const data = snap.data() as Record<string, unknown>;
-    const config: PersistedUserBotConfig = {
-      ...(typeof data.antiDeleteDirectEnabled === 'boolean'
-        ? { antiDeleteDirectEnabled: data.antiDeleteDirectEnabled }
-        : {}),
-      ...(typeof data.antiEditDirectEnabled === 'boolean'
-        ? { antiEditDirectEnabled: data.antiEditDirectEnabled }
-        : {}),
-      ...(Array.isArray(data.autoReactEmojis)
-        ? {
-            autoReactEmojis: data.autoReactEmojis.filter(
-              (v): v is string => typeof v === 'string'
-            ),
-          }
-        : {}),
-      ...(data.channelAutoReactConfig && typeof data.channelAutoReactConfig === 'object'
-        ? {
-            channelAutoReactConfig: sanitizeChannelAutoReactConfig(
-              data.channelAutoReactConfig
-            ),
-          }
-        : {}),
-      ...(data.statusAutomationConfig && typeof data.statusAutomationConfig === 'object'
-        ? {
-            statusAutomationConfig: sanitizeStatusAutomationConfig(
-              data.statusAutomationConfig as Partial<StatusAutomationConfig>,
-              DEFAULT_STATUS_AUTOMATION_CONFIG
-            ),
-          }
-        : {}),
-      ...(Array.isArray(data.statusHiddenExemptions)
-        ? {
-            statusHiddenExemptions: sanitizeExemptedHiddenJids(data.statusHiddenExemptions),
-          }
-        : {}),
-      ...(data.autoReplyConfig && typeof data.autoReplyConfig === 'object'
-        ? {
-            autoReplyConfig: sanitizeAutoReplyConfig(
-              data.autoReplyConfig as Partial<AutoReplyConfig>
-            ),
-          }
-        : {}),
-      ...(typeof data.greetingsMasterEnabled === 'boolean'
-        ? { greetingsMasterEnabled: data.greetingsMasterEnabled }
-        : {}),
-      ...(data.offlineBackupConfig && typeof data.offlineBackupConfig === 'object'
-        ? {
-            offlineBackupConfig: sanitizeOfflineBackupConfig(
-              data.offlineBackupConfig as Partial<OfflineBackupConfig>
-            ),
-          }
-        : {}),
-      ...(typeof data.spamDelayMs === 'number' ? { spamDelayMs: data.spamDelayMs } : {}),
-    };
+    const config = mapUserBotConfigData(snap.data() as Record<string, unknown>);
     setBoundedUserCache(uid, config, nowMs);
     return config;
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     return cached ? structuredClone(cached) : null;
   }
 }
@@ -864,9 +1086,24 @@ export async function saveUserBotConfigPatch(
     return;
   }
 
-  setBoundedUserCache(uid, { ...prev, ...patch, updatedAt: new Date().toISOString() });
+  const nextConfig: PersistedUserBotConfig = {
+    ...prev,
+    ...patch,
+    ...(patch.scheduledStatuses !== undefined
+      ? { scheduledStatuses: sanitizeScheduledStatusesForMongo(patch.scheduledStatuses) }
+      : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  setBoundedUserCache(uid, nextConfig);
 
-  const db = getAdminFirestore();
+  // MongoDB-first persistence (zero Firebase writes)
+  if (isMongoAppStateConfigured()) {
+    costMetrics.mongoWrites += 1;
+    await mongoUpsertBotConfigDoc(uid, nextConfig as Record<string, unknown>);
+    return;
+  }
+
+  const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
   if (!db) return;
 
   try {
@@ -882,7 +1119,8 @@ export async function saveUserBotConfigPatch(
         { merge: true }
       );
     costMetrics.firestoreWrites += 1;
-  } catch {
+  } catch (err) {
+    noteQuotaError(err);
     // Non-fatal: local disk copy remains intact
   }
 }

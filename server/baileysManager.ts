@@ -7117,6 +7117,13 @@ export class BaileysManager {
         this.spamSettings = { ...this.spamSettings, delayMs };
         this.spamStatus = { ...this.spamStatus, delayMs };
       }
+      if (
+        Array.isArray(remoteUserConfig.scheduledStatuses) &&
+        remoteUserConfig.scheduledStatuses.length > 0 &&
+        this.scheduledStatuses.length === 0
+      ) {
+        this.scheduledStatuses = remoteUserConfig.scheduledStatuses.slice(0, MAX_SCHEDULED_STATUSES);
+      }
     }
 
     try {
@@ -10259,16 +10266,18 @@ export class BaileysManager {
   }
 
   private async persistScheduledStatuses(): Promise<void> {
+    const trimmed = this.scheduledStatuses.slice(0, MAX_SCHEDULED_STATUSES);
     try {
       await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
         this.paths.SCHEDULED_STATUSES_PATH,
-        JSON.stringify(this.scheduledStatuses.slice(0, MAX_SCHEDULED_STATUSES), null, 2),
+        JSON.stringify(trimmed, null, 2),
         'utf8'
       );
     } catch {
       // Ignore disk error
     }
+    void saveUserBotConfigPatch(this.ownerUid, { scheduledStatuses: trimmed });
   }
 
   private async persistSpamSettings(): Promise<void> {

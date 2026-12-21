@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import type { BaileysManager } from './baileysManager.ts';
 import {
@@ -9,6 +11,11 @@ import {
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
 import type { CustomerSessionHooks } from './paymentOrdersService.ts';
+import {
+  isFirestoreQuotaLikeError,
+  mongoLoadAccessCache,
+  mongoSaveAccessCache,
+} from './mongoAppStateStore.ts';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
@@ -986,6 +993,7 @@ export async function approvePaymentByAdmin(params: {
     linkTab: 'subscription',
   });
 
+  invalidatePaidAccessCache(outcome.uid);
   await params.baileys.updateLicenseConfig({
     source: 'firebase',
     active: true,
@@ -1389,6 +1397,7 @@ export async function redeemLicenseCode(
       : `Redeemed ${outcome.maskedCode} for ${outcome.planName} (${outcome.durationDays}d).`,
   });
 
+  invalidatePaidAccessCache(user.uid);
   await baileys.updateLicenseConfig({
     source: 'firebase',
     active: true,
@@ -1466,6 +1475,7 @@ export async function suspendUserByAdmin(
     linkTab: 'subscription',
   });
 
+  invalidatePaidAccessCache(targetUid);
   await baileys.updateLicenseConfig({ source: 'firebase', active: false });
   await baileys.disconnect(false).catch(() => {});
 }
@@ -1613,6 +1623,7 @@ export async function grantTimeToUserByAdmin(params: {
     reconnected = await params.hooks.reconnectCustomerIfLoaded(cleanUid);
   }
 
+  invalidatePaidAccessCache(cleanUid);
   return { ...outcome, reconnected };
 }
 
@@ -1738,6 +1749,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   });
   await params.hooks.disconnectCustomerNonDestructive(cleanUid);
 
+  invalidatePaidAccessCache(cleanUid);
   return { revokedCodes, previousPlan };
 }
 
@@ -1819,33 +1831,387 @@ export async function getAdminOverview() {
  * Background server-side expiration sweep: safely flips expired active subscriptions
  * to 'expired' and pauses the bot socket WITHOUT deleting WhatsApp credentials.
  */
+interface CachedPaidAccessEntry {
+  allowed: boolean;
+  isAdmin: boolean;
+  suspended: boolean;
+  suspensionReason?: string;
+  expiresAtMs: number | null;
+  status: number;
+  code: string;
+  error: string;
+  cachedAtMs: number;
+}
+
+const FIRESTORE_QUOTA_COOLDOWN_MS = 10 * 60_000;
+const ACCESS_LIVE_CACHE_TTL_MS = 5 * 60_000;
+const FULL_WARM_SWEEP_INTERVAL_MS = 60 * 60_000;
+const SWEEP_PAGE_SIZE = 250;
+const ACCESS_CACHE_PATH = path.resolve(process.cwd(), '.baileys_customers', '_access_cache.json');
+const paidAccessCache = new Map<string, CachedPaidAccessEntry>();
+let accessCacheLoaded = false;
+let accessCachePersistTimer: ReturnType<typeof setTimeout> | null = null;
+let firestoreQuotaCooldownUntilMs = 0;
+let lastFullWarmSweepAtMs = 0;
+
+export function isFirestoreQuotaExhaustedError(err: unknown): boolean {
+  return isFirestoreQuotaLikeError(err);
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < firestoreQuotaCooldownUntilMs;
+}
+
+/**
+ * Clears a user's cached paid access immediately after any admin or billing mutation
+ * so suspensions, renewals, revocations, and code redemptions take effect with 0s delay.
+ */
+export function invalidatePaidAccessCache(uid?: string): void {
+  if (uid) {
+    paidAccessCache.delete(uid);
+  } else {
+    paidAccessCache.clear();
+  }
+  schedulePersistAccessCache();
+}
+
+function tripFirestoreQuotaCooldown(err: unknown): boolean {
+  if (!isFirestoreQuotaExhaustedError(err)) return false;
+  const alreadyActive = isFirestoreQuotaCooldownActive();
+  firestoreQuotaCooldownUntilMs = Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS;
+  if (!alreadyActive) {
+    console.warn(
+      '[PHANTOM] Firestore daily quota exhausted — serving cached access & pausing Firestore reads/writes for 10m:',
+      new Date(firestoreQuotaCooldownUntilMs).toISOString()
+    );
+  }
+  return true;
+}
+
+function sanitizeCachedAccessEntry(raw: unknown): CachedPaidAccessEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const entry = raw as Partial<CachedPaidAccessEntry>;
+  return {
+    allowed: Boolean(entry.allowed),
+    isAdmin: Boolean(entry.isAdmin),
+    suspended: Boolean(entry.suspended),
+    suspensionReason:
+      typeof entry.suspensionReason === 'string' ? entry.suspensionReason : undefined,
+    expiresAtMs:
+      typeof entry.expiresAtMs === 'number' && Number.isFinite(entry.expiresAtMs)
+        ? entry.expiresAtMs
+        : null,
+    status: typeof entry.status === 'number' ? entry.status : 402,
+    code: typeof entry.code === 'string' ? entry.code : 'SUBSCRIPTION_REQUIRED',
+    error:
+      typeof entry.error === 'string'
+        ? entry.error
+        : 'An active PHANTOM licence is required.',
+    cachedAtMs: typeof entry.cachedAtMs === 'number' ? entry.cachedAtMs : Date.now(),
+  };
+}
+
+function mergeAccessCacheMap(raw: Record<string, unknown> | null): void {
+  if (!raw || typeof raw !== 'object') return;
+  for (const [uid, value] of Object.entries(raw)) {
+    if (!uid) continue;
+    const clean = sanitizeCachedAccessEntry(value);
+    if (!clean) continue;
+    const existing = paidAccessCache.get(uid);
+    if (!existing || clean.cachedAtMs >= existing.cachedAtMs) {
+      paidAccessCache.set(uid, clean);
+    }
+  }
+}
+
+async function ensureAccessCacheLoaded(): Promise<void> {
+  if (accessCacheLoaded) return;
+  accessCacheLoaded = true;
+  // 1) Local disk snapshot (instant)
+  try {
+    const raw = await fs.readFile(ACCESS_CACHE_PATH, 'utf8');
+    mergeAccessCacheMap(JSON.parse(raw) as Record<string, unknown>);
+  } catch {
+    // Missing or unreadable cache file is non-fatal
+  }
+  // 2) MongoDB mirror (survives Railway account switches with no volume)
+  try {
+    const mongoEntries = await mongoLoadAccessCache();
+    mergeAccessCacheMap(mongoEntries);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function schedulePersistAccessCache(): void {
+  if (accessCachePersistTimer) return;
+  accessCachePersistTimer = setTimeout(() => {
+    accessCachePersistTimer = null;
+    const obj: Record<string, CachedPaidAccessEntry> = {};
+    for (const [uid, entry] of paidAccessCache.entries()) {
+      obj[uid] = entry;
+    }
+    void fs
+      .mkdir(path.dirname(ACCESS_CACHE_PATH), { recursive: true })
+      .then(() => fs.writeFile(ACCESS_CACHE_PATH, JSON.stringify(obj), 'utf8'))
+      .catch(() => undefined);
+    void mongoSaveAccessCache(obj as Record<string, unknown>).catch(() => undefined);
+  }, 15_000);
+  if (typeof accessCachePersistTimer.unref === 'function') {
+    accessCachePersistTimer.unref();
+  }
+}
+
+function resolveSubscriptionExpiryMs(sub: CustomerSubscription): number | null {
+  if (sub.status === 'trial_active') {
+    const ms = sub.trialExpiresAt ? Date.parse(sub.trialExpiresAt) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (sub.status === 'active') {
+    if (sub.isLifetime) return null;
+    const ms = sub.expiresAt ? Date.parse(sub.expiresAt) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function setCachedPaidAccess(uid: string, entry: Omit<CachedPaidAccessEntry, 'cachedAtMs'>): void {
+  paidAccessCache.set(uid, { ...entry, cachedAtMs: Date.now() });
+  schedulePersistAccessCache();
+}
+
+async function disconnectUidSafely(
+  uid: string,
+  hooks: CustomerSessionHooks | BaileysManager | null
+): Promise<void> {
+  if (!hooks) return;
+  try {
+    if ('disconnectCustomerNonDestructive' in hooks) {
+      await hooks.disconnectCustomerNonDestructive(uid);
+    } else if (
+      'disconnectNonDestructive' in hooks &&
+      typeof hooks.disconnectNonDestructive === 'function'
+    ) {
+      await hooks.disconnectNonDestructive();
+    }
+  } catch {
+    // Non-fatal during cached expiry pause
+  }
+}
+
+async function evaluateCachedPaidAccess(
+  uid: string,
+  hooks: CustomerSessionHooks | BaileysManager | null
+): Promise<{ allowed: true } | { allowed: false; status: number; code: string; error: string }> {
+  await ensureAccessCacheLoaded();
+  const entry = paidAccessCache.get(uid);
+  if (!entry) {
+    return {
+      allowed: false,
+      status: 503,
+      code: 'FIRESTORE_QUOTA_EXCEEDED',
+      error:
+        'Database daily quota is reached. New accounts and updates resume after midnight Pacific.',
+    };
+  }
+  if (entry.suspended && !entry.isAdmin) {
+    return {
+      allowed: false,
+      status: 403,
+      code: 'ACCOUNT_SUSPENDED',
+      error: entry.suspensionReason || 'Account suspended by administrator.',
+    };
+  }
+  if (entry.isAdmin) {
+    return { allowed: true };
+  }
+  if (!entry.allowed) {
+    return {
+      allowed: false,
+      status: entry.status || 402,
+      code: entry.code || 'SUBSCRIPTION_REQUIRED',
+      error: entry.error || 'An active PHANTOM licence is required for this action.',
+    };
+  }
+  if (entry.expiresAtMs !== null && Date.now() >= entry.expiresAtMs) {
+    const expiredError =
+      'Your licence or free trial has expired. Renew or redeem a licence code once service resets.';
+    setCachedPaidAccess(uid, {
+      ...entry,
+      allowed: false,
+      status: 402,
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: expiredError,
+    });
+    await disconnectUidSafely(uid, hooks);
+    return {
+      allowed: false,
+      status: 402,
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: expiredError,
+    };
+  }
+  return { allowed: true };
+}
+
+export async function runCachedSubscriptionExpirySweep(
+  hooks: CustomerSessionHooks | BaileysManager | null
+): Promise<number> {
+  await ensureAccessCacheLoaded();
+  const nowMs = Date.now();
+  let expiredCount = 0;
+  for (const [uid, entry] of paidAccessCache.entries()) {
+    if (!entry.allowed || entry.isAdmin || entry.expiresAtMs === null) continue;
+    if (nowMs >= entry.expiresAtMs) {
+      setCachedPaidAccess(uid, {
+        ...entry,
+        allowed: false,
+        status: 402,
+        code: 'SUBSCRIPTION_REQUIRED',
+        error:
+          'Your licence or free trial has expired. Renew or redeem a licence code once service resets.',
+      });
+      await disconnectUidSafely(uid, hooks);
+      expiredCount += 1;
+    }
+  }
+  return expiredCount;
+}
+
+async function processSweepDoc(
+  db: Firestore,
+  docId: string,
+  rawData: Record<string, unknown>,
+  hooks: CustomerSessionHooks | BaileysManager | null,
+  nowMs: number
+): Promise<boolean> {
+  const sub = mapSubscriptionDoc(docId, rawData);
+  const next = await expireSubscriptionIfNeeded(db, docId, sub, hooks);
+  if (next.status === 'expired' || next.status === 'trial_expired') {
+    setCachedPaidAccess(docId, {
+      allowed: false,
+      isAdmin: false,
+      suspended: false,
+      expiresAtMs: null,
+      status: 402,
+      code: 'SUBSCRIPTION_REQUIRED',
+      error:
+        next.status === 'trial_expired'
+          ? 'Your 30-minute free trial has expired. A PHANTOM licence is required to continue.'
+          : 'Your licence has expired. Renew or redeem a licence code to continue.',
+    });
+    return true;
+  }
+  const existing = paidAccessCache.get(docId);
+  setCachedPaidAccess(docId, {
+    allowed: true,
+    isAdmin: Boolean(existing?.isAdmin),
+    suspended: false,
+    expiresAtMs: resolveSubscriptionExpiryMs(next),
+    status: 200,
+    code: 'OK',
+    error: '',
+  });
+  await emitExpiryWarningNotificationIfNeeded(db, docId, next, rawData, nowMs);
+  return false;
+}
+
 export async function runSubscriptionExpirySweep(
   hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<number> {
   const db = getAdminFirestore();
-  if (!db) return 0;
+  if (!db) return runCachedSubscriptionExpirySweep(hooks);
+  if (isFirestoreQuotaCooldownActive()) {
+    return runCachedSubscriptionExpirySweep(hooks);
+  }
 
   try {
-    const snap = await db
-      .collection('subscriptions')
-      .where('status', 'in', ['active', 'trial_active'])
-      .limit(150)
-      .get();
-
-    let expiredCount = 0;
+    await ensureAccessCacheLoaded();
+    let expiredCount = await runCachedSubscriptionExpirySweep(hooks);
     const nowMs = Date.now();
-    for (const docSnap of snap.docs) {
-      const rawData = docSnap.data() as Record<string, unknown>;
-      const sub = mapSubscriptionDoc(docSnap.id, rawData);
-      const next = await expireSubscriptionIfNeeded(db, docSnap.id, sub, hooks);
-      if (next.status === 'expired' || next.status === 'trial_expired') {
-        expiredCount += 1;
-      } else {
-        await emitExpiryWarningNotificationIfNeeded(db, docSnap.id, next, rawData, nowMs);
+    const nowTs = Timestamp.fromMillis(nowMs);
+    const seenIds = new Set<string>();
+
+    // Fast path: targeted expired-only queries (near-zero reads even with 600+ users)
+    let usedTargetedQuery = false;
+    try {
+      const [expiredActiveSnap, expiredTrialSnap] = await Promise.all([
+        db
+          .collection('subscriptions')
+          .where('status', '==', 'active')
+          .where('expiresAt', '<=', nowTs)
+          .limit(100)
+          .get(),
+        db
+          .collection('subscriptions')
+          .where('status', '==', 'trial_active')
+          .where('trialExpiresAt', '<=', nowTs)
+          .limit(100)
+          .get(),
+      ]);
+      usedTargetedQuery = true;
+      for (const docSnap of [...expiredActiveSnap.docs, ...expiredTrialSnap.docs]) {
+        if (seenIds.has(docSnap.id)) continue;
+        seenIds.add(docSnap.id);
+        const didExpire = await processSweepDoc(
+          db,
+          docSnap.id,
+          docSnap.data() as Record<string, unknown>,
+          hooks,
+          nowMs
+        );
+        if (didExpire) expiredCount += 1;
       }
+    } catch (err) {
+      if (tripFirestoreQuotaCooldown(err)) {
+        return expiredCount;
+      }
+      // Composite index may not exist yet — fall through to paginated sweep below
     }
+
+    // Full paginated warm-up scan runs once per hour (or when targeted query lacks index)
+    // so all 600+ users stay cached and no user is ever skipped past 150 docs.
+    const needsFullWarmSweep =
+      !usedTargetedQuery || nowMs - lastFullWarmSweepAtMs >= FULL_WARM_SWEEP_INTERVAL_MS;
+
+    if (needsFullWarmSweep) {
+      let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+      const maxPages = 10; // Safety cap: up to 2,500 active/trial users
+      for (let page = 0; page < maxPages; page += 1) {
+        let query = db
+          .collection('subscriptions')
+          .where('status', 'in', ['active', 'trial_active'])
+          .orderBy('__name__')
+          .limit(SWEEP_PAGE_SIZE);
+        if (lastDoc) {
+          query = query.startAfter(lastDoc);
+        }
+        const snap = await query.get();
+        if (snap.empty) break;
+
+        for (const docSnap of snap.docs) {
+          if (seenIds.has(docSnap.id)) continue;
+          seenIds.add(docSnap.id);
+          const didExpire = await processSweepDoc(
+            db,
+            docSnap.id,
+            docSnap.data() as Record<string, unknown>,
+            hooks,
+            nowMs
+          );
+          if (didExpire) expiredCount += 1;
+        }
+        if (snap.docs.length < SWEEP_PAGE_SIZE) break;
+        lastDoc = snap.docs[snap.docs.length - 1];
+      }
+      lastFullWarmSweepAtMs = nowMs;
+    }
+
     return expiredCount;
-  } catch {
+  } catch (err) {
+    if (tripFirestoreQuotaCooldown(err)) {
+      return runCachedSubscriptionExpirySweep(hooks);
+    }
     return 0;
   }
 }
@@ -1854,6 +2220,9 @@ export async function runSubscriptionExpirySweep(
  * Checks whether a verified user is NOT suspended AND currently has an active licence OR
  * remaining one-time 30-minute free trial (or is a verified admin).
  * Account suspension is enforced independently of subscription expiry.
+ *
+ * Uses a 5-minute in-memory TTL cache (cleared immediately on every admin/billing mutation)
+ * while still checking `Date.now() >= expiresAtMs` on EVERY call for exact-second expiry.
  */
 export async function checkPaidBotAccess(
   user: VerifiedRequestUser,
@@ -1864,52 +2233,135 @@ export async function checkPaidBotAccess(
     return { allowed: true };
   }
 
-  // Always enforce account suspension separately from subscription status
-  const userSnap = await db.collection('users').doc(user.uid).get();
-  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
-  const admin = await isUserAdmin(user.uid, user);
-  if (userData?.accountStatus === 'suspended' && !admin) {
-    const reason =
-      typeof userData.suspensionReason === 'string' && userData.suspensionReason.trim()
-        ? userData.suspensionReason.trim()
-        : 'Account suspended by administrator.';
-    return {
+  await ensureAccessCacheLoaded();
+  if (isFirestoreQuotaCooldownActive()) {
+    return evaluateCachedPaidAccess(user.uid, hooks);
+  }
+
+  // Serve fresh in-memory cache while enforcing real-clock expiry on every single call
+  const cached = paidAccessCache.get(user.uid);
+  if (cached && Date.now() - cached.cachedAtMs < ACCESS_LIVE_CACHE_TTL_MS) {
+    if (cached.suspended && !cached.isAdmin) {
+      return {
+        allowed: false,
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+        error: cached.suspensionReason || 'Account suspended by administrator.',
+      };
+    }
+    if (cached.isAdmin) {
+      return { allowed: true };
+    }
+    if (cached.allowed) {
+      if (cached.expiresAtMs !== null && Date.now() >= cached.expiresAtMs) {
+        // Real clock passed expiry inside TTL window — fall through to live Firestore expiry check
+        invalidatePaidAccessCache(user.uid);
+      } else {
+        return { allowed: true };
+      }
+    } else {
+      return {
+        allowed: false,
+        status: cached.status || 402,
+        code: cached.code || 'SUBSCRIPTION_REQUIRED',
+        error: cached.error || 'An active PHANTOM licence is required for this action.',
+      };
+    }
+  }
+
+  try {
+    // Always enforce account suspension separately from subscription status
+    const userSnap = await db.collection('users').doc(user.uid).get();
+    const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+    const admin = await isUserAdmin(user.uid, user);
+    if (userData?.accountStatus === 'suspended' && !admin) {
+      const reason =
+        typeof userData.suspensionReason === 'string' && userData.suspensionReason.trim()
+          ? userData.suspensionReason.trim()
+          : 'Account suspended by administrator.';
+      const error = `Your account is suspended: ${reason}`;
+      setCachedPaidAccess(user.uid, {
+        allowed: false,
+        isAdmin: false,
+        suspended: true,
+        suspensionReason: error,
+        expiresAtMs: null,
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+        error,
+      });
+      return {
+        allowed: false,
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+        error,
+      };
+    }
+
+    if (admin) {
+      setCachedPaidAccess(user.uid, {
+        allowed: true,
+        isAdmin: true,
+        suspended: false,
+        expiresAtMs: null,
+        status: 200,
+        code: 'OK',
+        error: '',
+      });
+      return { allowed: true };
+    }
+
+    await ensureOneTimeTrialIfEligible(db, user);
+
+    const snap = await db.collection('subscriptions').doc(user.uid).get();
+    let sub = mapSubscriptionDoc(
+      user.uid,
+      snap.exists ? (snap.data() as Record<string, unknown>) : undefined
+    );
+    sub = await expireSubscriptionIfNeeded(db, user.uid, sub, hooks);
+
+    if (sub.status === 'active' || sub.status === 'trial_active') {
+      setCachedPaidAccess(user.uid, {
+        allowed: true,
+        isAdmin: false,
+        suspended: false,
+        expiresAtMs: resolveSubscriptionExpiryMs(sub),
+        status: 200,
+        code: 'OK',
+        error: '',
+      });
+      return { allowed: true };
+    }
+
+    const message =
+      sub.status === 'trial_expired'
+        ? 'Your 30-minute free trial has expired. A PHANTOM licence is required to continue.'
+        : sub.status === 'expired'
+        ? 'Your licence has expired. Renew or redeem a licence code to continue.'
+        : sub.status === 'suspended'
+        ? 'Your account is suspended. Contact support.'
+        : sub.status === 'pending_payment'
+        ? 'Your payment is pending administrator verification.'
+        : 'An active PHANTOM licence is required for this action.';
+
+    setCachedPaidAccess(user.uid, {
       allowed: false,
-      status: 403,
-      code: 'ACCOUNT_SUSPENDED',
-      error: `Your account is suspended: ${reason}`,
-    };
+      isAdmin: false,
+      suspended: sub.status === 'suspended',
+      suspensionReason: sub.status === 'suspended' ? message : undefined,
+      expiresAtMs: null,
+      status: 402,
+      code: 'SUBSCRIPTION_REQUIRED',
+      error: message,
+    });
+
+    return { allowed: false, status: 402, code: 'SUBSCRIPTION_REQUIRED', error: message };
+  } catch (err) {
+    if (tripFirestoreQuotaCooldown(err)) {
+      return evaluateCachedPaidAccess(user.uid, hooks);
+    }
+    throw err;
   }
-
-  if (admin) {
-    return { allowed: true };
-  }
-
-  await ensureOneTimeTrialIfEligible(db, user);
-
-  const snap = await db.collection('subscriptions').doc(user.uid).get();
-  let sub = mapSubscriptionDoc(
-    user.uid,
-    snap.exists ? (snap.data() as Record<string, unknown>) : undefined
-  );
-  sub = await expireSubscriptionIfNeeded(db, user.uid, sub, hooks);
-
-  if (sub.status === 'active' || sub.status === 'trial_active') {
-    return { allowed: true };
-  }
-
-  const message =
-    sub.status === 'trial_expired'
-      ? 'Your 30-minute free trial has expired. A PHANTOM licence is required to continue.'
-      : sub.status === 'expired'
-      ? 'Your licence has expired. Renew or redeem a licence code to continue.'
-      : sub.status === 'suspended'
-      ? 'Your account is suspended. Contact support.'
-      : sub.status === 'pending_payment'
-      ? 'Your payment is pending administrator verification.'
-      : 'An active PHANTOM licence is required for this action.';
-
-  return { allowed: false, status: 402, code: 'SUBSCRIPTION_REQUIRED', error: message };
 }
 
 /**

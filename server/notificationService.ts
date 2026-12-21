@@ -5,6 +5,7 @@ import {
   getAdminFirestore,
   getAdminMessaging,
 } from './firebaseAdmin.ts';
+import { loadUserBotConfig, saveUserBotConfigPatch } from './groupSharedStateService.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
@@ -444,11 +445,9 @@ export function isNotificationTypeAllowedByPrefs(
 export async function getNotificationPreferences(uid: string): Promise<NotificationPreferences> {
   if (!uid) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
   const cached = memoryNotificationPrefs.get(uid);
-  const db = getAdminFirestore();
-  if (!db) return cached ? { ...cached } : { ...DEFAULT_NOTIFICATION_PREFERENCES };
   try {
-    const snap = await db.collection('userBotConfigs').doc(uid).get();
-    const raw = snap.exists ? (snap.data()?.notificationPreferences as unknown) : undefined;
+    const config = await loadUserBotConfig(uid);
+    const raw = config?.notificationPreferences;
     const prefs = sanitizeNotificationPreferences(raw, DEFAULT_NOTIFICATION_PREFERENCES);
     memoryNotificationPrefs.set(uid, prefs);
     return prefs;
@@ -464,19 +463,10 @@ export async function saveNotificationPreferences(
   const current = await getNotificationPreferences(uid);
   const next = sanitizeNotificationPreferences({ ...current, ...patch }, current);
   memoryNotificationPrefs.set(uid, next);
-  const db = getAdminFirestore();
-  if (db && uid) {
-    await db
-      .collection('userBotConfigs')
-      .doc(uid)
-      .set(
-        {
-          uid,
-          notificationPreferences: next,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+  if (uid) {
+    await saveUserBotConfigPatch(uid, {
+      notificationPreferences: next as unknown as Record<string, unknown>,
+    });
   }
   return next;
 }

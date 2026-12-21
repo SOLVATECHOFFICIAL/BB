@@ -31,10 +31,12 @@ import {
   getCustomerSubscriptionDashboard,
   getPlans,
   grantTimeToUserByAdmin,
+  invalidatePaidAccessCache,
   redeemLicenseCode,
   rejectPaymentByAdmin,
   revokeAllLicensesForUserByAdmin,
   revokeLicenseCodeByAdmin,
+  runCachedSubscriptionExpirySweep,
   runSubscriptionExpirySweep,
   submitBankTransferPayment,
   updateBankDetailsByAdmin,
@@ -1142,6 +1144,7 @@ async function bootstrap() {
         adminUser: req.authUser!,
         targetUid: req.params.uid,
       });
+      invalidatePaidAccessCache(req.params.uid);
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to delete customer account.', 'DELETE_USER_ERROR');
@@ -2569,9 +2572,16 @@ async function bootstrap() {
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
-  }, 5 * 60_000);
+  }, 15 * 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
+  }
+  // Zero-Firestore-cost cached expiry check runs every 5 minutes so expired cached users pause promptly
+  const cachedExpiryTimer = setInterval(() => {
+    void runCachedSubscriptionExpirySweep(sessionHooks);
+  }, 5 * 60_000);
+  if (typeof cachedExpiryTimer.unref === 'function') {
+    cachedExpiryTimer.unref();
   }
   const reconnectTimer = setInterval(() => {
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
@@ -2589,6 +2599,7 @@ async function bootstrap() {
     shuttingDown = true;
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
+    clearInterval(cachedExpiryTimer);
     clearInterval(reconnectTimer);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);

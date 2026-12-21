@@ -123,6 +123,7 @@ export class MultiCustomerSessionManager {
   private tripStorageCapCooldown(err: unknown): void {
     if (!isStorageQuotaOrAuthError(err)) return;
     const msg = err instanceof Error ? err.message : String(err);
+    if (/RESOURCE_EXHAUSTED/i.test(msg)) return;
     if (/cap exceeded|download bandwidth|transaction \(class|quota exceeded/i.test(msg)) {
       const now = Date.now();
       this.storageCapCooldownUntilMs = now + MultiCustomerSessionManager.STORAGE_CAP_COOLDOWN_MS;
@@ -1209,16 +1210,33 @@ export class MultiCustomerSessionManager {
           }
         >();
 
-        const allMeta = await this.sessionBackups.listAllSessionMetadata().catch(() => []);
-        for (const meta of allMeta) {
-          if (!meta?.uid) continue;
-          nextMetaByUid.set(meta.uid, meta);
-          if (isSessionEffectivelyRevoked(meta)) {
-            nextRevoked.add(meta.uid);
-            continue;
+        let firestoreMetaOk = true;
+        const allMeta = await this.sessionBackups.listAllSessionMetadata().catch(() => {
+          firestoreMetaOk = false;
+          return null;
+        });
+        if (!firestoreMetaOk) {
+          // Keep existing cached session lists intact when Firestore is unavailable or out of quota
+          for (const uid of this.cachedDiscoveredUids) {
+            if (!this.cachedRevokedUids.has(uid)) nextDiscovered.add(uid);
           }
-          if (this.hasRecoverableMeta(meta)) {
-            nextDiscovered.add(meta.uid);
+          for (const uid of this.cachedRevokedUids) {
+            nextRevoked.add(uid);
+          }
+          for (const [uid, meta] of this.cachedMetaByUid.entries()) {
+            nextMetaByUid.set(uid, meta);
+          }
+        } else if (allMeta) {
+          for (const meta of allMeta) {
+            if (!meta?.uid) continue;
+            nextMetaByUid.set(meta.uid, meta);
+            if (isSessionEffectivelyRevoked(meta)) {
+              nextRevoked.add(meta.uid);
+              continue;
+            }
+            if (this.hasRecoverableMeta(meta)) {
+              nextDiscovered.add(meta.uid);
+            }
           }
         }
         // Also scan storage prefixes once per discovery window for any orphaned backups

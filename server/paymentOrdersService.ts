@@ -7,6 +7,7 @@ import {
   type VerifiedRequestUser,
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
+import { invalidatePaidAccessCache } from './subscriptionService.ts';
 import {
   DAY_MS,
   LIFETIME_PLAN_ID,
@@ -596,6 +597,7 @@ export async function approvePaymentOrderByAdmin(params: {
     linkTab: 'subscription',
   });
 
+  invalidatePaidAccessCache(outcome.uid);
   // Check if customer is currently suspended before reconnecting worker
   const susp = await isAccountSuspended(outcome.uid);
   await params.hooks.updateCustomerLicenseIfLoaded(outcome.uid, {
@@ -756,6 +758,7 @@ export async function suspendAccountByAdmin(params: {
     linkTab: 'dashboard',
   });
 
+  invalidatePaidAccessCache(params.targetUid);
   // Non-destructive disconnect: preserves customer credentials & encrypted R2 session backups
   await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
     source: 'firebase',
@@ -849,6 +852,7 @@ export async function reinstateAccountByAdmin(params: {
     linkTab: hasActiveLicence ? 'dashboard' : 'subscription',
   });
 
+  invalidatePaidAccessCache(params.targetUid);
   let reconnected = false;
   if (hasActiveLicence) {
     await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
@@ -972,7 +976,10 @@ export async function getAdminPaymentOrdersAndSuspensions(): Promise<{
   return { paymentOrders, suspensionHistory, customers };
 }
 
+let paymentSweepQuotaCooldownUntilMs = 0;
+
 export async function expireStalePaymentOrders(): Promise<number> {
+  if (Date.now() < paymentSweepQuotaCooldownUntilMs) return 0;
   const db = getAdminFirestore();
   if (!db) return 0;
   try {
@@ -996,7 +1003,14 @@ export async function expireStalePaymentOrders(): Promise<number> {
     }
     if (count > 0) await batch.commit();
     return count;
-  } catch {
+  } catch (err) {
+    const e = err as { code?: unknown; message?: unknown };
+    if (
+      e?.code === 8 ||
+      /RESOURCE_EXHAUSTED|Quota exceeded/i.test(String(e?.message || ''))
+    ) {
+      paymentSweepQuotaCooldownUntilMs = Date.now() + 10 * 60_000;
+    }
     return 0;
   }
 }
