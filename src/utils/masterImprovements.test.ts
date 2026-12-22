@@ -756,10 +756,12 @@ test('Controls (AutomationTabView) holds bulk ToggleSwitch controls and GroupsTa
     path.resolve(process.cwd(), 'src/components/GroupsTabView.tsx'),
     'utf8'
   );
-  assert.ok(autoSrc.includes('testId="bulk-toggle-group-react"'));
+  assert.ok(autoSrc.includes('testId="universal-toggle-group-react"'));
+  assert.equal(autoSrc.includes('testId="bulk-toggle-group-react"'), false);
   assert.ok(autoSrc.includes('testId="bulk-toggle-anti-delete"'));
   assert.ok(autoSrc.includes('testId="bulk-toggle-anti-edit"'));
   assert.equal(groupsSrc.includes('data-testid="bulk-controls-panel"'), false);
+  assert.ok(groupsSrc.includes('globalAutoReactEnabled'));
   assert.ok(groupsSrc.includes("label: 'Goodbye'"));
   assert.ok(groupsSrc.includes('Max {sec.warnLimit}'));
   for (const legacyLabel of [

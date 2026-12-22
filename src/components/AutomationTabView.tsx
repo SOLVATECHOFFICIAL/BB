@@ -290,7 +290,6 @@ export function AutomationTabView({
   onSetHiddenStatusExemption,
   onUpdateAutoReactGlobal,
   onUpdateAutoReactEmojis,
-  onBulkUpdateGroups,
   onBulkUpdateAntiDeleteGroups,
   onBulkUpdateAntiEditGroups,
   onUpdateChannelAutoReact,
@@ -327,7 +326,7 @@ export function AutomationTabView({
   const [groupEmojiInput, setGroupEmojiInput] = useState('');
   const [groupEmojiNotice, setGroupEmojiNotice] = useState<string | null>(null);
   const [bulkBusyKey, setBulkBusyKey] = useState<
-    'groupReact' | 'antiDelete' | 'antiEdit' | 'channels' | null
+    'antiDelete' | 'antiEdit' | 'channels' | null
   >(null);
   const [bulkFeedback, setBulkFeedback] = useState<{
     tone: 'success' | 'warning' | 'error';
@@ -1273,7 +1272,7 @@ export function AutomationTabView({
       {/* Sub-Tab 1: Universal Controls */}
       {subTab === 'controls' && (() => {
         const runBulk = async (
-          key: 'groupReact' | 'antiDelete' | 'antiEdit',
+          key: 'antiDelete' | 'antiEdit',
           label: string,
           nextEnabled: boolean,
           action?: () => Promise<BulkActionOutcome> | void
@@ -1313,8 +1312,7 @@ export function AutomationTabView({
           }
         };
 
-        const groupReactOnCount = Object.values(autoReactConfig.groups ?? {}).filter((g) => g?.enabled).length;
-        const allGroupReactOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(autoReactConfig.groups?.[j]?.enabled));
+        const groupReactOnCount = allGroupJids.filter((j) => Boolean(autoReactConfig.groups?.[j]?.enabled)).length;
         const allGroupDelOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(antiDeleteConfig.groups?.[j]));
         const allGroupEditOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(antiEditConfig.groups?.[j]));
 
@@ -1656,7 +1654,7 @@ export function AutomationTabView({
               </button>
             </section>
 
-            {/* Group Auto-React (Universal + Bulk + Emoji Pool) */}
+            {/* Group Auto-React (Single Universal Switch + Emoji Pool) */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-start gap-2 min-w-0">
@@ -1665,38 +1663,27 @@ export function AutomationTabView({
                     <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
                       {autoReactConfig.enabled !== false
-                        ? 'Reacts with random emojis from your pool inside every group switched ON.'
-                        : 'Master switch OFF — all group reactions paused while individual switches stay saved.'}
+                        ? 'ON globally. Turn on Auto-React inside each individual group under Groups, then choose All messages or Reply/@mention there.'
+                        : 'OFF globally — all group reactions are paused while each group’s saved setting stays intact.'}
                     </p>
                   </div>
                 </div>
                 <ToggleSwitch
                   checked={autoReactConfig.enabled !== false}
                   label="Group Auto-React"
+                  testId="universal-toggle-group-react"
                   size="sm"
                   onChange={(next) => onUpdateAutoReactGlobal(next)}
                 />
               </div>
 
               <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-zinc-200">All Groups Auto-React</p>
-                  <p className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                    {groupReactOnCount}/{totalGroups} group{totalGroups === 1 ? '' : 's'} ON · Toggle individually under Groups
-                  </p>
-                </div>
-                <ToggleSwitch
-                  checked={allGroupReactOn}
-                  disabled={bulkBusyKey !== null || allGroupJids.length === 0}
-                  label="Bulk Group Auto-React"
-                  testId="bulk-toggle-group-react"
-                  size="sm"
-                  onChange={(next) =>
-                    void runBulk('groupReact', 'Group Auto-React', next, () =>
-                      onBulkUpdateGroups?.({ jids: allGroupJids, enabled: next })
-                    )
-                  }
-                />
+                <p className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                  {groupReactOnCount}/{totalGroups} group{totalGroups === 1 ? '' : 's'} switched ON individually
+                </p>
+                <span className="text-[10px] text-zinc-500 whitespace-nowrap">
+                  Configure per group in Groups
+                </span>
               </div>
 
               <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">

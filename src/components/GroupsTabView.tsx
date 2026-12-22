@@ -337,6 +337,7 @@ export function GroupsTabView({
         connected={connected}
         detailsLoading={detailsLoading}
         connectedAdminJid={connectedAdminJid}
+        globalAutoReactEnabled={config.enabled !== false}
         autoReactConfig={config.groups[group.jid] ?? { enabled: false, mode: 'all' }}
         antiDeleteOn={Boolean(antiDeleteConfig.groups[group.jid])}
         antiEditOn={Boolean(antiEditConfig.groups[group.jid])}
@@ -493,7 +494,9 @@ export function GroupsTabView({
           {sortedFilteredGroups.slice(0, visibleCount).map((group) => {
             const sec =
               groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-            const reactOn = Boolean(config.groups[group.jid]?.enabled);
+            const reactOn = Boolean(
+              config.enabled !== false && config.groups[group.jid]?.enabled
+            );
             const delOn = Boolean(antiDeleteConfig.groups[group.jid]);
             const editOn = Boolean(antiEditConfig.groups[group.jid]);
             const greetCfg = groupGreetingsConfig.groups[group.jid];
@@ -618,6 +621,7 @@ interface GroupDetailsPageProps {
   connected: boolean;
   detailsLoading: boolean;
   connectedAdminJid: string;
+  globalAutoReactEnabled: boolean;
   autoReactConfig: { enabled: boolean; mode: AutoReactMode };
   antiDeleteOn: boolean;
   antiEditOn: boolean;
@@ -640,6 +644,7 @@ function GroupDetailsPage({
   connected,
   detailsLoading,
   connectedAdminJid,
+  globalAutoReactEnabled,
   autoReactConfig,
   antiDeleteOn,
   antiEditOn,
@@ -855,48 +860,65 @@ function GroupDetailsPage({
         </div>
 
         {/* Auto-React */}
-        <div className="rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-zinc-200">Auto-React</p>
-            <p className="text-[11px] text-zinc-400">
-              React automatically with random emojis from your pool.
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg p-0.5 bg-[#12121A] border border-white/[0.08]">
-              <button
-                type="button"
-                onClick={() => onUpdateAutoReact({ mode: 'all' })}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
-                  autoReactConfig.mode === 'all'
-                    ? 'bg-[#181824] text-[#A78BFA]'
-                    : 'text-zinc-500'
-                }`}
-              >
-                <MessageSquare className="w-3 h-3" aria-hidden="true" />
-                All
-              </button>
-              <button
-                type="button"
-                onClick={() => onUpdateAutoReact({ mode: 'reply_or_mention' })}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
-                  autoReactConfig.mode === 'reply_or_mention'
-                    ? 'bg-[#181824] text-[#A78BFA]'
-                    : 'text-zinc-500'
-                }`}
-              >
-                <AtSign className="w-3 h-3" aria-hidden="true" />
-                Reply/@
-              </button>
+        <div className="rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-zinc-200">Auto-React</p>
+              <p className="text-[11px] text-zinc-400">
+                {globalAutoReactEnabled
+                  ? autoReactConfig.enabled
+                    ? 'Active in this group. Choose which messages get a random emoji from your pool.'
+                    : 'Turn ON to enable Auto-React for this group, then choose All or Reply/@.'
+                  : 'Paused because the universal Group Auto-React switch is OFF in Controls.'}
+              </p>
             </div>
             <ToggleSwitch
               checked={autoReactConfig.enabled}
+              disabled={!globalAutoReactEnabled}
               onChange={(next) => onUpdateAutoReact({ enabled: next })}
               label="Auto-React"
               size="md"
               testId="toggle-auto-react"
             />
           </div>
+
+          {!globalAutoReactEnabled && (
+            <p className="text-[11px] text-amber-300">
+              Universal Group Auto-React switch is OFF in Controls.
+            </p>
+          )}
+
+          {globalAutoReactEnabled && autoReactConfig.enabled && (
+            <div className="pt-2 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-zinc-400">React to:</span>
+              <div className="inline-flex rounded-lg p-0.5 bg-[#12121A] border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() => onUpdateAutoReact({ mode: 'all' })}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                    autoReactConfig.mode === 'all'
+                      ? 'bg-[#181824] text-[#A78BFA]'
+                      : 'text-zinc-500'
+                  }`}
+                >
+                  <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                  All Messages
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateAutoReact({ mode: 'reply_or_mention' })}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md ${
+                    autoReactConfig.mode === 'reply_or_mention'
+                      ? 'bg-[#181824] text-[#A78BFA]'
+                      : 'text-zinc-500'
+                  }`}
+                >
+                  <AtSign className="w-3 h-3" aria-hidden="true" />
+                  Reply / @Mention
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Auto Welcome / Goodbye */}
