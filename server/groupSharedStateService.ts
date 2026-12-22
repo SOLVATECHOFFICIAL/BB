@@ -167,13 +167,58 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
 
 // In-memory TTL caches & lightweight zero-write telemetry counters for 300+ user efficiency
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
+const MISSING_FALLBACK_TTL_MS = 24 * 60 * 60_000;
 const MAX_CACHE_ENTRIES = 1000;
+const MAX_MISSING_GROUP_CACHE = 5000;
+const MAX_MISSING_USER_CACHE = 1000;
 
 const memoryGroupStates = new Map<string, SharedGroupState>();
 const memoryGroupCacheMeta = new Map<string, number>();
 const memoryEventClaims = new Map<string, { ownerUid: string; expiresAtMs: number }>();
 const memoryUserConfigs = new Map<string, PersistedUserBotConfig>();
 const memoryUserConfigMeta = new Map<string, number>();
+const missingGroupFallbackCheckedAt = new Map<string, number>();
+const missingUserFallbackCheckedAt = new Map<string, number>();
+
+function isFirestoreAppStateFallbackDisabled(): boolean {
+  return process.env.DISABLE_FIRESTORE_APP_STATE_FALLBACK === 'true';
+}
+
+function markMissingGroupFallback(docId: string, nowMs: number): void {
+  if (missingGroupFallbackCheckedAt.size >= MAX_MISSING_GROUP_CACHE) {
+    const oldest = missingGroupFallbackCheckedAt.keys().next().value;
+    if (oldest) missingGroupFallbackCheckedAt.delete(oldest);
+  }
+  missingGroupFallbackCheckedAt.set(docId, nowMs);
+}
+
+function isMissingGroupFallbackRecent(docId: string, nowMs: number): boolean {
+  const checkedAt = missingGroupFallbackCheckedAt.get(docId);
+  if (checkedAt === undefined) return false;
+  if (nowMs - checkedAt >= MISSING_FALLBACK_TTL_MS) {
+    missingGroupFallbackCheckedAt.delete(docId);
+    return false;
+  }
+  return true;
+}
+
+function markMissingUserFallback(uid: string, nowMs: number): void {
+  if (missingUserFallbackCheckedAt.size >= MAX_MISSING_USER_CACHE) {
+    const oldest = missingUserFallbackCheckedAt.keys().next().value;
+    if (oldest) missingUserFallbackCheckedAt.delete(oldest);
+  }
+  missingUserFallbackCheckedAt.set(uid, nowMs);
+}
+
+function isMissingUserFallbackRecent(uid: string, nowMs: number): boolean {
+  const checkedAt = missingUserFallbackCheckedAt.get(uid);
+  if (checkedAt === undefined) return false;
+  if (nowMs - checkedAt >= MISSING_FALLBACK_TTL_MS) {
+    missingUserFallbackCheckedAt.delete(uid);
+    return false;
+  }
+  return true;
+}
 
 type GroupPatchListener = (groupJid: string, state: SharedGroupState) => void;
 const groupPatchListeners = new Set<GroupPatchListener>();
@@ -255,6 +300,8 @@ export function resetSharedStateForTests(): void {
   memoryEventClaims.clear();
   memoryUserConfigs.clear();
   memoryUserConfigMeta.clear();
+  missingGroupFallbackCheckedAt.clear();
+  missingUserFallbackCheckedAt.clear();
   localQuotaCooldownUntilMs = 0;
   costMetrics.firestoreReads = 0;
   costMetrics.firestoreWrites = 0;
@@ -350,8 +397,10 @@ export async function getSharedGroupState(
       return mapped;
     }
 
-    // One-time lazy migration from Firestore if present and not in quota cooldown
-    const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+    // One-time lazy migration from Firestore if present, enabled, and not recently confirmed missing
+    const skipFallback =
+      isFirestoreAppStateFallbackDisabled() || isMissingGroupFallbackRecent(docId, nowMs);
+    const db = skipFallback || isLocalQuotaCooldownActive() ? null : getAdminFirestore();
     if (db) {
       costMetrics.firestoreReads += 1;
       try {
@@ -361,8 +410,11 @@ export async function getSharedGroupState(
           : createEmptySharedGroupState(groupJid);
         setBoundedGroupCache(groupJid, mapped, nowMs);
         if (snap.exists) {
+          missingGroupFallbackCheckedAt.delete(docId);
           costMetrics.mongoWrites += 1;
           void mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(mapped));
+        } else {
+          markMissingGroupFallback(docId, nowMs);
         }
         return mapped;
       } catch (err) {
@@ -431,14 +483,19 @@ export async function getSharedGroupStatesBatch(
     const docIds = toFetch.map(groupDocId);
     costMetrics.mongoReads += toFetch.length;
     const mongoMap = await mongoGetGroupSharedDocsBatch(docIds);
+    const skipAllFallback = isFirestoreAppStateFallbackDisabled();
     const missingFromMongo: string[] = [];
     for (const jid of toFetch) {
       const id = groupDocId(jid);
       const raw = mongoMap.get(id);
       if (raw) {
+        missingGroupFallbackCheckedAt.delete(id);
         const mapped = mapSharedGroupDoc(jid, raw);
         setBoundedGroupCache(jid, mapped, nowMs);
         out.set(jid, mapped);
+      } else if (skipAllFallback || isMissingGroupFallbackRecent(id, nowMs)) {
+        const empty = createEmptySharedGroupState(jid);
+        setBoundedGroupCache(jid, empty, nowMs);
       } else {
         missingFromMongo.push(jid);
       }
@@ -468,7 +525,9 @@ export async function getSharedGroupStatesBatch(
       const snaps = await db.getAll(...refs);
       snaps.forEach((snap, idx) => {
         const jid = chunk[idx];
+        const id = groupDocId(jid);
         if (!snap.exists) {
+          if (migrateToMongo) markMissingGroupFallback(id, nowMs);
           setBoundedGroupCache(jid, createEmptySharedGroupState(jid), nowMs);
           return;
         }
@@ -476,8 +535,9 @@ export async function getSharedGroupStatesBatch(
         setBoundedGroupCache(jid, mapped, nowMs);
         out.set(jid, mapped);
         if (migrateToMongo) {
+          missingGroupFallbackCheckedAt.delete(id);
           costMetrics.mongoWrites += 1;
-          void mongoUpsertGroupSharedDoc(groupDocId(jid), sharedGroupStateToRecord(mapped));
+          void mongoUpsertGroupSharedDoc(id, sharedGroupStateToRecord(mapped));
         }
       });
     }
@@ -1048,13 +1108,19 @@ export async function loadUserBotConfig(
       return config;
     }
 
-    // One-time lazy migration from Firestore userBotConfigs if present
-    const db = isLocalQuotaCooldownActive() ? null : getAdminFirestore();
+    // One-time lazy migration from Firestore userBotConfigs if present, enabled, and not recently confirmed missing
+    const skipFallback =
+      isFirestoreAppStateFallbackDisabled() || isMissingUserFallbackRecent(uid, nowMs);
+    const db = skipFallback || isLocalQuotaCooldownActive() ? null : getAdminFirestore();
     if (db) {
       costMetrics.firestoreReads += 1;
       try {
         const snap = await db.collection('userBotConfigs').doc(uid).get();
-        if (!snap.exists) return null;
+        if (!snap.exists) {
+          markMissingUserFallback(uid, nowMs);
+          return null;
+        }
+        missingUserFallbackCheckedAt.delete(uid);
         const config = mapUserBotConfigData(snap.data() as Record<string, unknown>);
         setBoundedUserCache(uid, config, nowMs);
         costMetrics.mongoWrites += 1;
