@@ -77,6 +77,7 @@ export interface PersistedUserBotConfig {
   spamDelayMs?: number;
   scheduledStatuses?: ScheduledStatusItem[];
   notificationPreferences?: Record<string, unknown>;
+  vivAutoSendToDm?: boolean;
   updatedAt?: string;
 }
 

@@ -88,6 +88,7 @@ export interface DecryptedMediaRecord {
   dmStatus: 'sent' | 'failed' | 'skipped';
   deliveredTo?: string;
   dmError?: string;
+  openedAt?: string;
 }
 
 export interface VivLogEntry {
@@ -156,6 +157,8 @@ export interface WhatsAppStateSnapshot {
   storedMessageCount: number;
   vaultCount: number;
   lastError: string | null;
+  vivAutoSendToDm?: boolean;
+  listeningSince?: string | null;
   failureCategory?: ConnectionFailureCategory;
   disconnectReason?: string | null;
   retryAttempts?: number;

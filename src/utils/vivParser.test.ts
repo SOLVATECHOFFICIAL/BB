@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
+  buildViewOnceCaption,
+  buildViewOnceMissingNotice,
   extractMessageText,
   extractOpenRemainderText,
   extractQuotedContext,
@@ -9,11 +11,15 @@ import {
   hasDecryptableMediaKeys,
   hasRecoverableMediaKey,
   hasViewOnceWrapper,
+  isDecryptedMediaExpired,
   isVivCommand,
   mergeQuotedWithStoredMessage,
   normalizeOwnerDmJid,
   sanitizePhoneForPairing,
+  stripJidFromText,
   unwrapViewOnceMedia,
+  VIEW_ONCE_OPENED_TTL_MS,
+  VIEW_ONCE_UNOPENED_TTL_MS,
 } from './vivParser';
 
 test('isVivCommand matches open-only trigger (no dot, case-insensitive)', () => {
@@ -400,3 +406,94 @@ test('Manual open and Anti-VV wire Al-Jin Android patch, fanout hook, cache, rel
   assert.match(patchSrc, /CB:notification/);
 });
 
+test('buildViewOnceCaption and stripJidFromText never leak raw JIDs or LIDs', () => {
+  assert.equal(stripJidFromText('2348012345678@s.whatsapp.net'), '+2348012345678');
+  assert.equal(stripJidFromText('1234567890@lid'), '');
+  assert.equal(stripJidFromText('120363000000@g.us'), '');
+
+  const groupCap = buildViewOnceCaption({
+    triggerWord: 'open',
+    mediaType: 'image',
+    isGroup: true,
+    groupName: 'Lagos Builders',
+    senderName: 'John',
+    senderUsername: 'john_dev',
+    senderPhone: '+2348012345678',
+    caption: 'Check this',
+  });
+  assert.match(groupCap, /Lagos Builders/);
+  assert.match(groupCap, /John \(@john_dev\) · \+2348012345678/);
+  assert.doesNotMatch(groupCap, /@s\.whatsapp\.net|@lid|@g\.us/);
+
+  const dmCap = buildViewOnceCaption({
+    triggerWord: 'auto',
+    mediaType: 'audio',
+    isGroup: false,
+    senderName: '1234567890@lid',
+    senderPhone: '2348099998888@s.whatsapp.net',
+  });
+  assert.match(dmCap, /Direct Chat/);
+  assert.match(dmCap, /\+2348099998888/);
+  assert.doesNotMatch(dmCap, /@s\.whatsapp\.net|@lid|@g\.us/);
+});
+
+test('buildViewOnceMissingNotice formats Lagos time with PHANTOM branding', () => {
+  const notice = buildViewOnceMissingNotice({
+    triggerWord: 'open',
+    listeningSinceMs: Date.UTC(2026, 11, 22, 7, 5), // 08:05 Africa/Lagos (WAT)
+  });
+  assert.match(notice, /not in your bot's memory/);
+  assert.match(notice, /22 Dec, 08:05/);
+  assert.match(notice, /Lagos time/);
+  assert.match(notice, /reply \*open\*/);
+  assert.match(notice, /PHANTOM/);
+  assert.doesNotMatch(notice, /emmyhenz/i);
+});
+
+test('Auto-Capture View-Once switch sits above Pairing and retention/byte caps are configured', () => {
+  const dashSrc = fs.readFileSync('src/components/DashboardView.tsx', 'utf8');
+  const pairSrc = fs.readFileSync('src/components/PairTabView.tsx', 'utf8');
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(dashSrc.indexOf('viv-auto-send-toggle') < dashSrc.indexOf('Hero Summary Card'));
+  assert.ok(pairSrc.indexOf('pair-viv-auto-send-toggle') < pairSrc.indexOf('first-time-pair-panel'));
+  assert.match(bmSrc, /isDecryptedMediaExpired\(item, nowMs\)/);
+  assert.match(bmSrc, /ensureMediaPruneTimer\(\)/);
+  assert.match(bmSrc, /MAX_DECRYPTED_MEDIA_TOTAL_BYTES = 150 \* 1024 \* 1024/);
+  assert.match(serverSrc, /\/api\/whatsapp\/viv\/auto-send/);
+});
+
+test('isDecryptedMediaExpired expires opened View-Once after 24h and unopened after 3 days', () => {
+  assert.equal(VIEW_ONCE_OPENED_TTL_MS, 24 * 60 * 60 * 1000);
+  assert.equal(VIEW_ONCE_UNOPENED_TTL_MS, 3 * 24 * 60 * 60 * 1000);
+
+  const nowMs = Date.UTC(2026, 11, 25, 12, 0, 0);
+  const twoDaysAgo = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString();
+  const overThreeDaysAgo = new Date(nowMs - (3 * 24 * 60 * 60 * 1000 + 60_000)).toISOString();
+  const twentyThreeHoursAgo = new Date(nowMs - 23 * 60 * 60 * 1000).toISOString();
+  const overTwentyFourHoursAgo = new Date(nowMs - (24 * 60 * 60 * 1000 + 60_000)).toISOString();
+
+  // Unopened: kept for 3 days
+  assert.equal(isDecryptedMediaExpired({ timestamp: twoDaysAgo }, nowMs), false);
+  assert.equal(isDecryptedMediaExpired({ timestamp: overThreeDaysAgo }, nowMs), true);
+
+  // Opened: deleted 24 hours after openedAt (even if captured less than 3 days ago)
+  assert.equal(
+    isDecryptedMediaExpired({ timestamp: twoDaysAgo, openedAt: twentyThreeHoursAgo }, nowMs),
+    false
+  );
+  assert.equal(
+    isDecryptedMediaExpired({ timestamp: twoDaysAgo, openedAt: overTwentyFourHoursAgo }, nowMs),
+    true
+  );
+});
+
+test('baileysManager excludes outgoing (fromMe) View-Once messages from Vault, cache, and DM', () => {
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  assert.match(bmSrc, /if \(isViewOnce && hasKeys && !msg\.key\?\.fromMe\)/);
+  assert.match(bmSrc, /if \(item\?\.key\?\.id && !item\.key\.fromMe\)/);
+  assert.match(bmSrc, /if \(!msg\.message \|\| !msg\.key\?\.id \|\| msg\.key\.fromMe\) return null;/);
+  assert.match(bmSrc, /if \(!recovered\?\.message \|\| recovered\.key\?\.fromMe \|\| !this\.hasMessageMediaKey\(recovered\)\) return;/);
+  assert.match(bmSrc, /if \(!msg\.key\?\.fromMe\) candidates\.set\(id, msg\);/);
+  assert.match(bmSrc, /if \(!id \|\| candidates\.has\(id\) \|\| !msg\.message \|\| msg\.key\?\.fromMe\) continue;/);
+});

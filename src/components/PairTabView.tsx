@@ -44,6 +44,7 @@ interface PairTabViewProps {
   onRefreshStatus: () => void;
   onUpdateBot: () => void;
   onNavigateTab: (tab: AppTabId) => void;
+  onToggleVivAutoSend?: (enabled: boolean) => void;
 }
 
 export function PairTabView({
@@ -60,8 +61,10 @@ export function PairTabView({
   onReconnect,
   onRefreshStatus,
   onNavigateTab,
+  onToggleVivAutoSend,
 }: PairTabViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const vivAutoSendEnabled = state.vivAutoSendToDm !== false;
 
   const controlsDisabled = busyAction || accountSuspended;
   const isReallyConnected =
@@ -232,6 +235,57 @@ export function PairTabView({
           Refresh
         </button>
       </div>
+
+      {/* Auto-Capture View-Once Switch (directly above Pairing) */}
+      <section
+        data-testid="pair-viv-auto-send-card"
+        className="rounded-2xl phantom-panel p-4 sm:p-5 flex items-center justify-between gap-4 border border-[#8B5CF6]/25"
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <span className="w-10 h-10 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#A78BFA] shrink-0">
+            <Eye className="w-4.5 h-4.5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                Auto-Capture View-Once
+              </h2>
+              <span
+                className={`text-[11px] font-mono font-semibold ${
+                  vivAutoSendEnabled ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                {vivAutoSendEnabled ? 'DM Auto-Send ON' : 'Silent Cache Only'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+              {vivAutoSendEnabled
+                ? 'Sends incoming View-Once media straight to your DM in original quality (auto-deletes 24h after opening · 3 days if unopened).'
+                : 'Quietly caches incoming View-Once media for 3 days — once you reply "open", it auto-deletes after 24 hours.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          data-testid="pair-viv-auto-send-toggle"
+          aria-checked={vivAutoSendEnabled}
+          aria-label="Toggle Auto-Capture View-Once"
+          disabled={accountSuspended || !onToggleVivAutoSend}
+          onClick={() => onToggleVivAutoSend?.(!vivAutoSendEnabled)}
+          className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+            vivAutoSendEnabled
+              ? 'bg-[#8B5CF6] border-[#A78BFA]/60'
+              : 'bg-zinc-800 border-zinc-700'
+          } disabled:opacity-50`}
+        >
+          <span
+            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+              vivAutoSendEnabled ? 'translate-x-6' : 'translate-x-1'
+            }`}
+          />
+        </button>
+      </section>
 
       {/* Stretched 2-Column Laptop Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-start">

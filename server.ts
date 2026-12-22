@@ -1954,6 +1954,23 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/whatsapp/viv/auto-send', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled flag.' });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateVivAutoSendToDm(req.body.enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update View-Once auto-capture setting.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/anti-delete/direct', async (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') {
       res.status(400).json({ error: 'Provide a boolean enabled flag.' });

@@ -18,6 +18,24 @@ export interface QuotedContextInfo {
 
 export const OPEN_INVISIBLE_EDIT_CANDIDATES = ['\u200B', '\u200E', '\u2800'] as const;
 
+export const VIEW_ONCE_OPENED_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours after opened via `open`
+export const VIEW_ONCE_UNOPENED_TTL_MS = 3 * 24 * 60 * 60 * 1000; // 3 days if not yet opened
+
+export function isDecryptedMediaExpired(
+  item: { timestamp?: string | null; openedAt?: string | null },
+  nowMs = Date.now()
+): boolean {
+  const openedMs = item.openedAt ? Date.parse(item.openedAt) : NaN;
+  if (Number.isFinite(openedMs)) {
+    return nowMs - openedMs >= VIEW_ONCE_OPENED_TTL_MS;
+  }
+  const savedMs = item.timestamp ? Date.parse(item.timestamp) : NaN;
+  if (Number.isFinite(savedMs)) {
+    return nowMs - savedMs >= VIEW_ONCE_UNOPENED_TTL_MS;
+  }
+  return false;
+}
+
 export function isVivCommand(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
@@ -33,6 +51,134 @@ export function extractOpenRemainderText(text: string): string {
   const trimmed = text.trim();
   if (!/^open(?:\s|$)/i.test(trimmed)) return '';
   return trimmed.slice(4).trim();
+}
+
+/**
+ * Formats a timestamp in Lagos/WAT (`Africa/Lagos`), e.g. `22 Dec, 08:05`.
+ */
+export function formatLagosDateTime(tsMs: number): string {
+  const date = new Date(Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now());
+  try {
+    const dayMonth = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Lagos',
+      day: '2-digit',
+      month: 'short',
+    }).format(date);
+    const time = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Lagos',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(date);
+    return `${dayMonth}, ${time}`;
+  } catch {
+    return date.toISOString().slice(0, 16).replace('T', ' ');
+  }
+}
+
+/**
+ * Ensures no raw WhatsApp JID (`@s.whatsapp.net`, `@lid`, `@g.us`, `@newsletter`)
+ * ever leaks into user-facing View-Once captions or notices.
+ */
+export function stripJidFromText(raw: string | null | undefined): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) {
+    const [local, domain] = trimmed.split('@');
+    const cleanLocal = (local ?? '').split(':')[0]?.trim() ?? '';
+    const domLower = (domain ?? '').toLowerCase();
+    if (domLower.includes('g.us') || domLower.includes('newsletter')) {
+      return '';
+    }
+    if (domLower.includes('lid')) {
+      return '';
+    }
+    if (/^\d{6,16}$/.test(cleanLocal)) {
+      return `+${cleanLocal}`;
+    }
+    return cleanLocal;
+  }
+  return trimmed;
+}
+
+export function buildViewOnceMissingNotice(params: {
+  triggerWord: string;
+  listeningSinceMs: number;
+}): string {
+  const trigger = (params.triggerWord || 'open').replace(/^\.+/, '') || 'open';
+  const sinceLabel = formatLagosDateTime(params.listeningSinceMs);
+  return [
+    `❌ *${trigger}* — that view-once is not in your bot's memory.`,
+    '',
+    `It was sent before your bot was linked (or while it was restarting), so your bot never received it. Your bot has been receiving messages since *${sinceLabel}* (Lagos time).`,
+    '',
+    `✅ The command is working. Ask the sender to send the view-once again, then reply *${trigger}* to the new one.`,
+    '',
+    '> *PHANTOM*',
+    '> _Powered by PHANTOM by PSYCHO_',
+  ].join('\n');
+}
+
+export function buildViewOnceCaption(params: {
+  triggerWord: string;
+  mediaType: VivMediaType;
+  isGroup: boolean;
+  groupName?: string | null;
+  senderName?: string | null;
+  senderUsername?: string | null;
+  senderPhone?: string | null;
+  caption?: string | null;
+  sourceLabel?: string;
+}): string {
+  const mediaLabel =
+    params.mediaType === 'image'
+      ? 'Photo'
+      : params.mediaType === 'video'
+      ? 'Video'
+      : 'Voice Note';
+
+  const header =
+    params.triggerWord === 'auto'
+      ? `👁️ *View-Once ${mediaLabel}* · Auto-Captured`
+      : `👁️ *View-Once ${mediaLabel}* · via *${params.triggerWord}*`;
+
+  const cleanGroup = stripJidFromText(params.groupName) || 'WhatsApp Group';
+  const cleanName = stripJidFromText(params.senderName);
+  const cleanUsername = (params.senderUsername ?? '').trim().replace(/^@+/, '');
+  const cleanPhone = stripJidFromText(params.senderPhone);
+
+  let senderLine = 'Unknown Sender';
+  if (cleanName && cleanUsername && cleanName.toLowerCase() !== `@${cleanUsername.toLowerCase()}`) {
+    senderLine = cleanPhone
+      ? `${cleanName} (@${cleanUsername}) · ${cleanPhone}`
+      : `${cleanName} (@${cleanUsername})`;
+  } else if (cleanName && cleanPhone && cleanName.replace(/[^\d]/g, '') !== cleanPhone.replace(/[^\d]/g, '')) {
+    senderLine = `${cleanName} · ${cleanPhone}`;
+  } else if (cleanUsername && cleanPhone) {
+    senderLine = `@${cleanUsername} · ${cleanPhone}`;
+  } else if (cleanName) {
+    senderLine = cleanName;
+  } else if (cleanUsername) {
+    senderLine = `@${cleanUsername}`;
+  } else if (cleanPhone) {
+    senderLine = cleanPhone;
+  }
+
+  const lines: string[] = [header];
+  if (params.isGroup) {
+    lines.push(`Group: *${cleanGroup}*`);
+  } else {
+    lines.push('Chat: Direct Chat (1-on-1)');
+  }
+  lines.push(`From: ${senderLine}`);
+  if (params.caption && params.caption.trim()) {
+    lines.push(`Caption: ${params.caption.trim()}`);
+  }
+  if (params.sourceLabel) {
+    lines.push(`_${params.sourceLabel}_`);
+  }
+  return lines.join('\n');
 }
 
 export function sanitizePhoneForPairing(

@@ -1430,6 +1430,27 @@ export default function App() {
     []
   );
 
+  const handleToggleVivAutoSend = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/viv/auto-send', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update Auto-Capture View-Once.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating Auto-Capture View-Once.');
+    }
+  }, []);
+
   const handleUpdateAntiDeleteDirect = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
@@ -2483,6 +2504,7 @@ export default function App() {
               onRefreshStatus={handleRefreshStatus}
               onUpdateBot={handleUpdateBot}
               onNavigateTab={setActiveTab}
+              onToggleVivAutoSend={handleToggleVivAutoSend}
             />
           )}
 
@@ -2507,6 +2529,7 @@ export default function App() {
               onRefreshStatus={handleRefreshStatus}
               onUpdateBot={handleUpdateBot}
               onNavigateTab={setActiveTab}
+              onToggleVivAutoSend={handleToggleVivAutoSend}
             />
           )}
 

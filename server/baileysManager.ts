@@ -84,12 +84,15 @@ import {
   OPEN_INVISIBLE_EDIT_CANDIDATES,
   type UnwrappedViewOnceMedia,
   type VivMediaType,
+  buildViewOnceCaption,
+  buildViewOnceMissingNotice,
   extractMessageText,
   extractOpenRemainderText,
   extractQuotedContext,
   hasDecryptableMediaKeys,
   hasRecoverableMediaKey,
   hasViewOnceWrapper,
+  isDecryptedMediaExpired,
   isViewOnceMessagePayload,
   isVivCommand,
   mergeQuotedWithStoredMessage,
@@ -331,6 +334,7 @@ export interface DecryptedMediaRecord {
   deliveredTo?: string;
   dmError?: string;
   sourceMsgId?: string;
+  openedAt?: string;
 }
 
 export interface VivLogEntry {
@@ -406,6 +410,8 @@ export interface WhatsAppStateSnapshot {
   storedMessageCount: number;
   vaultCount: number;
   lastError: string | null;
+  vivAutoSendToDm?: boolean;
+  listeningSince?: string | null;
   failureCategory?: ConnectionFailureCategory;
   disconnectReason?: string | null;
   retryAttempts?: number;
@@ -561,6 +567,7 @@ const MAX_GREETING_LOGS = 50;
 const MAX_STORED_MESSAGES = 1200;
 const MAX_VAULT_MESSAGES = 2000;
 const MAX_DECRYPTED_MEDIA = 100;
+const MAX_DECRYPTED_MEDIA_TOTAL_BYTES = 150 * 1024 * 1024; // 150 MB cap per user
 const MAX_STICKER_ORIGINALS = 60;
 const MAX_STICKER_ORIGINALS_TOTAL_BYTES = 250 * 1024 * 1024;
 const MAX_AUTO_REACT_LOGS = 40;
@@ -834,6 +841,8 @@ export class BaileysManager {
   private lastError: string | null = null;
   private vivLogs: VivLogEntry[] = [];
   private decryptedMedia: DecryptedMediaRecord[] = [];
+  private vivAutoSendToDm = true;
+  private sessionListeningSinceMs = Date.now();
   private autoReactConfig: AutoReactConfig = { emojis: [], groups: {} };
   private groups: WhatsAppGroupSummary[] = [];
   private groupsLoading = false;
@@ -965,6 +974,7 @@ export class BaileysManager {
   private storePersistTimer: NodeJS.Timeout | null = null;
   private contactsPersistTimer: NodeJS.Timeout | null = null;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
+  private mediaPruneTimer: NodeJS.Timeout | null = null;
   private manualDisconnect = false;
   private reconnectAttempts = 0;
   private groupFetchAuthFailCount = 0;
@@ -1112,24 +1122,43 @@ export class BaileysManager {
         const parsedMedia = JSON.parse(rawMedia) as DecryptedMediaRecord[];
         if (Array.isArray(parsedMedia)) {
           const validMedia: DecryptedMediaRecord[] = [];
-          for (const item of parsedMedia.slice(0, MAX_DECRYPTED_MEDIA)) {
+          const expiredFiles: string[] = [];
+          const nowMs = Date.now();
+          let runningBytes = 0;
+          for (const item of parsedMedia) {
             if (!item?.id || !item?.filename || !/^[a-zA-Z0-9-]+$/.test(item.id)) {
               continue;
             }
             const safeFile = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(item.filename));
+            if (!safeFile.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep)) continue;
+            const isExpired = isDecryptedMediaExpired(item, nowMs);
+            const itemBytes = Number(item.sizeBytes || 0);
             if (
-              safeFile.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep) &&
-              (await fileExists(safeFile))
+              isExpired ||
+              validMedia.length >= MAX_DECRYPTED_MEDIA ||
+              (validMedia.length > 0 && runningBytes + itemBytes > MAX_DECRYPTED_MEDIA_TOTAL_BYTES)
             ) {
+              expiredFiles.push(safeFile);
+              continue;
+            }
+            if (await fileExists(safeFile)) {
               validMedia.push(item);
+              runningBytes += itemBytes;
             }
           }
+          for (const oldFile of expiredFiles) {
+            await fs.unlink(oldFile).catch(() => {});
+          }
           this.decryptedMedia = validMedia;
+          if (expiredFiles.length > 0) {
+            await this.persistDecryptedMedia();
+          }
         }
       }
     } catch {
       // Ignore corrupt decrypted media index
     }
+    this.ensureMediaPruneTimer();
 
     await this.loadStickerOriginals();
 
@@ -1139,7 +1168,7 @@ export class BaileysManager {
         const vaultItems = JSON.parse(rawVault, BufferJSON.reviver) as WAMessage[];
         if (Array.isArray(vaultItems)) {
           for (const item of vaultItems) {
-            if (item?.key?.id) {
+            if (item?.key?.id && !item.key.fromMe) {
               this.voVault.set(item.key.id, item);
             }
           }
@@ -1339,7 +1368,7 @@ export class BaileysManager {
       msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT &&
       msg.messageStubParameters?.[0] === 'Message absent from node';
 
-    if ((flaggedUnavailableViewOnce || isAbsentCiphertextStub) && !fromHistory) {
+    if ((flaggedUnavailableViewOnce || isAbsentCiphertextStub) && !fromHistory && !msg.key?.fromMe) {
       this.trackStubKey(msgId, msg.key);
       if (!this.withheldViewOnceIds.has(msgId)) {
         this.withheldViewOnceIds.add(msgId);
@@ -1365,7 +1394,7 @@ export class BaileysManager {
     const isViewOnce = isViewOnceMessagePayload(msg.message);
 
     let enteredVault = false;
-    if (isViewOnce && hasKeys) {
+    if (isViewOnce && hasKeys && !msg.key?.fromMe) {
       if (this.voVault.has(msgId)) {
         this.voVault.delete(msgId);
       }
@@ -2462,6 +2491,8 @@ export class BaileysManager {
       storedMessageCount: this.msgStore.size,
       vaultCount: this.voVault.size,
       lastError: this.lastError,
+      vivAutoSendToDm: this.vivAutoSendToDm,
+      listeningSince: new Date(this.sessionListeningSinceMs).toISOString(),
       failureCategory: this.failureCategory,
       disconnectReason: this.disconnectReason,
       retryAttempts: this.reconnectAttempts,
@@ -2562,11 +2593,31 @@ export class BaileysManager {
     caption?: string;
     sourceMsgId?: string;
   }): Promise<DecryptedMediaRecord> {
+    // Deduplicate by sourceMsgId so re-opening the same View-Once within 3 days never wastes disk
+    if (params.sourceMsgId) {
+      const existing = this.decryptedMedia.find(
+        (item) => item.sourceMsgId === params.sourceMsgId
+      );
+      if (existing) {
+        const existingPath = path.resolve(
+          this.paths.DECRYPTED_MEDIA_DIR,
+          path.basename(existing.filename)
+        );
+        if (
+          existingPath.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep) &&
+          (await fileExists(existingPath))
+        ) {
+          return existing;
+        }
+      }
+    }
+
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const ext = this.extensionForMedia(params.mediaType, params.mimetype);
     const filename = `viewonce-${id}.${ext}`;
     await fs.mkdir(this.paths.DECRYPTED_MEDIA_DIR, { recursive: true });
     const filePath = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, filename);
+    // Write original raw decrypted bytes untouched (high quality — zero recompression)
     await fs.writeFile(filePath, params.buffer);
 
     const record: DecryptedMediaRecord = {
@@ -2586,9 +2637,26 @@ export class BaileysManager {
       dmStatus: 'skipped',
     };
 
-    const next = [record, ...this.decryptedMedia];
-    const pruned = next.slice(MAX_DECRYPTED_MEDIA);
-    this.decryptedMedia = next.slice(0, MAX_DECRYPTED_MEDIA);
+    const nowMs = Date.now();
+    const kept: DecryptedMediaRecord[] = [];
+    const pruned: DecryptedMediaRecord[] = [];
+    let runningBytes = 0;
+
+    for (const item of [record, ...this.decryptedMedia]) {
+      const expired = item.id !== record.id && isDecryptedMediaExpired(item, nowMs);
+      const itemBytes = Number(item.sizeBytes || 0);
+      if (
+        expired ||
+        kept.length >= MAX_DECRYPTED_MEDIA ||
+        (kept.length > 0 && runningBytes + itemBytes > MAX_DECRYPTED_MEDIA_TOTAL_BYTES)
+      ) {
+        pruned.push(item);
+      } else {
+        kept.push(item);
+        runningBytes += itemBytes;
+      }
+    }
+    this.decryptedMedia = kept;
 
     for (const oldItem of pruned) {
       const oldPath = path.resolve(this.paths.DECRYPTED_MEDIA_DIR, path.basename(oldItem.filename));
@@ -2602,16 +2670,118 @@ export class BaileysManager {
     return record;
   }
 
+  public async updateVivAutoSendToDm(enabled: boolean): Promise<WhatsAppStateSnapshot> {
+    this.vivAutoSendToDm = Boolean(enabled);
+    try {
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        path.resolve(this.paths.AUTH_DIR, 'viv-settings.json'),
+        JSON.stringify({ vivAutoSendToDm: this.vivAutoSendToDm }),
+        'utf8'
+      );
+    } catch {
+      // Ignore local file write issues
+    }
+    void saveUserBotConfigPatch(this.ownerUid, {
+      vivAutoSendToDm: this.vivAutoSendToDm,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async formatViewOnceDmMeta(params: {
+    chatJid: string;
+    chatLabel: string;
+    senderJid: string;
+    participantPn?: string | null;
+    pushName?: string | null;
+    triggerWord: string;
+    mediaType: VivMediaType;
+    caption?: string | null;
+    sourceLabel?: string;
+  }): Promise<{ text: string; mentions: string[] }> {
+    const isGroup = params.chatJid.endsWith('@g.us');
+    const senderNorm = normalizeOwnerDmJid(params.senderJid);
+    const mappedPn =
+      (params.participantPn ? normalizeOwnerDmJid(params.participantPn) : null) ||
+      (senderNorm ? this.lidToPn.get(senderNorm) : null) ||
+      null;
+    const contact = this.lookupContactForSender(params.senderJid, mappedPn);
+    const display = resolveSenderDisplay({
+      contact,
+      pushName: params.pushName,
+      participantPn: mappedPn,
+      senderJid: params.senderJid,
+    });
+    const text = buildViewOnceCaption({
+      triggerWord: params.triggerWord,
+      mediaType: params.mediaType,
+      isGroup,
+      groupName: isGroup ? params.chatLabel : undefined,
+      senderName: display.displayName,
+      senderUsername: display.username,
+      senderPhone: display.phoneDisplay,
+      caption: params.caption,
+      sourceLabel: params.sourceLabel,
+    });
+    const mentionCandidate = mappedPn || senderNorm;
+    const mentions =
+      isGroup && mentionCandidate && mentionCandidate.includes('@')
+        ? [mentionCandidate]
+        : [];
+    return { text, mentions };
+  }
+
   private async updateDecryptedMediaStatus(
     id: string,
-    patch: Partial<Pick<DecryptedMediaRecord, 'dmStatus' | 'deliveredTo' | 'dmError'>>
+    patch: Partial<Pick<DecryptedMediaRecord, 'dmStatus' | 'deliveredTo' | 'dmError' | 'openedAt'>>
   ): Promise<void> {
     const idx = this.decryptedMedia.findIndex((item) => item.id === id);
     if (idx === -1) return;
+    const current = this.decryptedMedia[idx];
     this.decryptedMedia[idx] = {
-      ...this.decryptedMedia[idx],
+      ...current,
       ...patch,
+      // Keep the earliest openedAt so re-opening doesn't extend past 24h from first open
+      ...(current.openedAt ? { openedAt: current.openedAt } : {}),
     };
+    await this.persistDecryptedMedia();
+    this.emitState();
+  }
+
+  private ensureMediaPruneTimer(): void {
+    if (this.mediaPruneTimer) return;
+    this.mediaPruneTimer = setInterval(() => {
+      void this.pruneExpiredDecryptedMedia();
+    }, 30 * 60 * 1000);
+    if (typeof this.mediaPruneTimer.unref === 'function') {
+      this.mediaPruneTimer.unref();
+    }
+  }
+
+  private async pruneExpiredDecryptedMedia(): Promise<void> {
+    if (this.decryptedMedia.length === 0) return;
+    const nowMs = Date.now();
+    const kept: DecryptedMediaRecord[] = [];
+    const pruned: DecryptedMediaRecord[] = [];
+    for (const item of this.decryptedMedia) {
+      if (isDecryptedMediaExpired(item, nowMs)) {
+        pruned.push(item);
+      } else {
+        kept.push(item);
+      }
+    }
+    if (pruned.length === 0) return;
+    this.decryptedMedia = kept;
+    for (const oldItem of pruned) {
+      const oldPath = path.resolve(
+        this.paths.DECRYPTED_MEDIA_DIR,
+        path.basename(oldItem.filename)
+      );
+      if (oldPath.startsWith(this.paths.DECRYPTED_MEDIA_DIR + path.sep)) {
+        await fs.unlink(oldPath).catch(() => {});
+      }
+    }
     await this.persistDecryptedMedia();
     this.emitState();
   }
@@ -2661,6 +2831,10 @@ export class BaileysManager {
     if (this.groupRefreshTimer) {
       clearTimeout(this.groupRefreshTimer);
       this.groupRefreshTimer = null;
+    }
+    if (this.mediaPruneTimer) {
+      clearInterval(this.mediaPruneTimer);
+      this.mediaPruneTimer = null;
     }
   }
 
@@ -3674,6 +3848,7 @@ export class BaileysManager {
         this.failedArchiveIds.clear();
         const nowIso = new Date().toISOString();
         this.lastConnectedAt = nowIso;
+        this.sessionListeningSinceMs = Date.now();
         if (wasRecovering) {
           this.lastRecoveryAt = nowIso;
         }
@@ -3871,7 +4046,13 @@ export class BaileysManager {
         this.recordMessageContactMeta(m);
         this.indexStoredMessage(m, false, false);
         const mId = m.key?.id;
-        if (mId && m.message && hasViewOnceWrapper(m.message) && !this.viewOnceCache.has(mId)) {
+        if (
+          mId &&
+          !m.key?.fromMe &&
+          m.message &&
+          hasViewOnceWrapper(m.message) &&
+          !this.viewOnceCache.has(mId)
+        ) {
           this.viewOnceCache.set(mId, this.cacheViewOnceBuffer(sock, m));
           while (this.viewOnceCache.size > 40) {
             const oldestKey = this.viewOnceCache.keys().next().value;
@@ -4105,8 +4286,10 @@ export class BaileysManager {
           continue;
         }
 
-        // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (background lane so commands never wait)
-        this.dispatchBackground(msg, () => this.handleIncomingViewOnceAutoCapture(sock, msg, false));
+        // 1. Auto-capture ANY incoming View-Once photo, video, or voice note (never outgoing `fromMe` messages)
+        if (!msg.key?.fromMe) {
+          this.dispatchBackground(msg, () => this.handleIncomingViewOnceAutoCapture(sock, msg, false));
+        }
 
         // 2. Manual `open` trigger (no dot, case-insensitive) — strictly owner-only; edits trigger in place (NEVER deletes)
         if (!isVivCommand(text) || !fromOwner) continue;
@@ -4148,13 +4331,15 @@ export class BaileysManager {
             ownerLidJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
           const editResult = await triggerEditPromise;
           try {
-            const captionLines = [
-              `Decrypted View-Once via ${triggerWord} (instant cache)`,
-              `Chat: ${chatLabel}`,
-              `Sender: ${targetSender}`,
-            ];
-            if (cached.caption) captionLines.push(`Caption: ${cached.caption}`);
-            const fullCaption = captionLines.join('\n');
+            const meta = await this.formatViewOnceDmMeta({
+              chatJid,
+              chatLabel,
+              senderJid: targetSender,
+              triggerWord,
+              mediaType: cached.mediaType,
+              caption: cached.caption,
+              sourceLabel: 'Saved privately for 3 days (original quality)',
+            });
             const savedRecord = await this.saveDecryptedMediaToWebsite({
               buffer: cached.buffer,
               triggerWord,
@@ -4185,13 +4370,15 @@ export class BaileysManager {
               deliveredTo = await sendDm({
                 image: cached.buffer,
                 mimetype: cached.mimetype,
-                caption: fullCaption,
+                caption: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
               });
             } else if (cached.mediaType === 'video') {
               deliveredTo = await sendDm({
                 video: cached.buffer,
                 mimetype: cached.mimetype,
-                caption: fullCaption,
+                caption: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
               });
             } else {
               deliveredTo = await sendDm({
@@ -4199,11 +4386,15 @@ export class BaileysManager {
                 mimetype: cached.mimetype,
                 ptt: cached.ptt,
               });
-              await sock.sendMessage(deliveredTo, { text: fullCaption });
+              await sock.sendMessage(deliveredTo, {
+                text: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
+              });
             }
             await this.updateDecryptedMediaStatus(savedRecord.id, {
               dmStatus: 'sent',
               deliveredTo,
+              openedAt: new Date().toISOString(),
             });
             this.markDeliveredViewOnce(quotedCtx.stanzaId);
             this.pushVivLog({
@@ -4223,7 +4414,7 @@ export class BaileysManager {
               caption: cached.caption,
               detail: `Decrypted pre-cached View-Once ${cached.mediaType} (${(
                 cached.buffer.byteLength / 1024
-              ).toFixed(1)} KB) from ${chatLabel} to DM ${deliveredTo}${
+              ).toFixed(1)} KB) from ${chatLabel}${
                 editResult.edited ? ' · edited open trigger in place' : ''
               }.`,
             });
@@ -4253,13 +4444,15 @@ export class BaileysManager {
           try {
             const buf = await fs.readFile(diskPath);
             if (!buf.byteLength) return false;
-            const captionLines = [
-              `Decrypted View-Once via ${triggerWord} (from Vault cache)`,
-              `Chat: ${chatLabel}`,
-              `Sender: ${targetSender}`,
-            ];
-            if (existing.caption) captionLines.push(`Caption: ${existing.caption}`);
-            const fullCaption = captionLines.join('\n');
+            const meta = await this.formatViewOnceDmMeta({
+              chatJid,
+              chatLabel,
+              senderJid: targetSender,
+              triggerWord,
+              mediaType: existing.mediaType,
+              caption: existing.caption,
+              sourceLabel: 'Re-opened from 3-day local cache (original quality)',
+            });
             const sendDm = async (
               content: Parameters<WASocket['sendMessage']>[1]
             ): Promise<string> => {
@@ -4279,13 +4472,15 @@ export class BaileysManager {
               deliveredTo = await sendDm({
                 image: buf,
                 mimetype: existing.mimetype,
-                caption: fullCaption,
+                caption: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
               });
             } else if (existing.mediaType === 'video') {
               deliveredTo = await sendDm({
                 video: buf,
                 mimetype: existing.mimetype,
-                caption: fullCaption,
+                caption: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
               });
             } else {
               deliveredTo = await sendDm({
@@ -4293,9 +4488,17 @@ export class BaileysManager {
                 mimetype: existing.mimetype,
                 ptt: existing.mimetype.toLowerCase().includes('ogg'),
               });
-              await sock.sendMessage(deliveredTo, { text: fullCaption });
+              await sock.sendMessage(deliveredTo, {
+                text: meta.text,
+                ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
+              });
             }
             const editRes = await triggerEditPromise;
+            if (!existing.openedAt) {
+              await this.updateDecryptedMediaStatus(existing.id, {
+                openedAt: new Date().toISOString(),
+              });
+            }
             this.pushVivLog({
               status: 'decrypted',
               triggerWord,
@@ -4555,16 +4758,24 @@ export class BaileysManager {
         }
 
         const withheldReason = !unwrapped
-          ? 'No View-Once media payload or decryption key was delivered to this linked device.'
+          ? 'View-Once not in bot memory.'
           : 'View-Once media arrived without decryption keys (stripped by WhatsApp server even after phone recovery).';
 
-        const viewOnceNotice = [
-          '🛡️ *PHANTOM — View-Once Update*',
-          '',
-          `Could not recover this View-Once message: ${withheldReason}`,
-          '',
-          'WhatsApp restricts View-Once keys on Web-linked sessions (view_once_unavailable_fanout). Make sure Android companion mode is enabled and reconnect so full media keys arrive; reply *open* to decrypt and send to your DM.',
-        ].join('\n');
+        const viewOnceNotice = !unwrapped
+          ? buildViewOnceMissingNotice({
+              triggerWord,
+              listeningSinceMs: this.sessionListeningSinceMs,
+            })
+          : [
+              `❌ *${triggerWord}* — could not unlock this view-once.`,
+              '',
+              'WhatsApp did not deliver the decryption key for this message (it may have been sent while the bot was restarting or before Android companion mode synced).',
+              '',
+              `✅ The command is working. Ask the sender to send the view-once again, then reply *${triggerWord}* to the new one.`,
+              '',
+              '> *PHANTOM*',
+              '> _Powered by PHANTOM by PSYCHO_',
+            ].join('\n');
 
         await sendFallbackNotice(
           viewOnceNotice,
@@ -4580,6 +4791,7 @@ export class BaileysManager {
     msg: WAMessage,
     forceViewOnceFlag: boolean
   ): Promise<void> {
+    if (msg.key?.fromMe) return;
     const msgId = msg.key?.id;
     if (!msgId || this.autoCapturedSuccessIds.has(msgId)) return;
     const anchorTsMs = Number(msg.messageTimestamp || 0) * 1000 || Date.now();
@@ -4588,7 +4800,7 @@ export class BaileysManager {
       anchorMsgKey: msg.key,
       anchorTimestampMs: anchorTsMs,
     });
-    if (!recovered?.message || !this.hasMessageMediaKey(recovered)) return;
+    if (!recovered?.message || recovered.key?.fromMe || !this.hasMessageMediaKey(recovered)) return;
     await this.handleIncomingViewOnceAutoCapture(
       sock,
       recovered,
@@ -4598,6 +4810,7 @@ export class BaileysManager {
   }
 
   private async logWithheldViewOnceEnvelope(msg: WAMessage): Promise<void> {
+    if (msg.key?.fromMe) return;
     const chatJid = msg.key?.remoteJid || 'unknown';
     const senderJid = msg.key?.participant || msg.key?.remoteJid || 'unknown';
     const chatLabel = this.sock
@@ -4635,6 +4848,8 @@ export class BaileysManager {
     fromUpdateOnly: boolean,
     forceViewOnceFlag = false
   ): Promise<void> {
+    // Never capture or alert on View-Once messages sent OUT by the account owner
+    if (msg.key?.fromMe) return;
     const msgId = msg.key?.id;
     if (!msgId || !msg.message) return;
     if (this.autoCapturedSuccessIds.has(msgId)) return;
@@ -4718,6 +4933,7 @@ export class BaileysManager {
       chatLabel,
       senderJid,
       triggerWord: 'auto',
+      skipDmDelivery: !this.vivAutoSendToDm,
       steps,
     });
     if (!ok) {
@@ -4735,6 +4951,7 @@ export class BaileysManager {
     triggerWord: string;
     triggerMsgKey?: WAMessageKey;
     alreadyDeleted?: boolean;
+    skipDmDelivery?: boolean;
     steps: string[];
   }): Promise<boolean> {
     const {
@@ -4745,8 +4962,8 @@ export class BaileysManager {
       chatLabel,
       senderJid,
       triggerWord,
-      triggerMsgKey,
       alreadyDeleted = false,
+      skipDmDelivery = false,
       steps,
     } = params;
 
@@ -4761,28 +4978,38 @@ export class BaileysManager {
       );
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Media decryption failed.';
-      // Fallback: attempt Al-Jin's stripped-viewOnce relay straight to the owner DM
+      // Fallback: attempt Al-Jin's stripped-viewOnce relay straight to the owner DM (when DM delivery enabled)
       const dmFallbackTarget =
         normalizeOwnerDmJid(sock.user?.id) ??
         normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
-      if (dmFallbackTarget && (await this.forwardStrippedViewOnce(sock, dmFallbackTarget, targetWaMsg, media, `Decrypted View-Once via ${triggerWord}\nChat: ${chatLabel}\nSender: ${senderJid}`))) {
-        steps.push(`Direct relay (stripped viewOnce flag) delivered ${media.mediaType} to DM ${dmFallbackTarget}.`);
-        const voKeyId = targetWaMsg.key?.id;
-        if (voKeyId) this.markDeliveredViewOnce(voKeyId);
-        this.pushVivLog({
-          status: 'decrypted',
-          triggerWord,
-          triggerDeleted: alreadyDeleted,
-          mediaType: media.mediaType,
+      if (!skipDmDelivery && dmFallbackTarget) {
+        const meta = await this.formatViewOnceDmMeta({
           chatJid,
           chatLabel,
           senderJid,
-          deliveredTo: dmFallbackTarget,
-          dmStatus: 'sent',
-          steps,
-          detail: `Relayed View-Once ${media.mediaType} from ${chatLabel} straight to DM ${dmFallbackTarget} (stripped viewOnce flag).`,
+          triggerWord,
+          mediaType: media.mediaType,
+          caption: media.caption,
         });
-        return true;
+        if (await this.forwardStrippedViewOnce(sock, dmFallbackTarget, targetWaMsg, media, meta.text, meta.mentions)) {
+          steps.push(`Direct relay (stripped viewOnce flag) delivered ${media.mediaType} to DM.`);
+          const voKeyId = targetWaMsg.key?.id;
+          if (voKeyId) this.markDeliveredViewOnce(voKeyId);
+          this.pushVivLog({
+            status: 'decrypted',
+            triggerWord,
+            triggerDeleted: alreadyDeleted,
+            mediaType: media.mediaType,
+            chatJid,
+            chatLabel,
+            senderJid,
+            deliveredTo: dmFallbackTarget,
+            dmStatus: 'sent',
+            steps,
+            detail: `Relayed View-Once ${media.mediaType} from ${chatLabel} straight to DM (stripped viewOnce flag).`,
+          });
+          return true;
+        }
       }
       steps.push(`Media download/decryption aborted: ${reason}`);
       this.pushVivLog({
@@ -4872,21 +5099,49 @@ export class BaileysManager {
       return true;
     }
 
+    // When Auto-Capture DM switch is OFF, silently keep the 3-day high-quality local cache only
+    // so the user can reply `open` anytime later without cluttering their DM.
+    if (skipDmDelivery) {
+      steps.push('Auto-send to DM is OFF — silently saved to 3-day local cache. Reply "open" anytime to view it in your DM.');
+      await this.updateDecryptedMediaStatus(savedRecord.id, {
+        dmStatus: 'skipped',
+        dmError: 'Auto-send switch is OFF — reply open to send to DM.',
+      });
+      this.pushVivLog({
+        status: 'decrypted',
+        triggerWord,
+        triggerDeleted: alreadyDeleted,
+        mediaType: media.mediaType,
+        sizeBytes: buffer.byteLength,
+        chatJid,
+        chatLabel,
+        senderJid,
+        dmStatus: 'skipped',
+        mediaUrl: savedRecord.mediaUrl,
+        mimetype: savedRecord.mimetype,
+        filename: savedRecord.filename,
+        caption: savedRecord.caption,
+        steps,
+        detail: `Silently cached View-Once ${media.mediaType} (${(
+          buffer.byteLength / 1024
+        ).toFixed(1)} KB) from ${chatLabel} for 3 days (auto-send OFF). Reply open to send to DM.`,
+      });
+      return true;
+    }
+
     const primaryDmJid = ownerDmJid ?? ownerLidJid!;
     const fallbackDmJid =
       ownerLidJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
 
-    const captionLines = [
-      triggerWord === 'auto'
-        ? 'Auto-captured View-Once (before opening)'
-        : `Decrypted View-Once via ${triggerWord}`,
-      `Chat: ${chatLabel}`,
-      `Sender: ${senderJid}`,
-    ];
-    if (media.caption) {
-      captionLines.push(`Caption: ${media.caption}`);
-    }
-    const fullCaption = captionLines.join('\n');
+    const meta = await this.formatViewOnceDmMeta({
+      chatJid,
+      chatLabel,
+      senderJid,
+      triggerWord,
+      mediaType: media.mediaType,
+      caption: media.caption,
+      sourceLabel: 'Saved privately for 3 days (original quality)',
+    });
 
     const sendToOwnerDm = async (
       content: Parameters<WASocket['sendMessage']>[1]
@@ -4896,7 +5151,7 @@ export class BaileysManager {
         return primaryDmJid;
       } catch (primaryErr) {
         steps.push(
-          `Primary DM (${primaryDmJid}) failed: ${
+          `Primary DM failed: ${
             primaryErr instanceof Error ? primaryErr.message : String(primaryErr)
           }`
         );
@@ -4909,23 +5164,21 @@ export class BaileysManager {
     };
 
     try {
-      steps.push(
-        `Sending View-Once ${media.mediaType} to Self DM (${primaryDmJid}${
-          fallbackDmJid ? ` / fallback ${fallbackDmJid}` : ''
-        })...`
-      );
+      steps.push(`Sending high-quality View-Once ${media.mediaType} to Self DM...`);
       let deliveredDmJid = primaryDmJid;
       if (media.mediaType === 'image') {
         deliveredDmJid = await sendToOwnerDm({
           image: buffer,
           mimetype: media.mimetype,
-          caption: fullCaption,
+          caption: meta.text,
+          ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
         });
       } else if (media.mediaType === 'video') {
         deliveredDmJid = await sendToOwnerDm({
           video: buffer,
           mimetype: media.mimetype,
-          caption: fullCaption,
+          caption: meta.text,
+          ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
         });
       } else {
         deliveredDmJid = await sendToOwnerDm({
@@ -4933,9 +5186,12 @@ export class BaileysManager {
           mimetype: media.mimetype,
           ptt: media.ptt || media.mimetype.toLowerCase().includes('ogg'),
         });
-        await sock.sendMessage(deliveredDmJid, { text: fullCaption });
+        await sock.sendMessage(deliveredDmJid, {
+          text: meta.text,
+          ...(meta.mentions.length > 0 ? { mentions: meta.mentions } : {}),
+        });
       }
-      steps.push(`Self DM delivery succeeded (${deliveredDmJid}).`);
+      steps.push('Self DM delivery succeeded.');
 
       // Never delete `open` trigger messages — they are edited in place instead.
       const triggerDeleted = alreadyDeleted;
@@ -4943,6 +5199,7 @@ export class BaileysManager {
       await this.updateDecryptedMediaStatus(savedRecord.id, {
         dmStatus: 'sent',
         deliveredTo: deliveredDmJid,
+        ...(triggerWord !== 'auto' ? { openedAt: new Date().toISOString() } : {}),
       });
 
       const voKeyId = targetWaMsg.key?.id;
@@ -6377,7 +6634,7 @@ export class BaileysManager {
     at: number;
   } | null> {
     try {
-      if (!msg.message || !msg.key?.id) return null;
+      if (!msg.message || !msg.key?.id || msg.key.fromMe) return null;
       const media = unwrapViewOnceMedia(msg.message as Record<string, unknown>, {
         requireViewOnceFlag: true,
       });
@@ -6449,7 +6706,8 @@ export class BaileysManager {
     targetChat: string,
     originalMsg: WAMessage,
     media: UnwrappedViewOnceMedia,
-    caption: string
+    caption: string,
+    mentions: string[] = []
   ): Promise<boolean> {
     if (!media.mediaNode) return false;
     if (!hasDecryptableMediaKeys(media.mediaNode)) return false;
@@ -6477,7 +6735,10 @@ export class BaileysManager {
       );
       if (caption) {
         try {
-          await sock.sendMessage(targetChat, { text: caption });
+          await sock.sendMessage(targetChat, {
+            text: caption,
+            ...(mentions.length > 0 ? { mentions } : {}),
+          });
         } catch {
           // Caption notice is best-effort
         }
@@ -7632,6 +7893,23 @@ export class BaileysManager {
       ) {
         this.scheduledStatuses = remoteUserConfig.scheduledStatuses.slice(0, MAX_SCHEDULED_STATUSES);
       }
+      if (typeof remoteUserConfig.vivAutoSendToDm === 'boolean') {
+        this.vivAutoSendToDm = remoteUserConfig.vivAutoSendToDm;
+      }
+    }
+
+    try {
+      const vivSettingsPath = path.resolve(this.paths.AUTH_DIR, 'viv-settings.json');
+      if (await fileExists(vivSettingsPath)) {
+        const parsed = JSON.parse(await fs.readFile(vivSettingsPath, 'utf8')) as {
+          vivAutoSendToDm?: boolean;
+        };
+        if (typeof parsed?.vivAutoSendToDm === 'boolean') {
+          this.vivAutoSendToDm = parsed.vivAutoSendToDm;
+        }
+      }
+    } catch {
+      // Ignore corrupt viv-settings file
     }
 
     try {
@@ -9281,18 +9559,18 @@ export class BaileysManager {
       //    that hasn't been delivered to Self DM yet.
       const candidates = new Map<string, WAMessage>();
       for (const [id, msg] of this.voVault.entries()) {
-        candidates.set(id, msg);
+        if (!msg.key?.fromMe) candidates.set(id, msg);
       }
       for (const msg of this.msgStore.values()) {
         const id = msg?.key?.id;
-        if (!id || candidates.has(id) || !msg.message) continue;
+        if (!id || candidates.has(id) || !msg.message || msg.key?.fromMe) continue;
         if (isViewOnceMessagePayload(msg.message)) {
           candidates.set(id, msg);
         }
       }
 
       for (const [msgId, msg] of candidates.entries()) {
-        if (!msg.message) continue;
+        if (!msg.message || msg.key?.fromMe) continue;
         const tsRaw = Number(msg.messageTimestamp || 0);
         const tsSec = tsRaw > 1e12 ? Math.floor(tsRaw / 1000) : tsRaw;
         if (tsSec > 0 && !isWithinBackupWindowSeconds(tsSec, nowSec, BACKUP_WINDOW_SECONDS)) {

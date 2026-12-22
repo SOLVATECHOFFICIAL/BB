@@ -1,5 +1,6 @@
 import {
   ArrowUpRight,
+  Eye,
   FolderLock,
   Link2,
   RefreshCw,
@@ -26,6 +27,7 @@ interface DashboardViewProps {
   onRefreshStatus: () => void;
   onUpdateBot: () => void;
   onNavigateTab: (tab: AppTabId) => void;
+  onToggleVivAutoSend?: (enabled: boolean) => void;
 }
 
 export function DashboardView({
@@ -36,7 +38,9 @@ export function DashboardView({
   onRefreshStatus,
   onUpdateBot,
   onNavigateTab,
+  onToggleVivAutoSend,
 }: DashboardViewProps) {
+  const vivAutoSendEnabled = state.vivAutoSendToDm !== false;
   const connection = getConnectionSummary(state, serverOnline);
   const isConnected =
     serverOnline && state.status === 'connected' && state.socketLive;
@@ -124,6 +128,57 @@ export function DashboardView({
 
   return (
     <div className="space-y-6 phantom-view-enter">
+      {/* Auto-Capture View-Once Switch (directly above Pairing) */}
+      <section
+        data-testid="viv-auto-send-card"
+        className="rounded-2xl phantom-panel p-4 sm:p-5 flex items-center justify-between gap-4 border border-[#8B5CF6]/25"
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <span className="w-10 h-10 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#A78BFA] shrink-0">
+            <Eye className="w-4.5 h-4.5" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                Auto-Capture View-Once
+              </h2>
+              <span
+                className={`text-[11px] font-mono font-semibold ${
+                  vivAutoSendEnabled ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                {vivAutoSendEnabled ? 'DM Auto-Send ON' : 'Silent Cache Only'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+              {vivAutoSendEnabled
+                ? 'Incoming View-Once photos, videos & voice notes are sent straight to your WhatsApp DM in original quality (auto-deletes 24h after opening · 3 days if unopened).'
+                : 'Incoming View-Once media is silently cached locally for 3 days — once you reply "open", it auto-deletes after 24 hours.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          data-testid="viv-auto-send-toggle"
+          aria-checked={vivAutoSendEnabled}
+          aria-label="Toggle Auto-Capture View-Once"
+          disabled={!onToggleVivAutoSend}
+          onClick={() => onToggleVivAutoSend?.(!vivAutoSendEnabled)}
+          className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+            vivAutoSendEnabled
+              ? 'bg-[#8B5CF6] border-[#A78BFA]/60'
+              : 'bg-zinc-800 border-zinc-700'
+          } disabled:opacity-50`}
+        >
+          <span
+            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+              vivAutoSendEnabled ? 'translate-x-6' : 'translate-x-1'
+            }`}
+          />
+        </button>
+      </section>
+
       {/* Hero Summary Card */}
       <section className="rounded-2xl phantom-panel-accent p-5 sm:p-7">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
