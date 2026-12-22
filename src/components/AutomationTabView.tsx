@@ -100,9 +100,23 @@ import {
   clampSpamDelayMs,
 } from '../utils/licenseConfig';
 import { formatShortTime } from '../types/whatsapp';
+import { ModalPortal } from './ModalPortal';
 import { ToggleSwitch } from './ToggleSwitch';
 
-type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
+export type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
+
+function formatFollowerCount(count?: number | null): string | null {
+  if (count == null || !Number.isFinite(count) || count < 0) return null;
+  if (count >= 1_000_000) {
+    const val = count / 1_000_000;
+    return `${val >= 10 ? val.toFixed(0) : val.toFixed(1).replace(/\.0$/, '')}M followers`;
+  }
+  if (count >= 1_000) {
+    const val = count / 1_000;
+    return `${val >= 100 ? val.toFixed(0) : val.toFixed(1).replace(/\.0$/, '')}K followers`;
+  }
+  return `${count.toLocaleString()} followers`;
+}
 
 interface BulkActionOutcome {
   ok: boolean;
@@ -115,6 +129,8 @@ interface BulkActionOutcome {
 
 interface AutomationTabViewProps {
   section?: 'automation' | 'security' | 'autoreply';
+  activeSubTab?: AutomationSubTab;
+  onSubTabChange?: (tab: AutomationSubTab) => void;
   connected: boolean;
   totalGroups: number;
   allGroupJids?: string[];
@@ -245,6 +261,8 @@ const MODE_LABELS: Record<AutoReplyMatchMode, string> = {
 
 export function AutomationTabView({
   section = 'automation',
+  activeSubTab,
+  onSubTabChange,
   connected,
   totalGroups,
   allGroupJids = [],
@@ -316,13 +334,18 @@ export function AutomationTabView({
   onDeleteScheduledStatus,
   onOpenAutoReplyTab,
 }: AutomationTabViewProps) {
-  const [subTab, setSubTab] = useState<AutomationSubTab>(
+  const [internalSubTab, setInternalSubTab] = useState<AutomationSubTab>(
     section === 'security'
       ? 'protections'
       : section === 'autoreply'
       ? 'autoreply'
       : 'controls'
   );
+  const subTab = activeSubTab ?? internalSubTab;
+  const setSubTab = (next: AutomationSubTab) => {
+    setInternalSubTab(next);
+    onSubTabChange?.(next);
+  };
   const [groupEmojiInput, setGroupEmojiInput] = useState('');
   const [groupEmojiNotice, setGroupEmojiNotice] = useState<string | null>(null);
   const [bulkBusyKey, setBulkBusyKey] = useState<
@@ -648,13 +671,17 @@ export function AutomationTabView({
 
       {/* Pending Status Modal */}
       {pendingModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Pending Status Queue"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-        >
-          <div className="w-full max-w-md rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Pending Status Queue"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPendingModalOpen(false);
+            }}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overscroll-contain touch-none"
+          >
+            <div className="w-full max-w-md max-h-[88dvh] overflow-y-auto touch-auto rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-zinc-100">Pending Statuses</h2>
@@ -803,19 +830,27 @@ export function AutomationTabView({
                 </button>
               )}
             </div>
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* Hidden (Muted) WhatsApp Statuses Modal */}
       {hiddenModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Hidden WhatsApp Statuses"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-        >
-          <div className="w-full max-w-lg rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl max-h-[88vh] flex flex-col">
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Hidden WhatsApp Statuses"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                setHiddenActionError(null);
+                setHiddenModalOpen(false);
+              }
+            }}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overscroll-contain touch-none"
+          >
+            <div className="w-full max-w-lg touch-auto rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl max-h-[88dvh] flex flex-col">
             <div className="flex items-start justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <h2 className="text-base font-semibold text-zinc-100 flex items-center gap-2">
@@ -996,76 +1031,80 @@ export function AutomationTabView({
                 Last scanned: {formatShortTime(hiddenState.lastScannedAt)}
               </p>
             )}
+            </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
-      {/* Channels Auto-React Modal */}
+      {/* All Channels Auto-React Modal */}
       {channelsModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Channels Auto-React"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
-        >
-          <div className="w-full max-w-md max-h-[85vh] flex flex-col rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 gap-3.5 shadow-2xl">
-            <div className="flex items-start justify-between gap-3 shrink-0">
-              <div>
-                <h2 className="text-base font-semibold text-zinc-100">Channels</h2>
-                <p className="text-xs text-zinc-400 mt-0.5">
-                  Turn auto-react on or off for each channel.
-                </p>
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="All Channels"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setChannelsModalOpen(false);
+            }}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overscroll-contain touch-none"
+          >
+            <div className="w-full max-w-md max-h-[88dvh] touch-auto flex flex-col rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 gap-3.5 shadow-2xl">
+              <div className="flex items-start justify-between gap-3 shrink-0">
+                <div>
+                  <h2 className="text-base font-semibold text-zinc-100">All Channels</h2>
+                  <p className="text-xs text-zinc-400 mt-0.5 tabular-nums">
+                    {channelStats.total > 0
+                      ? `${channelStats.active} of ${channelStats.total} channels ON${
+                          channelsLastUpdatedAt ? ` · ${formatShortTime(channelsLastUpdatedAt)}` : ''
+                        }`
+                      : 'Switch auto-react ON or OFF for each channel.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setChannelsModalOpen(false)}
+                  className="px-2.5 py-1 text-xs rounded-lg bg-[#181824] text-zinc-300 hover:text-white shrink-0"
+                >
+                  Close
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setChannelsModalOpen(false)}
-                className="px-2.5 py-1 text-xs rounded-lg bg-[#181824] text-zinc-300 hover:text-white"
-              >
-                Close
-              </button>
-            </div>
 
-            <div className="flex items-center gap-2 shrink-0">
-              <div className="relative flex-1">
-                <Search
-                  className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                  aria-hidden="true"
-                />
-                <input
-                  type="text"
-                  value={channelSearch}
-                  onChange={(e) => setChannelSearch(e.target.value)}
-                  placeholder="Search channels..."
-                  className="w-full min-h-[36px] pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
-                />
+              <div className="flex items-center gap-2 shrink-0">
+                <div className="relative flex-1">
+                  <Search
+                    className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={channelSearch}
+                    onChange={(e) => setChannelSearch(e.target.value)}
+                    placeholder="Search channels..."
+                    className="w-full min-h-[36px] pl-8 pr-3 py-1.5 text-xs rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={!connected || channelsLoading}
+                  onClick={() => void onRefreshChannels()}
+                  className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-45 disabled:cursor-not-allowed text-[#C4B5FD] border border-white/[0.12] shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${channelsLoading ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {channelsLoading ? 'Syncing' : 'Refresh'}
+                </button>
               </div>
-              <button
-                type="button"
-                disabled={!connected || channelsLoading}
-                onClick={() => void onRefreshChannels()}
-                className="min-h-[36px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-45 disabled:cursor-not-allowed text-[#C4B5FD] border border-white/[0.12] shrink-0"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${channelsLoading ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                {channelsLoading ? 'Syncing' : 'Refresh'}
-              </button>
-            </div>
 
-            {channelsLastError && (
-              <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 shrink-0">
-                {channelsLastError}
-              </div>
-            )}
+              {channelsLastError && (
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 shrink-0">
+                  {channelsLastError}
+                </div>
+              )}
 
-            {channels.length > 0 && (
-              <div className="flex items-center justify-between gap-2 text-[11px] shrink-0">
-                <span className="font-mono text-zinc-400 tabular-nums">
-                  {channelStats.active}/{channelStats.total} ON
-                  {channelsLastUpdatedAt ? ` · ${formatShortTime(channelsLastUpdatedAt)}` : ''}
-                </span>
-                <div className="flex items-center gap-1.5">
+              {channels.length > 0 && (
+                <div className="flex items-center justify-end gap-1.5 text-[11px] shrink-0">
                   <button
                     type="button"
                     disabled={bulkBusyKey === 'channels'}
@@ -1077,7 +1116,7 @@ export function AutomationTabView({
                         setBulkBusyKey(null);
                       }
                     }}
-                    className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 font-semibold disabled:opacity-50"
+                    className="px-2.5 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 font-semibold disabled:opacity-50"
                   >
                     All ON
                   </button>
@@ -1092,67 +1131,66 @@ export function AutomationTabView({
                         setBulkBusyKey(null);
                       }
                     }}
-                    className="px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-white/[0.1] font-semibold disabled:opacity-50"
+                    className="px-2.5 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-white/[0.1] font-semibold disabled:opacity-50"
                   >
                     All OFF
                   </button>
                 </div>
-              </div>
-            )}
-
-            <div className="flex-1 min-h-[140px] max-h-80 overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.08]">
-              {filteredChannels.length === 0 ? (
-                <div className="px-4 py-8 text-center text-xs text-zinc-500">
-                  {channelsLoading
-                    ? 'Refreshing channels...'
-                    : channels.length === 0
-                      ? connected
-                        ? 'No channels found yet. Tap Refresh to sync followed channels from WhatsApp.'
-                        : 'Connect WhatsApp to load your channels.'
-                      : 'No channels match your search.'}
-                </div>
-              ) : (
-                filteredChannels.map((ch) => {
-                  const active = isChannelAutoReactActive(effectiveChannelConfig, ch.jid);
-                  const busy = channelBusyJid === ch.jid;
-                  return (
-                    <div
-                      key={ch.jid}
-                      className={`px-3.5 py-3 flex items-center justify-between gap-3 transition-opacity ${
-                        effectiveChannelConfig.enabled ? '' : 'opacity-65'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-zinc-100 truncate">
-                          {ch.name}
-                        </p>
-                        {ch.subscribers != null && (
-                          <p className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                            {ch.subscribers.toLocaleString()} followers
-                          </p>
-                        )}
-                      </div>
-                      <ToggleSwitch
-                        checked={active}
-                        disabled={busy}
-                        label={`Auto-react to ${ch.name}`}
-                        size="sm"
-                        onChange={async (next) => {
-                          setChannelBusyJid(ch.jid);
-                          try {
-                            await onUpdateChannelAutoReactChannel(ch.jid, next);
-                          } finally {
-                            setChannelBusyJid(null);
-                          }
-                        }}
-                      />
-                    </div>
-                  );
-                })
               )}
+
+              <div className="flex-1 min-h-[140px] max-h-[55dvh] overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.08]">
+                {filteredChannels.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-xs text-zinc-500">
+                    {channelsLoading
+                      ? 'Refreshing channels...'
+                      : channels.length === 0
+                        ? connected
+                          ? 'No channels found yet. Tap Refresh to sync followed channels from WhatsApp.'
+                          : 'Connect WhatsApp to load your channels.'
+                        : 'No channels match your search.'}
+                  </div>
+                ) : (
+                  filteredChannels.map((ch) => {
+                    const active = isChannelAutoReactActive(effectiveChannelConfig, ch.jid);
+                    const busy = channelBusyJid === ch.jid;
+                    const followersLabel = formatFollowerCount(ch.subscribers);
+                    return (
+                      <div
+                        key={ch.jid}
+                        className="px-3.5 py-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-zinc-100 truncate">
+                            {ch.name}
+                          </p>
+                          {followersLabel && (
+                            <p className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                              {followersLabel}
+                            </p>
+                          )}
+                        </div>
+                        <ToggleSwitch
+                          checked={active}
+                          disabled={busy}
+                          label={`Auto-react to ${ch.name}`}
+                          size="sm"
+                          onChange={async (next) => {
+                            setChannelBusyJid(ch.jid);
+                            try {
+                              await onUpdateChannelAutoReactChannel(ch.jid, next);
+                            } finally {
+                              setChannelBusyJid(null);
+                            }
+                          }}
+                        />
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
           </div>
-        </div>
+        </ModalPortal>
       )}
 
       {/* Sub-Tab: Anti Protection & Unified Moderation */}
@@ -1530,129 +1568,144 @@ export function AutomationTabView({
               </button>
             </section>
 
-            {/* Channel Auto-React */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2 min-w-0">
-                  <Radio className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-zinc-100">Channel Auto-React</h2>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      {effectiveChannelConfig.enabled
-                        ? 'Reacts automatically to new posts in your followed WhatsApp Channels.'
-                        : 'Master switch OFF — reactions paused while your per-channel choices stay saved.'}
-                    </p>
-                  </div>
-                </div>
-                <ToggleSwitch
-                  checked={effectiveChannelConfig.enabled}
-                  label="Channel Auto-React"
-                  size="sm"
-                  onChange={(next) => onUpdateChannelAutoReact({ enabled: next })}
-                />
-              </div>
-
-              <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
-                <div className="min-w-0">
-                  <p className="text-xs font-medium text-zinc-200">React to all channels by default</p>
-                  <p className="text-[10px] text-zinc-500">
-                    Turn off to only react to channels you explicitly switch ON.
-                  </p>
-                </div>
-                <ToggleSwitch
-                  checked={effectiveChannelConfig.reactToAllByDefault}
-                  label="React to all channels by default"
-                  size="sm"
-                  onChange={(next) => onUpdateChannelAutoReact({ reactToAllByDefault: next })}
-                />
-              </div>
-
-              <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-zinc-300">
-                    Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {effectiveChannelConfig.emojis.map((emoji) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      title={`Remove ${emoji}`}
-                      onClick={() => {
-                        const next = effectiveChannelConfig.emojis.filter((e) => e !== emoji);
-                        if (next.length > 0) {
-                          onUpdateChannelAutoReact({ emojis: next });
+            {/* Channel Auto-React (Single Universal Switch + All Channels Popup) */}
+            {(() => {
+              const allChannelsOn =
+                channelStats.total > 0
+                  ? effectiveChannelConfig.enabled &&
+                    channelStats.active === channelStats.total
+                  : effectiveChannelConfig.enabled;
+              const statusText =
+                channelStats.total === 0
+                  ? allChannelsOn
+                    ? 'All channels ON. Tap All Channels to load your list.'
+                    : 'All channels OFF. Turn ON to react to every followed channel.'
+                  : allChannelsOn
+                  ? `All ${channelStats.total} channels ON.`
+                  : effectiveChannelConfig.enabled && channelStats.active > 0
+                  ? `${channelStats.active} of ${channelStats.total} channels ON — turn ON to enable all.`
+                  : `All ${channelStats.total} channels OFF.`;
+              return (
+                <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Radio className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-semibold text-zinc-100">Channels</h2>
+                        <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                          {statusText}
+                        </p>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={allChannelsOn}
+                      disabled={bulkBusyKey === 'channels'}
+                      label="Auto-React"
+                      size="sm"
+                      testId="universal-toggle-channel-react"
+                      onChange={async (next) => {
+                        setBulkBusyKey('channels');
+                        try {
+                          await onBulkUpdateChannelAutoReact({
+                            enabled: next,
+                            clearOverrides: true,
+                          });
+                        } finally {
+                          setBulkBusyKey(null);
                         }
                       }}
-                      className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                </div>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const incoming = parseEmojiPool(channelEmojiInput, MAX_AUTO_REACT_EMOJIS);
-                    if (incoming.length === 0) {
-                      setChannelEmojiNotice('Paste emojis first (e.g. ❤️ 🔥 👍).');
-                      return;
-                    }
-                    const merged = parseEmojiPool(
-                      [...effectiveChannelConfig.emojis, ...incoming],
-                      MAX_AUTO_REACT_EMOJIS
-                    );
-                    onUpdateChannelAutoReact({ emojis: merged });
-                    setChannelEmojiInput('');
-                    setChannelEmojiNotice(null);
-                  }}
-                  className="flex gap-2"
-                >
-                  <input
-                    type="text"
-                    value={channelEmojiInput}
-                    onChange={(e) => setChannelEmojiInput(e.target.value)}
-                    placeholder="Add emojis (e.g. 😍 💯)"
-                    className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
-                  >
-                    Add
-                  </button>
-                </form>
-                {channelEmojiNotice && (
-                  <p className="text-[10px] text-amber-300">{channelEmojiNotice}</p>
-                )}
-              </div>
+                    />
+                  </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setChannelsModalOpen(true);
-                  if (connected && !channelsLoading) {
-                    void onRefreshChannels();
-                  }
-                }}
-                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
-              >
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-zinc-200">Followed Channels</p>
-                  <p className="text-[11px] text-zinc-500 truncate">
-                    {channelsLastError
-                      ? 'Sync issue — tap to view details & retry'
-                      : channelStats.total > 0
-                      ? `${channelStats.active} on · ${channelStats.exempted} off`
-                      : 'Tap to load & manage followed channels'}
-                  </p>
-                </div>
-                <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums shrink-0">
-                  {channelStats.total}
-                </span>
-              </button>
-            </section>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="open-all-channels-btn"
+                      onClick={() => {
+                        setChannelsModalOpen(true);
+                        if (connected && !channelsLoading) {
+                          void onRefreshChannels();
+                        }
+                      }}
+                      className="inline-flex items-center gap-2 rounded-lg px-3 py-1.5 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.1] hover:border-[#8B5CF6]/45 transition-colors text-xs font-semibold text-zinc-200"
+                    >
+                      <span>All Channels</span>
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums">
+                        {channelStats.total > 0
+                          ? `${channelStats.active}/${channelStats.total}`
+                          : '0'}
+                      </span>
+                    </button>
+                    {channelsLastError && (
+                      <span className="text-[10px] text-amber-300 truncate">
+                        Sync issue — tap All Channels
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-zinc-300">
+                        Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {effectiveChannelConfig.emojis.map((emoji) => (
+                        <button
+                          key={emoji}
+                          type="button"
+                          title={`Remove ${emoji}`}
+                          onClick={() => {
+                            const next = effectiveChannelConfig.emojis.filter((e) => e !== emoji);
+                            if (next.length > 0) {
+                              onUpdateChannelAutoReact({ emojis: next });
+                            }
+                          }}
+                          className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
+                        >
+                          {emoji}
+                        </button>
+                      ))}
+                    </div>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const incoming = parseEmojiPool(channelEmojiInput, MAX_AUTO_REACT_EMOJIS);
+                        if (incoming.length === 0) {
+                          setChannelEmojiNotice('Paste emojis first (e.g. ❤️ 🔥 👍).');
+                          return;
+                        }
+                        const merged = parseEmojiPool(
+                          [...effectiveChannelConfig.emojis, ...incoming],
+                          MAX_AUTO_REACT_EMOJIS
+                        );
+                        onUpdateChannelAutoReact({ emojis: merged });
+                        setChannelEmojiInput('');
+                        setChannelEmojiNotice(null);
+                      }}
+                      className="flex gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={channelEmojiInput}
+                        onChange={(e) => setChannelEmojiInput(e.target.value)}
+                        placeholder="Add emojis (e.g. 😍 💯)"
+                        className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                      />
+                      <button
+                        type="submit"
+                        className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
+                      >
+                        Add
+                      </button>
+                    </form>
+                    {channelEmojiNotice && (
+                      <p className="text-[10px] text-amber-300">{channelEmojiNotice}</p>
+                    )}
+                  </div>
+                </section>
+              );
+            })()}
 
             {/* Group Auto-React (Single Universal Switch + Emoji Pool) */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
@@ -2628,7 +2681,7 @@ export function AutomationTabView({
             >
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
               <span>
-                Auto-Reply master is <strong>OFF</strong> — all rules below are frozen until you turn it ON.
+                Universal Auto-Reply is <strong>OFF</strong> — your saved rule states remain visible below, greyed out and locked until you turn it ON.
               </span>
             </div>
           )}
@@ -2700,7 +2753,7 @@ export function AutomationTabView({
                         <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
                       </button>
                       <ToggleSwitch
-                        checked={autoReplyConfig.enabled && rule.enabled}
+                        checked={rule.enabled}
                         disabled={!autoReplyConfig.enabled}
                         label={`Rule ${rule.trigger}`}
                         size="sm"

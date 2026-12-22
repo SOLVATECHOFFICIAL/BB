@@ -101,6 +101,8 @@ interface GroupsTabViewProps {
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
   onGoToPair: () => void;
+  selectedJid?: string | null;
+  onSelectJid?: (jid: string | null) => void;
 }
 
 function GroupAvatar({
@@ -192,11 +194,19 @@ export function GroupsTabView({
   onUpdateModerationPolicy,
   onClearGroupWarnings,
   onGoToPair,
+  selectedJid: controlledSelectedJid,
+  onSelectJid,
 }: GroupsTabViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
   const [groupSort, setGroupSort] = useState<GroupSort>('smart');
-  const [selectedJid, setSelectedJid] = useState<string | null>(null);
+  const [internalSelectedJid, setInternalSelectedJid] = useState<string | null>(null);
+  const selectedJid =
+    controlledSelectedJid !== undefined ? controlledSelectedJid : internalSelectedJid;
+  const setSelectedJid = (jid: string | null) => {
+    setInternalSelectedJid(jid);
+    onSelectJid?.(jid);
+  };
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
   const GROUPS_PAGE_SIZE = 20;
@@ -494,39 +504,52 @@ export function GroupsTabView({
           {sortedFilteredGroups.slice(0, visibleCount).map((group) => {
             const sec =
               groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-            const reactOn = Boolean(
-              config.enabled !== false && config.groups[group.jid]?.enabled
-            );
+            const reactSavedOn = Boolean(config.groups[group.jid]?.enabled);
+            const reactUniversalOff = config.enabled === false;
+            const reactOn = reactSavedOn && !reactUniversalOff;
             const delOn = Boolean(antiDeleteConfig.groups[group.jid]);
             const editOn = Boolean(antiEditConfig.groups[group.jid]);
             const greetCfg = groupGreetingsConfig.groups[group.jid];
-            const welcomeOn = Boolean(
+            const greetUniversalOff = !groupGreetingsConfig.masterEnabled;
+            const welcomeSavedOn = Boolean(
               group.isAdmin &&
-                groupGreetingsConfig.masterEnabled &&
                 greetCfg?.enabled &&
                 greetCfg?.welcomeEnabled !== false
             );
-            const goodbyeOn = Boolean(
+            const goodbyeSavedOn = Boolean(
               group.isAdmin &&
-                groupGreetingsConfig.masterEnabled &&
                 greetCfg?.enabled &&
                 greetCfg?.goodbyeEnabled !== false
             );
+            const welcomeOn = welcomeSavedOn && !greetUniversalOff;
+            const goodbyeOn = goodbyeSavedOn && !greetUniversalOff;
             const autoReplyOn = Boolean(autoReplyEnabled && autoReplyRuleCount > 0);
             const warnCount = Object.values(
               groupSecurityConfig.warnings[group.jid] ?? {}
             ).reduce((s, n) => s + n, 0);
 
-            const indicators: Array<{ label: string; on: boolean }> = [
+            const indicators: Array<{ label: string; on: boolean; paused?: boolean }> = [
               { label: 'Anti-Link', on: Boolean(sec.antiLinkEnabled) },
               { label: 'Anti-Spam', on: Boolean(sec.antiSpamEnabled) },
               { label: 'Anti-Edit', on: editOn },
               { label: 'Anti-Delete', on: delOn },
               { label: 'Anti-Bot', on: Boolean(sec.antiBotEnabled) },
               { label: 'Anti-Status', on: Boolean(sec.antiStatusEnabled) },
-              { label: 'Welcome', on: welcomeOn },
-              { label: 'Goodbye', on: goodbyeOn },
-              { label: 'Auto-React', on: reactOn },
+              {
+                label: 'Welcome',
+                on: welcomeOn,
+                paused: welcomeSavedOn && greetUniversalOff,
+              },
+              {
+                label: 'Goodbye',
+                on: goodbyeOn,
+                paused: goodbyeSavedOn && greetUniversalOff,
+              },
+              {
+                label: 'Auto-React',
+                on: reactOn,
+                paused: reactSavedOn && reactUniversalOff,
+              },
               { label: 'Auto-Reply', on: autoReplyOn },
             ];
 
@@ -583,14 +606,19 @@ export function GroupsTabView({
                     {indicators.map((item) => (
                       <span
                         key={item.label}
+                        title={item.paused ? 'Universal switch is OFF in Controls — saved as ON' : undefined}
                         className={`inline-flex items-center justify-between gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-tight ${
-                          item.on
+                          item.paused
+                            ? 'bg-zinc-800/70 border-zinc-600/40 text-zinc-400 opacity-70'
+                            : item.on
                             ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
                             : 'bg-rose-500/10 border-rose-500/25 text-rose-300/90'
                         }`}
                       >
                         <span className="truncate">{item.label}</span>
-                        <span className="font-bold shrink-0">{item.on ? 'ON' : 'OFF'}</span>
+                        <span className="font-bold shrink-0">
+                          {item.paused || item.on ? 'ON' : 'OFF'}
+                        </span>
                       </span>
                     ))}
                   </div>
@@ -860,7 +888,11 @@ function GroupDetailsPage({
         </div>
 
         {/* Auto-React */}
-        <div className="rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3.5 space-y-2.5">
+        <div
+          className={`rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3.5 space-y-2.5 transition-opacity ${
+            !globalAutoReactEnabled ? 'opacity-55' : ''
+          }`}
+        >
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <p className="text-xs font-semibold text-zinc-200">Auto-React</p>
@@ -869,7 +901,7 @@ function GroupDetailsPage({
                   ? autoReactConfig.enabled
                     ? 'Active in this group. Choose which messages get a random emoji from your pool.'
                     : 'Turn ON to enable Auto-React for this group, then choose All or Reply/@.'
-                  : 'Paused because the universal Group Auto-React switch is OFF in Controls.'}
+                  : 'Universal Group Auto-React is OFF in Controls — your saved setting is locked until you turn it back ON.'}
               </p>
             </div>
             <ToggleSwitch
@@ -884,7 +916,7 @@ function GroupDetailsPage({
 
           {!globalAutoReactEnabled && (
             <p className="text-[11px] text-amber-300">
-              Universal Group Auto-React switch is OFF in Controls.
+              Universal is OFF — cannot toggle right now. Saved state: {autoReactConfig.enabled ? 'ON' : 'OFF'}.
             </p>
           )}
 
@@ -938,7 +970,7 @@ function GroupDetailsPage({
 
           {!groupGreetingsConfig.masterEnabled && (
             <p className="text-[11px] text-amber-300">
-              Global Group Greetings switch is OFF in Controls.
+              Universal Group Greetings is OFF in Controls — your saved settings remain visible below, greyed out and locked until you turn it back ON.
             </p>
           )}
           {claimedByOther && claim && (
@@ -948,7 +980,11 @@ function GroupDetailsPage({
           )}
 
           {group.isAdmin && !claimedByOther && (
-            <div className="space-y-2.5 pt-1 border-t border-white/[0.07]">
+            <div
+              className={`space-y-2.5 pt-1 border-t border-white/[0.07] transition-opacity ${
+                !groupGreetingsConfig.masterEnabled ? 'opacity-55' : ''
+              }`}
+            >
               <div className="flex flex-wrap items-center gap-3">
                 <div className="inline-flex items-center gap-2 rounded-lg bg-[#12121A] border border-white/[0.08] px-2.5 py-1.5">
                   <span className="text-[11px] font-medium text-zinc-300">Welcome</span>

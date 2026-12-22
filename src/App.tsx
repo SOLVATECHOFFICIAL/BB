@@ -8,7 +8,7 @@ import { DashboardView } from './components/DashboardView';
 import { EmailVerificationScreen } from './components/EmailVerificationScreen';
 import { PairTabView } from './components/PairTabView';
 import { GroupsTabView } from './components/GroupsTabView';
-import { AutomationTabView } from './components/AutomationTabView';
+import { AutomationTabView, type AutomationSubTab } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
@@ -16,6 +16,7 @@ import { NotificationsView } from './components/NotificationsView';
 import { SettingsHubView } from './components/SettingsHubView';
 import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
+import { ModalPortal } from './components/ModalPortal';
 import { PhantomLogo } from './components/PhantomBrand';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { useAuth } from './contexts/AuthContext';
@@ -217,6 +218,141 @@ export default function App() {
   );
 
   const [activeTab, setActiveTab] = useState<AppTabId>(loadSavedTab);
+  const [groupsSelectedJid, setGroupsSelectedJid] = useState<string | null>(null);
+  const [controlsSubTab, setControlsSubTab] = useState<AutomationSubTab>('controls');
+  const activeTabRef = useRef<AppTabId>(activeTab);
+  activeTabRef.current = activeTab;
+  const groupsSelectedJidRef = useRef<string | null>(groupsSelectedJid);
+  groupsSelectedJidRef.current = groupsSelectedJid;
+  const controlsSubTabRef = useRef<AutomationSubTab>(controlsSubTab);
+  controlsSubTabRef.current = controlsSubTab;
+  const settingsSubTabsRef = useRef<Set<AppTabId>>(
+    new Set(['settings', 'security', 'vault', 'channel_check', 'subscription', 'admin', 'dashboard'])
+  );
+  const settingsLastSubTabRef = useRef<AppTabId>(
+    settingsSubTabsRef.current.has(activeTab) ? activeTab : 'settings'
+  );
+  const viewScrollYRef = useRef<Record<string, number>>({});
+
+  const getScrollKey = useCallback(
+    (tab: AppTabId, groupJid: string | null, ctrlSub: AutomationSubTab) => {
+      if (tab === 'groups') return `groups:${groupJid || 'list'}`;
+      if (tab === 'automation') return `automation:${ctrlSub}`;
+      return tab;
+    },
+    []
+  );
+
+  const restoreScrollForKey = useCallback((key: string, fallback = 0) => {
+    const targetY = viewScrollYRef.current[key] ?? fallback;
+    requestAnimationFrame(() => {
+      window.scrollTo({ top: targetY });
+    });
+  }, []);
+
+  const handleSelectGroupJid = useCallback(
+    (nextJid: string | null) => {
+      const currentKey = getScrollKey(
+        'groups',
+        groupsSelectedJidRef.current,
+        controlsSubTabRef.current
+      );
+      viewScrollYRef.current[currentKey] = window.scrollY;
+      setGroupsSelectedJid(nextJid);
+      const nextKey = getScrollKey('groups', nextJid, controlsSubTabRef.current);
+      restoreScrollForKey(nextKey, 0);
+    },
+    [getScrollKey, restoreScrollForKey]
+  );
+
+  const handleControlsSubTabChange = useCallback(
+    (nextSub: AutomationSubTab) => {
+      const currentKey = getScrollKey(
+        'automation',
+        groupsSelectedJidRef.current,
+        controlsSubTabRef.current
+      );
+      viewScrollYRef.current[currentKey] = window.scrollY;
+      setControlsSubTab(nextSub);
+      const nextKey = getScrollKey('automation', groupsSelectedJidRef.current, nextSub);
+      restoreScrollForKey(nextKey, 0);
+    },
+    [getScrollKey, restoreScrollForKey]
+  );
+
+  const handleNavigateTab = useCallback(
+    (target: AppTabId) => {
+      const currentTab = activeTabRef.current;
+      const currentKey = getScrollKey(
+        currentTab,
+        groupsSelectedJidRef.current,
+        controlsSubTabRef.current
+      );
+      viewScrollYRef.current[currentKey] = window.scrollY;
+
+      const settingsSet = settingsSubTabsRef.current;
+
+      if (target === 'settings') {
+        if (settingsSet.has(currentTab)) {
+          settingsLastSubTabRef.current = 'settings';
+          setActiveTab('settings');
+          window.scrollTo({ top: 0 });
+        } else {
+          const restoreTab = settingsLastSubTabRef.current || 'settings';
+          setActiveTab(restoreTab);
+          restoreScrollForKey(
+            getScrollKey(restoreTab, groupsSelectedJidRef.current, controlsSubTabRef.current),
+            0
+          );
+        }
+        return;
+      }
+
+      if (target === 'groups') {
+        if (currentTab === 'groups') {
+          setGroupsSelectedJid(null);
+          window.scrollTo({ top: 0 });
+        } else {
+          setActiveTab('groups');
+          restoreScrollForKey(
+            getScrollKey('groups', groupsSelectedJidRef.current, controlsSubTabRef.current),
+            0
+          );
+        }
+        return;
+      }
+
+      if (target === 'automation') {
+        if (currentTab === 'automation') {
+          setControlsSubTab('controls');
+          window.scrollTo({ top: 0 });
+        } else {
+          setActiveTab('automation');
+          restoreScrollForKey(
+            getScrollKey('automation', groupsSelectedJidRef.current, controlsSubTabRef.current),
+            0
+          );
+        }
+        return;
+      }
+
+      if (settingsSet.has(target)) {
+        settingsLastSubTabRef.current = target;
+      }
+
+      if (currentTab === target) {
+        window.scrollTo({ top: 0 });
+      } else {
+        setActiveTab(target);
+        restoreScrollForKey(
+          getScrollKey(target, groupsSelectedJidRef.current, controlsSubTabRef.current),
+          0
+        );
+      }
+    },
+    [getScrollKey, restoreScrollForKey]
+  );
+
   const [whatsappState, setWhatsappState] =
     useState<WhatsAppStateSnapshot>(INITIAL_WHATSAPP_STATE);
   const [serverOnline, setServerOnline] = useState<boolean>(true);
@@ -528,6 +664,9 @@ export default function App() {
   }, [isVerifiedSession, adminStatusChecked, activeTab, isAdmin]);
 
   useEffect(() => {
+    if (settingsSubTabsRef.current.has(activeTab)) {
+      settingsLastSubTabRef.current = activeTab;
+    }
     try {
       localStorage.setItem(STORAGE_TAB_KEY, activeTab);
     } catch {
@@ -2340,7 +2479,7 @@ export default function App() {
       {/* Desktop Navigation Sidebar */}
       <DesktopSidebar
         activeTab={activeTab}
-        onChangeTab={setActiveTab}
+        onChangeTab={handleNavigateTab}
         connected={isReallyConnected}
         groupsCount={whatsappState.groups.length}
         vaultCount={whatsappState.decryptedMedia.length}
@@ -2363,7 +2502,7 @@ export default function App() {
           subscriptionStatus={subscriptionStatus}
           serverNowMs={serverTickNow}
           onSignOut={() => void signOutUser()}
-          onNavigateTab={setActiveTab}
+          onNavigateTab={handleNavigateTab}
         />
 
         <main className="flex-1 w-full max-w-[1600px] mx-auto px-3.5 sm:px-6 lg:px-8 xl:px-10 pt-4 sm:pt-6 pb-24 lg:pb-10">
@@ -2543,7 +2682,7 @@ export default function App() {
               updateNotice={updateNotice}
               onRefreshStatus={handleRefreshStatus}
               onUpdateBot={handleUpdateBot}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateTab}
               onToggleVivAutoSend={handleToggleVivAutoSend}
               onSkipCommunityJoin={handleSkipCommunityJoin}
             />
@@ -2569,7 +2708,7 @@ export default function App() {
               onRestoreSession={handleRestoreSession}
               onRefreshStatus={handleRefreshStatus}
               onUpdateBot={handleUpdateBot}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateTab}
               onToggleVivAutoSend={handleToggleVivAutoSend}
               onSkipCommunityJoin={handleSkipCommunityJoin}
             />
@@ -2604,7 +2743,9 @@ export default function App() {
               onUpdateGroupSecurity={handleUpdateGroupSecurity}
               onUpdateModerationPolicy={handleUpdateModerationPolicy}
               onClearGroupWarnings={handleClearGroupWarnings}
-              onGoToPair={() => setActiveTab('pair')}
+              onGoToPair={() => handleNavigateTab('pair')}
+              selectedJid={groupsSelectedJid}
+              onSelectJid={handleSelectGroupJid}
             />
           )}
 
@@ -2620,6 +2761,8 @@ export default function App() {
                   ? 'autoreply'
                   : 'automation'
               }
+              activeSubTab={activeTab === 'automation' ? controlsSubTab : undefined}
+              onSubTabChange={activeTab === 'automation' ? handleControlsSubTabChange : undefined}
               connected={isReallyConnected}
               totalGroups={whatsappState.groups.length}
               allGroupJids={whatsappState.groups.map((g) => g.jid)}
@@ -2698,7 +2841,7 @@ export default function App() {
               onTriggerScheduledStatusNow={handleTriggerScheduledStatusNow}
               onCancelScheduledStatus={handleCancelScheduledStatus}
               onDeleteScheduledStatus={handleDeleteScheduledStatus}
-              onOpenAutoReplyTab={() => setActiveTab('autoreply')}
+              onOpenAutoReplyTab={() => handleNavigateTab('autoreply')}
             />
           )}
 
@@ -2721,7 +2864,7 @@ export default function App() {
               onMarkRead={(id) => void handleMarkNotificationRead(id)}
               onMarkAllRead={() => void handleMarkAllNotificationsRead()}
               onDismiss={(id) => void handleDismissNotification(id)}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateTab}
             />
           )}
 
@@ -2734,11 +2877,11 @@ export default function App() {
               isAdmin={isAdmin}
               subscription={subscription}
               unreadNotificationCount={unreadNotificationCount}
-              onNavigateTab={setActiveTab}
+              onNavigateTab={handleNavigateTab}
               onOpenInstallPrompt={() => setShowInstallPromptManual(true)}
               onOpenAdminLicenses={() => {
                 setAdminInitialSection('licenses');
-                setActiveTab('admin');
+                handleNavigateTab('admin');
               }}
               onSignOut={() => void signOutUser()}
             />
@@ -2748,7 +2891,7 @@ export default function App() {
             <ChannelCheckView
               authFetch={apiFetch}
               whatsappConnected={whatsappState.status === 'connected'}
-              onBack={() => setActiveTab('settings')}
+              onBack={() => handleNavigateTab('settings')}
             />
           )}
 
@@ -2758,7 +2901,7 @@ export default function App() {
               isAdmin={isAdmin}
               onOpenAdminLicenses={() => {
                 setAdminInitialSection('licenses');
-                setActiveTab('admin');
+                handleNavigateTab('admin');
               }}
               onDashboardSync={handleSubscriptionSync}
             />
@@ -2805,63 +2948,68 @@ export default function App() {
           serverTickNow
         );
         return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="trial-congrats-title"
-            data-testid="trial-congrats-modal"
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-          >
-            <div className="relative w-full max-w-md rounded-2xl bg-[#12121A] border border-[#8B5CF6]/55 p-6 shadow-2xl space-y-5">
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => dismissTrialModal()}
-                className="absolute right-3.5 top-3.5 w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/80 transition-colors"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-
-              <div className="flex flex-col items-center text-center space-y-3 pt-1">
-                <div className="w-14 h-14 rounded-2xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/45 flex items-center justify-center">
-                  <Gift className="w-7 h-7 text-[#C4B5FD]" aria-hidden="true" />
-                </div>
-                <div className="space-y-1.5">
-                  <h2 id="trial-congrats-title" className="text-xl font-bold text-white tracking-tight">
-                    Congratulations! You got 30 Minutes Free
-                  </h2>
-                  <p className="text-sm text-zinc-300 leading-relaxed">
-                    You have gained <strong className="text-white">30 minutes of free access</strong> to test the website, pair your WhatsApp bot, and try every feature before choosing a plan.
-                  </p>
-                </div>
-
-                <div className="w-full rounded-xl bg-[#0D0D14] border border-[#8B5CF6]/35 px-4 py-3 flex items-center justify-center gap-2.5">
-                  <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <span className="text-xs text-zinc-400">Time remaining:</span>
-                  <span className="font-mono text-lg font-bold text-[#C4B5FD] tabular-nums">
-                    {remaining}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row gap-2.5">
+          <ModalPortal>
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="trial-congrats-title"
+              data-testid="trial-congrats-modal"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) dismissTrialModal();
+              }}
+              className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overscroll-contain touch-none"
+            >
+              <div className="relative w-full max-w-md max-h-[90dvh] overflow-y-auto touch-auto rounded-2xl bg-[#12121A] border border-[#8B5CF6]/55 p-6 shadow-2xl space-y-5">
                 <button
                   type="button"
-                  onClick={() => dismissTrialModal('pair')}
-                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-sm font-semibold text-white transition-colors"
+                  aria-label="Close"
+                  onClick={() => dismissTrialModal()}
+                  className="absolute right-3.5 top-3.5 w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800/80 transition-colors"
                 >
-                  Start Testing Now
+                  <X className="w-4 h-4" aria-hidden="true" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => dismissTrialModal('subscription')}
-                  className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#181824] hover:bg-[#222233] border border-zinc-700 text-sm font-medium text-zinc-200 transition-colors"
-                >
-                  View Plans to Buy
-                </button>
+
+                <div className="flex flex-col items-center text-center space-y-3 pt-1">
+                  <div className="w-14 h-14 rounded-2xl bg-[#8B5CF6]/20 border border-[#8B5CF6]/45 flex items-center justify-center">
+                    <Gift className="w-7 h-7 text-[#C4B5FD]" aria-hidden="true" />
+                  </div>
+                  <div className="space-y-1.5">
+                    <h2 id="trial-congrats-title" className="text-xl font-bold text-white tracking-tight">
+                      Congratulations! You got 30 Minutes Free
+                    </h2>
+                    <p className="text-sm text-zinc-300 leading-relaxed">
+                      You have gained <strong className="text-white">30 minutes of free access</strong> to test the website, pair your WhatsApp bot, and try every feature before choosing a plan.
+                    </p>
+                  </div>
+
+                  <div className="w-full rounded-xl bg-[#0D0D14] border border-[#8B5CF6]/35 px-4 py-3 flex items-center justify-center gap-2.5">
+                    <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                    <span className="text-xs text-zinc-400">Time remaining:</span>
+                    <span className="font-mono text-lg font-bold text-[#C4B5FD] tabular-nums">
+                      {remaining}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => dismissTrialModal('pair')}
+                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-sm font-semibold text-white transition-colors"
+                  >
+                    Start Testing Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => dismissTrialModal('subscription')}
+                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-[#181824] hover:bg-[#222233] border border-zinc-700 text-sm font-medium text-zinc-200 transition-colors"
+                  >
+                    View Plans to Buy
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
+          </ModalPortal>
         );
       })()}
 
@@ -2874,7 +3022,7 @@ export default function App() {
       {/* Fixed 6-Tab Bottom Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar
         activeTab={activeTab}
-        onChangeTab={setActiveTab}
+        onChangeTab={handleNavigateTab}
         connected={isReallyConnected}
         groupsCount={whatsappState.groups.length}
         unreadNotificationCount={unreadNotificationCount}

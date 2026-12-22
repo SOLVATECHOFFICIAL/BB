@@ -6568,11 +6568,13 @@ export class BaileysManager {
       throw new Error('Invalid WhatsApp channel JID.');
     }
     this.recordFollowedChannel({ jid });
+    const nextChannelEnabled = Boolean(enabled);
     this.channelAutoReactConfig = {
       ...this.channelAutoReactConfig,
+      enabled: nextChannelEnabled ? true : this.channelAutoReactConfig.enabled,
       channels: {
         ...this.channelAutoReactConfig.channels,
-        [jid]: Boolean(enabled),
+        [jid]: nextChannelEnabled,
       },
     };
     await this.persistChannelAutoReactConfig();
@@ -6589,6 +6591,7 @@ export class BaileysManager {
     enabled: boolean;
     clearOverrides?: boolean;
   }): Promise<WhatsAppStateSnapshot> {
+    const nextEnabled = Boolean(params.enabled);
     const nextChannels: Record<string, boolean> = params.clearOverrides
       ? {}
       : { ...this.channelAutoReactConfig.channels };
@@ -6599,12 +6602,13 @@ export class BaileysManager {
       for (const raw of targetJids) {
         const jid = normalizeChannelJid(raw);
         if (!jid) continue;
-        nextChannels[jid] = Boolean(params.enabled);
+        nextChannels[jid] = nextEnabled;
       }
     }
     this.channelAutoReactConfig = {
       ...this.channelAutoReactConfig,
-      reactToAllByDefault: Boolean(params.enabled),
+      enabled: nextEnabled,
+      reactToAllByDefault: nextEnabled,
       channels: nextChannels,
     };
     await this.persistChannelAutoReactConfig();
