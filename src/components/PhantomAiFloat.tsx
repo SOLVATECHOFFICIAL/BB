@@ -10,6 +10,7 @@ import {
   KeyRound,
   MailCheck,
   MessageCircle,
+  RotateCcw,
   Send,
   ShieldAlert,
   Sparkles,
@@ -284,6 +285,7 @@ export function PhantomAiFloat({
   } | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const consecutiveErrorsRef = useRef(0);
 
   // Persist messages strictly in Chrome localStorage (ZERO Firestore / MongoDB storage)
   useEffect(() => {
@@ -434,6 +436,7 @@ export function PhantomAiFloat({
       setConfirmClear(false);
 
       const finalizeAssistant = (data: Partial<PhantomAiChatResponse>) => {
+        consecutiveErrorsRef.current = 0;
         const aiMsg: PhantomAiChatMessage = {
           id: `a-${Date.now()}`,
           role: 'assistant',
@@ -569,11 +572,12 @@ export function PhantomAiFloat({
 
         finalizeAssistant(data);
       } catch (err) {
+        consecutiveErrorsRef.current += 1;
         const rawErr =
-          err instanceof Error ? err.message : 'Something went wrong talking to PHANTOM Support.';
-        const isLimitOrQuota = /limit|quota|too many|429|capacity|exhaust|high traffic|busy/i.test(rawErr);
-        const errorText = isLimitOrQuota
-          ? `${redactAdminPhone(rawErr)}\n\nTap **Chat Real Admin on WhatsApp** below if you need help right now.`
+          err instanceof Error ? err.message : 'Support AI hit a temporary error. Please tap Try Again.';
+        const allowAdminAfterRetries = consecutiveErrorsRef.current >= 2;
+        const errorText = allowAdminAfterRetries
+          ? `${redactAdminPhone(rawErr)}\n\nStill stuck? You can tap **Try Again** or **Chat Real Admin on WhatsApp** below.`
           : redactAdminPhone(rawErr);
         setMessages((prev) =>
           [
@@ -584,8 +588,9 @@ export function PhantomAiFloat({
               text: errorText,
               timestamp: new Date().toISOString(),
               isError: true,
-              showAdminChatButton: true,
-              adminContextText: trimmed,
+              retryText: trimmed,
+              showAdminChatButton: allowAdminAfterRetries,
+              adminContextText: allowAdminAfterRetries ? trimmed : undefined,
             },
           ].slice(-MAX_AI_SAVED_MESSAGES)
         );
@@ -827,7 +832,22 @@ export function PhantomAiFloat({
                           </div>
                         )}
 
-                        {/* Real Admin WhatsApp Escalation Button — NEVER shows raw phone digits */}
+                        {/* One-tap Retry button for temporary AI errors */}
+                        {msg.isError && msg.retryText && (
+                          <div className="mt-2.5 pt-2 border-t border-red-800/40">
+                            <button
+                              type="button"
+                              disabled={sending}
+                              onClick={() => void sendMessage(msg.retryText!)}
+                              className="inline-flex items-center justify-center gap-1.5 w-full min-h-[36px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-50 text-white text-xs font-semibold transition-colors cursor-pointer"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Try Again</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Real Admin WhatsApp Escalation Button — unlocked only after tries/suspension/repeated errors */}
                         {msg.showAdminChatButton && (
                           <div className="mt-2.5 pt-2 border-t border-zinc-700/50">
                             <a

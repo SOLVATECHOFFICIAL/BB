@@ -99,6 +99,7 @@ import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
 import {
+  isAuthOrKeyError,
   isQuotaOrRateLimitError,
   isTransientModelError,
 } from './server/geminiService.ts';
@@ -837,29 +838,40 @@ async function bootstrap() {
   const AI_RATE_MAX_REQUESTS = 24;
   const AI_GUEST_RATE_MAX_REQUESTS = 14;
 
-  const formatFriendlyAiError = (err: unknown): { status: number; error: string; code: string } => {
+  const formatFriendlyAiError = (
+    err: unknown
+  ): { status: number; error: string; code: string; allowAdminButton: boolean } => {
     const rawMsg = err instanceof Error ? err.message : 'PHANTOM Support is busy right now.';
-    if (/GEMINI_API_KEY/i.test(rawMsg)) {
-      return { status: 503, error: rawMsg, code: 'AI_NOT_CONFIGURED' };
+    console.error('[PHANTOM][ai] route error:', rawMsg.slice(0, 320));
+    if (isAuthOrKeyError(err)) {
+      return {
+        status: 503,
+        error: 'The AI key is missing or needs updating in your server settings.',
+        code: 'AI_KEY_INVALID',
+        allowAdminButton: false,
+      };
     }
     if (isQuotaOrRateLimitError(err)) {
       return {
         status: 429,
-        error: 'Support AI hit its quick limit right now. Try again in a moment or tap Chat Real Admin on WhatsApp.',
+        error: 'Support AI hit its quick limit right now. Wait a moment and try again.',
         code: 'AI_RATE_LIMITED',
+        allowAdminButton: false,
       };
     }
     if (isTransientModelError(err)) {
       return {
         status: 503,
-        error: 'Support AI is experiencing high traffic right now. Please try again in a few seconds or chat the real admin on WhatsApp.',
+        error: 'Support AI is busy right now. Please tap Try Again in a few seconds.',
         code: 'AI_BUSY',
+        allowAdminButton: false,
       };
     }
     return {
       status: 500,
-      error: rawMsg.length > 180 ? 'Support AI ran into a quick issue. Please try again.' : rawMsg,
+      error: rawMsg.length > 180 ? 'Support AI hit a temporary error. Please tap Try Again.' : rawMsg,
       code: 'AI_ERROR',
+      allowAdminButton: false,
     };
   };
 
@@ -926,7 +938,7 @@ async function bootstrap() {
           type: 'error',
           error: mapped.error,
           code: mapped.code,
-          showAdminChatButton: true,
+          showAdminChatButton: mapped.allowAdminButton,
         });
       } finally {
         sse.end();
@@ -988,7 +1000,7 @@ async function bootstrap() {
           type: 'error',
           error: mapped.error,
           code: mapped.code,
-          showAdminChatButton: true,
+          showAdminChatButton: mapped.allowAdminButton,
         });
       } finally {
         sse.end();

@@ -48,6 +48,7 @@ export interface PhantomAiChatMessage {
   adminContextText?: string;
   navigateTab?: AppTabId | null;
   isError?: boolean;
+  retryText?: string;
 }
 
 export interface PhantomAiHistoryTurn {

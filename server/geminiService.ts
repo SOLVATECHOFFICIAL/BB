@@ -42,6 +42,20 @@ export function buildFastGenerationConfig(
   return candidate.thinkingLevel ? { thinking_level: candidate.thinkingLevel } : undefined;
 }
 
+export function isAuthOrKeyError(err: unknown): boolean {
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : typeof err === 'object' && err !== null && 'statusCode' in err
+      ? Number((err as { statusCode?: unknown }).statusCode)
+      : NaN;
+  if (status === 401 || status === 403) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /GEMINI_API_KEY|API_KEY_INVALID|API key not valid|PERMISSION_DENIED|UNAUTHENTICATED|invalid api key/i.test(
+    msg
+  );
+}
+
 export function isTransientModelError(err: unknown): boolean {
   const status =
     typeof err === 'object' && err !== null && 'status' in err
@@ -54,6 +68,27 @@ export function isTransientModelError(err: unknown): boolean {
   }
   const msg = err instanceof Error ? err.message : String(err ?? '');
   return /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|high demand|overloaded|spikes in demand|temporarily|timeout|ECONNRESET|ETIMEDOUT|fetch failed/i.test(
+    msg
+  );
+}
+
+/**
+ * True when switching to the next free-tier model in FAST_CHAT_MODELS can recover
+ * (transient load/rate spikes, model not found on an older key, or unsupported param/stream).
+ * Never hides missing/invalid API keys.
+ */
+export function isFallbackableModelError(err: unknown): boolean {
+  if (isAuthOrKeyError(err)) return false;
+  if (isTransientModelError(err)) return true;
+  const status =
+    typeof err === 'object' && err !== null && 'status' in err
+      ? Number((err as { status?: unknown }).status)
+      : typeof err === 'object' && err !== null && 'statusCode' in err
+      ? Number((err as { statusCode?: unknown }).statusCode)
+      : NaN;
+  if (status === 400 || status === 404) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /NOT_FOUND|model.*not found|not supported|INVALID_ARGUMENT|unsupported|unknown model|thinking_level|stream/i.test(
     msg
   );
 }
@@ -109,7 +144,8 @@ export async function runAiAssistant(params: {
       lastErr = new Error('AI returned an empty response. Please try again.');
     } catch (err) {
       lastErr = err;
-      if (i < FAST_CHAT_MODELS.length - 1 && isTransientModelError(err)) {
+      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+        console.warn('[PHANTOM][ai] fallback from', candidate.model, err instanceof Error ? err.message.slice(0, 140) : 'error');
         continue;
       }
       throw err;
@@ -161,7 +197,8 @@ export async function runImageOcr(params: {
       return text;
     } catch (err) {
       lastErr = err;
-      if (i < FAST_CHAT_MODELS.length - 1 && isTransientModelError(err)) {
+      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+        console.warn('[PHANTOM][ocr] fallback from', candidate.model, err instanceof Error ? err.message.slice(0, 140) : 'error');
         continue;
       }
       throw err;

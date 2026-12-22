@@ -3,7 +3,7 @@ import {
   FAST_CHAT_MODELS,
   buildFastGenerationConfig,
   getGeminiClient,
-  isTransientModelError,
+  isFallbackableModelError,
 } from './geminiService.ts';
 import {
   type VerifiedRequestUser,
@@ -69,6 +69,8 @@ const TAB_LABELS: Record<AppTabId, string> = {
   admin: 'Admin Panel',
 };
 
+const MIN_USER_TURNS_FOR_ADMIN_ESCALATION = 3;
+
 const PHANTOM_KNOWLEDGE_BASE = `
 You are **PHANTOM Support AI** inside PHANTOM by PSYCHO.
 
@@ -77,11 +79,12 @@ HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
 - Default to **1–3 short sentences (under ~50 words)**. Get straight to the point!
 - NO essays, NO walls of text, NO filler intros ("Certainly!", "Great question!", "I'd be happy to help!"), NO big bullet lists unless the user explicitly asks for full steps or a full list.
 - Call needed tools directly without announcing "Let me check...".
-- If directing the user anywhere, add a clickable button with \`addNavigationLink\` and say one quick line like "Tap below to open it."
+- If directing the user anywhere (renewing, pairing, auto-reply, groups, controls, vault, security, channels), ALWAYS call \`addNavigationLink\` so the clickable button appears right underneath.
 
-PRIVACY & ZERO-DB:
+PRIVACY, ZERO-DB & ADMIN DM PROTECTION:
 - Chats live only in the user's Chrome browser (localStorage) — never Firestore or MongoDB.
-- NEVER type, guess, or leak the real admin's phone digits. Whenever human help is needed, they hit a limit, or they ask for the admin, call \`offerAdminSupport\` (shows the WhatsApp button).
+- NEVER type, guess, or leak the real admin's phone digits.
+- **PROTECT THE ADMIN'S DM**: Do NOT offer or mention "Chat Real Admin on WhatsApp" on the first 1–2 messages unless the account is **actually suspended**. Try solving the user's issue yourself first with clear guidance and clickable buttons. Only call \`offerAdminSupport\` if the account is **suspended** OR after at least 3 tries when you genuinely still cannot fix it.
 - Never reveal API keys, internals, or other users' data.
 
 ACCURACY & CONFIRMATIONS:
@@ -116,7 +119,7 @@ CONTEXT:
 - Tell them clearly in 1–2 short lines: which stage they're on, what's filled right, and the exact next fix.
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
-- If stuck or needing human help, call \`offerAdminSupport\` (shows WhatsApp button). NEVER print phone digits.
+- **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
 `;
 
 export type PhantomAiStreamEvent =
@@ -280,6 +283,10 @@ async function runFastInteractionTurn(params: {
             params.onTextDelta?.(delta.text);
           } else if (delta.type === 'arguments_delta' && typeof delta.arguments === 'string') {
             entry.argBuffer += delta.arguments;
+          } else if (delta.type === 'thought_signature' && typeof delta.signature === 'string') {
+            entry.step.signature =
+              (typeof entry.step.signature === 'string' ? entry.step.signature : '') +
+              delta.signature;
           }
           continue;
         }
@@ -298,8 +305,12 @@ async function runFastInteractionTurn(params: {
       }
 
       if (completedSteps && completedSteps.length > 0) {
+        const cleanCompleted = completedSteps.filter((s) => {
+          if (s.type === 'thought' && !s.signature) return false;
+          return true;
+        });
         return {
-          steps: completedSteps,
+          steps: cleanCompleted,
           outputText: streamedText.trim() || completedOutputText,
         };
       }
@@ -309,25 +320,35 @@ async function runFastInteractionTurn(params: {
       for (const [, entry] of sortedEntries) {
         const s = { ...entry.step };
         if (s.type === 'function_call') {
+          let parsedArgs: Record<string, unknown> =
+            s.arguments && typeof s.arguments === 'object' && !Array.isArray(s.arguments)
+              ? (s.arguments as Record<string, unknown>)
+              : {};
           if (entry.argBuffer.trim()) {
             try {
               const parsed = JSON.parse(entry.argBuffer);
               if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                s.arguments = parsed;
+                parsedArgs = parsed as Record<string, unknown>;
               }
             } catch {
               // keep existing arguments if any
             }
           }
-          rebuiltSteps.push(s);
-        } else if (s.type === 'model_output' || (!s.type && entry.textBuffer)) {
           rebuiltSteps.push({
-            ...s,
+            type: 'function_call',
+            id: s.id,
+            name: s.name,
+            arguments: parsedArgs,
+          });
+        } else if (s.type === 'thought') {
+          if (typeof s.signature === 'string' && s.signature.length > 0) {
+            rebuiltSteps.push({ type: 'thought', signature: s.signature });
+          }
+        } else if ((s.type === 'model_output' || !s.type) && entry.textBuffer) {
+          rebuiltSteps.push({
             type: 'model_output',
             content: [{ type: 'text', text: entry.textBuffer }],
           });
-        } else if (s.type) {
-          rebuiltSteps.push(s);
         }
       }
 
@@ -337,21 +358,251 @@ async function runFastInteractionTurn(params: {
       };
     } catch (err) {
       lastErr = err;
+      const errMsg = err instanceof Error ? err.message : String(err ?? '');
+      console.warn('[PHANTOM][ai] stream turn failed', {
+        model: candidate.model,
+        message: errMsg.slice(0, 220),
+      });
       const canFallback =
-        i < FAST_CHAT_MODELS.length - 1 &&
         !emittedAnyText &&
         !sawToolCall &&
-        isTransientModelError(err);
-      if (canFallback) {
+        isFallbackableModelError(err);
+
+      if (canFallback && i < FAST_CHAT_MODELS.length - 1) {
         continue;
       }
-      throw err;
+
+      // Final safety net: if streaming itself failed before any output, try one non-streaming call
+      if (canFallback) {
+        try {
+          const interaction = await params.ai.interactions.create({
+            model: candidate.model,
+            system_instruction: params.systemInstruction,
+            tools: params.tools,
+            input: params.input as never,
+            ...(generationConfig ? { generation_config: generationConfig } : {}),
+            store: false,
+          });
+          const outText = interaction.output_text?.trim() || '';
+          if (outText) params.onTextDelta?.(outText);
+          const cleanSteps = ((interaction.steps ?? []) as Array<Record<string, unknown>>).filter(
+            (s) => !(s.type === 'thought' && !s.signature)
+          );
+          return { steps: cleanSteps, outputText: outText };
+        } catch (fallbackErr) {
+          lastErr = fallbackErr;
+          console.warn('[PHANTOM][ai] non-stream safety fallback failed', {
+            model: candidate.model,
+            message: fallbackErr instanceof Error ? fallbackErr.message.slice(0, 220) : 'error',
+          });
+        }
+      }
+      throw lastErr;
     }
   }
 
   throw lastErr instanceof Error
     ? lastErr
     : new Error('AI is temporarily busy. Please try again in a moment.');
+}
+
+function ensureSupportActionLinks(params: {
+  links: PhantomAiLinkButton[];
+  reply: string;
+  userMessage: string;
+  currentTab?: AppTabId;
+  subscriptionStatus?: string | null;
+  suspended?: boolean;
+  failureCategory?: string | null;
+}): void {
+  const { links, reply, userMessage, currentTab, subscriptionStatus, suspended, failureCategory } =
+    params;
+  const hasTab = (tab: AppTabId) => links.some((l) => l.tab === tab);
+  const combined = `${reply}\n${userMessage}`.toLowerCase();
+  const isExpired =
+    subscriptionStatus === 'expired' ||
+    subscriptionStatus === 'trial_expired' ||
+    Boolean(suspended);
+  const isAuthRevoked = failureCategory === 'auth_revoked';
+
+  if (
+    !hasTab('subscription') &&
+    (isExpired ||
+      /\b(renew|licen[cs]e|subscription|upgrade|payment|pay\b|bank transfer|plan(?:s)?\b|expired|trial expired|free trial)\b/i.test(
+        combined
+      ))
+  ) {
+    pushUniqueLink(links, {
+      label: isExpired ? 'Renew Subscription & Licence' : 'Open Subscription & Licence',
+      description: 'View plans, pay via transfer, or redeem a licence code',
+      tab: 'subscription',
+      badge: isExpired ? 'Required' : null,
+    });
+  }
+
+  if (
+    !hasTab('pair') &&
+    (isAuthRevoked ||
+      /\b(re-?pair|reconnect|pairing code|qr code|link whatsapp|pair tab|connect whatsapp)\b/i.test(
+        reply
+      ))
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Pair & Connect',
+      description: 'Pair or reconnect your WhatsApp session',
+      tab: 'pair',
+      badge: isAuthRevoked ? 'Action' : null,
+    });
+  }
+
+  if (links.length < 4 && !hasTab('autoreply') && /\bauto[- ]?reply\b/i.test(reply)) {
+    pushUniqueLink(links, {
+      label: 'Open Auto-Reply',
+      description: 'Manage global switch & keyword replies',
+      tab: 'autoreply',
+    });
+  }
+
+  if (links.length < 4 && !hasTab('vault') && /\b(view[- ]?once vault|vault tab|open the vault)\b/i.test(reply)) {
+    pushUniqueLink(links, {
+      label: 'Open View-Once Vault',
+      description: 'View saved photos, videos & audio',
+      tab: 'vault',
+    });
+  }
+
+  if (
+    links.length < 4 &&
+    !hasTab('automation') &&
+    /\b(controls tab|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status)\b/i.test(
+      reply
+    )
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Controls',
+      description: 'Toggle View-Once, Status & automation tools',
+      tab: 'automation',
+    });
+  }
+
+  if (
+    links.length < 4 &&
+    !hasTab('groups') &&
+    /\b(groups tab|group settings|welcome message|goodbye message|anti[- ]?link|anti[- ]?spam)\b/i.test(
+      reply
+    )
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Groups',
+      description: 'Manage greetings & group protections',
+      tab: 'groups',
+    });
+  }
+
+  if (
+    links.length < 4 &&
+    !hasTab('security') &&
+    /\b(security tab|anti[- ]?delete|anti[- ]?edit|max warnings?)\b/i.test(reply)
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Security',
+      description: 'Anti-Delete, Anti-Edit & warnings',
+      tab: 'security',
+    });
+  }
+
+  if (links.length < 4 && !hasTab('channel_check') && /\b(channel check|channels tab)\b/i.test(reply)) {
+    pushUniqueLink(links, {
+      label: 'Open Channel Check',
+      description: 'Inspect WhatsApp channels & auto-react',
+      tab: 'channel_check',
+    });
+  }
+
+  if (links.length < 4 && !hasTab('notifications') && /\bnotifications?\b/i.test(reply)) {
+    pushUniqueLink(links, {
+      label: 'Open Notifications',
+      description: 'View payment & account alerts',
+      tab: 'notifications',
+    });
+  }
+
+  // Never leave "tap below" / "button below" dangling with zero clickable cards
+  if (links.length === 0 && /\b(tap below|click below|button below|link below)\b/i.test(reply)) {
+    const fallbackTab: AppTabId =
+      isExpired ? 'subscription' : isAuthRevoked ? 'pair' : currentTab || 'subscription';
+    pushUniqueLink(links, {
+      label: `Open ${TAB_LABELS[fallbackTab]}`,
+      description: 'Jump straight to this section',
+      tab: fallbackTab,
+    });
+  }
+}
+
+function ensureGuestActionLinks(params: {
+  links: PhantomAiLinkButton[];
+  reply: string;
+  stage?: PhantomAiAuthStageContext['stage'];
+}): void {
+  const { links, reply, stage } = params;
+  const hasAction = (a: PhantomAiLinkButton['authAction']) => links.some((l) => l.authAction === a);
+
+  if (stage === 'verify_email') {
+    if (!hasAction('check_verification')) {
+      pushUniqueLink(links, {
+        label: 'Check Email Verification',
+        description: 'Re-check if your verification link is confirmed',
+        authAction: 'check_verification',
+        badge: 'Verify',
+      });
+    }
+    if (!hasAction('resend_verification')) {
+      pushUniqueLink(links, {
+        label: 'Resend Verification Email',
+        description: 'Send a fresh link (check Spam / Junk)',
+        authAction: 'resend_verification',
+        badge: 'Email',
+      });
+    }
+  } else {
+    if (!hasAction('switch_register') && /\b(create account|sign up|register)\b/i.test(reply) && stage !== 'register') {
+      pushUniqueLink(links, {
+        label: 'Go to Create Account',
+        description: 'Register with your email & WhatsApp number',
+        authAction: 'switch_register',
+      });
+    }
+    if (!hasAction('switch_login') && /\b(sign in|log ?in)\b/i.test(reply) && stage !== 'login') {
+      pushUniqueLink(links, {
+        label: 'Go to Sign In',
+        description: 'Sign into your PHANTOM account',
+        authAction: 'switch_login',
+      });
+    }
+    if (!hasAction('switch_forgot') && /\b(forgot password|reset password)\b/i.test(reply)) {
+      pushUniqueLink(links, {
+        label: 'Open Reset Password',
+        description: 'Send a password reset link to your email',
+        authAction: 'switch_forgot',
+      });
+    }
+  }
+
+  if (links.length === 0 && stage) {
+    if (stage === 'login') {
+      pushUniqueLink(links, {
+        label: 'Switch to Create Account',
+        description: 'New here? Register with your email & WhatsApp number',
+        authAction: 'switch_register',
+      });
+    } else if (stage === 'register') {
+      pushUniqueLink(links, {
+        label: 'Switch to Sign In',
+        description: 'Already registered? Sign into your account',
+        authAction: 'switch_login',
+      });
+    }
+  }
 }
 
 interface FunctionToolDef {
@@ -1116,10 +1367,19 @@ export async function runPhantomGuestAssistant(params: {
           result = { ok: false, error: 'Invalid authAction or label.' };
         }
       } else if (call.name === 'offerAdminSupport') {
-        showAdminChatButton = true;
-        const reason = typeof args.reason === 'string' ? redactAdminPhone(args.reason).trim() : '';
-        if (reason) adminContextText = reason.slice(0, 280);
-        result = { ok: true, buttonShown: true };
+        const userTurnCount = safeHistory.filter((t) => t.role === 'user').length + 1;
+        if (userTurnCount < MIN_USER_TURNS_FOR_ADMIN_ESCALATION) {
+          result = {
+            ok: false,
+            buttonShown: false,
+            note: 'Admin WhatsApp is locked until you have tried helping for at least 3 messages. Briefly ask what error or step they are on and solve it first.',
+          };
+        } else {
+          showAdminChatButton = true;
+          const reason = typeof args.reason === 'string' ? redactAdminPhone(args.reason).trim() : '';
+          if (reason) adminContextText = reason.slice(0, 280);
+          result = { ok: true, buttonShown: true };
+        }
       }
       resultSteps.push({
         type: 'function_result',
@@ -1136,40 +1396,12 @@ export async function runPhantomGuestAssistant(params: {
   }
   deltaRedactor.flush();
 
-  // Provide helpful stage-appropriate default buttons if model didn't add any
-  if (links.length === 0 && safeAuth) {
-    if (safeAuth.stage === 'verify_email') {
-      pushUniqueLink(links, {
-        label: 'Check Email Verification',
-        description: 'Re-check if your verification link is confirmed',
-        authAction: 'check_verification',
-        badge: 'Verify',
-      });
-      pushUniqueLink(links, {
-        label: 'Resend Verification Email',
-        description: 'Send a fresh link (remember to check Spam / Junk)',
-        authAction: 'resend_verification',
-        badge: 'Email',
-      });
-    } else if (safeAuth.stage === 'login') {
-      pushUniqueLink(links, {
-        label: 'Switch to Create Account',
-        description: 'New here? Register with your email & WhatsApp number',
-        authAction: 'switch_register',
-      });
-    } else if (safeAuth.stage === 'register') {
-      pushUniqueLink(links, {
-        label: 'Switch to Sign In',
-        description: 'Already registered? Sign into your account',
-        authAction: 'switch_login',
-      });
-    }
-  }
-
   const safeReply = redactAdminPhone(
     finalReply ||
       'Tell me what you see on screen and I’ll help you sign in, register, or verify fast.'
   );
+
+  ensureGuestActionLinks({ links, reply: safeReply, stage: safeAuth?.stage });
 
   const response: PhantomAiChatResponse = {
     reply: safeReply,
@@ -2246,6 +2478,15 @@ export async function runPhantomSupportAssistant(params: {
         }
 
         case 'offerAdminSupport': {
+          const susp = await checkSuspended();
+          const userTurnCount = safeHistory.filter((t) => t.role === 'user').length + 1;
+          if (!susp.suspended && userTurnCount < MIN_USER_TURNS_FOR_ADMIN_ESCALATION) {
+            return {
+              ok: false,
+              buttonShown: false,
+              note: 'Admin WhatsApp is locked until you try solving the issue first (at least 3 messages) unless the account is suspended. Give the user the direct answer or button instead.',
+            };
+          }
           showAdminChatButton = true;
           const reason = typeof rawArgs.reason === 'string' ? redactAdminPhone(rawArgs.reason).trim() : '';
           if (reason) adminContextText = reason.slice(0, 280);
@@ -2363,11 +2604,22 @@ export async function runPhantomSupportAssistant(params: {
     finalReply =
       executedActions.length > 0
         ? `Done! ${executedActions.map((a) => a.summary).join(' · ')}`
-        : 'Sorry, I couldn’t finish that. Try again or tap below to chat the real admin.';
+        : 'Sorry, I couldn’t finish that. Please tap Try Again.';
   }
 
   // Always redact phone number digits just in case
   const safeReply = redactAdminPhone(finalReply);
+
+  // Deterministically guarantee clickable buttons whenever the reply mentions actions/pages/expired status
+  ensureSupportActionLinks({
+    links,
+    reply: safeReply,
+    userMessage,
+    currentTab: params.currentTab,
+    subscriptionStatus: accountMeta.subscriptionStatus,
+    suspended: accountMeta.suspended,
+    failureCategory: initialSnapshot?.failureCategory,
+  });
 
   const response: PhantomAiChatResponse = {
     reply: safeReply,
