@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   buildTagAllMentions,
+  buildVisibleTagAllText,
+  getHideTagEditText,
   getTagAllEditText,
   isFromConnectedAccount,
+  isStrictOwnerCommandTrigger,
+  parseGroupMentionCommand,
+  parseHideTagCommand,
   parseTagAllCommand,
   shouldEditTagAllInPlace,
   TAG_ALL_EMPTY_TEXT,
@@ -33,6 +39,39 @@ test('parseTagAllCommand matches .tagall, .tag all, @tagall, and @tag all with o
   assert.equal(parseTagAllCommand('.tagallnow'), null);
 });
 
+test('parseHideTagCommand and parseGroupMentionCommand distinguish visible .tagall from silent .hidetag', () => {
+  assert.deepEqual(parseHideTagCommand('.hidetag'), { matched: true, text: '' });
+  assert.deepEqual(parseHideTagCommand(".hidetag what's up?"), { matched: true, text: "what's up?" });
+  assert.deepEqual(parseHideTagCommand(".hidetagall what's up?"), { matched: true, text: "what's up?" });
+  assert.deepEqual(parseHideTagCommand(".hide tagall what's up?"), { matched: true, text: "what's up?" });
+  assert.deepEqual(parseHideTagCommand('.hide tag all hello'), { matched: true, text: 'hello' });
+  assert.deepEqual(parseHideTagCommand('.hide meeting now'), { matched: true, text: 'meeting now' });
+  assert.equal(parseHideTagCommand('.hideout'), null);
+  assert.equal(parseHideTagCommand('hidetag hi'), null);
+
+  assert.deepEqual(parseGroupMentionCommand('.tagall hey'), { kind: 'tagall', text: 'hey' });
+  assert.deepEqual(parseGroupMentionCommand('.hide tagall hey'), { kind: 'hidetag', text: 'hey' });
+  assert.deepEqual(parseGroupMentionCommand('.hidetag'), { kind: 'hidetag', text: '' });
+  assert.equal(parseGroupMentionCommand('.ping'), null);
+});
+
+test('buildVisibleTagAllText lists visible mentions and getHideTagEditText shows only text', () => {
+  const mentions = ['2348011112222@s.whatsapp.net', '333444555:2@lid'];
+  const visible = buildVisibleTagAllText('Team update', mentions);
+  assert.match(visible, /^Team update\n\n/);
+  assert.match(visible, /@2348011112222/);
+  assert.match(visible, /@333444555/);
+
+  const bareVisible = buildVisibleTagAllText('', mentions);
+  assert.match(bareVisible, /Tag All \(2\)/);
+  assert.match(bareVisible, /@2348011112222/);
+  assert.match(bareVisible, /@333444555/);
+
+  assert.equal(getHideTagEditText("  what's up?  ", 'quoted'), "what's up?");
+  assert.equal(getHideTagEditText('', 'quoted msg'), 'quoted msg');
+  assert.equal(getHideTagEditText('', ''), TAG_ALL_EMPTY_TEXT);
+});
+
 test('shouldEditTagAllInPlace edits owner triggers into no-message for text, reply, and bare modes', () => {
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: true, hasText: true }), true);
   assert.equal(shouldEditTagAllInPlace({ mode: 'text', fromMe: false, hasText: true }), false);
@@ -42,6 +81,37 @@ test('shouldEditTagAllInPlace edits owner triggers into no-message for text, rep
   assert.equal(getTagAllEditText(''), TAG_ALL_EMPTY_TEXT);
   assert.equal(getTagAllEditText('   '), TAG_ALL_EMPTY_TEXT);
   assert.equal(getTagAllEditText('  hello team  '), 'hello team');
+});
+
+test('isStrictOwnerCommandTrigger allows ONLY fromMe messages and ignores bot-generated IDs', () => {
+  const botIds = new Set(['BOT_MSG_1']);
+  assert.equal(
+    isStrictOwnerCommandTrigger({ fromMe: true, msgId: 'OWNER_1', botGeneratedIds: [botIds] }),
+    true
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({ fromMe: false, msgId: 'OTHER_USER', botGeneratedIds: [botIds] }),
+    false
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({ fromMe: undefined, msgId: 'UNKNOWN', botGeneratedIds: [botIds] }),
+    false
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({ fromMe: true, msgId: 'BOT_MSG_1', botGeneratedIds: [botIds] }),
+    false
+  );
+});
+
+test('baileysManager strictly enforces owner-only commands and edit-in-place without text fallback', () => {
+  const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  assert.match(bmSrc, /private isOwnerCommand\(msg:/);
+  assert.match(bmSrc, /const fromOwner = this\.isOwnerCommand\(msg\);/);
+  assert.match(bmSrc, /parseGroupMentionCommand\(text\)/);
+  assert.match(bmSrc, /buildVisibleTagAllText\(parsed\.text, mentions, quotedText\)/);
+  assert.match(bmSrc, /getHideTagEditText\(parsed\.text, quotedText\)/);
+  assert.match(bmSrc, /if \(options\?\.fallbackSend !== true\) \{\s*return undefined;\s*\}/);
+  assert.doesNotMatch(bmSrc, /Fallback only if trigger cannot be edited/);
 });
 
 test('isFromConnectedAccount strictly allows only the connected account', () => {

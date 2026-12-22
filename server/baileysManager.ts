@@ -133,9 +133,11 @@ import {
 import {
   type TagAllLogEntry,
   buildTagAllMentions,
+  buildVisibleTagAllText,
+  getHideTagEditText,
   isFromConnectedAccount,
-  getTagAllEditText,
-  parseTagAllCommand,
+  isStrictOwnerCommandTrigger,
+  parseGroupMentionCommand,
   shouldEditTagAllInPlace,
 } from '../src/utils/tagAll.ts';
 import {
@@ -668,7 +670,7 @@ function isBotCommandText(text: string): boolean {
     parseMenuCommand(text) ||
       parseSendCommand(text) ||
       parseStickerCommand(text) ||
-      parseTagAllCommand(text) ||
+      parseGroupMentionCommand(text) ||
       isVivCommand(text)
   );
 }
@@ -4363,12 +4365,7 @@ export class BaileysManager {
         const allowOfflineCommandReplay =
           type === 'append' &&
           this.offlineBackupConfig.enabled &&
-          isFromConnectedAccount({
-            fromMe: msg.key?.fromMe,
-            participant: msg.key?.participant || msg.key?.remoteJid,
-            ownerDmJid: normalizeOwnerDmJid(sock.user?.id),
-            ownerLidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
-          }) &&
+          this.isOwnerCommand(msg) &&
           !hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId);
 
         const msgChatJid = msg.key?.remoteJid || '';
@@ -4377,12 +4374,8 @@ export class BaileysManager {
         const ownerLidJid = normalizeOwnerDmJid(
           (sock.user as { lid?: string } | undefined)?.lid
         );
-        const fromOwner = isFromConnectedAccount({
-          fromMe: msg.key?.fromMe,
-          participant: msg.key?.participant || msg.key?.remoteJid,
-          ownerDmJid,
-          ownerLidJid,
-        });
+        // Strict owner-only gate: NEVER execute commands from another person or another bot
+        const fromOwner = this.isOwnerCommand(msg);
 
         // 0a. .menu / .help command — strictly owner-only (isolated per-user lane, never queues other users)
         if (
@@ -4424,12 +4417,12 @@ export class BaileysManager {
           continue;
         }
 
-        // 0d. Silent .tagall (hidetag) command — strictly owner-only
+        // 0d. .tagall (visible mentions) & .hidetag / .hide tagall / .hide (silent mentions) — strictly owner-only & edited in place
         if (
           fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
           !this.tagAllSentIds.has(msgId) &&
-          parseTagAllCommand(text)
+          parseGroupMentionCommand(text)
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
@@ -6541,6 +6534,22 @@ export class BaileysManager {
     this.emitState();
   }
 
+  private isOwnerCommand(msg: WAMessage | undefined | null): boolean {
+    if (!msg?.key) return false;
+    return isStrictOwnerCommandTrigger({
+      fromMe: msg.key.fromMe,
+      msgId: msg.key.id,
+      botGeneratedIds: [
+        this.botEditedIds,
+        this.tagAllSentIds,
+        this.menuSentIds,
+        this.sendSentIds,
+        this.stickerSentIds,
+        this.autoReplySentIds,
+      ],
+    });
+  }
+
   private async handleTagAllCommand(
     sock: WASocket,
     msg: WAMessage,
@@ -6550,20 +6559,16 @@ export class BaileysManager {
     const chatJid = msg.key?.remoteJid;
     if (!msgId || !chatJid || !chatJid.endsWith('@g.us') || !msg.message) return;
 
-    const parsed = parseTagAllCommand(rawText);
+    const parsed = parseGroupMentionCommand(rawText);
     if (!parsed) return;
+
+    // Strict owner-only enforcement: never answer another person or another bot
+    if (!this.isOwnerCommand(msg)) return;
 
     const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-    const fromOwner = isFromConnectedAccount({
-      fromMe: msg.key.fromMe,
-      participant: msg.key.participant,
-      ownerDmJid,
-      ownerLidJid,
-    });
-    if (!fromOwner) return;
 
     if (this.tagAllProcessedIds.has(msgId)) return;
     this.tagAllProcessedIds.add(msgId);
@@ -6580,6 +6585,7 @@ export class BaileysManager {
       : hasQuoted
       ? 'reply'
       : 'bare';
+    const cmdLabel = parsed.kind === 'hidetag' ? '.hidetag' : '.tagall';
 
     let metadata;
     try {
@@ -6588,50 +6594,49 @@ export class BaileysManager {
         chatLabel = metadata.subject;
       }
     } catch (err) {
+      const errMsg =
+        err instanceof Error
+          ? `Failed to fetch group members: ${err.message}`
+          : 'Failed to fetch group members.';
+      await this.editCommandReply(sock, chatJid, msg.key, `⚠️ ${errMsg}`, {
+        fallbackSend: false,
+      }).catch(() => undefined);
       this.pushTagAllLog({
         chatJid,
         chatLabel,
+        command: parsed.kind,
         taggedCount: 0,
         triggerDeleted: false,
+        triggerEdited: false,
         mode,
         status: 'error',
-        error:
-          err instanceof Error
-            ? `Failed to fetch group members: ${err.message}`
-            : 'Failed to fetch group members.',
+        error: errMsg,
       });
       return;
     }
 
     const participants = metadata.participants || [];
     const ownerRole = isJidAdminInParticipants(participants, [ownerDmJid, ownerLidJid]);
-    const senderRole = fromOwner
-      ? ownerRole
-      : isJidAdminInParticipants(participants, [msg.key.participant]);
 
     if (metadata.announce && !ownerRole.isAdmin) {
-      await sock
-        .sendMessage(chatJid, {
-          text: '⚠️ This group is locked to admins only — PHANTOM cannot send *.tagall* without admin permission.',
-        })
-        .catch(() => undefined);
+      await this.editCommandReply(
+        sock,
+        chatJid,
+        msg.key,
+        `⚠️ This group is locked to admins only — ${PHANTOM_BRAND.productName} cannot run *${cmdLabel}* without admin permission.`,
+        { fallbackSend: false }
+      ).catch(() => undefined);
       this.pushTagAllLog({
         chatJid,
         chatLabel,
+        command: parsed.kind,
         taggedCount: 0,
         triggerDeleted: false,
+        triggerEdited: false,
         mode,
         status: 'error',
         error: 'Group is set to Admins Only — WhatsApp blocks non-admins from sending.',
       });
-      return;
-    }
-    if (metadata.announce && !senderRole.isAdmin) {
-      await sock
-        .sendMessage(chatJid, {
-          text: '🚫 Only group admins can use *.tagall* while this group is locked.',
-        })
-        .catch(() => undefined);
       return;
     }
 
@@ -6639,9 +6644,17 @@ export class BaileysManager {
       addressingMode: metadata.addressingMode,
     });
     if (mentions.length === 0) {
+      await this.editCommandReply(
+        sock,
+        chatJid,
+        msg.key,
+        '⚠️ No other group members found to mention.',
+        { fallbackSend: false }
+      ).catch(() => undefined);
       this.pushTagAllLog({
         chatJid,
         chatLabel,
+        command: parsed.kind,
         taggedCount: 0,
         triggerDeleted: false,
         triggerEdited: false,
@@ -6652,139 +6665,99 @@ export class BaileysManager {
       return;
     }
 
-    let quotedMsg: WAMessage | undefined;
-    if (hasQuoted && quotedCtx.stanzaId && quotedCtx.quotedMessage) {
-      const storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
-      if (storedOriginal?.message) {
-        quotedMsg = storedOriginal;
-      } else {
-        const quotedIsFromMe = isFromConnectedAccount({
-          fromMe: false,
-          participant: quotedCtx.participant,
-          ownerDmJid,
-          ownerLidJid,
-        });
-        quotedMsg = {
-          key: {
-            remoteJid: chatJid,
-            id: quotedCtx.stanzaId,
-            fromMe: quotedIsFromMe,
-            ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
-          },
-          message: quotedCtx.quotedMessage as proto.IMessage,
-        };
-      }
-    }
+    const quotedText = hasQuoted && quotedCtx.quotedMessage
+      ? extractMessageText(quotedCtx.quotedMessage as proto.IMessage) || ''
+      : '';
 
-    const bodyText =
-      parsed.text ||
-      (quotedMsg ? extractMessageText(quotedCtx.quotedMessage) || '\u200E' : '\u200E');
+    // .tagall = visible @member list (+ optional message)
+    // .hidetag / .hide tagall / .hide = message text only (hidden mention of everyone)
+    const editText =
+      parsed.kind === 'hidetag'
+        ? getHideTagEditText(parsed.text, quotedText)
+        : buildVisibleTagAllText(parsed.text, mentions, quotedText);
+
     const cleanedPreview =
-      bodyText === '\u200E'
+      editText === '\u200E'
         ? undefined
-        : bodyText.length > 80
-        ? `${bodyText.slice(0, 77)}...`
-        : bodyText;
+        : editText.length > 80
+        ? `${editText.slice(0, 77)}...`
+        : editText;
 
-    // Strictly ONE message in the group: never delete and never send a second message.
-    // Edit the trigger message in place into `parsed.text` (or invisible no-message placeholder
-    // when bare `.tagall`), carrying fresh addressing-mode-matched `mentions` + `mentionAll: true`.
-    const editText = getTagAllEditText(parsed.text);
+    // Strictly ONE message in the group: ALWAYS edit the owner's trigger message in place.
+    // NEVER delete the trigger and NEVER send a separate text message.
     const canEditInPlace = shouldEditTagAllInPlace({
       mode,
-      fromMe: Boolean(msg.key.fromMe),
+      fromMe: msg.key.fromMe === true,
       hasText: Boolean(parsed.text),
     });
+    if (!canEditInPlace) return;
 
-    if (canEditInPlace) {
-      try {
-        this.tagAllSentIds.add(msgId);
-        if (this.tagAllSentIds.size > 500) {
-          const oldest = this.tagAllSentIds.values().next().value;
-          if (oldest) this.tagAllSentIds.delete(oldest);
-        }
-        const editKey: proto.IMessageKey = {
-          ...msg.key,
-          remoteJid: chatJid,
-          id: msgId,
-          fromMe: true,
-        };
-        await sock.sendMessage(chatJid, {
-          text: editText,
-          mentions,
-          mentionAll: true,
-          edit: editKey,
-        });
-        this.pushTagAllLog({
-          chatJid,
-          chatLabel,
-          taggedCount: mentions.length,
-          triggerDeleted: false,
-          triggerEdited: true,
-          mode,
-          status: 'sent',
-          preview: cleanedPreview,
-        });
-      } catch (err) {
-        this.pushTagAllLog({
-          chatJid,
-          chatLabel,
-          taggedCount: 0,
-          triggerDeleted: false,
-          triggerEdited: false,
-          mode,
-          status: 'error',
-          preview: cleanedPreview,
-          error:
-            err instanceof Error
-              ? `Failed to edit .tagall message: ${err.message}`
-              : 'Failed to edit .tagall message.',
-        });
-      }
-      return;
+    this.tagAllSentIds.add(msgId);
+    if (this.tagAllSentIds.size > 500) {
+      const oldest = this.tagAllSentIds.values().next().value;
+      if (oldest) this.tagAllSentIds.delete(oldest);
     }
+    this.trackBotEditedId(msgId);
 
-    // Fallback only if trigger cannot be edited (non-fromMe); still never delete the trigger.
-    try {
-      const sent = await sock.sendMessage(
-        chatJid,
-        { text: bodyText, mentions, mentionAll: true },
-        quotedMsg ? { quoted: quotedMsg } : undefined
-      );
-      const sentId = sent?.key?.id;
-      if (sentId) {
-        this.tagAllSentIds.add(sentId);
-        if (this.tagAllSentIds.size > 500) {
-          const oldest = this.tagAllSentIds.values().next().value;
-          if (oldest) this.tagAllSentIds.delete(oldest);
-        }
-      }
-      this.pushTagAllLog({
-        chatJid,
-        chatLabel,
-        taggedCount: mentions.length,
-        triggerDeleted: false,
-        triggerEdited: false,
-        mode,
-        status: 'sent',
-        preview: cleanedPreview,
-      });
-    } catch (err) {
-      this.pushTagAllLog({
-        chatJid,
-        chatLabel,
-        taggedCount: 0,
-        triggerDeleted: false,
-        triggerEdited: false,
-        mode,
-        status: 'error',
-        preview: cleanedPreview,
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to send hidden mention message.',
+    const editKeyCandidates: proto.IMessageKey[] = [
+      {
+        remoteJid: chatJid,
+        id: msgId,
+        fromMe: true,
+        ...(msg.key.participant ? { participant: msg.key.participant } : {}),
+      },
+    ];
+    if (msg.key.participant) {
+      editKeyCandidates.push({
+        remoteJid: chatJid,
+        id: msgId,
+        fromMe: true,
       });
     }
+
+    let lastErr: unknown = null;
+    for (const editKey of editKeyCandidates) {
+      for (const useMentionAll of [true, false]) {
+        try {
+          await sock.sendMessage(chatJid, {
+            text: editText,
+            mentions,
+            ...(useMentionAll ? { mentionAll: true } : {}),
+            edit: editKey,
+          });
+          this.pushTagAllLog({
+            chatJid,
+            chatLabel,
+            command: parsed.kind,
+            taggedCount: mentions.length,
+            triggerDeleted: false,
+            triggerEdited: true,
+            mode,
+            status: 'sent',
+            preview: cleanedPreview,
+          });
+          return;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+
+    this.pushTagAllLog({
+      chatJid,
+      chatLabel,
+      command: parsed.kind,
+      taggedCount: 0,
+      triggerDeleted: false,
+      triggerEdited: false,
+      mode,
+      status: 'error',
+      preview: cleanedPreview,
+      error:
+        lastErr instanceof Error
+          ? `Failed to edit ${cmdLabel} message: ${lastErr.message}`
+          : `Failed to edit ${cmdLabel} message.`,
+    });
   }
 
   private trackBotDeletedId(id: string): void {
@@ -7176,12 +7149,7 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-    const fromOwner = isFromConnectedAccount({
-      fromMe: msg.key.fromMe,
-      participant: msg.key.participant,
-      ownerDmJid,
-      ownerLidJid,
-    });
+    const fromOwner = this.isOwnerCommand(msg);
     const isGroup = chatJid.endsWith('@g.us');
     if (!fromOwner) return;
 
@@ -8341,14 +8309,7 @@ export class BaileysManager {
       (sock.user as { lid?: string } | undefined)?.lid
     );
 
-    if (
-      !isFromConnectedAccount({
-        fromMe: msg.key.fromMe,
-        participant: msg.key.participant,
-        ownerDmJid,
-        ownerLidJid,
-      })
-    ) {
+    if (!this.isOwnerCommand(msg)) {
       return;
     }
 
@@ -9823,13 +9784,7 @@ export class BaileysManager {
         if (lastOfflineMs > 0 && tsSec > 0 && tsSec * 1000 < lastOfflineMs - 5000) {
           continue;
         }
-        const fromOwner = isFromConnectedAccount({
-          fromMe: msg.key?.fromMe,
-          participant: msg.key?.participant || msg.key?.remoteJid,
-          ownerDmJid,
-          ownerLidJid,
-        });
-        if (!fromOwner) continue;
+        if (!this.isOwnerCommand(msg)) continue;
         const text = extractMessageText(msg.message);
         if (!isBotCommandText(text)) continue;
 
@@ -9844,7 +9799,7 @@ export class BaileysManager {
           if (stickerCmd && !this.stickerSentIds.has(msgId)) {
             this.markReplayedCommand(msgId);
             void this.handleStickerCommand(sock, msg, stickerCmd);
-          } else if (parseTagAllCommand(text) && !this.tagAllSentIds.has(msgId)) {
+          } else if (parseGroupMentionCommand(text) && !this.tagAllSentIds.has(msgId)) {
             this.markReplayedCommand(msgId);
             void this.handleTagAllCommand(sock, msg, text);
           }
@@ -10657,12 +10612,7 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-    const fromOwner = isFromConnectedAccount({
-      fromMe: msg.key.fromMe,
-      participant: msg.key.participant,
-      ownerDmJid,
-      ownerLidJid,
-    });
+    const fromOwner = this.isOwnerCommand(msg);
     const isGroup = chatJid.endsWith('@g.us');
     if (!fromOwner) return;
 
@@ -11105,9 +11055,15 @@ export class BaileysManager {
         status: 'error',
         error: errorMessage,
       });
-      await sock
-        .sendMessage(chatJid, { text: `⚠️ ${errorMessage}` })
-        .catch(() => undefined);
+      if (!triggerDeleted && msg.key?.fromMe) {
+        await this.editCommandReply(sock, chatJid, msg.key, `⚠️ ${errorMessage}`, {
+          fallbackSend: false,
+        }).catch(() => undefined);
+      } else {
+        await sock
+          .sendMessage(chatJid, { text: `⚠️ ${errorMessage}` })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -11841,21 +11797,37 @@ export class BaileysManager {
 
     const payload = mentions ? { text, mentions } : { text };
     if (key?.remoteJid && key?.id && key.fromMe) {
-      const editKey: WAMessageKey = {
-        remoteJid: key.remoteJid,
-        fromMe: true,
-        id: key.id,
-        ...(key.participant ? { participant: key.participant } : {}),
-      };
-      try {
-        const sent = await sock.sendMessage(chatJid, {
-          ...payload,
-          edit: editKey,
+      this.trackBotEditedId(key.id);
+      const editKeyCandidates: WAMessageKey[] = [
+        {
+          remoteJid: key.remoteJid,
+          fromMe: true,
+          id: key.id,
+          ...(key.participant ? { participant: key.participant } : {}),
+        },
+      ];
+      if (key.participant) {
+        editKeyCandidates.push({
+          remoteJid: key.remoteJid,
+          fromMe: true,
+          id: key.id,
         });
-        track(sent, key.id);
-        return sent;
-      } catch {
-        // Fall through to sending a normal message only if WhatsApp rejects editing
+      }
+      for (const editKey of editKeyCandidates) {
+        try {
+          const sent = await sock.sendMessage(chatJid, {
+            ...payload,
+            edit: editKey,
+          });
+          track(sent, key.id);
+          return sent;
+        } catch {
+          // Retry editing the same message without participant before giving up
+        }
+      }
+      // Strictly never spawn a separate text message when editing the owner's command
+      if (options?.fallbackSend !== true) {
+        return undefined;
       }
     }
 
@@ -11872,6 +11844,7 @@ export class BaileysManager {
     msg: WAMessage,
     hasExtraArgs: boolean
   ): Promise<void> {
+    if (!this.isOwnerCommand(msg)) return;
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
 
@@ -12304,12 +12277,7 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-    const fromOwner = isFromConnectedAccount({
-      fromMe: msg.key?.fromMe,
-      participant: msg.key?.participant || msg.key?.remoteJid,
-      ownerDmJid,
-      ownerLidJid,
-    });
+    const fromOwner = this.isOwnerCommand(msg);
     if (!fromOwner) return;
     const actorJid = fromOwner
       ? ownerDmJid || ownerLidJid || chatJid

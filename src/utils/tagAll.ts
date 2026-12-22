@@ -1,10 +1,13 @@
 import { normalizeOwnerDmJid } from './vivParser.ts';
 
+export type GroupMentionCommandKind = 'tagall' | 'hidetag';
+
 export interface TagAllLogEntry {
   id: string;
   timestamp: string;
   chatJid: string;
   chatLabel: string;
+  command?: GroupMentionCommandKind;
   taggedCount: number;
   triggerDeleted: boolean;
   triggerEdited?: boolean;
@@ -19,7 +22,13 @@ export interface ParsedTagAllCommand {
   text: string;
 }
 
+export interface ParsedGroupMentionCommand {
+  kind: GroupMentionCommandKind;
+  text: string;
+}
+
 const TAG_ALL_RE = /^[.@]tag\s*all(?:\s+([\s\S]*))?$/i;
+const HIDE_TAG_RE = /^[.@]hide(?:\s*tag(?:\s*all)?|\s+tag\s*all)?(?:\s+([\s\S]*))?$/i;
 
 export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null {
   const trimmed = rawText.trim();
@@ -31,11 +40,72 @@ export function parseTagAllCommand(rawText: string): ParsedTagAllCommand | null 
   };
 }
 
+export function parseHideTagCommand(rawText: string): ParsedTagAllCommand | null {
+  const trimmed = rawText.trim();
+  const match = HIDE_TAG_RE.exec(trimmed);
+  if (!match) return null;
+  return {
+    matched: true,
+    text: (match[1] ?? '').trim(),
+  };
+}
+
+export function parseGroupMentionCommand(rawText: string): ParsedGroupMentionCommand | null {
+  const hide = parseHideTagCommand(rawText);
+  if (hide) {
+    return { kind: 'hidetag', text: hide.text };
+  }
+  const tagAll = parseTagAllCommand(rawText);
+  if (tagAll) {
+    return { kind: 'tagall', text: tagAll.text };
+  }
+  return null;
+}
+
 export const TAG_ALL_EMPTY_TEXT = '\u200E';
 
 export function getTagAllEditText(parsedText: string): string {
   const trimmed = parsedText.trim();
   return trimmed.length > 0 ? trimmed : TAG_ALL_EMPTY_TEXT;
+}
+
+export function getHideTagEditText(parsedText: string, quotedText?: string | null): string {
+  const trimmed = parsedText.trim();
+  if (trimmed.length > 0) return trimmed;
+  const quoted = (quotedText ?? '').trim();
+  if (quoted.length > 0) return quoted;
+  return TAG_ALL_EMPTY_TEXT;
+}
+
+export function buildVisibleTagAllText(
+  parsedText: string,
+  mentions: string[],
+  quotedText?: string | null
+): string {
+  const header = parsedText.trim() || (quotedText ?? '').trim();
+  const tags = mentions
+    .map((jid) => jid.split('@')[0]?.split(':')[0] || '')
+    .filter(Boolean)
+    .map((id) => `@${id}`);
+  const titleLine = header ? header : `📢 *Tag All (${tags.length})*`;
+  if (tags.length === 0) return titleLine;
+
+  const MAX_LEN = 3900;
+  let body = `${titleLine}\n\n`;
+  let appended = 0;
+  for (const tag of tags) {
+    const piece = appended === 0 ? tag : ` ${tag}`;
+    if (body.length + piece.length > MAX_LEN) {
+      const remaining = tags.length - appended;
+      if (remaining > 0) {
+        body += `\n_+${remaining} more mentioned_`;
+      }
+      break;
+    }
+    body += piece;
+    appended += 1;
+  }
+  return body;
 }
 
 export function shouldEditTagAllInPlace(params: {
@@ -44,9 +114,28 @@ export function shouldEditTagAllInPlace(params: {
   hasText: boolean;
 }): boolean {
   // Always keep strictly ONE message in the group: never delete and never send a second message.
-  // Edit the owner's .tagall trigger in place into the provided text, or into TAG_ALL_EMPTY_TEXT
-  // (no message) when bare .tagall is sent.
+  // Edit the owner's .tagall / .hidetag trigger in place.
   return Boolean(params.fromMe);
+}
+
+/**
+ * Strict owner-only gate for executable bot commands.
+ * Never execute any command from another person or another bot — even in the same group
+ * or when multiple users link the same platform.
+ */
+export function isStrictOwnerCommandTrigger(params: {
+  fromMe?: boolean | null;
+  msgId?: string | null;
+  botGeneratedIds?: ReadonlySet<string>[];
+}): boolean {
+  if (params.fromMe !== true) return false;
+  const id = (params.msgId ?? '').trim();
+  if (id && params.botGeneratedIds) {
+    for (const set of params.botGeneratedIds) {
+      if (set.has(id)) return false;
+    }
+  }
+  return true;
 }
 
 export function isFromConnectedAccount(params: {

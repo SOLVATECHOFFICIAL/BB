@@ -194,7 +194,8 @@ const COMMANDS = [
   { cmd: '.link / .groupinfo', desc: 'Admin invite link & group audit' },
   { cmd: '.plans / .expire', desc: 'License plans & validity' },
   { cmd: '.owner / .share', desc: 'Owner info & bot share card' },
-  { cmd: '.tagall [msg]', desc: 'Silent group hidetag' },
+  { cmd: '.tagall [msg]', desc: 'Visible mention of all members' },
+  { cmd: '.hidetag / .hide tagall [msg]', desc: 'Silent hidden mention of all' },
 ];
 
 const MODE_LABELS: Record<AutoReplyMatchMode, string> = {
@@ -2524,7 +2525,7 @@ export function AutomationTabView({
                 <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-white/[0.08] flex items-center gap-2">
                     <BellOff className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
-                    <h3 className="text-xs font-semibold text-zinc-100">.send &amp; .tagall</h3>
+                    <h3 className="text-xs font-semibold text-zinc-100">.send, .tagall &amp; .hidetag</h3>
                   </div>
                   <div className="terminal-scroll max-h-48 overflow-y-auto divide-y divide-white/[0.06]">
                     {sendStatusLogs.slice(0, 8).map((entry) => (
@@ -2541,7 +2542,9 @@ export function AutomationTabView({
                     {tagAllLogs.slice(0, 8).map((entry) => (
                       <div key={entry.id} className="px-4 py-2 flex justify-between gap-2 text-[11px] font-mono">
                         <span className="truncate text-zinc-300">
-                          <span className="text-[#A78BFA] mr-1.5">.tagall</span>
+                          <span className="text-[#A78BFA] mr-1.5">
+                            {entry.command === 'hidetag' ? '.hidetag' : '.tagall'}
+                          </span>
                           {entry.chatLabel} ({entry.taggedCount}
                           {entry.triggerEdited ? ' · edited' : ''})
                         </span>
