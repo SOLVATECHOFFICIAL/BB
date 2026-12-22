@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   extractMessageText,
+  extractOpenRemainderText,
   extractQuotedContext,
   extractQuotedMessage,
   hasDecryptableMediaKeys,
@@ -15,17 +16,73 @@ import {
   unwrapViewOnceMedia,
 } from './vivParser';
 
-test('isVivCommand matches open and .open commands strictly', () => {
+test('isVivCommand matches open-only trigger (no dot, case-insensitive)', () => {
   assert.equal(isVivCommand('open'), true);
-  assert.equal(isVivCommand('.open'), true);
-  assert.equal(isVivCommand('  .OPEN  '), true);
-  assert.equal(isVivCommand('open now'), true);
-  assert.equal(isVivCommand('.open now'), true);
+  assert.equal(isVivCommand('OPEN'), true);
+  assert.equal(isVivCommand('  Open  '), true);
+  assert.equal(isVivCommand('open this message'), true);
+  assert.equal(isVivCommand('Open\ncheck'), true);
+  assert.equal(isVivCommand('.open'), false);
+  assert.equal(isVivCommand('.open now'), false);
   assert.equal(isVivCommand('.viv'), false);
-  assert.equal(isVivCommand('.vv'), true);
+  assert.equal(isVivCommand('.vv'), false);
+  assert.equal(isVivCommand('vv'), false);
   assert.equal(isVivCommand('.ping'), false);
   assert.equal(isVivCommand('hello open'), false);
   assert.equal(isVivCommand('opened'), false);
+});
+
+test('extractOpenRemainderText strips only the leading open keyword', () => {
+  assert.equal(extractOpenRemainderText('open'), '');
+  assert.equal(extractOpenRemainderText('  OPEN  '), '');
+  assert.equal(extractOpenRemainderText('open this message'), 'this message');
+  assert.equal(extractOpenRemainderText('Open   check this'), 'check this');
+  assert.equal(extractOpenRemainderText('open\nline two'), 'line two');
+});
+
+test('hasViewOnceWrapper and unwrapViewOnceMedia support V3, V3Extension, and ptvMessage', () => {
+  const v3Msg = {
+    viewOnceMessageV3: {
+      message: {
+        imageMessage: {
+          mediaKey: new Uint8Array([1, 2, 3]),
+          directPath: '/o1/v/t62/img',
+          mimetype: 'image/jpeg',
+        },
+      },
+    },
+  };
+  assert.equal(hasViewOnceWrapper(v3Msg), true);
+  const unwrappedV3 = unwrapViewOnceMedia(v3Msg, { requireViewOnceFlag: true });
+  assert.equal(unwrappedV3?.mediaType, 'image');
+  assert.equal(unwrappedV3?.wasViewOnceFlagged, true);
+
+  const v3ExtMsg = {
+    viewOnceMessageV3Extension: {
+      message: {
+        videoMessage: {
+          mediaKey: new Uint8Array([4, 5, 6]),
+          directPath: '/o1/v/t62/vid',
+          mimetype: 'video/mp4',
+        },
+      },
+    },
+  };
+  assert.equal(hasViewOnceWrapper(v3ExtMsg), true);
+  const unwrappedV3Ext = unwrapViewOnceMedia(v3ExtMsg, { requireViewOnceFlag: true });
+  assert.equal(unwrappedV3Ext?.mediaType, 'video');
+
+  const ptvMsg = {
+    ptvMessage: {
+      mediaKey: new Uint8Array([7, 8, 9]),
+      directPath: '/o1/v/t62/ptv',
+      mimetype: 'video/mp4',
+    },
+  };
+  assert.equal(hasViewOnceWrapper(ptvMsg), true);
+  const unwrappedPtv = unwrapViewOnceMedia(ptvMsg, { requireViewOnceFlag: true });
+  assert.equal(unwrappedPtv?.mediaType, 'video');
+  assert.equal(unwrappedPtv?.wasViewOnceFlagged, true);
 });
 
 test('sanitizePhoneForPairing strips formatting and normalizes with selected country code', () => {
@@ -300,8 +357,10 @@ test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate
 
 test('Single pairing code flow uses universal Chrome profile for WhatsApp & WhatsApp Business compatibility', () => {
   const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  const patchSrc = fs.readFileSync('server/baileysAndroidPatch.ts', 'utf8');
   const pairSrc = fs.readFileSync('src/components/PairTabView.tsx', 'utf8');
-  assert.match(bmSrc, /Browsers\.ubuntu\('Chrome'\)/);
+  assert.match(bmSrc, /pickAndroidCompanionBrowser\(/);
+  assert.match(patchSrc, /Browsers\.ubuntu\('Chrome'\)/);
   assert.match(bmSrc, /saveDeviceProfile\(deviceProfile === 'android' \? 'android' : 'ubuntu'\)/);
   assert.match(pairSrc, /onConnectPairing\('ubuntu'\)/);
   assert.match(pairSrc, /Get Pairing Code/);
@@ -319,13 +378,25 @@ test('Android pairing companion_hello uses canonical platform display and distin
   assert.match(bmSrc, /normalizedCode === '404'/);
 });
 
-test('Manual .vv and Anti-VV run live quoted recovery, PDO/history sync, and retryable auto-capture', () => {
+test('Manual open and Anti-VV wire Al-Jin Android patch, fanout hook, cache, relay, and edit-in-place', () => {
   const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
+  const patchSrc = fs.readFileSync('server/baileysAndroidPatch.ts', 'utf8');
+  assert.match(bmSrc, /installAndroidLoginHooks\(\)/);
+  assert.match(bmSrc, /pickAndroidCompanionBrowser\(/);
+  assert.match(bmSrc, /forceAndroidPlatform\(/);
+  assert.match(bmSrc, /attachViewOnceFanoutHook\(/);
+  assert.match(bmSrc, /cacheViewOnceBuffer\(/);
+  assert.match(bmSrc, /forwardStrippedViewOnce\(/);
+  assert.match(bmSrc, /editOpenTriggerMessage\(/);
+  assert.match(bmSrc, /this\.botEditedIds\.has\(targetId\)/);
   assert.match(bmSrc, /mergeQuotedWithStoredMessage\(/);
   assert.match(bmSrc, /recoverMissingViewOnceMessage\(/);
   assert.match(bmSrc, /recoverAndAutoCaptureStub\(/);
-  assert.match(bmSrc, /alreadyDeleted:\s*triggerDeleted/);
   assert.match(bmSrc, /this\.autoCapturedSuccessIds\.delete\(msgId\)/);
   assert.match(bmSrc, /this\.withheldViewOnceIds\.has\(histId\)/);
+  assert.match(patchSrc, /ua\.platform = 0/);
+  assert.match(patchSrc, /ua\.device = 'Android'/);
+  assert.match(patchSrc, /delete payload\.webInfo/);
+  assert.match(patchSrc, /CB:notification/);
 });
 

@@ -16,18 +16,23 @@ export interface QuotedContextInfo {
   participant: string | null;
 }
 
+export const OPEN_INVISIBLE_EDIT_CANDIDATES = ['\u200B', '\u200E', '\u2800'] as const;
+
 export function isVivCommand(text: string): boolean {
-  const trimmed = text.trim().toLowerCase();
-  return (
-    trimmed === 'open' ||
-    trimmed.startsWith('open ') ||
-    trimmed === '.open' ||
-    trimmed.startsWith('.open ') ||
-    trimmed === 'vv' ||
-    trimmed.startsWith('vv ') ||
-    trimmed === '.vv' ||
-    trimmed.startsWith('.vv ')
-  );
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return /^open(?:\s|$)/i.test(trimmed);
+}
+
+/**
+ * Strips the leading `open` trigger word (case-insensitive, no dot prefix).
+ * - `"open this message"` -> `"this message"`
+ * - `"OPEN"` -> `""` (caller edits to an invisible blank character)
+ */
+export function extractOpenRemainderText(text: string): string {
+  const trimmed = text.trim();
+  if (!/^open(?:\s|$)/i.test(trimmed)) return '';
+  return trimmed.slice(4).trim();
 }
 
 export function sanitizePhoneForPairing(
@@ -124,6 +129,8 @@ export function unwrapContainer(
     'viewOnceMessage',
     'viewOnceMessageV2',
     'viewOnceMessageV2Extension',
+    'viewOnceMessageV3',
+    'viewOnceMessageV3Extension',
     'documentWithCaptionMessage',
     'editedMessage',
     'associatedChildMessage',
@@ -233,16 +240,24 @@ export function extractQuotedMessage(message: unknown): Record<string, unknown> 
 
 export function hasViewOnceWrapper(message: unknown, depth = 0): boolean {
   const rec = asRecord(message);
-  if (!rec || depth > 6) return false;
+  if (!rec || depth > 8) return false;
   if (
-    rec.viewOnceMessage ||
-    rec.viewOnceMessageV2 ||
-    rec.viewOnceMessageV2Extension
+    rec.viewOnceMessage !== undefined && rec.viewOnceMessage !== null ||
+    rec.viewOnceMessageV2 !== undefined && rec.viewOnceMessageV2 !== null ||
+    rec.viewOnceMessageV2Extension !== undefined && rec.viewOnceMessageV2Extension !== null ||
+    rec.viewOnceMessageV3 !== undefined && rec.viewOnceMessageV3 !== null ||
+    rec.viewOnceMessageV3Extension !== undefined && rec.viewOnceMessageV3Extension !== null ||
+    asRecord(rec.ptvMessage) !== null
   ) {
     return true;
   }
+  for (const key of ['imageMessage', 'videoMessage', 'audioMessage', 'ptvMessage', 'documentMessage', 'stickerMessage']) {
+    const node = asRecord(rec[key]);
+    if (node?.viewOnce === true) return true;
+  }
   for (const nestedKey of [
     'ephemeralMessage',
+    'documentWithCaptionMessage',
     'deviceSentMessage',
     'editedMessage',
     'associatedChildMessage',
@@ -330,7 +345,8 @@ export function unwrapViewOnceMedia(
     const node = asRecord(inner[candidate.key]);
     if (!node) continue;
 
-    const flagged = wrappedInViewOnce || node.viewOnce === true;
+    const isPtv = candidate.key === 'ptvMessage';
+    const flagged = wrappedInViewOnce || isPtv || node.viewOnce === true;
     if (options.requireViewOnceFlag && !flagged) {
       return null;
     }
