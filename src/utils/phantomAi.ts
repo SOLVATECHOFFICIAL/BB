@@ -1,4 +1,4 @@
-import { type AppTabId } from '../types/whatsapp';
+import type { AppTabId } from '../types/whatsapp.ts';
 
 /** Stored strictly in browser localStorage (Chrome) — ZERO Firestore or MongoDB storage. */
 export const PHANTOM_AI_STORAGE_KEY = 'phantom_ai_chat_v2';

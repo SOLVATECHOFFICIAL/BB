@@ -1,52 +1,52 @@
-import { type VivMediaType } from '../utils/vivParser';
-import {
-  type AutoReactConfig,
-  type AutoReactLogEntry,
-  type WhatsAppGroupSummary,
-} from '../utils/autoReact';
-import {
-  type ChannelAutoReactConfig,
-  type ChannelAutoReactLogEntry,
-  type FollowedChannelSummary,
-} from '../utils/channelAutoReact';
-import { type TagAllLogEntry } from '../utils/tagAll';
-import {
-  type AntiDeleteConfig,
-  type AntiDeleteLogEntry,
-} from '../utils/antiDelete';
-import { type SendStatusLogEntry } from '../utils/sendStatus';
-import {
-  type AntiEditConfig,
-  type AntiEditLogEntry,
-} from '../utils/antiEdit';
-import {
-  type HiddenStatusState,
-  type PendingStatusItem,
-  type PendingStatusProgress,
-  type StatusAutomationConfig,
-  type StatusAutomationLogEntry,
-} from '../utils/statusAutomation';
-import {
-  type AutoReplyConfig,
-  type AutoReplyLogEntry,
-} from '../utils/autoReply';
-import { type StickerLogEntry } from '../utils/stickers';
-import {
-  type GreetingLogEntry,
-  type GroupGreetingsConfig,
-} from '../utils/groupGreetings';
-import { type OfflineBackupSummary } from '../utils/offlineBackup';
-import {
-  type GroupSecurityConfig,
-  type GroupSecurityLogEntry,
-} from '../utils/groupSecurity';
-import { type ScheduledStatusItem } from '../utils/statusScheduler';
-import {
-  type LicenseConfig,
-  type SpamSettings,
-  type SpamStatusSnapshot,
-} from '../utils/licenseConfig';
-import { type ConnectionFailureCategory } from '../utils/connectionRecovery';
+import type { VivMediaType } from '../utils/vivParser.ts';
+import type {
+  AutoReactConfig,
+  AutoReactLogEntry,
+  WhatsAppGroupSummary,
+} from '../utils/autoReact.ts';
+import type {
+  ChannelAutoReactConfig,
+  ChannelAutoReactLogEntry,
+  FollowedChannelSummary,
+} from '../utils/channelAutoReact.ts';
+import type { TagAllLogEntry } from '../utils/tagAll.ts';
+import type {
+  AntiDeleteConfig,
+  AntiDeleteLogEntry,
+} from '../utils/antiDelete.ts';
+import type { SendStatusLogEntry } from '../utils/sendStatus.ts';
+import type {
+  AntiEditConfig,
+  AntiEditLogEntry,
+} from '../utils/antiEdit.ts';
+import type {
+  HiddenStatusState,
+  PendingStatusItem,
+  PendingStatusProgress,
+  StatusAutomationConfig,
+  StatusAutomationLogEntry,
+} from '../utils/statusAutomation.ts';
+import type {
+  AutoReplyConfig,
+  AutoReplyLogEntry,
+} from '../utils/autoReply.ts';
+import type { StickerLogEntry } from '../utils/stickers.ts';
+import type {
+  GreetingLogEntry,
+  GroupGreetingsConfig,
+} from '../utils/groupGreetings.ts';
+import type { OfflineBackupSummary } from '../utils/offlineBackup.ts';
+import type {
+  GroupSecurityConfig,
+  GroupSecurityLogEntry,
+} from '../utils/groupSecurity.ts';
+import type { ScheduledStatusItem } from '../utils/statusScheduler.ts';
+import type {
+  LicenseConfig,
+  SpamSettings,
+  SpamStatusSnapshot,
+} from '../utils/licenseConfig.ts';
+import type { ConnectionFailureCategory } from '../utils/connectionRecovery.ts';
 
 export type AppTabId =
   | 'dashboard'
