@@ -17,7 +17,9 @@ import { SettingsHubView } from './components/SettingsHubView';
 import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { PhantomLogo } from './components/PhantomBrand';
+import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { useAuth } from './contexts/AuthContext';
+import { useSeason } from './context/SeasonContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
 import {
   showDeviceNotification,
@@ -204,6 +206,7 @@ export default function App() {
     getIdToken,
     authFetch,
   } = useAuth();
+  const season = useSeason();
   const isVerifiedSession = Boolean(authReady && user && emailVerified);
   const authFetchRef = useRef(authFetch);
   authFetchRef.current = authFetch;
@@ -2297,6 +2300,7 @@ export default function App() {
       data-testid="app-shell"
       className="relative min-h-screen flex bg-[#0A0A0F] text-zinc-100"
     >
+      <SeasonalOverlay enabled={season.enabled} config={season.activeUpdate} />
       {/* Desktop Navigation Sidebar */}
       <DesktopSidebar
         activeTab={activeTab}

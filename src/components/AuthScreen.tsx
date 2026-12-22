@@ -12,7 +12,9 @@ import {
   UserRound,
 } from 'lucide-react';
 import { PhantomLogo } from './PhantomBrand';
+import { SeasonalBanner, SeasonalOverlay } from './SeasonalOverlay';
 import { useAuth } from '../contexts/AuthContext';
+import { useSeason } from '../context/SeasonContext';
 import { ALL_COUNTRIES } from '../utils/countries';
 import {
   normalizePhoneToE164,
@@ -159,9 +161,12 @@ export function AuthScreen() {
       ? 'Register with a verified email and unique phone number.'
       : 'Enter your registered email address and we will send a password reset link.';
 
+  const season = useSeason();
+
   return (
-    <div className="min-h-screen w-full bg-[#0A0A0F] text-zinc-100 flex items-center justify-center px-4 py-8 sm:px-6 lg:px-10">
-      <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-stretch">
+    <div className="relative min-h-screen w-full bg-[#0A0A0F] text-zinc-100 flex items-center justify-center px-4 py-8 sm:px-6 lg:px-10">
+      <SeasonalOverlay enabled={season.enabled} config={season.activeUpdate} />
+      <div className="relative z-10 w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-stretch">
         {/* Desktop Brand Column */}
         <section className="hidden lg:flex lg:col-span-5 flex-col justify-between py-6">
           <div className="space-y-6">
@@ -191,7 +196,7 @@ export function AuthScreen() {
               </p>
             </div>
             <p className="font-mono text-[11px] text-zinc-500">
-              phantom-platform-2026 · Firebase Authentication
+              PHANTOM · Secure Workspace
             </p>
           </div>
         </section>
@@ -208,6 +213,7 @@ export function AuthScreen() {
               </div>
             </div>
 
+            <SeasonalBanner enabled={season.enabled} config={season.activeUpdate} compact />
             {/* Segmented Mode Switcher (Login / Register) */}
             {mode !== 'forgot' && (
               <div
@@ -262,10 +268,7 @@ export function AuthScreen() {
               >
                 <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
-                  Server-side phone uniqueness is waiting for Firebase Admin credentials (
-                  <span className="font-mono text-[11px]">FIREBASE_SERVICE_ACCOUNT_JSON</span> or{' '}
-                  <span className="font-mono text-[11px]">GOOGLE_APPLICATION_CREDENTIALS</span>
-                  ). New registrations will be paused until configured.
+                  New account registrations are temporarily paused. Please try again shortly.
                 </span>
               </div>
             )}

@@ -22,7 +22,7 @@ export const PHANTOM_BRAND = {
   icon512Path: '/icons/phantom-512.png',
   appleTouchIconPath: '/icons/phantom-180.png',
   defaultOwnerName: 'PSYCHO',
-  engineLabel: 'Baileys + Gemini API',
+  engineLabel: 'PHANTOM Engine',
   aiPersonaPrompt:
     'You are PHANTOM AI by PSYCHO replying inside WhatsApp. Be concise, accurate, helpful, and format lightly for WhatsApp (*bold*, clean lists, short code blocks). Avoid fluff.',
 } as const;

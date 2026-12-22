@@ -55,7 +55,7 @@ export function buildOwnerCardText(params: {
     `👤 *Owner:* ${params.ownerName || PHANTOM_BRAND.defaultOwnerName}`,
     contact ? `📞 *Support:* ${contact}` : null,
     `🌐 *Website:* ${webUrl}`,
-    `💳 *Plan:* ${params.planName} (${params.isCloudBacked ? 'Firebase Live' : 'Local'})`,
+    `💳 *Plan:* ${params.planName} (${params.isCloudBacked ? 'Verified' : 'Standard'})`,
     '',
     `╰────────────────────────╯`,
   ]
@@ -224,7 +224,7 @@ export function buildExpireCardText(input: LiveLicenseCardInput): string {
     lines.push(`• *Note:* ${input.suspensionReason}`);
   }
   lines.push(
-    `• *Source:* ${input.source === 'firestore' ? 'Firebase Live' : 'Local'}`
+    `• *Status Source:* ${input.source === 'firestore' ? 'Verified' : 'Standard'}`
   );
   if (actionLine) {
     lines.push('');

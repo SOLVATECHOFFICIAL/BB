@@ -44,6 +44,10 @@ import {
 } from './server/subscriptionService.ts';
 import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
 import {
+  getSeasonUpdateState,
+  setSeasonUpdateEnabled,
+} from './server/seasonUpdateService.ts';
+import {
   buildChannelInviteUrl,
   parseChannelInviteCode,
   parseOpenGraphChannelHtml,
@@ -622,11 +626,24 @@ async function bootstrap() {
     }
   });
 
+  // --- Central Seasonal Update Status (public so Sign-in screen themes smoothly too) ---
+  app.get('/api/season/status', async (_req, res) => {
+    try {
+      const seasonUpdate = await getSeasonUpdateState();
+      res.json(seasonUpdate);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load seasonal update status.', 'SEASON_ERROR');
+    }
+  });
+
   // --- Phase 3 & 5: Customer Subscription, OPay Payment Orders & Licence Endpoints ---
   app.get('/api/subscriptions/plans', requireVerifiedUser, async (_req, res) => {
     try {
-      const result = await getPlans(false);
-      res.json(result);
+      const [result, seasonUpdate] = await Promise.all([
+        getPlans(false),
+        getSeasonUpdateState(),
+      ]);
+      res.json({ ...result, seasonUpdate });
     } catch (err) {
       sendKnownError(res, err, 'Failed to load subscription plans.', 'SUBSCRIPTION_ERROR');
     }
@@ -794,6 +811,28 @@ async function bootstrap() {
 
   // --- Phase 3 & 5: Admin Verification, Plans, OPay Config, Suspension & Workers ---
   app.use('/api/admin', requireVerifiedUser, requireAdminUser);
+
+  app.get('/api/admin/season-update', async (_req, res) => {
+    try {
+      const seasonUpdate = await getSeasonUpdateState();
+      res.json(seasonUpdate);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load seasonal update setting.', 'SEASON_ERROR');
+    }
+  });
+
+  app.put('/api/admin/season-update', async (req, res) => {
+    try {
+      if (typeof req.body?.enabled !== 'boolean') {
+        res.status(400).json({ error: 'enabled (boolean) is required.' });
+        return;
+      }
+      const updated = await setSeasonUpdateEnabled(req.body.enabled, req.authUser?.email ?? null);
+      res.json(updated);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update seasonal switch.', 'SEASON_ERROR');
+    }
+  });
 
   app.get('/api/admin/overview', async (_req, res) => {
     try {

@@ -428,7 +428,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       } else if (data.skippedReason === 'FCM_NOT_CONFIGURED') {
         setStatusFeedback({
           tone: 'warn',
-          text: 'Firebase Cloud Messaging is not configured on the server yet.',
+          text: 'Push delivery is temporarily unavailable right now.',
         });
       } else if (data.skippedReason === 'NO_REGISTERED_DEVICES') {
         setStatusFeedback({
@@ -525,8 +525,8 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                     : isAndroid
                     ? isStandalone
                       ? 'Registered inside your installed Android app.'
-                      : 'Registered on Android web for real-time FCM alerts.'
-                    : 'Registered on this account for real-time Firebase Cloud Messaging alerts.'
+                      : 'Registered on Android web for real-time push alerts.'
+                    : 'Registered on this account for real-time push alerts.'
                   : needsIOSInstallFirst
                   ? 'On iPhone, tap Share in Safari then Add to Home Screen, open PHANTOM from your Home Screen, and tap Enable Notifications.'
                   : permission === 'denied'
@@ -534,10 +534,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                   : !supported
                   ? 'This browser does not support Web Push notifications. In-app alerts still appear below.'
                   : needsResync
-                  ? 'Browser permission is granted, but this device is not yet registered with Firebase Cloud Messaging.'
+                  ? 'Browser permission is granted — tap Enable Notifications to finish activating alerts on this device.'
                   : pushStatus.loaded && !pushStatus.vapidKeyConfigured
-                  ? 'Browser permission can be granted now. Server push delivery requires FIREBASE_VAPID_KEY.'
-                  : 'Get real-time licence, payment, disconnect, and admin alerts even when PHANTOM is closed.'}
+                  ? 'Browser alerts are allowed. Remote push delivery will activate automatically once enabled.'
+                  : 'Get real-time licence, payment, disconnect, and account alerts even when PHANTOM is closed.'}
               </p>
             </div>
           </div>

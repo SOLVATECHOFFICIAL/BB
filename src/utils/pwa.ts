@@ -521,8 +521,7 @@ export async function enablePushNotifications(params: {
     return {
       status: 'missing_vapid',
       permission: 'granted',
-      message:
-        'Browser permission is granted, but push registration requires FIREBASE_VAPID_KEY to be set on the server.',
+      message: 'Browser permission is granted. Push delivery is temporarily unavailable right now.',
     };
   }
 
@@ -538,7 +537,7 @@ export async function enablePushNotifications(params: {
     return {
       status: 'token_failed',
       permission: 'granted',
-      message: `Permission granted, but Firebase Cloud Messaging failed to create a device token: ${detail.slice(0, 140)}`,
+      message: `Permission granted, but device alert registration could not be completed: ${detail.slice(0, 140)}`,
     };
   }
 
@@ -546,7 +545,7 @@ export async function enablePushNotifications(params: {
     return {
       status: 'token_failed',
       permission: 'granted',
-      message: 'Firebase Cloud Messaging returned an empty registration token.',
+      message: 'Could not register this device for push alerts. Please try again.',
     };
   }
 

@@ -18,6 +18,9 @@ import {
   X,
 } from 'lucide-react';
 import { showErrorPopup } from '../utils/errorPopup';
+import { SeasonalBanner } from './SeasonalOverlay';
+import { useSeason } from '../context/SeasonContext';
+import { computeSeasonalPrice } from '../config/update';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
@@ -90,6 +93,7 @@ export function SubscriptionTabView({
   onOpenAdminLicenses,
   onDashboardSync,
 }: SubscriptionTabViewProps) {
+  const season = useSeason();
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -588,15 +592,16 @@ export function SubscriptionTabView({
           <ShieldAlert className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
           <div className="space-y-1 text-sm">
             <p className="font-semibold text-amber-200">
-              Live Billing Storage Not Configured Yet
+              Billing Temporarily Unavailable
             </p>
             <p className="text-amber-100/85 text-xs leading-relaxed">
-              Server Firebase Admin credentials are not active in this environment. Automatic
-              orders and licence redemption will unlock once connected.
+              Automated orders and licence activation will be available again shortly.
             </p>
           </div>
         </div>
       )}
+
+      <SeasonalBanner enabled={season.enabled} config={season.activeUpdate} />
 
       {/* Current Subscription Summary Card */}
       <section className="rounded-2xl bg-[#12121A] border border-[#8B5CF6]/30 p-5 sm:p-6 space-y-5">
@@ -749,7 +754,14 @@ export function SubscriptionTabView({
       {/* Compact 8-Plan Boxes — No Unlimited/Lifetime ever displayed here */}
       <section ref={plansSectionRef} className="space-y-3 scroll-mt-20">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-semibold text-white">Choose a Plan</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-semibold text-white">Choose a Plan</h2>
+            {season.enabled && season.activeUpdate.discountPercent > 0 && (
+              <span className="inline-flex items-center rounded-md bg-amber-400/15 border border-amber-300/35 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200 tabular-nums">
+                {season.activeUpdate.badgeText}
+              </span>
+            )}
+          </div>
           <span className="text-xs text-zinc-400">
             Tap any box to open the 5-minute payment account
           </span>
@@ -762,7 +774,15 @@ export function SubscriptionTabView({
           {plans.map((plan) => {
             const isActiveBox = activeOrder?.planId === plan.id;
             const isCreating = creatingOrderPlanId === plan.id;
-            const priceLabel = formatPlanPrice(plan);
+            const pricing = computeSeasonalPrice(
+              typeof plan.price === 'number' ? plan.price : 0,
+              season.enabled,
+              season.activeUpdate
+            );
+            const finalPriceLabel = pricing.hasDiscount
+              ? formatPlanPrice({ ...plan, price: pricing.finalPrice })
+              : formatPlanPrice(plan);
+            const basePriceLabel = formatPlanPrice(plan);
             return (
               <button
                 key={plan.id}
@@ -783,9 +803,25 @@ export function SubscriptionTabView({
                     {plan.durationDays}d
                   </span>
                 </div>
-                <p className="text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight">
-                  {isCreating ? 'Opening...' : priceLabel}
-                </p>
+                {pricing.hasDiscount && !isCreating ? (
+                  <div className="mt-1.5 space-y-0.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-zinc-500 line-through tabular-nums">
+                        {basePriceLabel}
+                      </span>
+                      <span className="text-[9px] font-bold uppercase tracking-wide text-amber-300 tabular-nums">
+                        -{pricing.discountPercent}%
+                      </span>
+                    </div>
+                    <p className="text-lg font-bold text-[#C4B5FD] tabular-nums leading-tight">
+                      {finalPriceLabel}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight">
+                    {isCreating ? 'Opening...' : finalPriceLabel}
+                  </p>
+                )}
               </button>
             );
           })}

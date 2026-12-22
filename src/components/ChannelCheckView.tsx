@@ -159,8 +159,8 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
 
         <p className="text-[11.5px] text-zinc-500">
           {whatsappConnected
-            ? 'Connected: fetches live channel metadata through your WhatsApp session (0 Firebase quota).'
-            : 'WhatsApp is disconnected — uses public channel preview fallback until you reconnect.'}
+            ? 'Connected — fetches live channel details directly through your WhatsApp session.'
+            : 'WhatsApp is disconnected — showing public channel preview details until you reconnect.'}
         </p>
 
         {error && (

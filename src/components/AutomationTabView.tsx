@@ -786,7 +786,7 @@ export function AutomationTabView({
             </div>
 
             <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] px-3 py-2 text-[11px] text-zinc-400 leading-relaxed shrink-0">
-              <strong className="text-zinc-200">Note:</strong> WhatsApp keeps <em>all</em> contacts you have ever muted in your hidden list (even ones without a status posted today). Your phone&apos;s &ldquo;Hidden updates&rdquo; screen only shows muted contacts with an active update in the last 24h. Exempted contacts stay hidden on WhatsApp while PHANTOM views &amp; likes them, and exemptions persist in Firebase.
+              Exempted contacts remain muted on WhatsApp while PHANTOM continues to view and react to their updates automatically.
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
@@ -1627,7 +1627,7 @@ export function AutomationTabView({
               </div>
             </section>
 
-            {/* License & Plans (Firebase-ready) */}
+            {/* License & Plans */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -1649,7 +1649,7 @@ export function AutomationTabView({
                 <p className="font-mono text-zinc-300">
                   {licenseConfig.active ? 'ACTIVE' : 'PAUSED'} · {licenseConfig.planName} ·{' '}
                   <span className="text-zinc-400">
-                    {licenseConfig.source === 'firebase' ? 'Firebase Cloud' : 'Local (Firebase-ready)'}
+                    {licenseConfig.source === 'firebase' ? 'Cloud Verified' : 'Active'}
                   </span>
                 </p>
                 <p className="text-zinc-400">

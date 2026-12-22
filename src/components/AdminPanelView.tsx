@@ -28,6 +28,8 @@ import {
 import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
+import { useSeason } from '../context/SeasonContext';
+import type { SeasonUpdatePublicStatus } from '../config/update';
 import {
   EMPTY_BANK_DETAILS,
   LIFETIME_PLAN_ID,
@@ -280,6 +282,43 @@ export function AdminPanelView({
   const [editPhoneInput, setEditPhoneInput] = useState('');
   const [revokeLicenseUid, setRevokeLicenseUid] = useState<string | null>(null);
   const [deleteUserUid, setDeleteUserUid] = useState<string | null>(null);
+
+  const season = useSeason();
+  const [togglingSeason, setTogglingSeason] = useState(false);
+
+  const handleToggleSeason = useCallback(
+    async (nextEnabled: boolean) => {
+      setTogglingSeason(true);
+      try {
+        const res = await authFetch('/api/admin/season-update', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+        const data = (await res.json()) as SeasonUpdatePublicStatus & { error?: string };
+        if (!res.ok) {
+          setNotice({ tone: 'error', text: data.error || 'Could not update season switch.' });
+          return;
+        }
+        season.applyServerState(data);
+        setNotice({
+          tone: 'ok',
+          text: nextEnabled
+            ? `${data.activeUpdate.name} is now LIVE across the site${
+                data.activeUpdate.discountPercent > 0
+                  ? ` (${data.activeUpdate.discountPercent}% off active).`
+                  : '.'
+              }`
+            : 'Seasonal update turned OFF — normal theme and prices restored.',
+        });
+      } catch {
+        setNotice({ tone: 'error', text: 'Network error while toggling season switch.' });
+      } finally {
+        setTogglingSeason(false);
+      }
+    },
+    [authFetch, season]
+  );
 
   // Orders & legacy payments state
   const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
@@ -678,7 +717,7 @@ export function AdminPanelView({
       } else {
         setNotice({
           tone: 'ok',
-          text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), and removed ${data.deletedLicenses ?? 0} licence(s)${data.authDeleted ? ' (including Firebase login)' : ''}.`,
+          text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), and removed ${data.deletedLicenses ?? 0} licence(s)${data.authDeleted ? ' (including account login)' : ''}.`,
         });
       }
       await loadAdminData(true);
@@ -1015,6 +1054,59 @@ export function AdminPanelView({
         </button>
       </div>
 
+      {/* Central Seasonal Update Toggle */}
+      <section
+        data-testid="admin-season-update-card"
+        className="rounded-2xl bg-[#12121A] border border-[#8B5CF6]/35 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-10 h-10 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
+            <Sparkles className="w-5 h-5 text-[#A78BFA]" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                Seasonal Update: {season.activeUpdate.name}
+              </h2>
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${
+                  season.enabled
+                    ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300'
+                    : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                }`}
+              >
+                {season.enabled ? 'Live' : 'Off'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+              {season.enabled
+                ? `Active theme and ${season.activeUpdate.discountPercent}% seasonal promo are live everywhere. Your saved base plan prices stay untouched.`
+                : 'Turn ON to apply the active seasonal theme, festive effects, and promo discount across the site.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          data-testid="admin-season-update-toggle"
+          aria-checked={season.enabled}
+          aria-label="Toggle Seasonal Update"
+          disabled={togglingSeason}
+          onClick={() => void handleToggleSeason(!season.enabled)}
+          className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+            season.enabled
+              ? 'bg-[#8B5CF6] border-[#A78BFA]/60'
+              : 'bg-zinc-800 border-zinc-700'
+          } disabled:opacity-50`}
+        >
+          <span
+            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+              season.enabled ? 'translate-x-6' : 'translate-x-1'
+            }`}
+          />
+        </button>
+      </section>
+
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {[
@@ -1069,7 +1161,7 @@ export function AdminPanelView({
             </div>
 
             <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
-              <p className="text-zinc-400 font-medium">Firestore &amp; Cache</p>
+              <p className="text-zinc-400 font-medium">Activity &amp; Cache</p>
               <p className="font-mono text-zinc-100 tabular-nums">
                 Reads {metrics.firestore.firestoreReads} · Writes {metrics.firestore.firestoreWrites}
               </p>
@@ -1080,11 +1172,11 @@ export function AdminPanelView({
             </div>
 
             <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
-              <p className="text-zinc-400 font-medium">Storage &amp; Backend</p>
+              <p className="text-zinc-400 font-medium">Cloud Storage</p>
               <p className="font-mono text-zinc-100">
-                {metrics.storage.provider.toUpperCase()}:{' '}
+                Status:{' '}
                 <span className={metrics.storage.configured ? 'text-emerald-400' : 'text-rose-400'}>
-                  {metrics.storage.configured ? 'Configured' : 'Missing'}
+                  {metrics.storage.configured ? 'Ready' : 'Offline'}
                 </span>
               </p>
               <p className="font-mono text-zinc-400 tabular-nums">
@@ -1094,9 +1186,9 @@ export function AdminPanelView({
             </div>
 
             <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
-              <p className="text-zinc-400 font-medium">Firebase, Key &amp; Push</p>
+              <p className="text-zinc-400 font-medium">Services &amp; Alerts</p>
               <p className="font-mono text-zinc-100">
-                Admin:{' '}
+                Core:{' '}
                 <span className={metrics.firebase.adminConfigured ? 'text-emerald-400' : 'text-rose-400'}>
                   {metrics.firebase.adminConfigured ? 'OK' : 'Off'}
                 </span>{' '}
@@ -1702,7 +1794,7 @@ export function AdminPanelView({
                     {deleteUserUid === u.uid && !isProtectedAdmin && (
                       <div className="pt-3 border-t border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <p className="text-xs text-rose-200 leading-relaxed">
-                          Permanently delete <strong>{u.fullName || u.email}</strong>, release their phone number, remove <strong>all licences &amp; history</strong>, wipe their WhatsApp session, and delete their Firebase login?
+                          Permanently delete <strong>{u.fullName || u.email}</strong>, release their phone number, remove <strong>all licences &amp; history</strong>, wipe their WhatsApp session, and delete their account login?
                         </p>
                         <div className="flex items-center gap-2 shrink-0">
                           <button

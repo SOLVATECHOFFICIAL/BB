@@ -16,6 +16,8 @@ import {
   mongoLoadAccessCache,
   mongoSaveAccessCache,
 } from './mongoAppStateStore.ts';
+import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { computeSeasonalPrice } from '../src/config/update.ts';
 import {
   DAY_MS,
   EMPTY_BANK_DETAILS,
@@ -771,6 +773,13 @@ export async function submitBankTransferPayment(
       createdAt: now,
     });
 
+    const seasonState = await getSeasonUpdateState();
+    const pricing = computeSeasonalPrice(
+      typeof plan.price === 'number' ? plan.price : 0,
+      seasonState.enabled,
+      seasonState.activeUpdate
+    );
+
     tx.create(paymentRef, {
       id: paymentRef.id,
       uid: user.uid,
@@ -779,7 +788,9 @@ export async function submitBankTransferPayment(
       planId: plan.id,
       planName: plan.name,
       planDurationDays: plan.durationDays,
-      expectedAmount: plan.price,
+      expectedAmount: pricing.finalPrice,
+      originalAmount: pricing.basePrice,
+      discountPercent: pricing.hasDiscount ? pricing.discountPercent : 0,
       currency: plan.currency,
       senderAccountName,
       senderBank,

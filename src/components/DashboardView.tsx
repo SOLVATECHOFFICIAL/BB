@@ -18,6 +18,8 @@ import {
   getConnectionSummary,
 } from '../types/whatsapp';
 import { PhantomLogo } from './PhantomBrand';
+import { SeasonalBanner } from './SeasonalOverlay';
+import { useSeason } from '../context/SeasonContext';
 
 interface DashboardViewProps {
   state: WhatsAppStateSnapshot;
@@ -126,8 +128,16 @@ export function DashboardView({
     },
   ];
 
+  const season = useSeason();
+
   return (
     <div className="space-y-6 phantom-view-enter">
+      <SeasonalBanner
+        enabled={season.enabled}
+        config={season.activeUpdate}
+        onAction={() => onNavigateTab('subscription')}
+        actionLabel="View Plans"
+      />
       {/* Auto-Capture View-Once Switch (directly above Pairing) */}
       <section
         data-testid="viv-auto-send-card"
@@ -147,13 +157,13 @@ export function DashboardView({
                   vivAutoSendEnabled ? 'text-emerald-400' : 'text-amber-300'
                 }`}
               >
-                {vivAutoSendEnabled ? 'DM Auto-Send ON' : 'Silent Cache Only'}
+                {vivAutoSendEnabled ? 'Auto-Deliver ON' : 'Manual Reveal'}
               </span>
             </div>
             <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
               {vivAutoSendEnabled
-                ? 'Incoming View-Once photos, videos & voice notes are sent straight to your WhatsApp DM in original quality (auto-deletes 24h after opening · 3 days if unopened).'
-                : 'Incoming View-Once media is silently cached locally for 3 days — once you reply "open", it auto-deletes after 24 hours.'}
+                ? 'Automatically delivers incoming View-Once photos, videos & voice notes to your WhatsApp DM.'
+                : 'Keeps incoming View-Once media ready — reply "open" whenever you want to view it.'}
             </p>
           </div>
         </div>

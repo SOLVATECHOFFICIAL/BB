@@ -224,10 +224,10 @@ export function mapFirebaseAuthError(error: unknown): string {
     return 'Your session expired. Please sign in again.';
   }
   if (code === 'auth/operation-not-allowed') {
-    return 'Email/Password sign-in is not yet enabled in Firebase Console.';
+    return 'Email/Password sign-in is temporarily unavailable.';
   }
   if (code === 'auth/configuration-not-found') {
-    return 'Firebase Authentication is not configured yet for this project.';
+    return 'Sign-in service is temporarily unavailable. Please try again shortly.';
   }
   if (msg.includes('Missing or insufficient permissions')) {
     return 'You do not have permission to access this resource.';

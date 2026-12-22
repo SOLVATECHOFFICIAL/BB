@@ -3,6 +3,7 @@ import App from './App.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { GlobalErrorModal } from './components/GlobalErrorModal.tsx';
 import { AuthProvider } from './contexts/AuthContext.tsx';
+import { SeasonProvider } from './context/SeasonContext.tsx';
 import './index.css';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
@@ -16,8 +17,10 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
     <AuthProvider>
-      <App />
-      <GlobalErrorModal />
+      <SeasonProvider>
+        <App />
+        <GlobalErrorModal />
+      </SeasonProvider>
     </AuthProvider>
   </ErrorBoundary>
 );

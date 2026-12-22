@@ -8,6 +8,8 @@ import {
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
 import { invalidatePaidAccessCache } from './subscriptionService.ts';
+import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { computeSeasonalPrice } from '../src/config/update.ts';
 import {
   DAY_MS,
   LIFETIME_PLAN_ID,
@@ -261,6 +263,9 @@ export async function createPaymentOrder(
       ? planData.currency.trim().toUpperCase()
       : 'NGN';
 
+  const seasonState = await getSeasonUpdateState();
+  const pricing = computeSeasonalPrice(price, seasonState.enabled, seasonState.activeUpdate);
+
   await orderRef.create({
     id: orderId,
     uid: user.uid,
@@ -269,7 +274,10 @@ export async function createPaymentOrder(
     planId: cleanPlanId,
     planName,
     planDurationDays,
-    expectedAmount: price,
+    expectedAmount: pricing.finalPrice,
+    originalAmount: pricing.basePrice,
+    discountPercent: pricing.hasDiscount ? pricing.discountPercent : 0,
+    promoLabel: pricing.hasDiscount ? seasonState.activeUpdate.shortLabel : null,
     currency,
     status: 'awaiting_transfer',
     windowStartedAt: Timestamp.fromMillis(nowMs),

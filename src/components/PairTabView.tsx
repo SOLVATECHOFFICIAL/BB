@@ -255,13 +255,13 @@ export function PairTabView({
                   vivAutoSendEnabled ? 'text-emerald-400' : 'text-amber-300'
                 }`}
               >
-                {vivAutoSendEnabled ? 'DM Auto-Send ON' : 'Silent Cache Only'}
+                {vivAutoSendEnabled ? 'Auto-Deliver ON' : 'Manual Reveal'}
               </span>
             </div>
             <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
               {vivAutoSendEnabled
-                ? 'Sends incoming View-Once media straight to your DM in original quality (auto-deletes 24h after opening · 3 days if unopened).'
-                : 'Quietly caches incoming View-Once media for 3 days — once you reply "open", it auto-deletes after 24 hours.'}
+                ? 'Automatically sends incoming View-Once media straight to your WhatsApp DM.'
+                : 'Keeps incoming View-Once media ready — reply "open" whenever you want to view it.'}
             </p>
           </div>
         </div>
