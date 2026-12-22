@@ -1,12 +1,35 @@
 import { type AppTabId } from '../types/whatsapp';
 
+/** Stored strictly in browser localStorage (Chrome) — ZERO Firestore or MongoDB storage. */
+export const PHANTOM_AI_STORAGE_KEY = 'phantom_ai_chat_v2';
+export const PHANTOM_AI_POSITION_STORAGE_KEY = 'phantom_ai_float_pos_v2';
+/** Legacy sessionStorage keys migrated automatically on first load so history is never lost. */
 export const PHANTOM_AI_SESSION_STORAGE_KEY = 'phantom_ai_session_v1';
 export const PHANTOM_AI_POSITION_SESSION_KEY = 'phantom_ai_float_pos_v1';
-export const MAX_AI_HISTORY_TURNS = 14;
+
+export const MAX_AI_HISTORY_TURNS = 20;
+export const MAX_AI_SAVED_MESSAGES = 80;
 export const MAX_AI_MESSAGE_LENGTH = 1600;
 
 /** Internal support destination digits — NEVER display raw digits in UI or AI text. */
 const ADMIN_WA_DIGITS = ['234', '906', '328', '5877'].join('');
+
+export type PhantomAiAuthAction =
+  | 'switch_login'
+  | 'switch_register'
+  | 'switch_forgot'
+  | 'resend_verification'
+  | 'check_verification';
+
+export interface PhantomAiLinkButton {
+  label: string;
+  description?: string;
+  tab?: AppTabId | null;
+  groupJid?: string | null;
+  groupName?: string | null;
+  authAction?: PhantomAiAuthAction | null;
+  badge?: string | null;
+}
 
 export interface PhantomAiActionResult {
   tool: string;
@@ -20,6 +43,7 @@ export interface PhantomAiChatMessage {
   text: string;
   timestamp: string;
   actions?: PhantomAiActionResult[];
+  links?: PhantomAiLinkButton[];
   showAdminChatButton?: boolean;
   adminContextText?: string;
   navigateTab?: AppTabId | null;
@@ -31,16 +55,47 @@ export interface PhantomAiHistoryTurn {
   text: string;
 }
 
+/** Safe, password-free snapshot of the user's current Auth / Onboarding stage. */
+export interface PhantomAiAuthStageContext {
+  stage: 'login' | 'register' | 'forgot' | 'verify_email' | 'authenticated';
+  hasFullName?: boolean;
+  fullNameLength?: number;
+  hasEmail?: boolean;
+  emailPreview?: string;
+  emailValid?: boolean;
+  emailError?: string | null;
+  countryIso?: string;
+  countryDialCode?: string;
+  hasPhone?: boolean;
+  phoneValid?: boolean;
+  phoneError?: string | null;
+  hasPassword?: boolean;
+  passwordLength?: number;
+  passwordStrong?: boolean;
+  hasConfirmPassword?: boolean;
+  passwordsMatch?: boolean;
+  submitting?: boolean;
+  resetSent?: boolean;
+  lastError?: string | null;
+  verificationNotice?: string | null;
+  emailVerified?: boolean;
+  adminConfigured?: boolean;
+  resendCooldownSec?: number;
+}
+
 export interface PhantomAiChatRequest {
   message: string;
   history?: PhantomAiHistoryTurn[];
   currentTab?: AppTabId;
+  authContext?: PhantomAiAuthStageContext;
 }
 
 export interface PhantomAiChatResponse {
   reply: string;
   executedActions: PhantomAiActionResult[];
+  links?: PhantomAiLinkButton[];
   navigateTab?: AppTabId | null;
+  openGroupJid?: string | null;
   showAdminChatButton?: boolean;
   adminContextText?: string;
   stateChanged?: boolean;
@@ -113,7 +168,6 @@ export function matchEntitiesByQuery<T extends MatchableEntity>(
     return { query, matches: [], uniqueMatch: null, ambiguous: false };
   }
 
-  // Direct JID match
   const jidHit = items.find((item) => item.jid.toLowerCase() === query.toLowerCase());
   if (jidHit) {
     return { query, matches: [jidHit], uniqueMatch: jidHit, ambiguous: false };
@@ -167,7 +221,6 @@ export function matchEntitiesByQuery<T extends MatchableEntity>(
   }
 
   const topScore = scored[0].score;
-  // Exact/near-exact single winner is unambiguous even if weaker partial hits exist
   const strongMatches =
     topScore >= 85
       ? scored.filter((s) => s.score >= 85)
@@ -223,6 +276,14 @@ const VALID_NAV_TABS = new Set<AppTabId>([
   'admin',
 ]);
 
+const VALID_AUTH_ACTIONS = new Set<PhantomAiAuthAction>([
+  'switch_login',
+  'switch_register',
+  'switch_forgot',
+  'resend_verification',
+  'check_verification',
+]);
+
 export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.trim().toLowerCase() as AppTabId;
@@ -231,11 +292,50 @@ export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
   if (cleaned === ('auto_reply' as AppTabId) || cleaned === ('reply' as AppTabId)) {
     return 'autoreply';
   }
-  if (cleaned === ('plans' as AppTabId) || cleaned === ('license' as AppTabId)) {
+  if (cleaned === ('plans' as AppTabId) || cleaned === ('license' as AppTabId) || cleaned === ('licence' as AppTabId)) {
     return 'subscription';
   }
   if (cleaned === ('channels' as AppTabId)) return 'channel_check';
   return VALID_NAV_TABS.has(cleaned) ? cleaned : null;
+}
+
+export function sanitizeAuthAction(raw: unknown): PhantomAiAuthAction | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase() as PhantomAiAuthAction;
+  return VALID_AUTH_ACTIONS.has(cleaned) ? cleaned : null;
+}
+
+export function sanitizeLinkButtons(raw: unknown): PhantomAiLinkButton[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PhantomAiLinkButton[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = typeof obj.label === 'string' ? redactAdminPhone(obj.label).trim().slice(0, 72) : '';
+    if (!label) continue;
+    const tab = sanitizeNavigateTab(obj.tab);
+    const authAction = sanitizeAuthAction(obj.authAction);
+    const groupJid =
+      typeof obj.groupJid === 'string' && obj.groupJid.trim().endsWith('@g.us')
+        ? obj.groupJid.trim().slice(0, 120)
+        : null;
+    if (!tab && !authAction && !groupJid) continue;
+    out.push({
+      label,
+      description:
+        typeof obj.description === 'string'
+          ? redactAdminPhone(obj.description).trim().slice(0, 120)
+          : undefined,
+      tab: groupJid ? 'groups' : tab,
+      groupJid,
+      groupName:
+        typeof obj.groupName === 'string' ? obj.groupName.trim().slice(0, 80) : null,
+      authAction,
+      badge: typeof obj.badge === 'string' ? obj.badge.trim().slice(0, 24) : null,
+    });
+    if (out.length >= 6) break;
+  }
+  return out;
 }
 
 export function sanitizeHistoryTurns(raw: unknown): PhantomAiHistoryTurn[] {
@@ -253,14 +353,78 @@ export function sanitizeHistoryTurns(raw: unknown): PhantomAiHistoryTurn[] {
   return out.slice(-MAX_AI_HISTORY_TURNS);
 }
 
+/**
+ * Strips any sensitive fields before passing onboarding/auth state to guest AI endpoint.
+ * NEVER includes raw password values.
+ */
+export function sanitizeAuthStageContext(raw: unknown): PhantomAiAuthStageContext | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const stageRaw = String(o.stage || 'login');
+  const stage: PhantomAiAuthStageContext['stage'] =
+    stageRaw === 'register' ||
+    stageRaw === 'forgot' ||
+    stageRaw === 'verify_email' ||
+    stageRaw === 'authenticated'
+      ? stageRaw
+      : 'login';
+  const emailPreviewRaw = typeof o.emailPreview === 'string' ? o.emailPreview.trim().slice(0, 80) : '';
+  return {
+    stage,
+    hasFullName: Boolean(o.hasFullName),
+    fullNameLength: typeof o.fullNameLength === 'number' ? Math.max(0, Math.min(200, Math.floor(o.fullNameLength))) : undefined,
+    hasEmail: Boolean(o.hasEmail),
+    emailPreview: emailPreviewRaw || undefined,
+    emailValid: typeof o.emailValid === 'boolean' ? o.emailValid : undefined,
+    emailError: typeof o.emailError === 'string' ? o.emailError.slice(0, 120) : null,
+    countryIso: typeof o.countryIso === 'string' ? o.countryIso.slice(0, 8) : undefined,
+    countryDialCode: typeof o.countryDialCode === 'string' ? o.countryDialCode.slice(0, 8) : undefined,
+    hasPhone: typeof o.hasPhone === 'boolean' ? o.hasPhone : undefined,
+    phoneValid: typeof o.phoneValid === 'boolean' ? o.phoneValid : undefined,
+    phoneError: typeof o.phoneError === 'string' ? o.phoneError.slice(0, 140) : null,
+    hasPassword: typeof o.hasPassword === 'boolean' ? o.hasPassword : undefined,
+    passwordLength:
+      typeof o.passwordLength === 'number'
+        ? Math.max(0, Math.min(200, Math.floor(o.passwordLength)))
+        : undefined,
+    passwordStrong: typeof o.passwordStrong === 'boolean' ? o.passwordStrong : undefined,
+    hasConfirmPassword: typeof o.hasConfirmPassword === 'boolean' ? o.hasConfirmPassword : undefined,
+    passwordsMatch: typeof o.passwordsMatch === 'boolean' ? o.passwordsMatch : undefined,
+    submitting: Boolean(o.submitting),
+    resetSent: Boolean(o.resetSent),
+    lastError:
+      typeof o.lastError === 'string' ? redactAdminPhone(o.lastError).slice(0, 220) : null,
+    verificationNotice:
+      typeof o.verificationNotice === 'string'
+        ? redactAdminPhone(o.verificationNotice).slice(0, 220)
+        : null,
+    emailVerified: typeof o.emailVerified === 'boolean' ? o.emailVerified : undefined,
+    adminConfigured: typeof o.adminConfigured === 'boolean' ? o.adminConfigured : undefined,
+    resendCooldownSec:
+      typeof o.resendCooldownSec === 'number'
+        ? Math.max(0, Math.min(300, Math.floor(o.resendCooldownSec)))
+        : undefined,
+  };
+}
+
 export function formatActionLabel(action: PhantomAiActionResult): string {
   return action.summary || action.tool;
 }
 
 export const PHANTOM_AI_QUICK_PROMPTS: readonly string[] = [
   'Check my bot status & license',
+  'Help me pay for a license',
   'Turn on my auto-reply',
   'List my groups & channels',
   'Explain View-Once & commands',
-  'Chat with real admin',
+  'Chat real admin on WhatsApp',
+];
+
+export const PHANTOM_AI_GUEST_QUICK_PROMPTS: readonly string[] = [
+  'Which stage am I on?',
+  'Check what I filled wrong',
+  'How do I register an account?',
+  'Why didn’t I get my email link?',
+  'How do I sign in?',
+  'Contact real admin',
 ];

@@ -98,7 +98,10 @@ import { getStorageConfigStatus, getStorageMetrics } from './server/r2StoragePro
 import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
-import { runPhantomSupportAssistant } from './server/phantomAiAssistant.ts';
+import {
+  runPhantomGuestAssistant,
+  runPhantomSupportAssistant,
+} from './server/phantomAiAssistant.ts';
 import { sanitizeNavigateTab } from './src/utils/phantomAi.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -820,12 +823,51 @@ async function bootstrap() {
     }
   });
 
-  // --- Session-Only PHANTOM AI Customer Care & Full Personal Account Control ---
-  // Intentionally available to ALL verified users (even expired/pending/suspended)
-  // so customer care always works. Zero AI conversation data is stored on server or Firebase.
+  // --- Browser-Local PHANTOM AI Support & Full Personal Account Control ---
+  // ZERO AI conversation data is saved to Firestore or MongoDB.
+  // Guest chat works before login & on email verification (read-only, guidance-only).
   const aiSupportRateMap = new Map<string, number[]>();
+  const aiGuestRateMap = new Map<string, number[]>();
   const AI_RATE_WINDOW_MS = 60_000;
-  const AI_RATE_MAX_REQUESTS = 20;
+  const AI_RATE_MAX_REQUESTS = 24;
+  const AI_GUEST_RATE_MAX_REQUESTS = 14;
+
+  app.post('/api/ai/guest-chat', async (req, res) => {
+    try {
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const nowMs = Date.now();
+      const recent = (aiGuestRateMap.get(clientIp) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
+      if (recent.length >= AI_GUEST_RATE_MAX_REQUESTS) {
+        res.status(429).json({
+          error: 'Too many messages sent quickly. Please wait a moment and try again.',
+          code: 'AI_RATE_LIMITED',
+        });
+        return;
+      }
+      recent.push(nowMs);
+      aiGuestRateMap.set(clientIp, recent);
+
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      if (!rawMessage) {
+        res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
+        return;
+      }
+
+      const result = await runPhantomGuestAssistant({
+        message: rawMessage,
+        history: req.body?.history,
+        authContext: req.body?.authContext,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'PHANTOM AI encountered an error.';
+      if (/GEMINI_API_KEY/i.test(msg)) {
+        res.status(503).json({ error: msg, code: 'AI_NOT_CONFIGURED' });
+        return;
+      }
+      sendKnownError(res, err, 'PHANTOM AI encountered an error. Please try again.', 'AI_ERROR');
+    }
+  });
 
   app.post('/api/ai/support-chat', requireVerifiedUser, async (req, res) => {
     try {

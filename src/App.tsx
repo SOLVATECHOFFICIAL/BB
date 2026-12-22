@@ -266,6 +266,17 @@ export default function App() {
     [getScrollKey, restoreScrollForKey]
   );
 
+  const handleOpenGroupFromAi = useCallback(
+    (groupJid: string) => {
+      handleSelectGroupJid(groupJid);
+      setActiveTab('groups');
+      requestAnimationFrame(() => {
+        window.scrollTo({ top: 0 });
+      });
+    },
+    [handleSelectGroupJid]
+  );
+
   const handleControlsSubTabChange = useCallback(
     (nextSub: AutomationSubTab) => {
       const currentKey = getScrollKey(
@@ -3020,11 +3031,24 @@ export default function App() {
         onForceClose={() => setShowInstallPromptManual(false)}
       />
 
-      {/* Draggable Session-Only PHANTOM AI Customer Care & Account Control */}
+      {/* Draggable Chrome-Persistent PHANTOM Customer Support & Account Control */}
       <PhantomAiFloat
+        mode="authenticated"
         activeTab={activeTab}
+        statusBanner={
+          effectivelySuspended
+            ? 'Your account is suspended — ask Support to reach the admin.'
+            : subscriptionStatus === 'trial_expired'
+            ? 'Your free trial has expired — tap Subscription to pick a plan.'
+            : subscriptionStatus === 'expired'
+            ? 'Your licence has expired — renew anytime to keep your bot running.'
+            : whatsappState.failureCategory === 'auth_revoked'
+            ? 'WhatsApp disconnected (device logged out) — reconnect when ready.'
+            : null
+        }
         apiFetch={apiFetch}
         onNavigateTab={handleNavigateTab}
+        onOpenGroup={handleOpenGroupFromAi}
         onRefreshWhatsappState={handleRefreshStatus}
         onRefreshSubscription={fetchSubscriptionSummary}
       />

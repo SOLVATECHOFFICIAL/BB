@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   UserRound,
 } from 'lucide-react';
 import { PhantomLogo } from './PhantomBrand';
+import { PhantomAiFloat } from './PhantomAiFloat';
 import { SeasonalBanner, SeasonalOverlay } from './SeasonalOverlay';
 import { useAuth } from '../contexts/AuthContext';
 import { useSeason } from '../context/SeasonContext';
@@ -19,8 +20,13 @@ import { ALL_COUNTRIES } from '../utils/countries';
 import {
   normalizePhoneToE164,
   validateEmail,
+  validatePassword,
   validateRegistrationInput,
 } from '../utils/phoneAuth';
+import {
+  type PhantomAiAuthAction,
+  type PhantomAiAuthStageContext,
+} from '../utils/phantomAi';
 import { showErrorPopup } from '../utils/errorPopup';
 
 type AuthMode = 'login' | 'register' | 'forgot';
@@ -40,16 +46,26 @@ export function AuthScreen() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastAiError, setLastAiError] = useState<string | null>(null);
   const [resetSent, setResetSent] = useState(false);
 
   useEffect(() => {
     if (!error) return;
-    showErrorPopup(error, mode === 'register' ? 'Sign Up Error' : mode === 'forgot' ? 'Reset Password Error' : 'Sign In Error');
+    setLastAiError(error);
+    showErrorPopup(
+      error,
+      mode === 'register'
+        ? 'Sign Up Error'
+        : mode === 'forgot'
+        ? 'Reset Password Error'
+        : 'Sign In Error'
+    );
     setError(null);
   }, [error, mode]);
 
   useEffect(() => {
     if (!sessionNotice) return;
+    setLastAiError(sessionNotice);
     showErrorPopup(sessionNotice, 'Session Notice');
     clearSessionNotice();
   }, [sessionNotice, clearSessionNotice]);
@@ -64,16 +80,82 @@ export function AuthScreen() {
     return normalizePhoneToE164(phoneNumber, selectedCountry.dialCode);
   }, [phoneNumber, selectedCountry.dialCode]);
 
-  const switchMode = (next: AuthMode) => {
-    setMode(next);
-    setError(null);
-    setResetSent(false);
-    clearSessionNotice();
-  };
+  const switchMode = useCallback(
+    (next: AuthMode) => {
+      setMode(next);
+      setError(null);
+      setLastAiError(null);
+      setResetSent(false);
+      clearSessionNotice();
+    },
+    [clearSessionNotice]
+  );
+
+  const handleAiAuthAction = useCallback(
+    (action: PhantomAiAuthAction) => {
+      if (action === 'switch_login') switchMode('login');
+      else if (action === 'switch_register') switchMode('register');
+      else if (action === 'switch_forgot') switchMode('forgot');
+    },
+    [switchMode]
+  );
+
+  // Strictly password-free live form snapshot so AI Support can guide users step by step.
+  const aiAuthContext = useMemo<PhantomAiAuthStageContext>(() => {
+    const trimmedName = fullName.trim();
+    const trimmedEmail = email.trim().toLowerCase();
+    const emailErr = trimmedEmail ? validateEmail(trimmedEmail) : null;
+    const passwordErr = password ? validatePassword(password) : null;
+    const maskedEmail = trimmedEmail
+      ? trimmedEmail.length > 64
+        ? trimmedEmail.slice(0, 64)
+        : trimmedEmail
+      : undefined;
+
+    return {
+      stage: mode,
+      hasFullName: trimmedName.length > 0,
+      fullNameLength: trimmedName.length,
+      hasEmail: trimmedEmail.length > 0,
+      emailPreview: maskedEmail,
+      emailValid: trimmedEmail.length > 0 ? emailErr === null : false,
+      emailError: emailErr,
+      countryIso: selectedCountry.iso,
+      countryDialCode: selectedCountry.dialCode,
+      hasPhone: phoneNumber.trim().length > 0,
+      phoneValid: phonePreview?.valid === true,
+      phoneError: phonePreview && !phonePreview.valid ? phonePreview.error : null,
+      hasPassword: password.length > 0,
+      passwordLength: password.length,
+      passwordStrong: password.length > 0 && passwordErr === null,
+      hasConfirmPassword: confirmPassword.length > 0,
+      passwordsMatch:
+        password.length > 0 && confirmPassword.length > 0 ? password === confirmPassword : false,
+      submitting,
+      resetSent,
+      lastError: lastAiError,
+      adminConfigured: authHealth ? authHealth.adminConfigured : undefined,
+    };
+  }, [
+    authHealth,
+    confirmPassword,
+    email,
+    fullName,
+    lastAiError,
+    mode,
+    password,
+    phoneNumber,
+    phonePreview,
+    resetSent,
+    selectedCountry.dialCode,
+    selectedCountry.iso,
+    submitting,
+  ]);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
+    setLastAiError(null);
     setResetSent(false);
     clearSessionNotice();
 
@@ -510,6 +592,21 @@ export function AuthScreen() {
           </div>
         </section>
       </div>
+
+      {/* Pre-login PHANTOM Customer Support */}
+      <PhantomAiFloat
+        mode="guest"
+        activeTab="pair"
+        authContext={aiAuthContext}
+        statusBanner={
+          lastAiError
+            ? lastAiError
+            : mode === 'register' && authHealth && !authHealth.adminConfigured
+            ? 'New registrations are temporarily paused.'
+            : null
+        }
+        onAuthAction={handleAiAuthAction}
+      />
     </div>
   );
 }

@@ -1,34 +1,53 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
+  Bell,
   CheckCircle2,
+  CreditCard,
   ExternalLink,
+  Headset,
+  KeyRound,
+  MailCheck,
   MessageCircle,
   Send,
+  ShieldAlert,
   Sparkles,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
-import phantomLogo from '../assets/images/phantom_logo_1797759963306.jpg';
 import { type AppTabId } from '../types/whatsapp';
 import {
   MAX_AI_HISTORY_TURNS,
   MAX_AI_MESSAGE_LENGTH,
+  MAX_AI_SAVED_MESSAGES,
+  PHANTOM_AI_GUEST_QUICK_PROMPTS,
   PHANTOM_AI_POSITION_SESSION_KEY,
+  PHANTOM_AI_POSITION_STORAGE_KEY,
   PHANTOM_AI_QUICK_PROMPTS,
   PHANTOM_AI_SESSION_STORAGE_KEY,
+  PHANTOM_AI_STORAGE_KEY,
+  type PhantomAiAuthAction,
+  type PhantomAiAuthStageContext,
   type PhantomAiChatMessage,
   type PhantomAiChatResponse,
+  type PhantomAiLinkButton,
   buildAdminWhatsAppSupportUrl,
   redactAdminPhone,
 } from '../utils/phantomAi';
 import { ModalPortal } from './ModalPortal';
 
 interface PhantomAiFloatProps {
+  mode: 'guest' | 'authenticated';
   activeTab: AppTabId;
-  apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
-  onNavigateTab: (tab: AppTabId) => void;
-  onRefreshWhatsappState: () => Promise<void> | void;
+  authContext?: PhantomAiAuthStageContext;
+  statusBanner?: string | null;
+  apiFetch?: (path: string, init?: RequestInit) => Promise<Response>;
+  onNavigateTab?: (tab: AppTabId) => void;
+  onOpenGroup?: (groupJid: string) => void;
+  onAuthAction?: (action: PhantomAiAuthAction) => void;
+  onRefreshWhatsappState?: () => Promise<void> | void;
   onRefreshSubscription?: () => Promise<void> | void;
 }
 
@@ -37,38 +56,40 @@ interface FloatPos {
   y: number;
 }
 
-const FAB_SIZE = 52;
+const FAB_WIDTH = 56;
+const FAB_HEIGHT = 68;
 const VIEWPORT_MARGIN = 10;
 
 function getDefaultPos(): FloatPos {
   if (typeof window === 'undefined') {
-    return { x: 300, y: 580 };
+    return { x: 300, y: 560 };
   }
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const isMobile = vw < 1024;
-  // Place right above the Settings tab in the bottom-right corner
-  const bottomOffset = isMobile ? 76 : 22;
-  const rightOffset = isMobile ? 12 : 22;
+  const bottomOffset = isMobile ? 80 : 24;
+  const rightOffset = isMobile ? 12 : 24;
   return {
-    x: Math.max(VIEWPORT_MARGIN, vw - FAB_SIZE - rightOffset),
-    y: Math.max(VIEWPORT_MARGIN, vh - FAB_SIZE - bottomOffset),
+    x: Math.max(VIEWPORT_MARGIN, vw - FAB_WIDTH - rightOffset),
+    y: Math.max(VIEWPORT_MARGIN, vh - FAB_HEIGHT - bottomOffset),
   };
 }
 
 function clampPos(pos: FloatPos): FloatPos {
   if (typeof window === 'undefined') return pos;
-  const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - FAB_SIZE - VIEWPORT_MARGIN);
-  const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - FAB_SIZE - VIEWPORT_MARGIN);
+  const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - FAB_WIDTH - VIEWPORT_MARGIN);
+  const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - FAB_HEIGHT - VIEWPORT_MARGIN);
   return {
     x: Math.min(maxX, Math.max(VIEWPORT_MARGIN, Math.round(pos.x))),
     y: Math.min(maxY, Math.max(VIEWPORT_MARGIN, Math.round(pos.y))),
   };
 }
 
-function loadSessionPosition(): FloatPos {
+function loadSavedPosition(): FloatPos {
   try {
-    const raw = window.sessionStorage.getItem(PHANTOM_AI_POSITION_SESSION_KEY);
+    const raw =
+      window.localStorage.getItem(PHANTOM_AI_POSITION_STORAGE_KEY) ||
+      window.sessionStorage.getItem(PHANTOM_AI_POSITION_SESSION_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<FloatPos>;
       if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
@@ -76,28 +97,48 @@ function loadSessionPosition(): FloatPos {
       }
     }
   } catch {
-    // ignore sessionStorage errors
+    // ignore storage errors
   }
   return getDefaultPos();
 }
 
-function createWelcomeMessage(): PhantomAiChatMessage {
+function createWelcomeMessage(mode: 'guest' | 'authenticated'): PhantomAiChatMessage {
+  if (mode === 'guest') {
+    return {
+      id: 'welcome-guest',
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      text:
+        "Hi! I'm **PHANTOM Customer Support**.\n\n" +
+        'I can see which sign-in or registration step you are on, point out any missing or wrong field, help you verify your email, or link you straight to the real admin on **WhatsApp** if you ever need direct help.',
+    };
+  }
   return {
     id: 'welcome',
     role: 'assistant',
     timestamp: new Date().toISOString(),
     text:
-      "Hey! I'm **PHANTOM AI**, your personal bot assistant and customer care guide.\n\n" +
-      'Ask me anything about PHANTOM, check your bot status or license, troubleshoot View-Once/channels, or tell me to turn features ON/OFF right inside your account.',
+      "Hey! I'm **PHANTOM Customer Support**.\n\n" +
+      'Ask me anything about your bot, commands, groups, View-Once, or licence payments. I can also turn features ON/OFF safely or jump you straight to any page or group.\n\n' +
+      'If I ever reach a limit or cannot solve something, tap **Chat Real Admin on WhatsApp** to message the admin directly.\n\n' +
+      'Your chat stays saved right here in **Chrome** only — never stored on our database.',
   };
 }
 
-function loadSessionMessages(): PhantomAiChatMessage[] {
+function loadSavedMessages(mode: 'guest' | 'authenticated'): PhantomAiChatMessage[] {
   try {
-    const raw = window.sessionStorage.getItem(PHANTOM_AI_SESSION_STORAGE_KEY);
-    if (!raw) return [createWelcomeMessage()];
+    let raw = window.localStorage.getItem(PHANTOM_AI_STORAGE_KEY);
+    // One-time migration from legacy sessionStorage key so users keep their history
+    if (!raw) {
+      const legacy = window.sessionStorage.getItem(PHANTOM_AI_SESSION_STORAGE_KEY);
+      if (legacy) {
+        raw = legacy;
+        window.localStorage.setItem(PHANTOM_AI_STORAGE_KEY, legacy);
+      }
+    }
+    if (!raw) return [createWelcomeMessage(mode)];
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) return [createWelcomeMessage()];
+    if (!Array.isArray(parsed) || parsed.length === 0) return [createWelcomeMessage(mode)];
     const valid = parsed.filter(
       (item): item is PhantomAiChatMessage =>
         Boolean(item) &&
@@ -107,9 +148,9 @@ function loadSessionMessages(): PhantomAiChatMessage[] {
           (item as PhantomAiChatMessage).role === 'assistant') &&
         typeof (item as PhantomAiChatMessage).text === 'string'
     );
-    return valid.length > 0 ? valid.slice(-40) : [createWelcomeMessage()];
+    return valid.length > 0 ? valid.slice(-MAX_AI_SAVED_MESSAGES) : [createWelcomeMessage(mode)];
   } catch {
-    return [createWelcomeMessage()];
+    return [createWelcomeMessage(mode)];
   }
 }
 
@@ -171,20 +212,65 @@ function SafeMessageText({ text }: { text: string }) {
   );
 }
 
+function getLinkIcon(link: PhantomAiLinkButton) {
+  if (link.groupJid) return <Users className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  if (link.authAction === 'resend_verification' || link.authAction === 'check_verification') {
+    return <MailCheck className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.authAction === 'switch_forgot') {
+    return <KeyRound className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.tab === 'subscription') {
+    return <CreditCard className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.tab === 'security') {
+    return <ShieldAlert className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.tab === 'notifications') {
+    return <Bell className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.tab === 'groups') {
+    return <Users className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  return <Sparkles className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+}
+
+/** Crisp, unmistakable circular customer support headset avatar. */
+function SupportAvatar({ size = 'md' }: { size?: 'sm' | 'md' | 'lg' }) {
+  const dim = size === 'lg' ? 'w-12 h-12' : size === 'sm' ? 'w-7 h-7' : 'w-9 h-9';
+  const iconDim = size === 'lg' ? 'w-6 h-6' : size === 'sm' ? 'w-3.5 h-3.5' : 'w-4.5 h-4.5';
+  return (
+    <div
+      className={`relative ${dim} rounded-full bg-gradient-to-br from-[#9F7AEA] via-[#7C3AED] to-[#4C1D95] border border-white/25 flex items-center justify-center shadow-[0_6px_20px_rgba(124,58,237,0.45)] shrink-0`}
+    >
+      <Headset className={`${iconDim} text-white`} strokeWidth={2.2} aria-hidden="true" />
+      <span
+        aria-hidden="true"
+        className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[#0D0D14]"
+      />
+    </div>
+  );
+}
+
 export function PhantomAiFloat({
+  mode,
   activeTab,
+  authContext,
+  statusBanner,
   apiFetch,
   onNavigateTab,
+  onOpenGroup,
+  onAuthAction,
   onRefreshWhatsappState,
   onRefreshSubscription,
 }: PhantomAiFloatProps) {
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<FloatPos>(loadSessionPosition);
+  const [pos, setPos] = useState<FloatPos>(loadSavedPosition);
   const [dragging, setDragging] = useState(false);
-  const [logoFailed, setLogoFailed] = useState(false);
-  const [messages, setMessages] = useState<PhantomAiChatMessage[]>(loadSessionMessages);
+  const [messages, setMessages] = useState<PhantomAiChatMessage[]>(() => loadSavedMessages(mode));
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const dragRef = useRef<{
     pointerId: number;
@@ -197,23 +283,21 @@ export function PhantomAiFloat({
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Persist messages strictly in sessionStorage (zero Firebase / zero localStorage)
+  // Persist messages strictly in Chrome localStorage (ZERO Firestore / MongoDB storage)
   useEffect(() => {
     try {
-      window.sessionStorage.setItem(
-        PHANTOM_AI_SESSION_STORAGE_KEY,
-        JSON.stringify(messages.slice(-40))
+      window.localStorage.setItem(
+        PHANTOM_AI_STORAGE_KEY,
+        JSON.stringify(messages.slice(-MAX_AI_SAVED_MESSAGES))
       );
     } catch {
-      // ignore sessionStorage quota errors
+      // ignore localStorage quota errors
     }
   }, [messages]);
 
   // Keep button safely inside viewport when screen rotates/resizes
   useEffect(() => {
-    const handleResize = () => {
-      setPos((prev) => clampPos(prev));
-    };
+    const handleResize = () => setPos((prev) => clampPos(prev));
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
@@ -281,7 +365,7 @@ export function PhantomAiFloat({
       });
       setPos(next);
       try {
-        window.sessionStorage.setItem(PHANTOM_AI_POSITION_SESSION_KEY, JSON.stringify(next));
+        window.localStorage.setItem(PHANTOM_AI_POSITION_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // ignore
       }
@@ -291,15 +375,37 @@ export function PhantomAiFloat({
     setOpen(true);
   }, []);
 
-  const handleClearChat = useCallback(() => {
-    const fresh = [createWelcomeMessage()];
+  const handleConfirmedClearChat = useCallback(() => {
+    const fresh = [createWelcomeMessage(mode)];
     setMessages(fresh);
+    setConfirmClear(false);
     try {
+      window.localStorage.removeItem(PHANTOM_AI_STORAGE_KEY);
       window.sessionStorage.removeItem(PHANTOM_AI_SESSION_STORAGE_KEY);
     } catch {
       // ignore
     }
-  }, []);
+  }, [mode]);
+
+  const handleLinkClick = useCallback(
+    (link: PhantomAiLinkButton) => {
+      if (link.authAction && onAuthAction) {
+        onAuthAction(link.authAction);
+        setOpen(false);
+        return;
+      }
+      if (link.groupJid && onOpenGroup) {
+        onOpenGroup(link.groupJid);
+        setOpen(false);
+        return;
+      }
+      if (link.tab && onNavigateTab) {
+        onNavigateTab(link.tab);
+        setOpen(false);
+      }
+    },
+    [onAuthAction, onNavigateTab, onOpenGroup]
+  );
 
   const sendMessage = useCallback(
     async (rawText: string) => {
@@ -314,31 +420,45 @@ export function PhantomAiFloat({
       };
 
       const historyPayload = messages
-        .filter((m) => m.id !== 'welcome' && !m.isError)
+        .filter((m) => m.id !== 'welcome' && m.id !== 'welcome-guest' && !m.isError)
         .slice(-MAX_AI_HISTORY_TURNS)
         .map((m) => ({ role: m.role, text: m.text }));
 
-      setMessages((prev) => [...prev, userMsg]);
+      setMessages((prev) => [...prev, userMsg].slice(-MAX_AI_SAVED_MESSAGES));
       setDraft('');
       setSending(true);
+      setConfirmClear(false);
 
       try {
-        const res = await apiFetch('/api/ai/support-chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: trimmed,
-            history: historyPayload,
-            currentTab: activeTab,
-          }),
-        });
+        let res: Response;
+        if (mode === 'authenticated' && apiFetch) {
+          res = await apiFetch('/api/ai/support-chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: trimmed,
+              history: historyPayload,
+              currentTab: activeTab,
+            }),
+          });
+        } else {
+          res = await fetch('/api/ai/guest-chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              message: trimmed,
+              history: historyPayload,
+              authContext,
+            }),
+          });
+        }
 
         const data = (await res.json().catch(() => ({}))) as Partial<PhantomAiChatResponse> & {
           error?: string;
         };
 
         if (!res.ok) {
-          throw new Error(data.error || 'Could not reach PHANTOM AI right now. Please try again.');
+          throw new Error(data.error || 'Could not reach PHANTOM Support right now. Please try again.');
         }
 
         const aiMsg: PhantomAiChatMessage = {
@@ -349,42 +469,62 @@ export function PhantomAiFloat({
           ),
           timestamp: new Date().toISOString(),
           actions: Array.isArray(data.executedActions) ? data.executedActions : [],
+          links: Array.isArray(data.links) ? data.links : [],
           showAdminChatButton: Boolean(data.showAdminChatButton),
           adminContextText: data.adminContextText,
           navigateTab: data.navigateTab ?? null,
         };
 
-        setMessages((prev) => [...prev, aiMsg]);
+        setMessages((prev) => [...prev, aiMsg].slice(-MAX_AI_SAVED_MESSAGES));
 
-        if (data.stateChanged) {
+        if (data.stateChanged && onRefreshWhatsappState) {
           void Promise.resolve(onRefreshWhatsappState());
         }
         if (data.subscriptionChanged && onRefreshSubscription) {
           void Promise.resolve(onRefreshSubscription());
         }
-        if (data.navigateTab) {
+        if (data.openGroupJid && onOpenGroup) {
+          onOpenGroup(data.openGroupJid);
+        } else if (data.navigateTab && onNavigateTab) {
           onNavigateTab(data.navigateTab);
         }
       } catch (err) {
-        const errorText =
-          err instanceof Error ? err.message : 'Something went wrong talking to PHANTOM AI.';
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `e-${Date.now()}`,
-            role: 'assistant',
-            text: redactAdminPhone(errorText),
-            timestamp: new Date().toISOString(),
-            isError: true,
-            showAdminChatButton: true,
-            adminContextText: trimmed,
-          },
-        ]);
+        const rawErr =
+          err instanceof Error ? err.message : 'Something went wrong talking to PHANTOM Support.';
+        const isLimitOrQuota = /limit|quota|too many|429|capacity|exhaust/i.test(rawErr);
+        const errorText = isLimitOrQuota
+          ? `${redactAdminPhone(rawErr)}\n\nPlease tap **Chat Real Admin on WhatsApp** below so the admin can assist you directly.`
+          : redactAdminPhone(rawErr);
+        setMessages((prev) =>
+          [
+            ...prev,
+            {
+              id: `e-${Date.now()}`,
+              role: 'assistant' as const,
+              text: errorText,
+              timestamp: new Date().toISOString(),
+              isError: true,
+              showAdminChatButton: true,
+              adminContextText: trimmed,
+            },
+          ].slice(-MAX_AI_SAVED_MESSAGES)
+        );
       } finally {
         setSending(false);
       }
     },
-    [activeTab, apiFetch, messages, onNavigateTab, onRefreshSubscription, onRefreshWhatsappState, sending]
+    [
+      activeTab,
+      apiFetch,
+      authContext,
+      messages,
+      mode,
+      onNavigateTab,
+      onOpenGroup,
+      onRefreshSubscription,
+      onRefreshWhatsappState,
+      sending,
+    ]
   );
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -399,17 +539,19 @@ export function PhantomAiFloat({
     }
   };
 
+  const quickPrompts =
+    mode === 'guest' ? PHANTOM_AI_GUEST_QUICK_PROMPTS : PHANTOM_AI_QUICK_PROMPTS;
   const showQuickPrompts = messages.length <= 1 && !sending;
 
   return (
     <>
-      {/* Draggable Floating PHANTOM AI Launcher */}
+      {/* Unmistakable Draggable Customer Support Headset Launcher */}
       {!open && (
         <button
           type="button"
           data-testid="phantom-ai-fab"
-          aria-label="Open PHANTOM AI support & bot controls"
-          title="Drag to move · Tap to open PHANTOM AI"
+          aria-label="Open PHANTOM Customer Support AI"
+          title="Drag to move · Tap for PHANTOM Support"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
@@ -417,100 +559,112 @@ export function PhantomAiFloat({
           style={{
             left: `${pos.x}px`,
             top: `${pos.y}px`,
-            width: `${FAB_SIZE}px`,
-            height: `${FAB_SIZE}px`,
+            width: `${FAB_WIDTH}px`,
             touchAction: 'none',
           }}
-          className={`fixed z-40 rounded-full p-0.5 bg-gradient-to-br from-[#A78BFA] via-[#7C3AED] to-[#4C1D95] shadow-[0_8px_28px_rgba(124,58,237,0.48)] ring-2 ring-[#0D0D14]/90 flex items-center justify-center select-none transition-transform ${
+          className={`fixed z-40 flex flex-col items-center gap-1 select-none transition-transform ${
             dragging ? 'scale-105 cursor-grabbing' : 'hover:scale-105 active:scale-95 cursor-grab'
           }`}
         >
-          <span className="w-full h-full rounded-full overflow-hidden bg-[#0D0D14] flex items-center justify-center border border-white/10">
-            {!logoFailed ? (
-              <img
-                src={phantomLogo}
-                alt="PHANTOM AI"
-                draggable={false}
-                onError={() => setLogoFailed(true)}
-                className="w-full h-full object-cover pointer-events-none"
-              />
-            ) : (
-              <Sparkles className="w-5 h-5 text-[#C4B5FD]" aria-hidden="true" />
-            )}
+          <span className="relative flex items-center justify-center">
+            <SupportAvatar size="lg" />
           </span>
-          <span
-            aria-hidden="true"
-            className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#8B5CF6] border-2 border-[#0D0D14] flex items-center justify-center text-white shadow"
-          >
-            <Sparkles className="w-2.5 h-2.5" />
+          <span className="px-2 py-0.5 rounded-full bg-[#151522]/95 border border-[#8B5CF6]/45 text-[9px] font-bold uppercase tracking-wider text-zinc-100 shadow-lg">
+            Support
           </span>
         </button>
       )}
 
-      {/* Session-Only PHANTOM AI Chat Drawer */}
+      {/* Chrome-Persisted PHANTOM Support Drawer */}
       {open && (
         <ModalPortal>
           <div
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:justify-end sm:p-4 bg-black/55 backdrop-blur-[2px]"
             role="dialog"
             aria-modal="true"
-            aria-label="PHANTOM AI Assistant"
+            aria-label="PHANTOM Customer Support"
           >
-            {/* Backdrop click to minimize (keeps session history alive) */}
+            {/* Tap outside to minimize — conversation stays saved in Chrome */}
             <button
               type="button"
-              aria-label="Minimize PHANTOM AI"
-              onClick={() => setOpen(false)}
+              aria-label="Minimize support chat"
+              onClick={() => {
+                setConfirmClear(false);
+                setOpen(false);
+              }}
               className="fixed inset-0 cursor-default"
             />
 
-            <div className="relative z-10 w-full sm:w-[410px] h-[82dvh] sm:h-[600px] sm:max-h-[85dvh] rounded-t-2xl sm:rounded-2xl bg-[#101018] border border-zinc-800/90 shadow-[0_24px_70px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden">
+            <div className="relative z-10 w-full sm:w-[420px] h-[84dvh] sm:h-[620px] sm:max-h-[86dvh] rounded-t-2xl sm:rounded-2xl bg-[#101018] border border-zinc-800/90 shadow-[0_24px_70px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden">
               {/* Header */}
               <div className="shrink-0 px-4 py-3 bg-[#151522] border-b border-zinc-800/80 flex items-center gap-3">
-                <div className="relative w-9 h-9 rounded-full overflow-hidden border border-[#8B5CF6]/55 bg-[#0A0A0F] shrink-0">
-                  {!logoFailed ? (
-                    <img
-                      src={phantomLogo}
-                      alt="PHANTOM"
-                      onError={() => setLogoFailed(true)}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center text-[#A78BFA]">
-                      <Sparkles className="w-4 h-4" />
-                    </div>
-                  )}
-                </div>
+                <SupportAvatar size="md" />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <h2 className="text-sm font-semibold text-white truncate">PHANTOM AI</h2>
-                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35">
-                      Session-Only
+                    <h2 className="text-sm font-semibold text-white truncate">
+                      PHANTOM Support
+                    </h2>
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                      Online
                     </span>
                   </div>
                   <p className="text-[11px] text-zinc-400 truncate">
-                    Personal support &amp; full bot controls
+                    {mode === 'guest'
+                      ? 'Login, signup & email verification help'
+                      : 'Customer care, payments & full bot control'}
                   </p>
                 </div>
+
+                {confirmClear ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleConfirmedClearChat}
+                      className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-[10px] font-semibold text-white"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClear(false)}
+                      className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[10px] font-medium text-zinc-200"
+                    >
+                      Keep
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(true)}
+                    title="Clear saved chat"
+                    aria-label="Clear saved chat"
+                    className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={handleClearChat}
-                  title="Clear session chat"
-                  aria-label="Clear session chat"
-                  className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setOpen(false)}
-                  title="Close chat"
-                  aria-label="Close PHANTOM AI"
+                  onClick={() => {
+                    setConfirmClear(false);
+                    setOpen(false);
+                  }}
+                  title="Minimize chat (keeps history)"
+                  aria-label="Minimize support chat"
                   className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/80 transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
+
+              {/* Proactive Account Status Strip */}
+              {statusBanner && (
+                <div className="shrink-0 px-3.5 py-2 bg-amber-500/10 border-b border-amber-500/25 flex items-center gap-2 text-[11px] text-amber-200">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-300" aria-hidden="true" />
+                  <span className="truncate">{statusBanner}</span>
+                </div>
+              )}
 
               {/* Messages */}
               <div className="flex-1 overflow-y-auto px-3.5 py-3.5 space-y-3 overscroll-contain">
@@ -522,7 +676,7 @@ export function PhantomAiFloat({
                       className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                     >
                       <div
-                        className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 ${
+                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 ${
                           isUser
                             ? 'bg-[#7C3AED] text-white rounded-br-sm'
                             : msg.isError
@@ -532,7 +686,7 @@ export function PhantomAiFloat({
                       >
                         <SafeMessageText text={msg.text} />
 
-                        {/* Action Result Badges */}
+                        {/* Executed Action Badges */}
                         {msg.actions && msg.actions.length > 0 && (
                           <div className="mt-2.5 pt-2 border-t border-zinc-700/50 flex flex-wrap gap-1.5">
                             {msg.actions.map((act, idx) => (
@@ -555,7 +709,43 @@ export function PhantomAiFloat({
                           </div>
                         )}
 
-                        {/* Escalation Button — NEVER shows raw phone digits */}
+                        {/* Branded Clickable Action / Page / Group Cards */}
+                        {msg.links && msg.links.length > 0 && (
+                          <div className="mt-2.5 pt-2 border-t border-zinc-700/50 space-y-1.5">
+                            {msg.links.map((link, idx) => (
+                              <button
+                                key={`${link.label}-${idx}`}
+                                type="button"
+                                onClick={() => handleLinkClick(link)}
+                                className="w-full text-left px-3 py-2.5 rounded-xl bg-[#10101A] hover:bg-[#1E1A33] border border-[#8B5CF6]/45 hover:border-[#A78BFA] flex items-center gap-2.5 transition-colors cursor-pointer group"
+                              >
+                                <div className="w-8 h-8 rounded-lg bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
+                                  {getLinkIcon(link)}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="text-xs font-semibold text-white truncate">
+                                      {link.label}
+                                    </span>
+                                    {link.badge && (
+                                      <span className="px-1.5 py-0.2 rounded bg-[#8B5CF6]/20 text-[9px] font-semibold text-[#C4B5FD] shrink-0">
+                                        {link.badge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {link.description && (
+                                    <p className="text-[10px] text-zinc-400 truncate mt-0.5">
+                                      {link.description}
+                                    </p>
+                                  )}
+                                </div>
+                                <ArrowRight className="w-3.5 h-3.5 text-[#A78BFA] shrink-0 group-hover:translate-x-0.5 transition-transform" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Real Admin WhatsApp Escalation Button — NEVER shows raw phone digits */}
                         {msg.showAdminChatButton && (
                           <div className="mt-2.5 pt-2 border-t border-zinc-700/50">
                             <a
@@ -578,12 +768,12 @@ export function PhantomAiFloat({
 
                 {showQuickPrompts && (
                   <div className="pt-1 flex flex-wrap gap-1.5">
-                    {PHANTOM_AI_QUICK_PROMPTS.map((prompt) => (
+                    {quickPrompts.map((prompt) => (
                       <button
                         key={prompt}
                         type="button"
                         onClick={() => void sendMessage(prompt)}
-                        className="px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-[#181828] hover:bg-[#23233A] border border-zinc-700/75 text-zinc-200 transition-colors"
+                        className="px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-[#181828] hover:bg-[#23233A] border border-zinc-700/75 text-zinc-200 transition-colors cursor-pointer"
                       >
                         {prompt}
                       </button>
@@ -594,8 +784,8 @@ export function PhantomAiFloat({
                 {sending && (
                   <div className="flex items-start">
                     <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#191926] border border-zinc-800/80 text-zinc-300 text-xs inline-flex items-center gap-2">
-                      <Sparkles className="w-3.5 h-3.5 text-[#A78BFA] animate-pulse" />
-                      <span>PHANTOM AI is checking...</span>
+                      <Headset className="w-3.5 h-3.5 text-[#A78BFA] animate-pulse" />
+                      <span>Support AI is checking...</span>
                     </div>
                   </div>
                 )}
@@ -615,21 +805,25 @@ export function PhantomAiFloat({
                     value={draft}
                     onChange={(e) => setDraft(e.target.value.slice(0, MAX_AI_MESSAGE_LENGTH))}
                     onKeyDown={handleKeyDown}
-                    placeholder="Ask anything or say 'turn on auto-reply'..."
-                    aria-label="Message PHANTOM AI"
+                    placeholder={
+                      mode === 'guest'
+                        ? "Ask 'which stage am I on?' or 'what did I fill wrong?'"
+                        : "Ask anything, pay for a plan, or control your bot..."
+                    }
+                    aria-label="Message PHANTOM Support"
                     className="flex-1 min-h-[40px] max-h-24 resize-none rounded-xl bg-[#0B0B12] border border-zinc-700/80 focus:border-[#8B5CF6] focus:outline-none px-3 py-2 text-[13px] text-white placeholder:text-zinc-500"
                   />
                   <button
                     type="submit"
                     disabled={sending || !draft.trim()}
                     aria-label="Send message"
-                    className="w-10 h-10 rounded-xl shrink-0 bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-45 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors"
+                    className="w-10 h-10 rounded-xl shrink-0 bg-[#7C3AED] hover:bg-[#6D28D9] disabled:opacity-45 disabled:cursor-not-allowed text-white flex items-center justify-center transition-colors cursor-pointer"
                   >
                     <Send className="w-4 h-4" />
                   </button>
                 </div>
                 <p className="mt-1.5 text-[10px] text-zinc-500 text-center">
-                  Session-only memory · not saved to Firebase · clears when you close this session
+                  Saved only in your Chrome browser · zero Firestore/Mongo chat storage
                 </p>
               </form>
             </div>

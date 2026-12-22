@@ -29,11 +29,13 @@ import {
   PHANTOM_PRICING_PLANS,
   buildManualPaymentWhatsAppUrl,
   formatCountdownMMSS,
+  formatDurationBreakdown,
   formatPlanPrice,
   formatRemainingTime,
   getSubscriptionStatusLabel,
   isPaymentWindowExpired,
   normalizeTransactionReference,
+  sortPlansLowestFirst,
   validateLicenseCodeFormat,
   validatePaymentOrderSubmitInput,
   type ActivationHistoryEntry,
@@ -196,13 +198,13 @@ export function SubscriptionTabView({
         }
 
         // Defensively guarantee Unlimited/Lifetime is NEVER rendered on the customer page
-        const customerPlans = (
-          Array.isArray(plansData.plans) && plansData.plans.length > 0
+        // Always sorted lowest price first
+        const customerPlans = sortPlansLowestFirst(
+          (Array.isArray(plansData.plans) && plansData.plans.length > 0
             ? plansData.plans
             : PHANTOM_PRICING_PLANS
-        )
-          .filter((p) => p.active && p.id !== LIFETIME_PLAN_ID)
-          .sort((a, b) => a.sortOrder - b.sortOrder);
+          ).filter((p) => p.active && p.id !== LIFETIME_PLAN_ID)
+        );
 
         setAdminConfigured(Boolean(meData.adminConfigured));
         setSubscription(meData.subscription);
@@ -795,14 +797,17 @@ export function SubscriptionTabView({
                     : 'bg-[#12121A] border-zinc-800/90 hover:border-[#8B5CF6]/60 hover:bg-[#171526]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-1">
+                <div className="flex items-start justify-between gap-1">
                   <span className="text-xs font-semibold text-zinc-200 group-hover:text-white truncate">
                     {plan.name}
                   </span>
-                  <span className="text-[10px] font-mono text-zinc-500 shrink-0 tabular-nums">
+                  <span className="text-[10px] font-mono text-zinc-400 shrink-0 tabular-nums">
                     {plan.durationDays}d
                   </span>
                 </div>
+                <p className="text-[10px] text-zinc-400 truncate mt-0.5">
+                  {formatDurationBreakdown(plan.durationDays)}
+                </p>
                 {pricing.hasDiscount && !isCreating ? (
                   <div className="mt-1.5 space-y-0.5">
                     <div className="flex items-center gap-1.5">

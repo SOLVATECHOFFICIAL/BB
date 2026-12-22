@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  MAX_AI_HISTORY_TURNS,
   buildAdminWhatsAppSupportUrl,
   matchEntitiesByQuery,
   redactAdminPhone,
+  sanitizeAuthAction,
+  sanitizeAuthStageContext,
   sanitizeHistoryTurns,
+  sanitizeLinkButtons,
   sanitizeNavigateTab,
 } from './phantomAi.ts';
 
@@ -67,17 +71,60 @@ test('sanitizeNavigateTab maps friendly aliases to real AppTabId values', () => 
   assert.equal(sanitizeNavigateTab('alerts'), 'notifications');
   assert.equal(sanitizeNavigateTab('reply'), 'autoreply');
   assert.equal(sanitizeNavigateTab('plans'), 'subscription');
+  assert.equal(sanitizeNavigateTab('licence'), 'subscription');
   assert.equal(sanitizeNavigateTab('channels'), 'channel_check');
   assert.equal(sanitizeNavigateTab('groups'), 'groups');
   assert.equal(sanitizeNavigateTab('invalid_tab'), null);
 });
 
 test('sanitizeHistoryTurns redacts phone numbers and bounds history length', () => {
-  const raw = Array.from({ length: 20 }, (_, i) => ({
+  const raw = Array.from({ length: MAX_AI_HISTORY_TURNS + 8 }, (_, i) => ({
     role: i % 2 === 0 ? 'user' : 'assistant',
-    text: i === 19 ? 'Reach admin at 09063285877' : `msg ${i}`,
+    text: i === MAX_AI_HISTORY_TURNS + 7 ? 'Reach admin at 09063285877' : `msg ${i}`,
   }));
   const cleaned = sanitizeHistoryTurns(raw);
-  assert.equal(cleaned.length, 14);
+  assert.equal(cleaned.length, MAX_AI_HISTORY_TURNS);
   assert.ok(!cleaned[cleaned.length - 1].text.includes('09063285877'));
+});
+
+test('sanitizeAuthAction allows only whitelisted auth actions', () => {
+  assert.equal(sanitizeAuthAction('switch_register'), 'switch_register');
+  assert.equal(sanitizeAuthAction('resend_verification'), 'resend_verification');
+  assert.equal(sanitizeAuthAction('delete_account'), null);
+  assert.equal(sanitizeAuthAction(null), null);
+});
+
+test('sanitizeLinkButtons keeps valid tab, group, and auth action cards and drops empty ones', () => {
+  const links = sanitizeLinkButtons([
+    { label: 'Open Licence Plans', tab: 'licence', badge: 'Billing' },
+    { label: 'Open Silver Tech', groupJid: '12345@g.us', groupName: 'Silver Tech' },
+    { label: 'Go Register', authAction: 'switch_register' },
+    { label: 'Invalid Empty', tab: 'nope', authAction: 'nope' },
+    { label: 'Call 09063285877', tab: 'pair' },
+  ]);
+  assert.equal(links.length, 4);
+  assert.equal(links[0].tab, 'subscription');
+  assert.equal(links[1].groupJid, '12345@g.us');
+  assert.equal(links[2].authAction, 'switch_register');
+  assert.ok(!links[3].label.includes('9063285877'));
+});
+
+test('sanitizeAuthStageContext strips unexpected fields and preserves password-free flags', () => {
+  const ctx = sanitizeAuthStageContext({
+    stage: 'register',
+    hasFullName: true,
+    fullNameLength: 10,
+    hasEmail: true,
+    emailPreview: 'user@example.com',
+    emailValid: true,
+    hasPassword: true,
+    passwordLength: 9,
+    passwordStrong: true,
+    password: 'SHOULD_NOT_BE_KEPT',
+    lastError: 'Contact 09063285877',
+  });
+  assert.ok(ctx);
+  assert.equal(ctx.stage, 'register');
+  assert.equal('password' in ctx, false);
+  assert.ok(!String(ctx.lastError || '').includes('9063285877'));
 });

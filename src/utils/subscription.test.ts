@@ -6,14 +6,17 @@ import {
   DAY_MS,
   EXISTING_BASE_PLANS,
   FREE_TRIAL_DURATION_MS,
+  autoGeneratePlanDetails,
   calculateNextExpiryMs,
   formatCountdownMMSS,
+  formatDurationBreakdown,
   formatPlanPrice,
   formatRemainingTime,
   hasActiveAccessStatus,
   isSubscriptionExpired,
   maskLicenseCode,
   normalizeTransactionReference,
+  sortPlansLowestFirst,
   validateBankDetailsInput,
   validateLicenseCodeFormat,
   validatePaymentSubmissionInput,
@@ -256,4 +259,46 @@ test('AppHeader profile popover removes duplicate Vault/Groups/Protocol stats an
   assert.doesNotMatch(header, />Protocol</);
   assert.match(header, /Subscription & Licence/);
   assert.match(header, /Sign out/);
+});
+
+test('Naira plan helpers auto-label weeks/days, auto-name tiers, validate minimal input, and sort lowest first', () => {
+  assert.equal(formatDurationBreakdown(1), '1 day');
+  assert.equal(formatDurationBreakdown(5), '5 days');
+  assert.equal(formatDurationBreakdown(7), '1 week');
+  assert.equal(formatDurationBreakdown(8), '1 week, 1 day');
+  assert.equal(formatDurationBreakdown(14), '2 weeks');
+  assert.equal(formatDurationBreakdown(30), '1 month');
+
+  const lite = autoGeneratePlanDetails(200, 1);
+  assert.equal(lite.name, 'PHANTOM Lite');
+  assert.equal(lite.currency, 'NGN');
+  assert.ok(lite.description.includes('₦200'));
+  assert.ok(lite.description.includes('1 day'));
+
+  const weekly = autoGeneratePlanDetails(1000, 7);
+  assert.equal(weekly.name, 'PHANTOM Lite');
+  assert.ok(weekly.description.includes('1 week'));
+
+  const diamond = autoGeneratePlanDetails(3000, 30);
+  assert.equal(diamond.name, 'PHANTOM Diamond');
+
+  const minimal = validatePlanInput({ price: 200, durationDays: 1 });
+  assert.equal(minimal.valid, true);
+  if (minimal.valid) {
+    assert.equal(minimal.data.currency, 'NGN');
+    assert.equal(minimal.data.name, 'PHANTOM Lite');
+    assert.equal(minimal.data.active, true);
+  }
+  assert.equal(validatePlanInput({ price: 0, durationDays: 7 }).valid, false);
+  assert.equal(validatePlanInput({ price: 500, durationDays: 0 }).valid, false);
+
+  const sorted = sortPlansLowestFirst([
+    { id: 'c', name: 'High', price: 3000, durationDays: 30, sortOrder: 1 },
+    { id: 'a', name: 'Low', price: 200, durationDays: 1, sortOrder: 99 },
+    { id: 'b', name: 'Mid', price: 1000, durationDays: 7, sortOrder: 50 },
+  ]);
+  assert.deepEqual(
+    sorted.map((p) => p.price),
+    [200, 1000, 3000]
+  );
 });

@@ -28,8 +28,10 @@ import {
   OFFICIAL_SUPPORT_WHATSAPP,
   PHANTOM_PRICING_PLANS,
   calculateNextExpiryMs,
+  formatDurationBreakdown,
   maskLicenseCode,
   normalizeLicenseCode,
+  sortPlansLowestFirst,
   validateBankDetailsInput,
   validateLicenseCodeFormat,
   validatePaymentSubmissionInput,
@@ -338,25 +340,27 @@ export async function getPlans(includeInactive = false): Promise<{
   const db = getAdminFirestore();
   if (!db) {
     return {
-      plans: PHANTOM_PRICING_PLANS,
+      plans: sortPlansLowestFirst(PHANTOM_PRICING_PLANS),
       source: 'base_templates',
       adminConfigured: false,
     };
   }
 
-  const snap = await db.collection('subscriptionPlans').orderBy('sortOrder', 'asc').get();
+  const snap = await db.collection('subscriptionPlans').get();
   if (snap.empty) {
     return {
-      plans: PHANTOM_PRICING_PLANS,
+      plans: sortPlansLowestFirst(PHANTOM_PRICING_PLANS),
       source: 'base_templates',
       adminConfigured: true,
     };
   }
 
-  const mapped = snap.docs
-    .map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>))
-    // Lifetime / Unlimited is strictly admin-only and never exposed in the public plan catalog
-    .filter((p) => p.id !== LIFETIME_PLAN_ID);
+  const mapped = sortPlansLowestFirst(
+    snap.docs
+      .map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>))
+      // Lifetime / Unlimited is strictly admin-only and never exposed in the public plan catalog
+      .filter((p) => p.id !== LIFETIME_PLAN_ID)
+  );
   return {
     plans: includeInactive ? mapped : mapped.filter((p) => p.active),
     source: 'firestore',
@@ -1116,7 +1120,7 @@ export async function upsertPlanByAdmin(
   await appendAuditLog(db, {
     action: 'plan_updated',
     actorUid: adminUser.uid,
-    note: `Saved plan ${plan.name} (${plan.durationDays}d, ${plan.price ?? 'unset'} ${plan.currency}).`,
+    note: `Saved plan ${plan.name} (${formatDurationBreakdown(plan.durationDays)}, ₦${plan.price ?? 'unset'}).`,
   });
   const saved = await planRef.get();
   return mapPlanDoc(saved.id, saved.data() as Record<string, unknown>);

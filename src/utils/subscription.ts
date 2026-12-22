@@ -380,11 +380,120 @@ export function isPaymentWindowExpired(windowExpiresAtIso: string | null, nowMs:
   return expMs <= nowMs;
 }
 
+export function formatDurationBreakdown(rawDays: number): string {
+  const days = Math.max(1, Math.floor(Number(rawDays) || 1));
+  if (days >= 365) {
+    const years = Math.floor(days / 365);
+    const remAfterYears = days % 365;
+    const months = Math.floor(remAfterYears / 30);
+    const remAfterMonths = remAfterYears % 30;
+    const weeks = Math.floor(remAfterMonths / 7);
+    const remDays = remAfterMonths % 7;
+    const parts: string[] = [`${years} ${years === 1 ? 'year' : 'years'}`];
+    if (months > 0) parts.push(`${months} ${months === 1 ? 'month' : 'months'}`);
+    if (weeks > 0) parts.push(`${weeks} ${weeks === 1 ? 'week' : 'weeks'}`);
+    if (remDays > 0) parts.push(`${remDays} ${remDays === 1 ? 'day' : 'days'}`);
+    return parts.slice(0, 2).join(', ');
+  }
+  if (days >= 30) {
+    const months = Math.floor(days / 30);
+    const remAfterMonths = days % 30;
+    const weeks = Math.floor(remAfterMonths / 7);
+    const remDays = remAfterMonths % 7;
+    const parts: string[] = [`${months} ${months === 1 ? 'month' : 'months'}`];
+    if (weeks > 0) parts.push(`${weeks} ${weeks === 1 ? 'week' : 'weeks'}`);
+    if (remDays > 0) parts.push(`${remDays} ${remDays === 1 ? 'day' : 'days'}`);
+    return parts.slice(0, 2).join(', ');
+  }
+  if (days >= 7) {
+    const weeks = Math.floor(days / 7);
+    const remDays = days % 7;
+    const parts: string[] = [`${weeks} ${weeks === 1 ? 'week' : 'weeks'}`];
+    if (remDays > 0) parts.push(`${remDays} ${remDays === 1 ? 'day' : 'days'}`);
+    return parts.join(', ');
+  }
+  return `${days} ${days === 1 ? 'day' : 'days'}`;
+}
+
+export function autoGeneratePlanName(durationDays: number): string {
+  const days = Math.max(1, Math.floor(Number(durationDays) || 1));
+  if (days <= 7) return 'PHANTOM Lite';
+  if (days <= 14) return 'PHANTOM Plus';
+  if (days <= 29) return 'PHANTOM Pro';
+  if (days <= 89) return 'PHANTOM Diamond';
+  if (days <= 179) return 'PHANTOM Elite';
+  if (days <= 364) return 'PHANTOM Obsidian';
+  return 'PHANTOM Sovereign';
+}
+
+export function autoGeneratePlanDetails(
+  price: number,
+  durationDays: number
+): {
+  name: string;
+  currency: 'NGN';
+  durationLabel: string;
+  description: string;
+  features: string[];
+} {
+  const cleanPrice = Math.max(1, Math.round(Number(price) || 0));
+  const days = Math.max(1, Math.floor(Number(durationDays) || 1));
+  const name = autoGeneratePlanName(days);
+  const durationLabel = formatDurationBreakdown(days);
+  const priceLabel = `₦${cleanPrice.toLocaleString('en-US')}`;
+  const daysSuffix = days >= 7 ? ` (${days} days)` : '';
+  const description = `${priceLabel} PHANTOM license for ${durationLabel}${daysSuffix} — full WhatsApp bot automation, security shields, auto-reply, and View-Once vault.`;
+  const features =
+    days <= 7
+      ? ['All bot commands', 'Anti-protections & Vault']
+      : days <= 29
+      ? ['All bot commands', 'Anti-protections & Cloud backup']
+      : days <= 179
+      ? ['All bot commands', 'Status Scheduler & Cloud backup']
+      : ['All bot commands', 'Priority reconnect & full upgrades'];
+  return { name, currency: 'NGN', durationLabel, description, features };
+}
+
+export function buildAutoPlanId(price: number, durationDays: number): string {
+  const cleanPrice = Math.max(1, Math.round(Number(price) || 0));
+  const days = Math.max(1, Math.floor(Number(durationDays) || 1));
+  return `plan_${days}d_${cleanPrice}`;
+}
+
+export function sortPlansLowestFirst<
+  T extends Pick<SubscriptionPlan, 'id' | 'price' | 'durationDays' | 'sortOrder' | 'name'>
+>(plans: readonly T[]): T[] {
+  return [...plans].sort((a, b) => {
+    const aLifetime = a.id === LIFETIME_PLAN_ID ? 1 : 0;
+    const bLifetime = b.id === LIFETIME_PLAN_ID ? 1 : 0;
+    if (aLifetime !== bLifetime) return aLifetime - bLifetime;
+
+    const aPrice =
+      typeof a.price === 'number' && Number.isFinite(a.price) && a.price > 0
+        ? a.price
+        : Number.POSITIVE_INFINITY;
+    const bPrice =
+      typeof b.price === 'number' && Number.isFinite(b.price) && b.price > 0
+        ? b.price
+        : Number.POSITIVE_INFINITY;
+    if (aPrice !== bPrice) return aPrice - bPrice;
+
+    if (a.durationDays !== b.durationDays) return a.durationDays - b.durationDays;
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 export function formatPlanPrice(plan: Pick<SubscriptionPlan, 'price' | 'currency'>): string {
   if (typeof plan.price !== 'number' || !Number.isFinite(plan.price) || plan.price <= 0) {
     return 'Price not configured';
   }
   const currency = (plan.currency || 'NGN').toUpperCase();
+  if (currency === 'NGN') {
+    return `₦${plan.price.toLocaleString('en-US', {
+      maximumFractionDigits: Number.isInteger(plan.price) ? 0 : 2,
+    })}`;
+  }
   try {
     return new Intl.NumberFormat('en-US', {
       style: 'currency',
@@ -616,50 +725,60 @@ export function validatePaymentSubmissionInput(input: PaymentSubmissionInput):
 }
 
 export interface PlanInput {
-  id: string;
-  name: string;
+  id?: string;
+  name?: string;
   price: number | null;
-  currency: string;
+  currency?: string;
   durationDays: number;
-  description: string;
-  features: string[] | string;
-  active: boolean;
+  description?: string;
+  features?: string[] | string;
+  active?: boolean;
   sortOrder?: number;
 }
 
 export function validatePlanInput(input: PlanInput):
   | { valid: true; data: Omit<SubscriptionPlan, 'updatedAt'> }
   | { valid: false; error: string } {
-  const id = String(input.id ?? '').trim();
-  if (!PLAN_ID_REGEX.test(id)) {
-    return { valid: false, error: 'Plan ID must be 2–64 alphanumeric, dash, or underscore characters.' };
-  }
-  const name = String(input.name ?? '').trim();
-  if (name.length < 2 || name.length > 80) {
-    return { valid: false, error: 'Plan name must be 2–80 characters.' };
-  }
   const rawPrice = input.price;
-  let price: number | null = null;
-  if (rawPrice !== null && rawPrice !== undefined && String(rawPrice).trim() !== '') {
-    const parsed = Number(rawPrice);
-    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 100_000_000) {
-      return { valid: false, error: 'Price must be greater than 0 or left blank until set.' };
-    }
-    price = Math.round(parsed * 100) / 100;
+  if (rawPrice === null || rawPrice === undefined || String(rawPrice).trim() === '') {
+    return { valid: false, error: 'Enter the amount in Naira (numbers only).' };
   }
-  const currency = String(input.currency ?? 'NGN').trim().toUpperCase().slice(0, 8) || 'NGN';
-  const durationDays = Math.floor(Number(input.durationDays));
-  if (!Number.isFinite(durationDays) || durationDays < 1 || durationDays > 3650) {
-    return { valid: false, error: 'Duration must be between 1 and 3650 days.' };
+  const parsedPrice = Number(rawPrice);
+  if (!Number.isFinite(parsedPrice) || parsedPrice <= 0 || parsedPrice > 100_000_000) {
+    return { valid: false, error: 'Amount must be a number greater than 0.' };
   }
-  const description = String(input.description ?? '').trim().slice(0, 300);
-  const features = Array.isArray(input.features)
+  const price = Math.round(parsedPrice);
+
+  const parsedDays = Number(input.durationDays);
+  if (!Number.isFinite(parsedDays) || !Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+    return { valid: false, error: 'Days must be a whole number between 1 and 3650.' };
+  }
+  const durationDays = parsedDays;
+
+  const auto = autoGeneratePlanDetails(price, durationDays);
+
+  const rawId = String(input.id ?? '').trim();
+  const id = rawId || buildAutoPlanId(price, durationDays);
+  if (!PLAN_ID_REGEX.test(id)) {
+    return { valid: false, error: 'Invalid plan ID.' };
+  }
+
+  const rawName = String(input.name ?? '').trim();
+  const name = rawName.length >= 2 ? rawName.slice(0, 80) : auto.name;
+
+  const currency = 'NGN';
+  const rawDesc = String(input.description ?? '').trim();
+  const description = rawDesc ? rawDesc.slice(0, 300) : auto.description;
+
+  const parsedFeatures = Array.isArray(input.features)
     ? input.features.map((f) => String(f).trim()).filter(Boolean).slice(0, 15)
     : String(input.features ?? '')
         .split(/[\n,]/)
         .map((f) => f.trim())
         .filter(Boolean)
         .slice(0, 15);
+  const features = parsedFeatures.length > 0 ? parsedFeatures : auto.features;
+
   return {
     valid: true,
     data: {
@@ -670,8 +789,8 @@ export function validatePlanInput(input: PlanInput):
       durationDays,
       description,
       features,
-      active: Boolean(input.active),
-      sortOrder: Math.max(0, Math.floor(Number(input.sortOrder) || 0)),
+      active: input.active === undefined ? true : Boolean(input.active),
+      sortOrder: Math.max(0, Math.floor(Number(input.sortOrder) || price)),
     },
   };
 }

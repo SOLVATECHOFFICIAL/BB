@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,7 +8,12 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { PhantomLogo } from './PhantomBrand';
+import { PhantomAiFloat } from './PhantomAiFloat';
 import { useAuth } from '../contexts/AuthContext';
+import {
+  type PhantomAiAuthAction,
+  type PhantomAiAuthStageContext,
+} from '../utils/phantomAi';
 import { showErrorPopup } from '../utils/errorPopup';
 
 export function EmailVerificationScreen() {
@@ -18,9 +23,11 @@ export function EmailVerificationScreen() {
   const [cooldown, setCooldown] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [lastAiError, setLastAiError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!error) return;
+    setLastAiError(error);
     showErrorPopup(error, 'Verification Error');
     setError(null);
   }, [error]);
@@ -33,8 +40,9 @@ export function EmailVerificationScreen() {
     return () => window.clearInterval(timer);
   }, [cooldown]);
 
-  const handleCheck = async () => {
+  const handleCheck = useCallback(async () => {
     setError(null);
+    setLastAiError(null);
     setNotice(null);
     setChecking(true);
     try {
@@ -49,11 +57,12 @@ export function EmailVerificationScreen() {
     } finally {
       setChecking(false);
     }
-  };
+  }, [refreshVerification]);
 
-  const handleResend = async () => {
+  const handleResend = useCallback(async () => {
     if (cooldown > 0) return;
     setError(null);
+    setLastAiError(null);
     setNotice(null);
     setResending(true);
     try {
@@ -65,7 +74,28 @@ export function EmailVerificationScreen() {
     } finally {
       setResending(false);
     }
-  };
+  }, [cooldown, resendVerification]);
+
+  const handleAiAuthAction = useCallback(
+    (action: PhantomAiAuthAction) => {
+      if (action === 'resend_verification') void handleResend();
+      else if (action === 'check_verification') void handleCheck();
+    },
+    [handleCheck, handleResend]
+  );
+
+  const aiAuthContext = useMemo<PhantomAiAuthStageContext>(
+    () => ({
+      stage: 'verify_email',
+      hasEmail: Boolean(user?.email),
+      emailPreview: user?.email || undefined,
+      emailVerified: Boolean(user?.emailVerified),
+      verificationNotice: notice,
+      lastError: lastAiError,
+      resendCooldownSec: cooldown,
+    }),
+    [cooldown, lastAiError, notice, user?.email, user?.emailVerified]
+  );
 
   return (
     <div className="min-h-screen w-full bg-[#0A0A0F] text-zinc-100 flex items-center justify-center px-4 py-10">
@@ -145,6 +175,15 @@ export function EmailVerificationScreen() {
           </button>
         </div>
       </div>
+
+      {/* Verification-stage PHANTOM Customer Support */}
+      <PhantomAiFloat
+        mode="guest"
+        activeTab="pair"
+        authContext={aiAuthContext}
+        statusBanner={lastAiError || 'Waiting for email verification'}
+        onAuthAction={handleAiAuthAction}
+      />
     </div>
   );
 }

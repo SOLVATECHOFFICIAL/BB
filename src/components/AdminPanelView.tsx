@@ -36,7 +36,10 @@ import {
   LIFETIME_PLAN_NAME,
   OFFICIAL_SUPPORT_WHATSAPP,
   PHANTOM_PRICING_PLANS,
+  autoGeneratePlanDetails,
+  formatDurationBreakdown,
   formatPlanPrice,
+  sortPlansLowestFirst,
   type BankPaymentDetails,
   type LicenseCodeRecord,
   type PaymentAuditEntry,
@@ -327,15 +330,11 @@ export function AdminPanelView({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [processingId, setProcessingId] = useState<string | null>(null);
 
-  // Plans & Bank state
+  // Plans & Bank state (ultra-simple Naira amount + days with auto naming & description)
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [editingPlanId, setEditingPlanId] = useState('');
-  const [planName, setPlanName] = useState('');
   const [planPrice, setPlanPrice] = useState('');
-  const [planCurrency, setPlanCurrency] = useState('NGN');
-  const [planDuration, setPlanDuration] = useState('30');
-  const [planDescription, setPlanDescription] = useState('');
-  const [planFeatures, setPlanFeatures] = useState('');
+  const [planDuration, setPlanDuration] = useState('');
   const [planActive, setPlanActive] = useState(true);
   const [savingPlan, setSavingPlan] = useState(false);
 
@@ -451,10 +450,11 @@ export function AdminPanelView({
           setCleanupPreview(cData);
         }
 
-        const resolvedPlans =
+        const resolvedPlans = sortPlansLowestFirst(
           Array.isArray(plansData.plans) && plansData.plans.length > 0
             ? plansData.plans
-            : PHANTOM_PRICING_PLANS;
+            : PHANTOM_PRICING_PLANS
+        );
 
         setCounts(overview.counts);
         setPayments(overview.payments || []);
@@ -490,14 +490,32 @@ export function AdminPanelView({
     void loadAdminData(false);
   }, [loadAdminData]);
 
-  // Preset plans for code generation (always includes official 8 Naira plans + any admin custom ones)
+  // Live preview of auto-generated Naira plan name, week/day breakdown, and description
+  const autoPlanPreview = useMemo(() => {
+    const numPrice = Number(planPrice);
+    const numDays = Number(planDuration);
+    if (
+      !planPrice.trim() ||
+      !planDuration.trim() ||
+      !Number.isFinite(numPrice) ||
+      numPrice <= 0 ||
+      !Number.isInteger(numDays) ||
+      numDays < 1 ||
+      numDays > 3650
+    ) {
+      return null;
+    }
+    return autoGeneratePlanDetails(numPrice, numDays);
+  }, [planDuration, planPrice]);
+
+  // Preset plans for code generation (always sorted lowest price first)
   const licensePlanOptions = useMemo(() => {
     const byId = new Map<string, SubscriptionPlan>();
     for (const p of PHANTOM_PRICING_PLANS) byId.set(p.id, p);
     for (const p of plans) {
       if (p.id !== LIFETIME_PLAN_ID) byId.set(p.id, p);
     }
-    return Array.from(byId.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+    return sortPlansLowestFirst(Array.from(byId.values()));
   }, [plans]);
 
   const pendingOrdersCount = useMemo(
@@ -800,40 +818,63 @@ export function AdminPanelView({
 
   const handleEditPlan = (plan: SubscriptionPlan) => {
     setEditingPlanId(plan.id);
-    setPlanName(plan.name);
-    setPlanPrice(plan.price !== null ? String(plan.price) : '');
-    setPlanCurrency(plan.currency || 'NGN');
+    setPlanPrice(plan.price !== null ? String(Math.round(plan.price)) : '');
     setPlanDuration(String(plan.durationDays));
-    setPlanDescription(plan.description || '');
-    setPlanFeatures(plan.features.join(', '));
     setPlanActive(plan.active);
+  };
+
+  const handleResetPlanForm = () => {
+    setEditingPlanId('');
+    setPlanPrice('');
+    setPlanDuration('');
+    setPlanActive(true);
   };
 
   const handleSavePlan = async (event: React.FormEvent) => {
     event.preventDefault();
+    const numericPrice = Number(planPrice.trim());
+    const numericDays = Number(planDuration.trim());
+    if (!Number.isFinite(numericPrice) || numericPrice <= 0) {
+      setNotice({ tone: 'error', text: 'Enter the amount in Naira using numbers only.' });
+      return;
+    }
+    if (!Number.isInteger(numericDays) || numericDays < 1 || numericDays > 3650) {
+      setNotice({ tone: 'error', text: 'Enter days as a whole number between 1 and 3650.' });
+      return;
+    }
+    const auto = autoGeneratePlanDetails(numericPrice, numericDays);
+
     setSavingPlan(true);
     setNotice(null);
     try {
+      const payload: Record<string, unknown> = {
+        price: Math.round(numericPrice),
+        currency: 'NGN',
+        durationDays: numericDays,
+        name: auto.name,
+        description: auto.description,
+        features: auto.features,
+        active: planActive,
+        sortOrder: Math.round(numericPrice),
+      };
+      if (editingPlanId.trim()) {
+        payload.id = editingPlanId.trim();
+      }
       const res = await authFetch('/api/admin/plans', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: editingPlanId.trim(),
-          name: planName.trim(),
-          price: planPrice.trim() === '' ? null : Number(planPrice),
-          currency: planCurrency.trim() || 'NGN',
-          durationDays: Number(planDuration),
-          description: planDescription.trim(),
-          features: planFeatures,
-          active: planActive,
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
         setNotice({ tone: 'error', text: data.error || 'Could not save plan.' });
         return;
       }
-      setNotice({ tone: 'ok', text: `Saved plan "${data.plan.name}".` });
+      setNotice({
+        tone: 'ok',
+        text: `Saved ${data.plan.name} — ₦${Number(data.plan.price).toLocaleString('en-US')} for ${formatDurationBreakdown(data.plan.durationDays)}.`,
+      });
+      handleResetPlanForm();
       await loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while saving plan.' });
@@ -2309,26 +2350,38 @@ export function AdminPanelView({
       {section === 'plans' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4">
-            <h2 className="text-base font-semibold text-white">Customer Plans</h2>
+            <div>
+              <h2 className="text-base font-semibold text-white">Customer Plans (Lowest First)</h2>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                All plans are in Naira (₦) and automatically sorted from lowest amount to highest.
+              </p>
+            </div>
             <div className="space-y-2 max-h-[380px] overflow-y-auto terminal-scroll pr-1">
-              {plans.map((p) => (
+              {sortPlansLowestFirst(plans).map((p) => (
                 <div
                   key={p.id}
                   className="rounded-xl bg-[#181824] border border-zinc-800 p-3 flex items-center justify-between gap-3"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 space-y-0.5">
                     <p className="text-sm font-semibold text-white truncate">
                       {p.name}{' '}
                       <span className="text-xs font-normal text-zinc-400">
-                        ({p.durationDays}d · {p.active ? 'active' : 'hidden'})
+                        · {formatDurationBreakdown(p.durationDays)}
+                        {p.durationDays >= 7 ? ` (${p.durationDays}d)` : ''}
+                        {!p.active ? ' · hidden' : ''}
                       </span>
                     </p>
-                    <p className="text-xs text-[#A78BFA] tabular-nums">{formatPlanPrice(p)}</p>
+                    <p className="text-xs font-semibold text-[#A78BFA] tabular-nums">
+                      {formatPlanPrice(p)}
+                    </p>
+                    {p.description && (
+                      <p className="text-[11px] text-zinc-500 line-clamp-2">{p.description}</p>
+                    )}
                   </div>
                   <button
                     type="button"
                     onClick={() => handleEditPlan(p)}
-                    className="min-h-[34px] px-3 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD]"
+                    className="shrink-0 min-h-[34px] px-3 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-xs font-medium text-[#C4B5FD] cursor-pointer"
                   >
                     Edit
                   </button>
@@ -2338,69 +2391,69 @@ export function AdminPanelView({
 
             <form
               onSubmit={(e) => void handleSavePlan(e)}
-              className="space-y-3 pt-3 border-t border-zinc-800"
+              className="space-y-3 pt-4 border-t border-zinc-800"
             >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  {editingPlanId ? 'Update Licence Fee' : 'Add Licence Fee'}
+                </h3>
+                {editingPlanId && (
+                  <button
+                    type="button"
+                    onClick={handleResetPlanForm}
+                    className="text-xs text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    + Add New Instead
+                  </button>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  value={editingPlanId}
-                  onChange={(e) => setEditingPlanId(e.target.value)}
-                  placeholder="Plan ID (e.g. plan_1d)"
-                  required
-                  className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-                />
-                <input
-                  type="text"
-                  value={planName}
-                  onChange={(e) => setPlanName(e.target.value)}
-                  placeholder="Plan name"
-                  required
-                  className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-                />
-                <input
-                  type="number"
-                  min="0.01"
-                  step="0.01"
-                  value={planPrice}
-                  onChange={(e) => setPlanPrice(e.target.value)}
-                  placeholder="Price in NGN"
-                  className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white tabular-nums"
-                />
-                <div className="grid grid-cols-2 gap-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Amount (₦ Naira — numbers only)</span>
                   <input
                     type="text"
-                    value={planCurrency}
-                    onChange={(e) => setPlanCurrency(e.target.value.toUpperCase())}
-                    placeholder="NGN"
-                    maxLength={8}
-                    className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white uppercase"
-                  />
-                  <input
-                    type="number"
-                    min="1"
-                    max="3650"
-                    value={planDuration}
-                    onChange={(e) => setPlanDuration(e.target.value)}
-                    placeholder="Days"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={planPrice}
+                    onChange={(e) => setPlanPrice(e.target.value.replace(/\D+/g, ''))}
+                    placeholder="e.g. 200"
                     required
-                    className="min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white tabular-nums"
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white tabular-nums"
                   />
-                </div>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] text-zinc-400">Days (numbers only)</span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={planDuration}
+                    onChange={(e) => setPlanDuration(e.target.value.replace(/\D+/g, ''))}
+                    placeholder="e.g. 1, 7, 8, 30"
+                    required
+                    className="w-full min-h-[42px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-sm text-white tabular-nums"
+                  />
+                </label>
               </div>
-              <input
-                type="text"
-                value={planDescription}
-                onChange={(e) => setPlanDescription(e.target.value)}
-                placeholder="Short description"
-                className="w-full min-h-[40px] px-3 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-              />
-              <textarea
-                rows={2}
-                value={planFeatures}
-                onChange={(e) => setPlanFeatures(e.target.value)}
-                placeholder="Features separated by commas"
-                className="w-full px-3 py-2 rounded-xl bg-[#0D0D14] border border-zinc-800 text-xs text-white"
-              />
+
+              {autoPlanPreview && (
+                <div className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 p-3 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      {autoPlanPreview.name}
+                    </span>
+                    <span className="text-[11px] font-medium text-[#C4B5FD] tabular-nums">
+                      ₦{Number(planPrice).toLocaleString('en-US')} · {autoPlanPreview.durationLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-zinc-300 leading-relaxed">
+                    {autoPlanPreview.description}
+                  </p>
+                </div>
+              )}
+
               <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
                 <input
                   type="checkbox"
@@ -2408,15 +2461,16 @@ export function AdminPanelView({
                   onChange={(e) => setPlanActive(e.target.checked)}
                   className="accent-[#8B5CF6]"
                 />
-                Active (visible to customers)
+                Visible to customers
               </label>
+
               <div>
                 <button
                   type="submit"
                   disabled={savingPlan}
-                  className="min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold"
+                  className="min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                 >
-                  {savingPlan ? 'Saving Plan...' : 'Save Plan'}
+                  {savingPlan ? 'Saving...' : editingPlanId ? 'Update Licence' : 'Save Licence'}
                 </button>
               </div>
             </form>
