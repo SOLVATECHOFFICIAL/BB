@@ -18,6 +18,7 @@ import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { ModalPortal } from './components/ModalPortal';
 import { PhantomLogo } from './components/PhantomBrand';
+import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { useAuth } from './contexts/AuthContext';
 import { useSeason } from './context/SeasonContext';
@@ -3017,6 +3018,15 @@ export default function App() {
       <InstallPromptBanner
         forceVisible={showInstallPromptManual}
         onForceClose={() => setShowInstallPromptManual(false)}
+      />
+
+      {/* Draggable Session-Only PHANTOM AI Customer Care & Account Control */}
+      <PhantomAiFloat
+        activeTab={activeTab}
+        apiFetch={apiFetch}
+        onNavigateTab={handleNavigateTab}
+        onRefreshWhatsappState={handleRefreshStatus}
+        onRefreshSubscription={fetchSubscriptionSummary}
       />
 
       {/* Fixed 6-Tab Bottom Navigation Bar (Mobile & Tablet) */}

@@ -3,7 +3,7 @@ import { PHANTOM_BRAND } from '../src/utils/branding.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 
-function getGeminiClient(): GoogleGenAI {
+export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error(

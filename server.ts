@@ -98,6 +98,8 @@ import { getStorageConfigStatus, getStorageMetrics } from './server/r2StoragePro
 import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
+import { runPhantomSupportAssistant } from './server/phantomAiAssistant.ts';
+import { sanitizeNavigateTab } from './src/utils/phantomAi.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -815,6 +817,54 @@ async function bootstrap() {
       });
     } catch (err) {
       sendKnownError(res, err, 'Failed to check code generation eligibility.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  // --- Session-Only PHANTOM AI Customer Care & Full Personal Account Control ---
+  // Intentionally available to ALL verified users (even expired/pending/suspended)
+  // so customer care always works. Zero AI conversation data is stored on server or Firebase.
+  const aiSupportRateMap = new Map<string, number[]>();
+  const AI_RATE_WINDOW_MS = 60_000;
+  const AI_RATE_MAX_REQUESTS = 20;
+
+  app.post('/api/ai/support-chat', requireVerifiedUser, async (req, res) => {
+    try {
+      const uid = req.authUser!.uid;
+      const nowMs = Date.now();
+      const recent = (aiSupportRateMap.get(uid) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
+      if (recent.length >= AI_RATE_MAX_REQUESTS) {
+        res.status(429).json({
+          error: 'Too many messages sent quickly. Please wait a moment and try again.',
+          code: 'AI_RATE_LIMITED',
+        });
+        return;
+      }
+      recent.push(nowMs);
+      aiSupportRateMap.set(uid, recent);
+
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      if (!rawMessage) {
+        res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
+        return;
+      }
+
+      const currentTab = sanitizeNavigateTab(req.body?.currentTab) ?? undefined;
+      const result = await runPhantomSupportAssistant({
+        user: req.authUser!,
+        message: rawMessage,
+        history: req.body?.history,
+        currentTab,
+        sessionManager,
+        sessionHooks,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'PHANTOM AI encountered an error.';
+      if (/GEMINI_API_KEY/i.test(msg)) {
+        res.status(503).json({ error: msg, code: 'AI_NOT_CONFIGURED' });
+        return;
+      }
+      sendKnownError(res, err, 'PHANTOM AI encountered an error. Please try again.', 'AI_ERROR');
     }
   });
 
