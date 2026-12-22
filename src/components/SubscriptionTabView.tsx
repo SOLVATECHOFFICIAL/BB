@@ -765,7 +765,7 @@ export function SubscriptionTabView({
             )}
           </div>
           <span className="text-xs text-zinc-400">
-            Tap any box to open the 5-minute payment account
+            The longer you buy, the cheaper per day · tap any box to pay
           </span>
         </div>
 
@@ -825,6 +825,11 @@ export function SubscriptionTabView({
                 ) : (
                   <p className="text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight">
                     {isCreating ? 'Opening...' : finalPriceLabel}
+                  </p>
+                )}
+                {!isCreating && typeof plan.price === 'number' && plan.price > 0 && plan.durationDays > 1 && (
+                  <p className="text-[10px] text-emerald-300/80 tabular-nums mt-0.5">
+                    ~₦{Math.round((pricing.hasDiscount ? pricing.finalPrice : plan.price) / plan.durationDays).toLocaleString('en-US')}/day
                   </p>
                 )}
               </button>

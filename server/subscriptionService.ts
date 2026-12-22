@@ -1126,6 +1126,53 @@ export async function upsertPlanByAdmin(
   return mapPlanDoc(saved.id, saved.data() as Record<string, unknown>);
 }
 
+/**
+ * Replaces all non-lifetime subscription plans in Firestore with the 11 official
+ * default PHANTOM Naira tiers ("The longer, the cheaper!") using auto-generated names.
+ * Preserves any admin-only LIFETIME_PLAN_ID record.
+ */
+export async function resetPlansToDefaultByAdmin(
+  adminUser: VerifiedRequestUser
+): Promise<SubscriptionPlan[]> {
+  const db = requireDb();
+  const collectionRef = db.collection('subscriptionPlans');
+  const existingSnap = await collectionRef.get();
+  const defaultIds = new Set(PHANTOM_PRICING_PLANS.map((p) => p.id));
+
+  const batch = db.batch();
+  for (const doc of existingSnap.docs) {
+    if (doc.id === LIFETIME_PLAN_ID) continue;
+    if (!defaultIds.has(doc.id)) {
+      batch.delete(doc.ref);
+    }
+  }
+
+  for (const plan of PHANTOM_PRICING_PLANS) {
+    batch.set(collectionRef.doc(plan.id), {
+      id: plan.id,
+      name: plan.name,
+      price: plan.price,
+      currency: plan.currency,
+      durationDays: plan.durationDays,
+      description: plan.description,
+      features: plan.features,
+      active: true,
+      sortOrder: plan.sortOrder,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+  }
+
+  await batch.commit();
+  await appendAuditLog(db, {
+    action: 'plan_updated',
+    actorUid: adminUser.uid,
+    note: `Reset all subscription prices to the ${PHANTOM_PRICING_PLANS.length} default PHANTOM tiers.`,
+  });
+
+  const refreshed = await getPlans(true);
+  return refreshed.plans;
+}
+
 export async function updateBankDetailsByAdmin(
   adminUser: VerifiedRequestUser,
   input: Partial<BankPaymentDetails>

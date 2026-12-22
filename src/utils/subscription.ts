@@ -230,107 +230,40 @@ export const LIFETIME_PLAN_ID = 'lifetime_unlimited';
 export const LIFETIME_PLAN_NAME = 'Unlimited (Lifetime)';
 
 /**
- * Official customer-facing compact PHANTOM Naira pricing plans.
+ * Official default PHANTOM Naira pricing plans ("The longer, the cheaper!").
  * Unlimited / Lifetime is intentionally excluded — admins generate it privately.
+ * Names, descriptions, and features use autoGeneratePlanDetails so defaults stay
+ * 100% consistent whenever an admin edits or adds another licence.
  */
-export const PHANTOM_PRICING_PLANS: SubscriptionPlan[] = [
-  {
-    id: 'plan_1d',
-    name: '1 Day',
-    price: 200,
-    currency: 'NGN',
-    durationDays: 1,
-    description: '24-hour full PHANTOM bot access',
-    features: ['All bot commands', 'Anti-protections & Vault'],
-    active: true,
-    sortOrder: 1,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_3d',
-    name: '3 Days',
-    price: 500,
-    currency: 'NGN',
-    durationDays: 3,
-    description: '3-day full PHANTOM bot access',
-    features: ['All bot commands', 'Anti-protections & Vault'],
-    active: true,
-    sortOrder: 2,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_7d',
-    name: '1 Week',
-    price: 1000,
-    currency: 'NGN',
-    durationDays: 7,
-    description: '7-day full PHANTOM bot access',
-    features: ['All bot commands', 'Cloud R2 backup'],
-    active: true,
-    sortOrder: 3,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_14d',
-    name: '2 Weeks',
-    price: 1500,
-    currency: 'NGN',
-    durationDays: 14,
-    description: '14-day full PHANTOM bot access',
-    features: ['All bot commands', 'Cloud R2 backup'],
-    active: true,
-    sortOrder: 4,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_30d',
-    name: '1 Month',
-    price: 3000,
-    currency: 'NGN',
-    durationDays: 30,
-    description: '30-day full PHANTOM bot access',
-    features: ['All bot commands', 'Status Scheduler & AI'],
-    active: true,
-    sortOrder: 5,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_60d',
-    name: '2 Months',
-    price: 5000,
-    currency: 'NGN',
-    durationDays: 60,
-    description: '60-day full PHANTOM bot access',
-    features: ['All bot commands', 'Status Scheduler & AI'],
-    active: true,
-    sortOrder: 6,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_150d',
-    name: '5 Months',
-    price: 10000,
-    currency: 'NGN',
-    durationDays: 150,
-    description: '150-day full PHANTOM bot access',
-    features: ['All bot commands', 'Priority reconnect'],
-    active: true,
-    sortOrder: 7,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_365d',
-    name: '12 Months',
-    price: 20000,
-    currency: 'NGN',
-    durationDays: 365,
-    description: 'Full year PHANTOM bot access',
-    features: ['All bot commands', 'Full year access & upgrades'],
-    active: true,
-    sortOrder: 8,
-    updatedAt: null,
-  },
+const DEFAULT_PRICE_TIERS: ReadonlyArray<{ id: string; durationDays: number; price: number }> = [
+  { id: 'plan_1d', durationDays: 1, price: 200 },
+  { id: 'plan_2d', durationDays: 2, price: 350 },
+  { id: 'plan_3d', durationDays: 3, price: 500 },
+  { id: 'plan_5d', durationDays: 5, price: 750 },
+  { id: 'plan_7d', durationDays: 7, price: 1000 },
+  { id: 'plan_10d', durationDays: 10, price: 1350 },
+  { id: 'plan_14d', durationDays: 14, price: 1800 },
+  { id: 'plan_21d', durationDays: 21, price: 2400 },
+  { id: 'plan_30d', durationDays: 30, price: 3200 },
+  { id: 'plan_45d', durationDays: 45, price: 4500 },
+  { id: 'plan_60d', durationDays: 60, price: 5500 },
 ];
+
+export const PHANTOM_PRICING_PLANS: SubscriptionPlan[] = DEFAULT_PRICE_TIERS.map((tier) => {
+  const auto = autoGeneratePlanDetails(tier.price, tier.durationDays);
+  return {
+    id: tier.id,
+    name: auto.name,
+    price: tier.price,
+    currency: auto.currency,
+    durationDays: tier.durationDays,
+    description: auto.description,
+    features: auto.features,
+    active: true,
+    sortOrder: tier.price,
+    updatedAt: null,
+  };
+});
 
 export const EMPTY_BANK_DETAILS: BankPaymentDetails = {
   configured: false,

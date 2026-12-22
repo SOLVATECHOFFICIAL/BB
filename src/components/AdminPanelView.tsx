@@ -337,6 +337,8 @@ export function AdminPanelView({
   const [planDuration, setPlanDuration] = useState('');
   const [planActive, setPlanActive] = useState(true);
   const [savingPlan, setSavingPlan] = useState(false);
+  const [showResetDefaults, setShowResetDefaults] = useState(false);
+  const [resettingPlans, setResettingPlans] = useState(false);
 
   const [bankForm, setBankForm] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
   const [savingBank, setSavingBank] = useState(false);
@@ -880,6 +882,32 @@ export function AdminPanelView({
       setNotice({ tone: 'error', text: 'Network error while saving plan.' });
     } finally {
       setSavingPlan(false);
+    }
+  };
+
+  const handleResetPlansToDefault = async () => {
+    setResettingPlans(true);
+    setNotice(null);
+    try {
+      const res = await authFetch('/api/admin/plans/reset', {
+        method: 'POST',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not reset prices to default.' });
+        return;
+      }
+      setShowResetDefaults(false);
+      handleResetPlanForm();
+      setNotice({
+        tone: 'ok',
+        text: 'All prices have been reset to the 11 default PHANTOM tiers and published to customers.',
+      });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while resetting prices.' });
+    } finally {
+      setResettingPlans(false);
     }
   };
 
@@ -2474,6 +2502,47 @@ export function AdminPanelView({
                 </button>
               </div>
             </form>
+
+            {/* Discreet tucked-away default price reset utility */}
+            <div className="pt-3 border-t border-zinc-800/70">
+              {!showResetDefaults ? (
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    data-testid="toggle-reset-prices-btn"
+                    onClick={() => setShowResetDefaults(true)}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-300 underline decoration-zinc-700 underline-offset-2 transition-colors cursor-pointer"
+                  >
+                    Reset price
+                  </button>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#181824] border border-zinc-700/80 p-3 space-y-2.5">
+                  <p className="text-[11px] text-zinc-300 leading-relaxed">
+                    Restore all prices back to the 11 saved default PHANTOM tiers (1 Day ₦200 up to 2 Months ₦5,500) and distribute them to all users? You can still edit or add custom licences anytime after.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="confirm-reset-prices-btn"
+                      disabled={resettingPlans}
+                      onClick={() => void handleResetPlansToDefault()}
+                      className="min-h-[34px] px-3.5 rounded-lg bg-amber-600/90 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {resettingPlans ? 'Resetting...' : 'Confirm Reset to Default'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={resettingPlans}
+                      onClick={() => setShowResetDefaults(false)}
+                      className="min-h-[34px] px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </section>
 
           <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4 h-fit">

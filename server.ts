@@ -35,6 +35,7 @@ import {
   invalidatePaidAccessCache,
   redeemLicenseCode,
   rejectPaymentByAdmin,
+  resetPlansToDefaultByAdmin,
   revokeAllLicensesForUserByAdmin,
   revokeLicenseCodeByAdmin,
   runCachedSubscriptionExpirySweep,
@@ -1145,6 +1146,15 @@ async function bootstrap() {
       res.status(201).json({ plan });
     } catch (err) {
       sendKnownError(res, err, 'Failed to create subscription plan.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  app.post('/api/admin/plans/reset', async (req, res) => {
+    try {
+      const plans = await resetPlansToDefaultByAdmin(req.authUser!);
+      res.json({ plans });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to reset subscription prices.', 'SUBSCRIPTION_ERROR');
     }
   });
 
