@@ -170,8 +170,9 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'groups' ||
     value === 'pair' ||
     value === 'notifications' ||
-    value === 'settings' ||
     value === 'automation' ||
+    value === 'autoreply' ||
+    value === 'settings' ||
     value === 'security' ||
     value === 'vault' ||
     value === 'channel_check' ||
@@ -2607,12 +2608,21 @@ export default function App() {
             />
           )}
 
-          {(activeTab === 'automation' || activeTab === 'security') && (
+          {(activeTab === 'automation' ||
+            activeTab === 'security' ||
+            activeTab === 'autoreply') && (
             <AutomationTabView
               key={activeTab}
-              section={activeTab === 'security' ? 'security' : 'automation'}
+              section={
+                activeTab === 'security'
+                  ? 'security'
+                  : activeTab === 'autoreply'
+                  ? 'autoreply'
+                  : 'automation'
+              }
               connected={isReallyConnected}
               totalGroups={whatsappState.groups.length}
+              allGroupJids={whatsappState.groups.map((g) => g.jid)}
               antiDeleteGroupCount={antiDeleteGroupCount}
               antiEditGroupCount={antiEditGroupCount}
               greetingEnabledGroupCount={
@@ -2631,6 +2641,9 @@ export default function App() {
               statusHiddenState={whatsappState.statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE}
               channels={whatsappState.channels ?? []}
               channelsLoading={Boolean(whatsappState.channelsLoading)}
+              channelsLastError={whatsappState.channelsLastError ?? null}
+              channelsLastUpdatedAt={whatsappState.channelsLastUpdatedAt ?? null}
+              vivAutoSendToDm={whatsappState.vivAutoSendToDm !== false}
               autoReactConfig={whatsappState.autoReactConfig}
               channelAutoReactConfig={
                 whatsappState.channelAutoReactConfig ?? DEFAULT_CHANNEL_AUTO_REACT_CONFIG
@@ -2652,12 +2665,17 @@ export default function App() {
               sendStatusLogs={whatsappState.sendStatusLogs}
               stickerLogs={whatsappState.stickerLogs}
               tagAllLogs={whatsappState.tagAllLogs}
+              onToggleVivAutoSend={handleToggleVivAutoSend}
               onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
               onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
               onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
               onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
               onUpdateAutoReactGlobal={handleUpdateAutoReactGlobal}
+              onUpdateAutoReactEmojis={handleUpdateEmojis}
+              onBulkUpdateGroups={handleBulkUpdateGroups}
+              onBulkUpdateAntiDeleteGroups={handleBulkUpdateAntiDeleteGroups}
+              onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
               onUpdateChannelAutoReact={handleUpdateChannelAutoReact}
               onUpdateChannelAutoReactChannel={handleUpdateChannelAutoReactChannel}
               onBulkUpdateChannelAutoReact={handleBulkUpdateChannelAutoReact}
@@ -2680,6 +2698,7 @@ export default function App() {
               onTriggerScheduledStatusNow={handleTriggerScheduledStatusNow}
               onCancelScheduledStatus={handleCancelScheduledStatus}
               onDeleteScheduledStatus={handleDeleteScheduledStatus}
+              onOpenAutoReplyTab={() => setActiveTab('autoreply')}
             />
           )}
 
@@ -2852,7 +2871,7 @@ export default function App() {
         onForceClose={() => setShowInstallPromptManual(false)}
       />
 
-      {/* Fixed 4-Tab Bottom Navigation Bar (Mobile & Tablet) */}
+      {/* Fixed 6-Tab Bottom Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar
         activeTab={activeTab}
         onChangeTab={setActiveTab}

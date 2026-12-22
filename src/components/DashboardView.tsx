@@ -1,6 +1,5 @@
 import {
   ArrowUpRight,
-  Eye,
   FolderLock,
   Link2,
   RefreshCw,
@@ -42,10 +41,8 @@ export function DashboardView({
   onRefreshStatus,
   onUpdateBot,
   onNavigateTab,
-  onToggleVivAutoSend,
   onSkipCommunityJoin,
 }: DashboardViewProps) {
-  const vivAutoSendEnabled = state.vivAutoSendToDm !== false;
   const connection = getConnectionSummary(state, serverOnline);
   const isConnected =
     serverOnline && state.status === 'connected' && state.socketLive;
@@ -113,7 +110,7 @@ export function DashboardView({
     },
     {
       id: 'automation',
-      title: 'Automation',
+      title: 'Controls',
       detail: `${activeRules} active reply rules · ${queuedSchedules} scheduled posts.`,
       icon: SlidersHorizontal,
     },
@@ -146,56 +143,6 @@ export function DashboardView({
         status={state.communityGroupStatus}
         onSkip={onSkipCommunityJoin}
       />
-      {/* Auto-Capture View-Once Switch (directly above Pairing) */}
-      <section
-        data-testid="viv-auto-send-card"
-        className="rounded-2xl phantom-panel p-4 sm:p-5 flex items-center justify-between gap-4 border border-[#8B5CF6]/25"
-      >
-        <div className="flex items-start gap-3 min-w-0">
-          <span className="w-10 h-10 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/30 flex items-center justify-center text-[#A78BFA] shrink-0">
-            <Eye className="w-4.5 h-4.5" aria-hidden="true" />
-          </span>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-sm sm:text-base font-semibold text-white">
-                Auto-Capture View-Once
-              </h2>
-              <span
-                className={`text-[11px] font-mono font-semibold ${
-                  vivAutoSendEnabled ? 'text-emerald-400' : 'text-amber-300'
-                }`}
-              >
-                {vivAutoSendEnabled ? 'Auto-Deliver ON' : 'Manual Reveal'}
-              </span>
-            </div>
-            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
-              {vivAutoSendEnabled
-                ? 'Automatically delivers incoming View-Once photos, videos & voice notes to your WhatsApp DM.'
-                : 'Keeps incoming View-Once media ready — reply "open" whenever you want to view it.'}
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          role="switch"
-          data-testid="viv-auto-send-toggle"
-          aria-checked={vivAutoSendEnabled}
-          aria-label="Toggle Auto-Capture View-Once"
-          disabled={!onToggleVivAutoSend}
-          onClick={() => onToggleVivAutoSend?.(!vivAutoSendEnabled)}
-          className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-            vivAutoSendEnabled
-              ? 'bg-[#8B5CF6] border-[#A78BFA]/60'
-              : 'bg-zinc-800 border-zinc-700'
-          } disabled:opacity-50`}
-        >
-          <span
-            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-              vivAutoSendEnabled ? 'translate-x-6' : 'translate-x-1'
-            }`}
-          />
-        </button>
-      </section>
 
       {/* Hero Summary Card */}
       <section className="rounded-2xl phantom-panel-accent p-5 sm:p-7">

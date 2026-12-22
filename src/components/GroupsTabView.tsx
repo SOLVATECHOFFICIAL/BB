@@ -1,9 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
   AtSign,
-  ChevronDown,
   ChevronRight,
   Clock,
   Crown,
@@ -13,7 +12,6 @@ import {
   Link2,
   Lock,
   MessageSquare,
-  Plus,
   RefreshCw,
   RotateCcw,
   Search,
@@ -21,19 +19,15 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Trash2,
   User,
   UserPlus,
   Users,
-  X,
 } from 'lucide-react';
 import {
-  MAX_AUTO_REACT_EMOJIS,
   type AutoReactConfig,
   type AutoReactLogEntry,
   type AutoReactMode,
   type WhatsAppGroupSummary,
-  parseEmojiPool,
 } from '../utils/autoReact';
 import { type AntiDeleteConfig } from '../utils/antiDelete';
 import { type AntiEditConfig } from '../utils/antiEdit';
@@ -55,12 +49,6 @@ import {
 import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
 import { ToggleSwitch } from './ToggleSwitch';
 
-const STARTER_EMOJIS = [
-  '🔥', '😂', '❤️', '👍', '😍',
-  '💯', '🙌', '👏', '✨', '🤩',
-  '😎', '🥳', '💪', '🙏', '🎉',
-  '⚡', '💎', '👑', '🚀', '🤝',
-];
 
 type GroupFilter = 'all' | 'admin' | 'member' | 'active';
 type GroupSort = 'smart' | 'admin' | 'members' | 'active' | 'name';
@@ -196,33 +184,21 @@ export function GroupsTabView({
   actionError,
   onRefreshGroups,
   onFetchGroupDetails,
-  onUpdateEmojis,
   onUpdateGroup,
   onUpdateAntiDeleteGroup,
-  onBulkUpdateAntiDeleteGroups,
   onUpdateAntiEditGroup,
-  onBulkUpdateAntiEditGroups,
   onUpdateGroupGreeting,
   onUpdateGroupSecurity,
   onUpdateModerationPolicy,
   onClearGroupWarnings,
   onGoToPair,
 }: GroupsTabViewProps) {
-  const [poolOpen, setPoolOpen] = useState(false);
-  const [emojiInput, setEmojiInput] = useState('');
-  const [emojiNotice, setEmojiNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
   const [groupSort, setGroupSort] = useState<GroupSort>('smart');
   const [selectedJid, setSelectedJid] = useState<string | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
-  const [showBulk, setShowBulk] = useState(false);
-  const [bulkBusyKey, setBulkBusyKey] = useState<'antiDelete' | 'antiEdit' | null>(null);
-  const [bulkFeedback, setBulkFeedback] = useState<{
-    tone: 'success' | 'warning' | 'error';
-    text: string;
-  } | null>(null);
   const GROUPS_PAGE_SIZE = 20;
   const [visibleCount, setVisibleCount] = useState(GROUPS_PAGE_SIZE);
 
@@ -335,27 +311,6 @@ export function GroupsTabView({
     groupSecurityConfig.groups,
   ]);
 
-  const handleAddEmojis = (e: FormEvent) => {
-    e.preventDefault();
-    const incoming = parseEmojiPool(emojiInput, MAX_AUTO_REACT_EMOJIS);
-    if (incoming.length === 0) {
-      setEmojiNotice('Paste emojis first (e.g. 🔥 😂 ❤️).');
-      return;
-    }
-    const merged = parseEmojiPool([...config.emojis, ...incoming], MAX_AUTO_REACT_EMOJIS);
-    if (merged.length === config.emojis.length) {
-      setEmojiNotice(
-        config.emojis.length >= MAX_AUTO_REACT_EMOJIS
-          ? `Max ${MAX_AUTO_REACT_EMOJIS} emojis.`
-          : 'Already in pool.'
-      );
-      return;
-    }
-    onUpdateEmojis(merged);
-    setEmojiInput('');
-    setEmojiNotice(null);
-  };
-
   // Dedicated Group Details Page (NO dropdown expanding inside list!)
   if (selectedJid) {
     const baseGroup = groups.find((g) => g.jid === selectedJid);
@@ -408,8 +363,6 @@ export function GroupsTabView({
       />
     );
   }
-
-  const shownJids = sortedFilteredGroups.map((g) => g.jid);
 
   return (
     <div className="space-y-4 phantom-view-enter">
@@ -477,260 +430,34 @@ export function GroupsTabView({
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-            {(
-              [
-                { id: 'all', label: `All Groups (${groups.length})` },
-                { id: 'admin', label: `Admin (${stats.adminCount})` },
-                { id: 'member', label: `Member (${stats.memberCount})` },
-                { id: 'active', label: `Active (${stats.activeCount})` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setGroupFilter(tab.id)}
-                className={`min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-xl transition-colors whitespace-nowrap tabular-nums ${
-                  groupFilter === tab.id
-                    ? 'bg-[#8B5CF6] text-white font-semibold'
-                    : 'bg-[#12121A] text-zinc-400 border border-white/[0.08] hover:text-zinc-200'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          {shownJids.length > 0 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          {(
+            [
+              { id: 'all', label: `All Groups (${groups.length})` },
+              { id: 'admin', label: `Admin (${stats.adminCount})` },
+              { id: 'member', label: `Member (${stats.memberCount})` },
+              { id: 'active', label: `Active (${stats.activeCount})` },
+            ] as const
+          ).map((tab) => (
             <button
+              key={tab.id}
               type="button"
-              onClick={() => setShowBulk((v) => !v)}
-              className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-xl bg-[#12121A] text-zinc-300 border border-white/[0.08] hover:border-zinc-600 whitespace-nowrap shrink-0"
+              onClick={() => setGroupFilter(tab.id)}
+              className={`min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-xl transition-colors whitespace-nowrap tabular-nums ${
+                groupFilter === tab.id
+                  ? 'bg-[#8B5CF6] text-white font-semibold'
+                  : 'bg-[#12121A] text-zinc-400 border border-white/[0.08] hover:text-zinc-200'
+              }`}
             >
-              {showBulk ? 'Hide Bulk' : 'Bulk'}
+              {tab.label}
             </button>
-          )}
+          ))}
         </div>
-
-        {showBulk && shownJids.length > 0 && (() => {
-          const delOnCount = shownJids.filter((jid) => Boolean(antiDeleteConfig.groups[jid])).length;
-          const editOnCount = shownJids.filter((jid) => Boolean(antiEditConfig.groups[jid])).length;
-          const allDelOn = delOnCount === shownJids.length;
-          const allEditOn = editOnCount === shownJids.length;
-
-          const runBulk = async (
-            key: 'antiDelete' | 'antiEdit',
-            label: string,
-            nextEnabled: boolean,
-            action: () => Promise<BulkGroupUpdateOutcome> | void
-          ) => {
-            setBulkBusyKey(key);
-            setBulkFeedback(null);
-            try {
-              const outcome = await action();
-              if (!outcome) {
-                setBulkFeedback({
-                  tone: 'success',
-                  text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for ${shownJids.length} group${shownJids.length === 1 ? '' : 's'}.`,
-                });
-                return;
-              }
-              if (!outcome.ok) {
-                setBulkFeedback({
-                  tone: 'error',
-                  text: outcome.error || `Failed to update ${label} for shown groups.`,
-                });
-              } else if (outcome.failedJids.length > 0) {
-                setBulkFeedback({
-                  tone: 'warning',
-                  text:
-                    outcome.warning ||
-                    `${label}: ${outcome.updated}/${outcome.requested} synced (${outcome.failedJids.length} failed).`,
-                });
-              } else {
-                setBulkFeedback({
-                  tone: 'success',
-                  text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for ${outcome.updated}/${outcome.requested} group${outcome.requested === 1 ? '' : 's'}.`,
-                });
-              }
-            } finally {
-              setBulkBusyKey(null);
-            }
-          };
-
-          return (
-            <div
-              data-testid="bulk-controls-panel"
-              className="rounded-xl bg-[#12121A] border border-white/[0.08] p-3 space-y-2.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-mono text-zinc-400">
-                  Bulk Controls · {shownJids.length} shown group{shownJids.length === 1 ? '' : 's'}
-                </span>
-                {bulkBusyKey && (
-                  <span className="text-[11px] font-mono text-[#C4B5FD]">Saving...</span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-100 leading-tight">Anti-Delete</p>
-                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
-                      {delOnCount}/{shownJids.length} ON
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={allDelOn}
-                    disabled={bulkBusyKey !== null}
-                    label="Bulk Anti-Delete"
-                    testId="bulk-toggle-anti-delete"
-                    size="sm"
-                    onChange={(next) =>
-                      void runBulk('antiDelete', 'Anti-Delete', next, () =>
-                        onBulkUpdateAntiDeleteGroups({ jids: shownJids, enabled: next })
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-100 leading-tight">Anti-Edit</p>
-                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
-                      {editOnCount}/{shownJids.length} ON
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={allEditOn}
-                    disabled={bulkBusyKey !== null}
-                    label="Bulk Anti-Edit"
-                    testId="bulk-toggle-anti-edit"
-                    size="sm"
-                    onChange={(next) =>
-                      void runBulk('antiEdit', 'Anti-Edit', next, () =>
-                        onBulkUpdateAntiEditGroups({ jids: shownJids, enabled: next })
-                      )
-                    }
-                  />
-                </div>
-              </div>
-
-              {bulkFeedback && (
-                <p
-                  data-testid="bulk-feedback"
-                  className={`text-[11px] rounded-lg px-2.5 py-1.5 border ${
-                    bulkFeedback.tone === 'success'
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                      : bulkFeedback.tone === 'warning'
-                      ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-                      : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                  }`}
-                >
-                  {bulkFeedback.text}
-                </p>
-              )}
-            </div>
-          );
-        })()}
       </section>
 
-      {/* Collapsible Auto-React Emoji Pool Strip */}
-      <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors overflow-hidden">
-        <button
-          type="button"
-          onClick={() => setPoolOpen((v) => !v)}
-          className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-[#181824]/60 transition-colors text-left"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-semibold text-zinc-200 whitespace-nowrap tabular-nums">
-              Auto-React Pool ({config.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
-            </span>
-            <span className="text-sm leading-none truncate">
-              {config.emojis.length > 0 ? config.emojis.slice(0, 8).join(' ') : 'Empty'}
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#A78BFA] shrink-0">
-            {poolOpen ? 'Done' : 'Edit'}
-            <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform ${poolOpen ? 'rotate-180' : ''}`}
-              aria-hidden="true"
-            />
-          </span>
-        </button>
-
-        {poolOpen && (
-          <div className="px-3.5 pb-3.5 pt-1 space-y-2.5 border-t border-white/[0.07]">
-            <form onSubmit={handleAddEmojis} className="flex gap-2">
-              <input
-                type="text"
-                value={emojiInput}
-                onChange={(e) => setEmojiInput(e.target.value)}
-                placeholder="Paste emojis..."
-                aria-label="Add emojis"
-                className="flex-1 min-w-0 min-h-[38px] px-3 py-1.5 text-sm rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#8B5CF6]"
-              />
-              <button
-                type="submit"
-                disabled={config.emojis.length >= MAX_AUTO_REACT_EMOJIS}
-                className="min-h-[38px] inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#A78BFA] border border-white/[0.12] whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                Add
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEmojiNotice(null);
-                  onUpdateEmojis(STARTER_EMOJIS.slice(0, MAX_AUTO_REACT_EMOJIS));
-                }}
-                className="min-h-[38px] px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#181824] hover:bg-[#222233] text-zinc-300 border border-white/[0.12] whitespace-nowrap"
-              >
-                Preset
-              </button>
-              {config.emojis.length > 0 && (
-                <button
-                  type="button"
-                  aria-label="Clear emoji pool"
-                  onClick={() => {
-                    setEmojiNotice(null);
-                    onUpdateEmojis([]);
-                  }}
-                  className="min-h-[38px] px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/25"
-                >
-                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
-              )}
-            </form>
-
-            {emojiNotice && <p className="text-[11px] font-mono text-amber-300">{emojiNotice}</p>}
-
-            {config.emojis.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {config.emojis.map((emoji) => (
-                  <span
-                    key={emoji}
-                    className="inline-flex items-center gap-0.5 pl-2 pr-1 py-0.5 rounded-md bg-[#0E0E15] border border-white/[0.08] text-sm"
-                  >
-                    <span>{emoji}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateEmojis(config.emojis.filter((item) => item !== emoji))
-                      }
-                      aria-label={`Remove ${emoji}`}
-                      className="p-0.5 text-zinc-500 hover:text-rose-400"
-                    >
-                      <X className="w-3 h-3" aria-hidden="true" />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+      <p className="text-[11px] text-zinc-500 px-0.5">
+        Universal &amp; bulk switches (Auto-React pool, Bulk Anti-Delete, Bulk Anti-Edit) now live in the <span className="text-zinc-300 font-medium">Controls</span> tab. Tap any group below for its individual controls.
+      </p>
 
       {/* Large Scrollable Group Cards */}
       {groups.length === 0 ? (
@@ -1189,7 +916,7 @@ function GroupDetailsPage({
 
           {!groupGreetingsConfig.masterEnabled && (
             <p className="text-[11px] text-amber-300">
-              Global Group Greetings switch is OFF in Automation.
+              Global Group Greetings switch is OFF in Controls.
             </p>
           )}
           {claimedByOther && claim && (

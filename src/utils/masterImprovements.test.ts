@@ -747,16 +747,21 @@ test('saveSharedGroupPatchDetailed reports honest persistence outcomes and no-op
   assert.equal(repeat.persisted, true);
 });
 
-test('GroupsTabView uses single sliding ToggleSwitch controls for bulk settings and exposes Goodbye + warn limit', () => {
-  const src = fs.readFileSync(
+test('Controls (AutomationTabView) holds bulk ToggleSwitch controls and GroupsTabView exposes Goodbye + warn limit', () => {
+  const autoSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AutomationTabView.tsx'),
+    'utf8'
+  );
+  const groupsSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/GroupsTabView.tsx'),
     'utf8'
   );
-  assert.ok(src.includes('testId="bulk-toggle-react"'));
-  assert.ok(src.includes('testId="bulk-toggle-anti-delete"'));
-  assert.ok(src.includes('testId="bulk-toggle-anti-edit"'));
-  assert.ok(src.includes("label: 'Goodbye'"));
-  assert.ok(src.includes('Max {sec.warnLimit}'));
+  assert.ok(autoSrc.includes('testId="bulk-toggle-group-react"'));
+  assert.ok(autoSrc.includes('testId="bulk-toggle-anti-delete"'));
+  assert.ok(autoSrc.includes('testId="bulk-toggle-anti-edit"'));
+  assert.equal(groupsSrc.includes('data-testid="bulk-controls-panel"'), false);
+  assert.ok(groupsSrc.includes("label: 'Goodbye'"));
+  assert.ok(groupsSrc.includes('Max {sec.warnLimit}'));
   for (const legacyLabel of [
     'React ON',
     'React OFF',
@@ -766,7 +771,7 @@ test('GroupsTabView uses single sliding ToggleSwitch controls for bulk settings 
     'Anti-Edit OFF',
   ]) {
     assert.equal(
-      src.includes(legacyLabel),
+      groupsSrc.includes(legacyLabel),
       false,
       `Legacy split bulk button "${legacyLabel}" should be replaced with a ToggleSwitch`
     );

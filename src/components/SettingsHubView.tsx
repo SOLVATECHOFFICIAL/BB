@@ -10,6 +10,7 @@ import {
   Infinity as InfinityIcon,
   Lock,
   LogOut,
+  MessageSquareReply,
   Radio,
   Share,
   Shield,
@@ -74,10 +75,17 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
   }> = [
     {
       id: 'automation',
-      title: 'Automation',
-      subtitle: 'Auto-react, status view/like, and auto-reply rules',
+      title: 'Controls',
+      subtitle: 'All universal switches, status, channels, groups & anti-protections',
       icon: <Bot className="w-5 h-5" />,
       accent: 'text-[#A78BFA] bg-[#8B5CF6]/15',
+    },
+    {
+      id: 'autoreply',
+      title: 'Auto-Reply',
+      subtitle: 'Custom auto-reply rules, matching modes & tester',
+      icon: <MessageSquareReply className="w-5 h-5" />,
+      accent: 'text-emerald-400 bg-emerald-500/15',
     },
     {
       id: 'security',

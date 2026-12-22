@@ -55,6 +55,7 @@ export type AppTabId =
   | 'notifications'
   | 'settings'
   | 'automation'
+  | 'autoreply'
   | 'security'
   | 'vault'
   | 'channel_check'
@@ -181,6 +182,8 @@ export interface WhatsAppStateSnapshot {
   autoReactLogs: AutoReactLogEntry[];
   channels: FollowedChannelSummary[];
   channelsLoading: boolean;
+  channelsLastError?: string | null;
+  channelsLastUpdatedAt?: string | null;
   channelAutoReactConfig: ChannelAutoReactConfig;
   channelAutoReactLogs: ChannelAutoReactLogEntry[];
   tagAllLogs: TagAllLogEntry[];

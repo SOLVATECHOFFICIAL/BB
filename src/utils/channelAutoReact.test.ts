@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_CHANNEL_REACT_EMOJIS,
+  coerceChannelJid,
   countChannelReactStats,
   createDefaultChannelAutoReactConfig,
+  decodeBinaryNodeContentToText,
   extractNewsletterServerId,
   isChannelAutoReactActive,
   isChannelJid,
   isReactableChannelPost,
+  parseMexSubscribedNewslettersPayload,
   pickChannelReactionEmoji,
   sanitizeChannelAutoReactConfig,
   shouldAutoReactToChannel,
@@ -20,6 +23,29 @@ test('isChannelJid identifies @newsletter JIDs strictly', () => {
   assert.equal(isChannelJid('2349012345678@s.whatsapp.net'), false);
   assert.equal(isChannelJid('status@broadcast'), false);
   assert.equal(isChannelJid(null), false);
+});
+
+test('coerceChannelJid and decodeBinaryNodeContentToText handle Baileys v7 MEX variants', () => {
+  assert.equal(coerceChannelJid('120363123456789012@newsletter'), '120363123456789012@newsletter');
+  assert.equal(coerceChannelJid('120363123456789012'), '120363123456789012@newsletter');
+  assert.equal(coerceChannelJid('bad'), null);
+
+  const json = '{"data":{"xwa2_newsletter_subscribed":[]}}';
+  const asUint8 = new TextEncoder().encode(json);
+  assert.equal(decodeBinaryNodeContentToText(asUint8), json);
+  assert.equal(decodeBinaryNodeContentToText(Buffer.from(json, 'utf8')), json);
+  assert.equal(decodeBinaryNodeContentToText(json), json);
+  assert.equal(decodeBinaryNodeContentToText(null), null);
+
+  assert.deepEqual(
+    parseMexSubscribedNewslettersPayload({ data: { xwa2_newsletter_subscribed: [{ id: '120363123456789012' }] } }),
+    [{ id: '120363123456789012' }]
+  );
+  assert.deepEqual(
+    parseMexSubscribedNewslettersPayload({ data: { xwa2_newsletter_subscribed: { edges: [{ node: { id: '120363123456789012@newsletter' } }] } } }),
+    [{ id: '120363123456789012@newsletter' }]
+  );
+  assert.equal(parseMexSubscribedNewslettersPayload({ data: {} }), null);
 });
 
 test('shouldAutoReactToChannel supports all-by-default with per-channel exemptions and opt-in mode', () => {
@@ -72,7 +98,7 @@ test('sanitizeChannelAutoReactConfig cleans invalid JIDs, falls back to default 
   assert.equal(fallback.reactToAllByDefault, true);
 });
 
-test('isReactableChannelPost extracts server_id and ignores protocol/reaction packets', () => {
+test('isReactableChannelPost extracts server_id (and numeric key.id fallback) and ignores protocol/reaction packets', () => {
   const textPost = {
     key: { remoteJid: '1203630001@newsletter', id: 'ABC', server_id: '142' },
     message: { conversation: 'New update!' },
@@ -82,6 +108,17 @@ test('isReactableChannelPost extracts server_id and ignores protocol/reaction pa
     valid: true,
     channelJid: '1203630001@newsletter',
     serverId: '142',
+  });
+
+  const plaintextAppendPost = {
+    key: { remoteJid: '1203630001@newsletter', id: '258' },
+    message: { conversation: 'Baileys v7 append newsletter post' },
+  };
+  assert.equal(extractNewsletterServerId(plaintextAppendPost), '258');
+  assert.deepEqual(isReactableChannelPost(plaintextAppendPost), {
+    valid: true,
+    channelJid: '1203630001@newsletter',
+    serverId: '258',
   });
 
   const missingServerId = {

@@ -66,6 +66,91 @@ export function normalizeChannelJid(jid: unknown): string | null {
   return trimmed;
 }
 
+/**
+ * Coerces WhatsApp MEX/API newsletter identifiers (either `120363...@newsletter`
+ * or bare numeric IDs like `"120363..."`) into a canonical `@newsletter` JID.
+ */
+export function coerceChannelJid(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith('@newsletter')) return trimmed;
+  if (/^\d{10,24}$/.test(trimmed)) return `${trimmed}@newsletter`;
+  return null;
+}
+
+/**
+ * Safely decodes Baileys binary node content (Buffer, Uint8Array, ArrayBufferView, or string)
+ * to UTF-8 text without calling `String(uint8Array)` (which yields comma-separated numbers).
+ */
+export function decodeBinaryNodeContentToText(content: unknown): string | null {
+  if (content == null) return null;
+  if (typeof content === 'string') return content;
+  if (Buffer.isBuffer(content)) return content.toString('utf8');
+  if (ArrayBuffer.isView(content)) {
+    return Buffer.from(content.buffer, content.byteOffset, content.byteLength).toString('utf8');
+  }
+  return null;
+}
+
+export interface MexNewsletterListItem {
+  id?: string;
+  jid?: string;
+  thread_metadata?: {
+    name?: string | { text?: string };
+    description?: string | { text?: string };
+    subscribers_count?: string | number;
+    invite?: string;
+    picture?: { direct_path?: string; url?: string };
+  };
+  viewer_metadata?: { mute?: string; role?: string };
+}
+
+/**
+ * Extracts the array of subscribed channels from any known WhatsApp w:mex JSON shape.
+ * Returns `null` if the payload does not contain a subscribed-newsletters list.
+ */
+export function parseMexSubscribedNewslettersPayload(
+  raw: unknown
+): MexNewsletterListItem[] | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const root = raw as Record<string, unknown>;
+  const data =
+    root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+      ? (root.data as Record<string, unknown>)
+      : root;
+
+  const candidates = [
+    data.xwa2_newsletter_subscribed,
+    data.newsletter_subscribed,
+    data.xwa2_newsletter_list,
+    data.subscribed_newsletters,
+  ];
+
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      return candidate as MexNewsletterListItem[];
+    }
+    if (candidate && typeof candidate === 'object') {
+      const obj = candidate as Record<string, unknown>;
+      if (Array.isArray(obj.nodes)) {
+        return obj.nodes as MexNewsletterListItem[];
+      }
+      if (Array.isArray(obj.edges)) {
+        return obj.edges
+          .map((edge) =>
+            edge && typeof edge === 'object' ? (edge as { node?: unknown }).node : null
+          )
+          .filter((node): node is MexNewsletterListItem => Boolean(node && typeof node === 'object'));
+      }
+      if (Array.isArray(obj.newsletters)) {
+        return obj.newsletters as MexNewsletterListItem[];
+      }
+    }
+  }
+  return null;
+}
+
 export function sanitizeChannelAutoReactConfig(
   raw: unknown
 ): ChannelAutoReactConfig {
@@ -142,6 +227,14 @@ export function extractNewsletterServerId(msg: unknown): string | null {
   }
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
     return String(Math.floor(raw));
+  }
+  // Baileys v7 emits plaintext newsletter notifications (messages-recv.js) with
+  // key.id set to child.attrs.message_id || child.attrs.server_id and no key.server_id.
+  if (isChannelJid(key.remoteJid) && typeof key.id === 'string') {
+    const trimmedId = key.id.trim();
+    if (/^\d{1,18}$/.test(trimmedId) && Number(trimmedId) > 0) {
+      return trimmedId;
+    }
   }
   return null;
 }

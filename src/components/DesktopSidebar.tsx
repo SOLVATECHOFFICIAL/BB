@@ -3,6 +3,7 @@ import {
   CreditCard,
   FolderLock,
   Link2,
+  MessageSquareReply,
   Settings,
   Shield,
   ShieldCheck,
@@ -20,7 +21,7 @@ export interface NavItemConfig {
   icon: typeof Users;
 }
 
-/** Exactly 4 compulsory primary navigation tabs — no Home tab. */
+/** 6 primary navigation tabs: Pair, Groups, Alerts, Controls, Auto-Reply, Settings. */
 export const PHANTOM_PRIMARY_TABS: NavItemConfig[] = [
   {
     id: 'pair',
@@ -33,7 +34,7 @@ export const PHANTOM_PRIMARY_TABS: NavItemConfig[] = [
     id: 'groups',
     label: 'Groups',
     shortLabel: 'Groups',
-    description: 'Group management & auto-react',
+    description: 'Per-group mini controls & details',
     icon: Users,
   },
   {
@@ -44,23 +45,30 @@ export const PHANTOM_PRIMARY_TABS: NavItemConfig[] = [
     icon: Bell,
   },
   {
+    id: 'automation',
+    label: 'Controls',
+    shortLabel: 'Controls',
+    description: 'All universal switches & bot controls',
+    icon: SlidersHorizontal,
+  },
+  {
+    id: 'autoreply',
+    label: 'Auto-Reply',
+    shortLabel: 'Reply',
+    description: 'Keyword rules, matching & reply logs',
+    icon: MessageSquareReply,
+  },
+  {
     id: 'settings',
     label: 'Settings',
     shortLabel: 'Settings',
-    description: 'Account, tools & app controls',
+    description: 'Account, tools & app preferences',
     icon: Settings,
   },
 ];
 
 /** Secondary tools accessed via Settings on mobile or quiet desktop sidebar list. */
 export const PHANTOM_SECONDARY_TOOLS: NavItemConfig[] = [
-  {
-    id: 'automation',
-    label: 'Automation',
-    shortLabel: 'Auto',
-    description: 'Statuses, auto-reply & schedules',
-    icon: SlidersHorizontal,
-  },
   {
     id: 'security',
     label: 'Security',

@@ -304,7 +304,7 @@ test('Web logout does not disconnect a live WhatsApp bot worker', () => {
   assert.ok(sessionMgr.includes("snap.status === 'connected'"));
 });
 
-test('Primary navigation has exactly 4 compulsory tabs and removes Home', () => {
+test('Primary navigation has 6 tabs in requested order (Pair, Groups, Notifications, Controls, Auto-Reply, Settings)', () => {
   const sidebar = fs.readFileSync(path.join(ROOT, 'src/components/DesktopSidebar.tsx'), 'utf8');
   const bottomBar = fs.readFileSync(path.join(ROOT, 'src/components/BottomTabBar.tsx'), 'utf8');
 
@@ -312,10 +312,10 @@ test('Primary navigation has exactly 4 compulsory tabs and removes Home', () => 
   assert.ok(match, 'PHANTOM_PRIMARY_TABS must be exported');
   const block = match[0];
   const ids = [...block.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(ids, ['pair', 'groups', 'notifications', 'settings']);
+  assert.deepEqual(ids, ['pair', 'groups', 'notifications', 'automation', 'autoreply', 'settings']);
   assert.equal(ids.includes('dashboard'), false);
   assert.equal(block.includes("'Home'"), false);
-  assert.ok(bottomBar.includes('grid-cols-4'));
+  assert.ok(bottomBar.includes('grid-cols-6'));
   assert.ok(bottomBar.includes('PHANTOM_PRIMARY_TABS'));
 });
 

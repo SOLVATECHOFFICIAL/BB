@@ -118,10 +118,13 @@ import {
 import {
   DEFAULT_CHANNEL_REACT_EMOJIS,
   MAX_CHANNEL_REACT_LOGS,
+  coerceChannelJid,
   createDefaultChannelAutoReactConfig,
+  decodeBinaryNodeContentToText,
   isChannelJid,
   isReactableChannelPost,
   normalizeChannelJid,
+  parseMexSubscribedNewslettersPayload,
   pickChannelReactionEmoji,
   sanitizeChannelAutoReactConfig,
   shouldAutoReactToChannel,
@@ -436,6 +439,8 @@ export interface WhatsAppStateSnapshot {
   autoReactLogs: AutoReactLogEntry[];
   channels: FollowedChannelSummary[];
   channelsLoading: boolean;
+  channelsLastError?: string | null;
+  channelsLastUpdatedAt?: string | null;
   channelAutoReactConfig: ChannelAutoReactConfig;
   channelAutoReactLogs: ChannelAutoReactLogEntry[];
   tagAllLogs: TagAllLogEntry[];
@@ -874,6 +879,8 @@ export class BaileysManager {
   private channelAutoReactLogs: ChannelAutoReactLogEntry[] = [];
   private channels: FollowedChannelSummary[] = [];
   private channelsLoading = false;
+  private channelsLastError: string | null = null;
+  private channelsLastUpdatedAt: string | null = null;
   private channelMap = new Map<string, FollowedChannelSummary>();
   private subscribedNewsletterJids = new Set<string>();
   private groupSecurityConfig: GroupSecurityConfig = createDefaultGroupSecurityConfig();
@@ -2532,6 +2539,8 @@ export class BaileysManager {
       autoReactLogs: this.autoReactLogs,
       channels: this.channels,
       channelsLoading: this.channelsLoading,
+      channelsLastError: this.channelsLastError,
+      channelsLastUpdatedAt: this.channelsLastUpdatedAt,
       channelAutoReactConfig: this.channelAutoReactConfig,
       channelAutoReactLogs: this.channelAutoReactLogs,
       tagAllLogs: this.tagAllLogs,
@@ -3084,6 +3093,8 @@ export class BaileysManager {
     this.channelMap.clear();
     this.channels = [];
     this.channelsLoading = false;
+    this.channelsLastError = null;
+    this.channelsLastUpdatedAt = null;
     this.channelAutoReactLogs = [];
     this.autoCapturedSuccessIds.clear();
     this.autoCapturedMissingKeyIds.clear();
@@ -3791,6 +3802,7 @@ export class BaileysManager {
       }
       if (channelsChanged) {
         this.schedulePersistChannels();
+        scheduleNewsletterSync();
       }
       this.schedulePersistContacts();
       this.schedulePersistStore();
@@ -3807,6 +3819,7 @@ export class BaileysManager {
       }
       if (changed) {
         this.schedulePersistChannels();
+        scheduleNewsletterSync();
         this.emitState();
       }
     });
@@ -4091,6 +4104,15 @@ export class BaileysManager {
         void this.scanHiddenStatuses(false);
         // Refresh metadata & subscribe to live updates for discovered followed channels
         void this.refreshChannels();
+        // Follow-up sync after history sync finishes populating chats & newsletter threads
+        const followUpChannelTimer = setTimeout(() => {
+          if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+            void this.refreshChannels();
+          }
+        }, 5000);
+        if (typeof followUpChannelTimer.unref === 'function') {
+          followUpChannelTimer.unref();
+        }
 
         // Keep-alive check: detect silent drops without spawning overlapping sockets
         if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
@@ -4372,14 +4394,22 @@ export class BaileysManager {
           continue;
         }
 
-        // 0. Auto-react to live incoming channel posts (isolated from group auto-react)
+        // 0. Auto-react to live incoming channel posts (isolated from group auto-react).
+        //    Note: Baileys v7 emits plaintext newsletter posts with type === 'append' (messages-recv.js),
+        //    so allow recent 'append' posts while skipping ancient history.
         if (isChannelJid(msg.key?.remoteJid)) {
-          if (type === 'notify') {
+          const tsSec = Number(msg.messageTimestamp || 0);
+          const tsMs = Number.isFinite(tsSec) && tsSec > 0 ? tsSec * 1000 : 0;
+          const recentCutoffMs = Math.max(
+            (this.sessionListeningSinceMs || Date.now()) - 60_000,
+            Date.now() - 10 * 60_000
+          );
+          const isLiveOrRecent =
+            type === 'notify' || !tsMs || tsMs >= recentCutoffMs;
+          if (isLiveOrRecent) {
             void this.handleChannelAutoReact(sock, msg);
           } else {
-            const tsSec = Number(msg.messageTimestamp || 0);
-            const lastPostAt =
-              Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000).toISOString() : undefined;
+            const lastPostAt = tsMs > 0 ? new Date(tsMs).toISOString() : undefined;
             if (this.recordFollowedChannel({ jid: msg.key.remoteJid, lastPostAt })) {
               this.schedulePersistChannels();
               this.emitState();
@@ -6096,6 +6126,7 @@ export class BaileysManager {
     }
 
     this.channelsLoading = true;
+    this.channelsLastError = null;
     this.emitState();
     try {
       // 1. Authoritatively query WhatsApp for ALL subscribed channels via w:mex (xwa2_newsletter_subscribed).
@@ -6104,20 +6135,10 @@ export class BaileysManager {
       const VARIABLE_SHAPES: Array<Record<string, unknown>> = [
         {},
         { fetch_viewer_metadata: true, fetch_full_image: false },
+        { input: {} },
       ];
       let authoritativeJids: Set<string> | null = null;
-
-      type MexNewsletterItem = {
-        id?: string;
-        thread_metadata?: {
-          name?: { text?: string };
-          description?: { text?: string };
-          subscribers_count?: string | number;
-          invite?: string;
-          picture?: { direct_path?: string };
-        };
-        viewer_metadata?: { mute?: string; role?: string };
-      };
+      let lastMexError: string | null = null;
 
       outer: for (const queryId of SUBSCRIBED_QUERY_IDS) {
         for (const variables of VARIABLE_SHAPES) {
@@ -6139,39 +6160,64 @@ export class BaileysManager {
                 },
               ],
             });
+            const errorNode = getBinaryNodeChild(iqResult, 'error');
+            if (errorNode) {
+              const code = errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error';
+              const text = errorNode.attrs?.text || decodeBinaryNodeContentToText(errorNode.content) || '';
+              lastMexError = `WhatsApp rejected channel query (${code}${text ? `: ${text}` : ''}).`;
+              continue;
+            }
             const resultNode = getBinaryNodeChild(iqResult, 'result');
-            if (!resultNode?.content) continue;
-            const rawText = Buffer.isBuffer(resultNode.content)
-              ? resultNode.content.toString('utf8')
-              : String(resultNode.content);
+            const rawText = decodeBinaryNodeContentToText(resultNode?.content);
+            if (!rawText) {
+              lastMexError = 'WhatsApp returned an empty channel response.';
+              continue;
+            }
             const parsed = JSON.parse(rawText) as {
-              data?: {
-                xwa2_newsletter_subscribed?: MexNewsletterItem[];
-                newsletter_subscribed?: MexNewsletterItem[];
-              };
-              errors?: unknown[];
+              data?: Record<string, unknown>;
+              errors?: Array<{ message?: string; extensions?: { error_code?: number | string } }>;
             };
-            const list =
-              parsed?.data?.xwa2_newsletter_subscribed ??
-              parsed?.data?.newsletter_subscribed;
-            if (!Array.isArray(list)) continue;
+            const list = parseMexSubscribedNewslettersPayload(parsed);
+            if (parsed?.errors && parsed.errors.length > 0 && !list) {
+              const msg = parsed.errors
+                .map((e) => e?.message || `code ${e?.extensions?.error_code ?? 'unknown'}`)
+                .join('; ');
+              lastMexError = `WhatsApp channel query error: ${msg}`;
+              console.warn('[channels] w:mex errors', { queryId, msg });
+              continue;
+            }
+            if (!list) {
+              const keys = parsed?.data ? Object.keys(parsed.data).join(',') : 'no_data';
+              lastMexError = `Unexpected channel response format (${keys}).`;
+              console.warn('[channels] unexpected w:mex shape', { queryId, keys });
+              continue;
+            }
 
-            authoritativeJids = new Set<string>();
+            const foundJids = new Set<string>();
             for (const item of list) {
-              const jid = normalizeChannelJid(item?.id);
+              const jid = coerceChannelJid(item?.id ?? item?.jid);
               if (!jid) continue;
               const role = item?.viewer_metadata?.role?.toUpperCase();
               if (role === 'GUEST') continue;
-              authoritativeJids.add(jid);
+              foundJids.add(jid);
               const tm = item?.thread_metadata;
+              const nameText =
+                typeof tm?.name === 'string' ? tm.name : tm?.name?.text;
+              const descText =
+                typeof tm?.description === 'string' ? tm.description : tm?.description?.text;
               const subsNum =
                 tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
               const muteRaw = item?.viewer_metadata?.mute;
+              const picUrl =
+                typeof tm?.picture?.url === 'string' && tm.picture.url.startsWith('http')
+                  ? tm.picture.url
+                  : undefined;
               const didUpdate = this.recordFollowedChannel({
                 jid,
-                name: tm?.name?.text || undefined,
-                description: tm?.description?.text || undefined,
+                name: nameText || undefined,
+                description: descText || undefined,
                 inviteCode: tm?.invite || undefined,
+                pictureUrl: picUrl,
                 subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
                 muted:
                   typeof muteRaw === 'string'
@@ -6180,90 +6226,134 @@ export class BaileysManager {
               });
               if (didUpdate) changed = true;
             }
+            authoritativeJids = foundJids;
+            lastMexError = null;
             break outer;
-          } catch {
-            // Try next query ID / variable shape
+          } catch (err) {
+            lastMexError =
+              err instanceof Error ? err.message : 'Channel query failed.';
+            console.warn('[channels] w:mex attempt failed', {
+              queryId,
+              error: lastMexError,
+            });
           }
         }
       }
 
-      // If we got an authoritative subscribed list from WhatsApp, remove any unfollowed channels
-      if (authoritativeJids) {
+      // Always merge any @newsletter JIDs already seen in msgStore so live channels are never hidden
+      const msgStoreChannelJids = new Set<string>();
+      for (const [chatJid] of this.msgStore.entries()) {
+        const normalized = normalizeChannelJid(chatJid);
+        if (normalized) {
+          msgStoreChannelJids.add(normalized);
+          if (this.recordFollowedChannel({ jid: normalized })) {
+            changed = true;
+          }
+        }
+      }
+
+      // If we got a non-empty authoritative subscribed list from WhatsApp, prune unfollowed channels
+      // (keep anything also seen actively in msgStore only if authoritative list was empty).
+      if (authoritativeJids && authoritativeJids.size > 0) {
         for (const existingJid of Array.from(this.channelMap.keys())) {
-          if (!authoritativeJids.has(existingJid)) {
+          if (!authoritativeJids.has(existingJid) && !msgStoreChannelJids.has(existingJid)) {
             this.channelMap.delete(existingJid);
             this.subscribedNewsletterJids.delete(existingJid);
             changed = true;
           }
         }
         this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
-      } else {
-        // Fallback discovery from msgStore only when the authoritative query is temporarily unavailable
-        for (const [chatJid] of this.msgStore.entries()) {
-          if (isChannelJid(chatJid) && this.recordFollowedChannel({ jid: chatJid })) {
-            changed = true;
-          }
-        }
+      } else if (lastMexError && this.channelMap.size === 0) {
+        this.channelsLastError = lastMexError;
+      } else if (authoritativeJids && authoritativeJids.size === 0 && msgStoreChannelJids.size === 0 && this.channelMap.size === 0) {
+        this.channelsLastError =
+          'WhatsApp returned 0 subscribed channels for this linked session. Make sure you are following channels on the primary phone and tap Refresh again.';
       }
 
-      // 2. Refresh metadata, prune any unfollowed GUEST channels, & subscribe to live updates
+      // 2. Refresh metadata in small parallel batches, prune any unfollowed GUEST channels, & subscribe to live updates
       const jids = Array.from(this.channelMap.keys());
-      for (const jid of jids) {
+      const CONCURRENCY = 4;
+      for (let i = 0; i < jids.length; i += CONCURRENCY) {
         if (!this.isSocketLive() || this.sock !== sock) break;
-        try {
-          const meta = (await sock.newsletterMetadata('jid', jid)) as {
-            id?: string;
-            name?: string;
-            subscribers?: number;
-            description?: string;
-            invite?: string;
-            mute_state?: string;
-            thread_metadata?: {
-              name?: { text?: string };
-              description?: { text?: string };
-              subscribers_count?: string | number;
-              invite?: string;
-              picture?: { direct_path?: string };
-            };
-            viewer_metadata?: { mute?: string; role?: string };
-          } | null;
-          if (meta) {
-            const role = meta.viewer_metadata?.role?.toUpperCase();
-            if (role === 'GUEST') {
-              this.channelMap.delete(jid);
-              this.subscribedNewsletterJids.delete(jid);
-              this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
-              changed = true;
-              continue;
+        const batch = jids.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (jid) => {
+            if (!this.isSocketLive() || this.sock !== sock) return;
+            try {
+              const meta = (await sock.newsletterMetadata('jid', jid)) as {
+                id?: string;
+                name?: string;
+                subscribers?: number;
+                description?: string;
+                invite?: string;
+                mute_state?: string;
+                thread_metadata?: {
+                  name?: string | { text?: string };
+                  description?: string | { text?: string };
+                  subscribers_count?: string | number;
+                  invite?: string;
+                  picture?: { direct_path?: string; url?: string };
+                };
+                viewer_metadata?: { mute?: string; role?: string };
+              } | null;
+              if (meta) {
+                const role = meta.viewer_metadata?.role?.toUpperCase();
+                if (role === 'GUEST' && (!authoritativeJids || !authoritativeJids.has(jid))) {
+                  this.channelMap.delete(jid);
+                  this.subscribedNewsletterJids.delete(jid);
+                  changed = true;
+                  return;
+                }
+                const tm = meta.thread_metadata;
+                const nameText =
+                  meta.name ||
+                  (typeof tm?.name === 'string' ? tm.name : tm?.name?.text) ||
+                  undefined;
+                const descText =
+                  meta.description ||
+                  (typeof tm?.description === 'string'
+                    ? tm.description
+                    : tm?.description?.text) ||
+                  undefined;
+                const subsRaw = meta.subscribers ?? tm?.subscribers_count;
+                const subsNum = subsRaw != null ? Number(subsRaw) : null;
+                const muteRaw = meta.mute_state ?? meta.viewer_metadata?.mute;
+                const picUrl =
+                  typeof tm?.picture?.url === 'string' && tm.picture.url.startsWith('http')
+                    ? tm.picture.url
+                    : undefined;
+                const didUpdate = this.recordFollowedChannel({
+                  jid,
+                  name: nameText,
+                  description: descText,
+                  inviteCode: meta.invite || tm?.invite || undefined,
+                  pictureUrl: picUrl,
+                  subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+                  muted:
+                    typeof muteRaw === 'string'
+                      ? muteRaw.toUpperCase() === 'ON'
+                      : undefined,
+                });
+                if (didUpdate) changed = true;
+              }
+            } catch {
+              // Ignore individual metadata errors
             }
-            const tm = meta.thread_metadata;
-            const subsRaw = meta.subscribers ?? tm?.subscribers_count;
-            const subsNum = subsRaw != null ? Number(subsRaw) : null;
-            const muteRaw = meta.mute_state ?? meta.viewer_metadata?.mute;
-            const didUpdate = this.recordFollowedChannel({
-              jid,
-              name: meta.name || tm?.name?.text || undefined,
-              description: meta.description || tm?.description?.text || undefined,
-              inviteCode: meta.invite || tm?.invite || undefined,
-              subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
-              muted:
-                typeof muteRaw === 'string'
-                  ? muteRaw.toUpperCase() === 'ON'
-                  : undefined,
-            });
-            if (didUpdate) changed = true;
-          }
-        } catch {
-          // Ignore individual metadata errors
-        }
-        if (!this.subscribedNewsletterJids.has(jid)) {
-          try {
-            await sock.subscribeNewsletterUpdates(jid);
-            this.subscribedNewsletterJids.add(jid);
-          } catch {
-            // Non-fatal
-          }
-        }
+            if (!this.subscribedNewsletterJids.has(jid)) {
+              try {
+                await sock.subscribeNewsletterUpdates(jid);
+                this.subscribedNewsletterJids.add(jid);
+              } catch {
+                // Non-fatal
+              }
+            }
+          })
+        );
+      }
+      this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+      this.channelsLastUpdatedAt = new Date().toISOString();
+      if (this.channels.length > 0) {
+        this.channelsLastError = null;
       }
       if (changed) {
         this.schedulePersistChannels();

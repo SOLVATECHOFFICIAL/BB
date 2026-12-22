@@ -36,6 +36,7 @@ import {
 import {
   MAX_AUTO_REACT_EMOJIS,
   type AutoReactConfig,
+  type AutoReactMode,
   parseEmojiPool,
 } from '../utils/autoReact';
 import {
@@ -103,10 +104,20 @@ import { ToggleSwitch } from './ToggleSwitch';
 
 type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
 
+interface BulkActionOutcome {
+  ok: boolean;
+  requested: number;
+  updated: number;
+  failedJids: string[];
+  warning?: string;
+  error?: string;
+}
+
 interface AutomationTabViewProps {
-  section?: 'automation' | 'security';
+  section?: 'automation' | 'security' | 'autoreply';
   connected: boolean;
   totalGroups: number;
+  allGroupJids?: string[];
   antiDeleteGroupCount: number;
   antiEditGroupCount: number;
   greetingEnabledGroupCount: number;
@@ -119,6 +130,9 @@ interface AutomationTabViewProps {
   statusHiddenState: HiddenStatusState;
   channels: FollowedChannelSummary[];
   channelsLoading: boolean;
+  channelsLastError?: string | null;
+  channelsLastUpdatedAt?: string | null;
+  vivAutoSendToDm?: boolean;
   autoReactConfig: AutoReactConfig;
   channelAutoReactConfig: ChannelAutoReactConfig;
   channelAutoReactLogs: ChannelAutoReactLogEntry[];
@@ -138,12 +152,27 @@ interface AutomationTabViewProps {
   sendStatusLogs: SendStatusLogEntry[];
   stickerLogs: StickerLogEntry[];
   tagAllLogs: TagAllLogEntry[];
+  onToggleVivAutoSend?: (enabled: boolean) => void;
   onUpdateAntiDeleteDirect: (enabled: boolean) => void;
   onUpdateAntiEditDirect: (enabled: boolean) => void;
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
   onRefreshHiddenStatuses: () => Promise<void>;
   onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
   onUpdateAutoReactGlobal: (enabled: boolean) => void;
+  onUpdateAutoReactEmojis?: (emojis: string[]) => void;
+  onBulkUpdateGroups?: (params: {
+    jids: string[];
+    enabled?: boolean;
+    mode?: AutoReactMode;
+  }) => Promise<BulkActionOutcome> | void;
+  onBulkUpdateAntiDeleteGroups?: (params: {
+    jids: string[];
+    enabled: boolean;
+  }) => Promise<BulkActionOutcome> | void;
+  onBulkUpdateAntiEditGroups?: (params: {
+    jids: string[];
+    enabled: boolean;
+  }) => Promise<BulkActionOutcome> | void;
   onUpdateChannelAutoReact: (
     patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>
   ) => void;
@@ -171,6 +200,7 @@ interface AutomationTabViewProps {
   onTriggerScheduledStatusNow: (id: string) => Promise<void>;
   onCancelScheduledStatus: (id: string) => Promise<void>;
   onDeleteScheduledStatus: (id: string) => Promise<void>;
+  onOpenAutoReplyTab?: () => void;
 }
 
 const COMMANDS = [
@@ -217,6 +247,7 @@ export function AutomationTabView({
   section = 'automation',
   connected,
   totalGroups,
+  allGroupJids = [],
   antiDeleteGroupCount,
   antiEditGroupCount,
   greetingEnabledGroupCount,
@@ -229,6 +260,9 @@ export function AutomationTabView({
   statusHiddenState,
   channels,
   channelsLoading,
+  channelsLastError,
+  channelsLastUpdatedAt,
+  vivAutoSendToDm = true,
   autoReactConfig,
   channelAutoReactConfig,
   channelAutoReactLogs,
@@ -248,14 +282,20 @@ export function AutomationTabView({
   sendStatusLogs,
   stickerLogs,
   tagAllLogs,
+  onToggleVivAutoSend,
   onUpdateAntiDeleteDirect,
   onUpdateAntiEditDirect,
   onUpdateStatusAutomation,
   onRefreshHiddenStatuses,
   onSetHiddenStatusExemption,
   onUpdateAutoReactGlobal,
+  onUpdateAutoReactEmojis,
+  onBulkUpdateGroups,
+  onBulkUpdateAntiDeleteGroups,
+  onBulkUpdateAntiEditGroups,
   onUpdateChannelAutoReact,
   onUpdateChannelAutoReactChannel,
+  onBulkUpdateChannelAutoReact,
   onRefreshChannels,
   onProcessPendingStatuses,
   onStopPendingStatuses,
@@ -275,10 +315,24 @@ export function AutomationTabView({
   onTriggerScheduledStatusNow,
   onCancelScheduledStatus,
   onDeleteScheduledStatus,
+  onOpenAutoReplyTab,
 }: AutomationTabViewProps) {
   const [subTab, setSubTab] = useState<AutomationSubTab>(
-    section === 'security' ? 'protections' : 'controls'
+    section === 'security'
+      ? 'protections'
+      : section === 'autoreply'
+      ? 'autoreply'
+      : 'controls'
   );
+  const [groupEmojiInput, setGroupEmojiInput] = useState('');
+  const [groupEmojiNotice, setGroupEmojiNotice] = useState<string | null>(null);
+  const [bulkBusyKey, setBulkBusyKey] = useState<
+    'groupReact' | 'antiDelete' | 'antiEdit' | 'channels' | null
+  >(null);
+  const [bulkFeedback, setBulkFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
   const [hiddenModalOpen, setHiddenModalOpen] = useState(false);
@@ -542,45 +596,55 @@ export function AutomationTabView({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
-            {section === 'security' ? 'Security & Protections' : 'Automation'}
+            {section === 'security'
+              ? 'Security & Protections'
+              : section === 'autoreply'
+              ? 'Auto-Reply'
+              : 'Controls'}
           </h1>
-          {section === 'security' && (
+          {section === 'security' ? (
             <p className="text-xs text-zinc-400 mt-0.5">
               Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, Anti-Delete, and Anti-Edit overview.
+            </p>
+          ) : section === 'autoreply' ? (
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Create keyword reply rules for direct chats and groups with smart matching and cooldowns.
+            </p>
+          ) : (
+            <p className="text-xs text-zinc-400 mt-0.5">
+              All universal switches in one place. Individual group overrides live inside each group.
             </p>
           )}
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-xl bg-[#12121A] border border-white/[0.08] sm:w-auto">
-          {(
-            [
-              { id: 'controls', label: 'Controls' },
-              { id: 'protections', label: 'Protections' },
-              {
-                id: 'autoreply',
-                label: `Auto-Reply${activeRuleCount > 0 ? ` (${activeRuleCount})` : ''}`,
-              },
-              {
-                id: 'logs',
-                label: `Logs${totalLogsCount > 0 ? ` (${totalLogsCount})` : ''}`,
-              },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              data-testid={`automation-subtab-${item.id}`}
-              onClick={() => setSubTab(item.id)}
-              className={`min-h-[34px] px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
-                subTab === item.id
-                  ? 'bg-[#8B5CF6] text-white font-semibold'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
+        {section !== 'autoreply' && (
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#12121A] border border-white/[0.08] sm:w-auto">
+            {(
+              [
+                { id: 'controls', label: 'Controls' },
+                { id: 'protections', label: 'Protections' },
+                {
+                  id: 'logs',
+                  label: `Logs${totalLogsCount > 0 ? ` (${totalLogsCount})` : ''}`,
+                },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`automation-subtab-${item.id}`}
+                onClick={() => setSubTab(item.id)}
+                className={`min-h-[34px] px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
+                  subTab === item.id
+                    ? 'bg-[#8B5CF6] text-white font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Pending Status Modal */}
@@ -990,6 +1054,53 @@ export function AutomationTabView({
               </button>
             </div>
 
+            {channelsLastError && (
+              <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 px-3 py-2 text-[11px] text-amber-200 shrink-0">
+                {channelsLastError}
+              </div>
+            )}
+
+            {channels.length > 0 && (
+              <div className="flex items-center justify-between gap-2 text-[11px] shrink-0">
+                <span className="font-mono text-zinc-400 tabular-nums">
+                  {channelStats.active}/{channelStats.total} ON
+                  {channelsLastUpdatedAt ? ` · ${formatShortTime(channelsLastUpdatedAt)}` : ''}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={bulkBusyKey === 'channels'}
+                    onClick={async () => {
+                      setBulkBusyKey('channels');
+                      try {
+                        await onBulkUpdateChannelAutoReact({ enabled: true, clearOverrides: true });
+                      } finally {
+                        setBulkBusyKey(null);
+                      }
+                    }}
+                    className="px-2 py-1 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 font-semibold disabled:opacity-50"
+                  >
+                    All ON
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkBusyKey === 'channels'}
+                    onClick={async () => {
+                      setBulkBusyKey('channels');
+                      try {
+                        await onBulkUpdateChannelAutoReact({ enabled: false, clearOverrides: true });
+                      } finally {
+                        setBulkBusyKey(null);
+                      }
+                    }}
+                    className="px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-white/[0.1] font-semibold disabled:opacity-50"
+                  >
+                    All OFF
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="flex-1 min-h-[140px] max-h-80 overflow-y-auto divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.08]">
               {filteredChannels.length === 0 ? (
                 <div className="px-4 py-8 text-center text-xs text-zinc-500">
@@ -997,7 +1108,7 @@ export function AutomationTabView({
                     ? 'Refreshing channels...'
                     : channels.length === 0
                       ? connected
-                        ? 'No channels yet. Tap Refresh to load your channels.'
+                        ? 'No channels found yet. Tap Refresh to sync followed channels from WhatsApp.'
                         : 'Connect WhatsApp to load your channels.'
                       : 'No channels match your search.'}
                 </div>
@@ -1012,9 +1123,16 @@ export function AutomationTabView({
                         effectiveChannelConfig.enabled ? '' : 'opacity-65'
                       }`}
                     >
-                      <p className="text-xs font-medium text-zinc-100 truncate min-w-0">
-                        {ch.name}
-                      </p>
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-zinc-100 truncate">
+                          {ch.name}
+                        </p>
+                        {ch.subscribers != null && (
+                          <p className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                            {ch.subscribers.toLocaleString()} followers
+                          </p>
+                        )}
+                      </div>
                       <ToggleSwitch
                         checked={active}
                         disabled={busy}
@@ -1152,16 +1270,156 @@ export function AutomationTabView({
         </div>
       )}
 
-      {/* Sub-Tab 1: Controls */}
-      {subTab === 'controls' && (
+      {/* Sub-Tab 1: Universal Controls */}
+      {subTab === 'controls' && (() => {
+        const runBulk = async (
+          key: 'groupReact' | 'antiDelete' | 'antiEdit',
+          label: string,
+          nextEnabled: boolean,
+          action?: () => Promise<BulkActionOutcome> | void
+        ) => {
+          if (!action || allGroupJids.length === 0) return;
+          setBulkBusyKey(key);
+          setBulkFeedback(null);
+          try {
+            const outcome = await action();
+            if (!outcome) {
+              setBulkFeedback({
+                tone: 'success',
+                text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for all ${allGroupJids.length} group${allGroupJids.length === 1 ? '' : 's'}.`,
+              });
+              return;
+            }
+            if (!outcome.ok) {
+              setBulkFeedback({
+                tone: 'error',
+                text: outcome.error || `Failed to update ${label} for all groups.`,
+              });
+            } else if (outcome.failedJids.length > 0) {
+              setBulkFeedback({
+                tone: 'warning',
+                text:
+                  outcome.warning ||
+                  `${label}: ${outcome.updated}/${outcome.requested} synced (${outcome.failedJids.length} failed).`,
+              });
+            } else {
+              setBulkFeedback({
+                tone: 'success',
+                text: `${label} turned ${nextEnabled ? 'ON' : 'OFF'} for ${outcome.updated}/${outcome.requested} group${outcome.requested === 1 ? '' : 's'}.`,
+              });
+            }
+          } finally {
+            setBulkBusyKey(null);
+          }
+        };
+
+        const groupReactOnCount = Object.values(autoReactConfig.groups ?? {}).filter((g) => g?.enabled).length;
+        const allGroupReactOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(autoReactConfig.groups?.[j]?.enabled));
+        const allGroupDelOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(antiDeleteConfig.groups?.[j]));
+        const allGroupEditOn = allGroupJids.length > 0 && allGroupJids.every((j) => Boolean(antiEditConfig.groups?.[j]));
+
+        return (
         <div className="space-y-4">
+          {bulkFeedback && (
+            <div
+              data-testid="controls-bulk-feedback"
+              className={`text-xs rounded-xl px-3.5 py-2.5 border ${
+                bulkFeedback.tone === 'success'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                  : bulkFeedback.tone === 'warning'
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
+              {bulkFeedback.text}
+            </div>
+          )}
+
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Auto-Capture View-Once (Universal) */}
+            <section
+              data-testid="controls-viv-auto-send-card"
+              className="rounded-xl bg-[#12121A] border border-[#8B5CF6]/25 transition-colors p-4 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Eye className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm font-semibold text-zinc-100">
+                        Auto-Capture View-Once
+                      </h2>
+                      <span
+                        className={`text-[10px] font-mono font-semibold ${
+                          vivAutoSendToDm ? 'text-emerald-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {vivAutoSendToDm ? 'Auto-Deliver ON' : 'Manual Reveal'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                      {vivAutoSendToDm
+                        ? 'Automatically saves and forwards every incoming View-Once photo, video, or voice note straight to your WhatsApp DM.'
+                        : 'Keeps View-Once media ready silently — reply "open" in any chat when you want it delivered privately.'}
+                    </p>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={vivAutoSendToDm}
+                  label="Auto-Capture View-Once"
+                  testId="viv-auto-send-toggle"
+                  size="sm"
+                  onChange={(next) => onToggleVivAutoSend?.(next)}
+                />
+              </div>
+            </section>
+
+            {/* Auto-Reply Universal Master Switch */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <MessageSquareReply className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-zinc-100">Auto-Reply</h2>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                      Universal switch for keyword auto-replies in direct chats and groups. Turns all {activeRuleCount} active rule{activeRuleCount === 1 ? '' : 's'} ON or paused at once.
+                    </p>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={autoReplyConfig.enabled}
+                  label="Auto-Reply Universal"
+                  size="sm"
+                  onChange={(next) => onUpdateAutoReplyEnabled(next)}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                  {activeRuleCount}/{autoReplyConfig.rules.length} rules active
+                </span>
+                {onOpenAutoReplyTab && (
+                  <button
+                    type="button"
+                    onClick={onOpenAutoReplyTab}
+                    className="min-h-[30px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#C4B5FD] border border-white/[0.12] transition-colors"
+                  >
+                    Manage Rules →
+                  </button>
+                )}
+              </div>
+            </section>
+
             {/* Status Automation */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Eye className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-zinc-100">Status Auto-View</h2>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Eye className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-zinc-100">Status Auto-View</h2>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      Automatically opens and views new WhatsApp statuses posted by your contacts as they arrive.
+                    </p>
+                  </div>
                 </div>
                 <ToggleSwitch
                   checked={statusAutomationConfig.autoViewEnabled}
@@ -1192,12 +1450,12 @@ export function AutomationTabView({
                   />
                   <div className="min-w-0">
                     <span className="block text-xs text-zinc-200 truncate">
-                      Auto-Like (💚)
+                      Status Auto-Like (💚)
                     </span>
                     <span className="block text-[10px] text-zinc-500 truncate">
                       {statusAutomationConfig.autoViewEnabled
-                        ? 'Turns OFF automatically when Auto-View is OFF'
-                        : 'Turn Auto-View ON to enable Auto-Like'}
+                        ? 'Reacts with 💚 automatically after viewing a status'
+                        : 'Turn Status Auto-View ON first to enable Auto-Like'}
                     </span>
                   </div>
                 </div>
@@ -1274,44 +1532,17 @@ export function AutomationTabView({
               </button>
             </section>
 
-            {/* Group Auto-React (Global) */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Heart className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
-                    <p className="text-[10px] text-zinc-500 truncate">
-                      {autoReactConfig.enabled !== false
-                        ? 'Reacts in groups with their own switch ON'
-                        : 'Off globally (saved group switches kept)'}
-                    </p>
-                  </div>
-                </div>
-                <ToggleSwitch
-                  checked={autoReactConfig.enabled !== false}
-                  label="Group Auto-React"
-                  size="sm"
-                  onChange={(next) => onUpdateAutoReactGlobal(next)}
-                />
-              </div>
-              <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                {Object.values(autoReactConfig.groups ?? {}).filter((g) => g?.enabled).length}/
-                {totalGroups} group{totalGroups === 1 ? '' : 's'} ON · Toggle per group under Groups
-              </p>
-            </section>
-
             {/* Channel Auto-React */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Radio className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Radio className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="min-w-0">
                     <h2 className="text-sm font-semibold text-zinc-100">Channel Auto-React</h2>
-                    <p className="text-[10px] text-zinc-500 truncate">
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
                       {effectiveChannelConfig.enabled
-                        ? 'Reacts to channels turned on'
-                        : 'Off for all channels (saved switches kept)'}
+                        ? 'Reacts automatically to new posts in your followed WhatsApp Channels.'
+                        : 'Master switch OFF — reactions paused while your per-channel choices stay saved.'}
                     </p>
                   </div>
                 </div>
@@ -1323,10 +1554,25 @@ export function AutomationTabView({
                 />
               </div>
 
+              <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-zinc-200">React to all channels by default</p>
+                  <p className="text-[10px] text-zinc-500">
+                    Turn off to only react to channels you explicitly switch ON.
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={effectiveChannelConfig.reactToAllByDefault}
+                  label="React to all channels by default"
+                  size="sm"
+                  onChange={(next) => onUpdateChannelAutoReact({ reactToAllByDefault: next })}
+                />
+              </div>
+
               <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-zinc-300">
-                    Reaction Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                    Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
                   </span>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -1395,11 +1641,13 @@ export function AutomationTabView({
                 className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
               >
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-zinc-200">Channels</p>
+                  <p className="text-xs font-semibold text-zinc-200">Followed Channels</p>
                   <p className="text-[11px] text-zinc-500 truncate">
-                    {channelStats.total > 0
+                    {channelsLastError
+                      ? 'Sync issue — tap to view details & retry'
+                      : channelStats.total > 0
                       ? `${channelStats.active} on · ${channelStats.exempted} off`
-                      : 'Tap to view & refresh channels'}
+                      : 'Tap to load & manage followed channels'}
                   </p>
                 </div>
                 <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums shrink-0">
@@ -1408,16 +1656,133 @@ export function AutomationTabView({
               </button>
             </section>
 
-            {/* 1v1 Protection */}
+            {/* Group Auto-React (Universal + Bulk + Emoji Pool) */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-center gap-2">
-                <ShieldAlert className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                <h2 className="text-sm font-semibold text-zinc-100">1v1 Protection</h2>
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <Heart className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      {autoReactConfig.enabled !== false
+                        ? 'Reacts with random emojis from your pool inside every group switched ON.'
+                        : 'Master switch OFF — all group reactions paused while individual switches stay saved.'}
+                    </p>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={autoReactConfig.enabled !== false}
+                  label="Group Auto-React"
+                  size="sm"
+                  onChange={(next) => onUpdateAutoReactGlobal(next)}
+                />
+              </div>
+
+              <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-zinc-200">All Groups Auto-React</p>
+                  <p className="text-[10px] font-mono text-zinc-500 tabular-nums">
+                    {groupReactOnCount}/{totalGroups} group{totalGroups === 1 ? '' : 's'} ON · Toggle individually under Groups
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={allGroupReactOn}
+                  disabled={bulkBusyKey !== null || allGroupJids.length === 0}
+                  label="Bulk Group Auto-React"
+                  testId="bulk-toggle-group-react"
+                  size="sm"
+                  onChange={(next) =>
+                    void runBulk('groupReact', 'Group Auto-React', next, () =>
+                      onBulkUpdateGroups?.({ jids: allGroupJids, enabled: next })
+                    )
+                  }
+                />
+              </div>
+
+              <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-zinc-300">
+                    Group Emoji Pool ({autoReactConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {autoReactConfig.emojis.map((emoji) => (
+                    <button
+                      key={emoji}
+                      type="button"
+                      title={`Remove ${emoji}`}
+                      onClick={() =>
+                        onUpdateAutoReactEmojis?.(
+                          autoReactConfig.emojis.filter((e) => e !== emoji)
+                        )
+                      }
+                      className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
+                    >
+                      {emoji}
+                    </button>
+                  ))}
+                  {autoReactConfig.emojis.length === 0 && (
+                    <span className="text-[11px] text-zinc-500">No emojis added yet.</span>
+                  )}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const incoming = parseEmojiPool(groupEmojiInput, MAX_AUTO_REACT_EMOJIS);
+                    if (incoming.length === 0) {
+                      setGroupEmojiNotice('Paste emojis first (e.g. 🔥 😂 ❤️).');
+                      return;
+                    }
+                    const merged = parseEmojiPool(
+                      [...autoReactConfig.emojis, ...incoming],
+                      MAX_AUTO_REACT_EMOJIS
+                    );
+                    onUpdateAutoReactEmojis?.(merged);
+                    setGroupEmojiInput('');
+                    setGroupEmojiNotice(null);
+                  }}
+                  className="flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={groupEmojiInput}
+                    onChange={(e) => setGroupEmojiInput(e.target.value)}
+                    placeholder="Add emojis (e.g. 🔥 😂 ❤️)"
+                    className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
+                  >
+                    Add
+                  </button>
+                </form>
+                {groupEmojiNotice && (
+                  <p className="text-[10px] text-amber-300">{groupEmojiNotice}</p>
+                )}
+              </div>
+            </section>
+
+            {/* Universal Anti-Delete & Anti-Edit (1v1 + Bulk All Groups) */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
+              <div className="flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-100">
+                    Anti-Delete &amp; Anti-Edit (Universal)
+                  </h2>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">
+                    Silently saves deleted messages and original text before edits privately for you — never reposts publicly or warns anyone.
+                  </p>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <span className="text-xs font-medium text-zinc-200">Anti-Del</span>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Delete</span>
+                    <span className="block text-[10px] text-zinc-500">Direct chats</span>
+                  </div>
                   <ToggleSwitch
                     checked={antiDeleteConfig.directChatsEnabled}
                     label="1v1 Anti-Delete"
@@ -1427,7 +1792,10 @@ export function AutomationTabView({
                 </div>
 
                 <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <span className="text-xs font-medium text-zinc-200">Anti-Edit</span>
+                  <div className="min-w-0">
+                    <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Edit</span>
+                    <span className="block text-[10px] text-zinc-500">Direct chats</span>
+                  </div>
                   <ToggleSwitch
                     checked={antiEditConfig.directChatsEnabled}
                     label="1v1 Anti-Edit"
@@ -1435,10 +1803,51 @@ export function AutomationTabView({
                     onChange={(next) => onUpdateAntiEditDirect(next)}
                   />
                 </div>
-              </div>
 
-              <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                Groups ON: Del {antiDeleteGroupCount}/{totalGroups} · Edit {antiEditGroupCount}/{totalGroups}
+                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                  <div className="min-w-0">
+                    <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Delete</span>
+                    <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
+                      {antiDeleteGroupCount}/{totalGroups} ON
+                    </span>
+                  </div>
+                  <ToggleSwitch
+                    checked={allGroupDelOn}
+                    disabled={bulkBusyKey !== null || allGroupJids.length === 0}
+                    label="Bulk Anti-Delete"
+                    testId="bulk-toggle-anti-delete"
+                    size="sm"
+                    onChange={(next) =>
+                      void runBulk('antiDelete', 'Anti-Delete', next, () =>
+                        onBulkUpdateAntiDeleteGroups?.({ jids: allGroupJids, enabled: next })
+                      )
+                    }
+                  />
+                </div>
+
+                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                  <div className="min-w-0">
+                    <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Edit</span>
+                    <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
+                      {antiEditGroupCount}/{totalGroups} ON
+                    </span>
+                  </div>
+                  <ToggleSwitch
+                    checked={allGroupEditOn}
+                    disabled={bulkBusyKey !== null || allGroupJids.length === 0}
+                    label="Bulk Anti-Edit"
+                    testId="bulk-toggle-anti-edit"
+                    size="sm"
+                    onChange={(next) =>
+                      void runBulk('antiEdit', 'Anti-Edit', next, () =>
+                        onBulkUpdateAntiEditGroups?.({ jids: allGroupJids, enabled: next })
+                      )
+                    }
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] text-zinc-500">
+                To customize a single group, open that group under <strong>Groups</strong>.
               </p>
             </section>
 
@@ -1495,7 +1904,7 @@ export function AutomationTabView({
                 <div className="flex items-center gap-2 min-w-0">
                   <UserPlus className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
                   <h2 className="text-sm font-semibold text-zinc-100 truncate">
-                    Group Greetings
+                    Group Greetings (Master)
                   </h2>
                 </div>
                 <ToggleSwitch
@@ -1820,7 +2229,8 @@ export function AutomationTabView({
             </div>
           </section>
         </div>
-      )}
+        );
+      })()}
 
       {/* Sub-Tab 2: Auto-Reply */}
       {subTab === 'autoreply' && (

@@ -450,13 +450,15 @@ test('buildViewOnceMissingNotice formats Lagos time with PHANTOM branding', () =
   assert.doesNotMatch(notice, /emmyhenz/i);
 });
 
-test('Auto-Capture View-Once switch sits above Pairing and retention/byte caps are configured', () => {
+test('Auto-Capture View-Once switch lives in Controls and retention/byte caps are configured', () => {
+  const autoSrc = fs.readFileSync('src/components/AutomationTabView.tsx', 'utf8');
   const dashSrc = fs.readFileSync('src/components/DashboardView.tsx', 'utf8');
   const pairSrc = fs.readFileSync('src/components/PairTabView.tsx', 'utf8');
   const bmSrc = fs.readFileSync('server/baileysManager.ts', 'utf8');
   const serverSrc = fs.readFileSync('server.ts', 'utf8');
-  assert.ok(dashSrc.indexOf('viv-auto-send-toggle') < dashSrc.indexOf('Hero Summary Card'));
-  assert.ok(pairSrc.indexOf('pair-viv-auto-send-toggle') < pairSrc.indexOf('first-time-pair-panel'));
+  assert.ok(autoSrc.includes('viv-auto-send-toggle'));
+  assert.equal(dashSrc.includes('viv-auto-send-toggle'), false);
+  assert.equal(pairSrc.includes('pair-viv-auto-send-toggle'), false);
   assert.match(bmSrc, /isDecryptedMediaExpired\(item, nowMs\)/);
   assert.match(bmSrc, /ensureMediaPruneTimer\(\)/);
   assert.match(bmSrc, /MAX_DECRYPTED_MEDIA_TOTAL_BYTES = 150 \* 1024 \* 1024/);
