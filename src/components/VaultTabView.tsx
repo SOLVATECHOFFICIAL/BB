@@ -273,7 +273,7 @@ export function VaultTabView({
             {connected ? 'No View-Once media saved yet' : 'Pair WhatsApp to save media'}
           </p>
           <p className="text-xs text-zinc-400 max-w-sm mx-auto leading-relaxed">
-            Recovered photos, videos, and voice notes triggered with open / .vv commands appear here for preview and download.
+            Recovered photos, videos, and voice notes triggered by replying &ldquo;open&rdquo; appear here for preview and download.
           </p>
         </div>
       ) : (

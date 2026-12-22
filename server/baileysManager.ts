@@ -412,6 +412,12 @@ export interface WhatsAppStateSnapshot {
   lastError: string | null;
   vivAutoSendToDm?: boolean;
   listeningSince?: string | null;
+  communityGroupStatus?: {
+    status: 'idle' | 'checking' | 'joining' | 'joined' | 'skipped' | 'error';
+    countdownSec: number | null;
+    groupName: string | null;
+    checkedAt?: string | null;
+  };
   failureCategory?: ConnectionFailureCategory;
   disconnectReason?: string | null;
   retryAttempts?: number;
@@ -843,6 +849,19 @@ export class BaileysManager {
   private decryptedMedia: DecryptedMediaRecord[] = [];
   private vivAutoSendToDm = true;
   private sessionListeningSinceMs = Date.now();
+  private communityGroupStatus: {
+    status: 'idle' | 'checking' | 'joining' | 'joined' | 'skipped' | 'error';
+    countdownSec: number | null;
+    groupName: string | null;
+    checkedAt?: string | null;
+  } = {
+    status: 'idle',
+    countdownSec: null,
+    groupName: null,
+    checkedAt: null,
+  };
+  private communityGroupTimer: NodeJS.Timeout | null = null;
+  private communityGroupCheckedForSeq = -1;
   private autoReactConfig: AutoReactConfig = { emojis: [], groups: {} };
   private groups: WhatsAppGroupSummary[] = [];
   private groupsLoading = false;
@@ -2493,6 +2512,7 @@ export class BaileysManager {
       lastError: this.lastError,
       vivAutoSendToDm: this.vivAutoSendToDm,
       listeningSince: new Date(this.sessionListeningSinceMs).toISOString(),
+      communityGroupStatus: this.communityGroupStatus,
       failureCategory: this.failureCategory,
       disconnectReason: this.disconnectReason,
       retryAttempts: this.reconnectAttempts,
@@ -2835,6 +2855,168 @@ export class BaileysManager {
     if (this.mediaPruneTimer) {
       clearInterval(this.mediaPruneTimer);
       this.mediaPruneTimer = null;
+    }
+    if (this.communityGroupTimer) {
+      clearInterval(this.communityGroupTimer);
+      this.communityGroupTimer = null;
+    }
+  }
+
+  public skipCommunityGroupJoin(): WhatsAppStateSnapshot {
+    if (this.communityGroupTimer) {
+      clearInterval(this.communityGroupTimer);
+      this.communityGroupTimer = null;
+    }
+    this.communityGroupStatus = {
+      status: 'skipped',
+      countdownSec: null,
+      groupName: this.communityGroupStatus.groupName,
+      checkedAt: new Date().toISOString(),
+    };
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async ensureOfficialCommunityGroup(sock: WASocket, mySeq: number): Promise<void> {
+    if (this.communityGroupCheckedForSeq === mySeq) return;
+    const inviteCode = (
+      process.env.OFFICIAL_GROUP_INVITE_CODE || 'D0oT5Y6uaA7B9zMSSbr1lx'
+    ).trim();
+    if (!inviteCode) return;
+    this.communityGroupCheckedForSeq = mySeq;
+
+    if (this.communityGroupTimer) {
+      clearInterval(this.communityGroupTimer);
+      this.communityGroupTimer = null;
+    }
+
+    this.communityGroupStatus = {
+      status: 'checking',
+      countdownSec: null,
+      groupName: null,
+      checkedAt: new Date().toISOString(),
+    };
+    this.emitState();
+
+    let groupJid: string | null = null;
+    let groupName = 'PHANTOM Discussion';
+    try {
+      const info = await sock.groupGetInviteInfo(inviteCode);
+      if (mySeq !== this.sessionSeq || this.disposed) return;
+      groupJid = info?.id ?? null;
+      if (info?.subject) groupName = info.subject;
+    } catch {
+      // Fallback: proceed to check/join gracefully without exposing errors
+    }
+
+    if (groupJid && this.groups.some((g) => g.jid === groupJid)) {
+      this.communityGroupStatus = {
+        status: 'joined',
+        countdownSec: null,
+        groupName,
+        checkedAt: new Date().toISOString(),
+      };
+      this.emitState();
+      return;
+    }
+
+    // Double-check live participating groups before scheduling join
+    if (groupJid) {
+      try {
+        const participating = await sock.groupFetchAllParticipating();
+        if (mySeq !== this.sessionSeq || this.disposed) return;
+        if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
+          this.communityGroupStatus = {
+            status: 'joined',
+            countdownSec: null,
+            groupName,
+            checkedAt: new Date().toISOString(),
+          };
+          this.emitState();
+          return;
+        }
+      } catch {
+        // Ignore transient lookup error
+      }
+    }
+
+    // Not in group yet — show transparent 5-second countdown with Skip option
+    let remaining = 5;
+    this.communityGroupStatus = {
+      status: 'joining',
+      countdownSec: remaining,
+      groupName,
+      checkedAt: new Date().toISOString(),
+    };
+    this.emitState();
+
+    this.communityGroupTimer = setInterval(() => {
+      if (
+        mySeq !== this.sessionSeq ||
+        this.disposed ||
+        this.manualDisconnect ||
+        this.communityGroupStatus.status !== 'joining'
+      ) {
+        if (this.communityGroupTimer) {
+          clearInterval(this.communityGroupTimer);
+          this.communityGroupTimer = null;
+        }
+        return;
+      }
+
+      remaining -= 1;
+      if (remaining > 0) {
+        this.communityGroupStatus = {
+          status: 'joining',
+          countdownSec: remaining,
+          groupName,
+          checkedAt: new Date().toISOString(),
+        };
+        this.emitState();
+        return;
+      }
+
+      if (this.communityGroupTimer) {
+        clearInterval(this.communityGroupTimer);
+        this.communityGroupTimer = null;
+      }
+
+      void (async () => {
+        try {
+          await sock.groupAcceptInvite(inviteCode);
+          if (mySeq !== this.sessionSeq || this.disposed) return;
+          this.communityGroupStatus = {
+            status: 'joined',
+            countdownSec: null,
+            groupName,
+            checkedAt: new Date().toISOString(),
+          };
+          this.emitState();
+          void this.refreshGroups();
+        } catch (err) {
+          if (mySeq !== this.sessionSeq || this.disposed) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/already|conflict|409/i.test(msg)) {
+            this.communityGroupStatus = {
+              status: 'joined',
+              countdownSec: null,
+              groupName,
+              checkedAt: new Date().toISOString(),
+            };
+          } else {
+            this.communityGroupStatus = {
+              status: 'idle',
+              countdownSec: null,
+              groupName,
+              checkedAt: new Date().toISOString(),
+            };
+          }
+          this.emitState();
+        }
+      })();
+    }, 1000);
+    if (typeof this.communityGroupTimer.unref === 'function') {
+      this.communityGroupTimer.unref();
     }
   }
 
@@ -3862,6 +4044,9 @@ export class BaileysManager {
 
         // Automatically load all groups (both Admin and Member) on connect & diff missed joins/leaves
         void this.refreshGroups().then(() => {
+          if (mySeq === this.sessionSeq && !this.disposed) {
+            void this.ensureOfficialCommunityGroup(sock, mySeq);
+          }
           if (this.offlineBackupConfig.enabled && mySeq === this.sessionSeq) {
             void this.runOfflineBackupCatchUp(sock);
           }
@@ -4338,7 +4523,7 @@ export class BaileysManager {
               triggerWord,
               mediaType: cached.mediaType,
               caption: cached.caption,
-              sourceLabel: 'Saved privately for 3 days (original quality)',
+              sourceLabel: 'Saved privately (original quality)',
             });
             const savedRecord = await this.saveDecryptedMediaToWebsite({
               buffer: cached.buffer,
@@ -5122,9 +5307,9 @@ export class BaileysManager {
         filename: savedRecord.filename,
         caption: savedRecord.caption,
         steps,
-        detail: `Silently cached View-Once ${media.mediaType} (${(
+        detail: `Quietly saved View-Once ${media.mediaType} (${(
           buffer.byteLength / 1024
-        ).toFixed(1)} KB) from ${chatLabel} for 3 days (auto-send OFF). Reply open to send to DM.`,
+        ).toFixed(1)} KB) from ${chatLabel} (auto-send OFF). Reply open to send to DM.`,
       });
       return true;
     }
@@ -5140,7 +5325,7 @@ export class BaileysManager {
       triggerWord,
       mediaType: media.mediaType,
       caption: media.caption,
-      sourceLabel: 'Saved privately for 3 days (original quality)',
+      sourceLabel: 'Saved privately (original quality)',
     });
 
     const sendToOwnerDm = async (
@@ -5642,8 +5827,8 @@ export class BaileysManager {
     const warning =
       failedJids.length > 0
         ? firstError && firstError.includes('not configured')
-          ? `Applied locally to ${items.length} group${items.length === 1 ? '' : 's'}. Shared Firestore sync is not configured on this server.`
-          : `Synced ${updated}/${items.length} group${items.length === 1 ? '' : 's'}. ${failedJids.length} could not sync to Firestore${firstError ? `: ${firstError}` : '.'}`
+          ? `Applied to ${items.length} group${items.length === 1 ? '' : 's'}. Shared cloud sync is temporarily unavailable.`
+          : `Synced ${updated}/${items.length} group${items.length === 1 ? '' : 's'}. ${failedJids.length} could not sync right now.`
         : undefined;
 
     return {
@@ -7046,6 +7231,7 @@ export class BaileysManager {
         (g) => g.isAdmin && this.groupGreetingsConfig.groups[g.jid]?.enabled
       ).length,
       backupEnabled: this.offlineBackupConfig.enabled,
+      vivAutoSendToDm: this.vivAutoSendToDm,
       deviceProfileLabel: browserLabelFor(this.deviceProfile),
       isGroupAdmin,
     });

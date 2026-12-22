@@ -19,6 +19,7 @@ import {
 } from '../types/whatsapp';
 import { PhantomLogo } from './PhantomBrand';
 import { SeasonalBanner } from './SeasonalOverlay';
+import { CommunityGroupBanner } from './CommunityGroupBanner';
 import { useSeason } from '../context/SeasonContext';
 
 interface DashboardViewProps {
@@ -30,6 +31,7 @@ interface DashboardViewProps {
   onUpdateBot: () => void;
   onNavigateTab: (tab: AppTabId) => void;
   onToggleVivAutoSend?: (enabled: boolean) => void;
+  onSkipCommunityJoin?: () => void;
 }
 
 export function DashboardView({
@@ -41,6 +43,7 @@ export function DashboardView({
   onUpdateBot,
   onNavigateTab,
   onToggleVivAutoSend,
+  onSkipCommunityJoin,
 }: DashboardViewProps) {
   const vivAutoSendEnabled = state.vivAutoSendToDm !== false;
   const connection = getConnectionSummary(state, serverOnline);
@@ -137,6 +140,11 @@ export function DashboardView({
         config={season.activeUpdate}
         onAction={() => onNavigateTab('subscription')}
         actionLabel="View Plans"
+      />
+      <CommunityGroupBanner
+        connected={connection.tone === 'connected'}
+        status={state.communityGroupStatus}
+        onSkip={onSkipCommunityJoin}
       />
       {/* Auto-Capture View-Once Switch (directly above Pairing) */}
       <section

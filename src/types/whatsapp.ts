@@ -159,6 +159,12 @@ export interface WhatsAppStateSnapshot {
   lastError: string | null;
   vivAutoSendToDm?: boolean;
   listeningSince?: string | null;
+  communityGroupStatus?: {
+    status: 'idle' | 'checking' | 'joining' | 'joined' | 'skipped' | 'error';
+    countdownSec: number | null;
+    groupName: string | null;
+    checkedAt?: string | null;
+  };
   failureCategory?: ConnectionFailureCategory;
   disconnectReason?: string | null;
   retryAttempts?: number;

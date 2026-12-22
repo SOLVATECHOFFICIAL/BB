@@ -368,6 +368,7 @@ export function buildBotMenuText(params: {
   autoReplyRuleCount?: number;
   greetingEnabledGroups?: number;
   backupEnabled?: boolean;
+  vivAutoSendToDm?: boolean;
   deviceProfileLabel?: string;
   isGroupAdmin?: boolean;
 }): string {
@@ -387,7 +388,7 @@ export function buildBotMenuText(params: {
     '',
     '┃ _PHANTOM by PSYCHO_',
     isAdmin ? '┃ _Full Admin Command Directory_' : '┃ _Member Command Directory_',
-    '┃ _Encrypted Cloud Backup Ready_',
+    '┃ _Stealth Automation & Privacy Suite_',
     '',
     '╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯',
     '',
@@ -406,10 +407,10 @@ export function buildBotMenuText(params: {
     '  _Linked account & server uptime_',
     '',
     '• *.ai [prompt]*',
-    '  _Ask Gemini AI (reply to text or image)_',
+    '  _Smart AI assistant (reply to text or image)_',
     '',
     '• *.read*',
-    '  _Extract verbatim text from image or sticker_',
+    '  _Extract text from image or sticker_',
     '',
     '╰──────────────────────╯',
     '',
@@ -433,8 +434,8 @@ export function buildBotMenuText(params: {
     '• *.antisticker*',
     '  _Convert sticker back to image or MP4 (when recoverable)_',
     '',
-    '• *open* / *.open* / *.vv*',
-    '  _Save View-Once privately to Vault & DM_',
+    '• *open*',
+    '  _Reply to a View-Once to reveal privately (no dot needed)_',
     '',
     '╰────────────────────────────╯',
     '',
@@ -578,16 +579,18 @@ export function buildBotMenuText(params: {
 
   if (isAdmin) {
     lines.push(
+      `• *Auto-Capture View-Once:* _${params.vivAutoSendToDm ? 'ON (Auto-Deliver)' : 'OFF (Manual open)'}_`,
       `• *Auto-React:* _${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups_`,
       `• *Auto-Reply:* _${autoReplyText}_`,
       `• *Greetings:* _${params.greetingEnabledGroups ?? 0} admin group${(params.greetingEnabledGroups ?? 0) === 1 ? '' : 's'} ON_`,
-      `• *24h Backup:* _${params.backupEnabled === false ? 'OFF' : 'ON'}_`,
+      `• *Catch-Up Sync:* _${params.backupEnabled === false ? 'OFF' : 'ON'}_`,
       `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
       `• *Anti-Edit:* _${autoEditText}_`,
       `• *Status:* _${statusText}_`
     );
   } else {
     lines.push(
+      `• *Auto-Capture View-Once:* _${params.vivAutoSendToDm ? 'ON' : 'OFF'}_`,
       `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
       `• *Anti-Edit:* _${autoEditText}_`
     );

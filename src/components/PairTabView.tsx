@@ -23,6 +23,7 @@ import {
 } from '../types/whatsapp';
 import { formatFailureCategoryLabel } from '../utils/connectionRecovery';
 import { showErrorPopup } from '../utils/errorPopup';
+import { CommunityGroupBanner } from './CommunityGroupBanner';
 
 interface PairTabViewProps {
   state: WhatsAppStateSnapshot;
@@ -45,6 +46,7 @@ interface PairTabViewProps {
   onUpdateBot: () => void;
   onNavigateTab: (tab: AppTabId) => void;
   onToggleVivAutoSend?: (enabled: boolean) => void;
+  onSkipCommunityJoin?: () => void;
 }
 
 export function PairTabView({
@@ -62,6 +64,7 @@ export function PairTabView({
   onRefreshStatus,
   onNavigateTab,
   onToggleVivAutoSend,
+  onSkipCommunityJoin,
 }: PairTabViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
   const vivAutoSendEnabled = state.vivAutoSendToDm !== false;
@@ -235,6 +238,12 @@ export function PairTabView({
           Refresh
         </button>
       </div>
+
+      <CommunityGroupBanner
+        connected={connection.tone === 'connected'}
+        status={state.communityGroupStatus}
+        onSkip={onSkipCommunityJoin}
+      />
 
       {/* Auto-Capture View-Once Switch (directly above Pairing) */}
       <section

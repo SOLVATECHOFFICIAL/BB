@@ -148,6 +148,7 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
     statusAutoViewEnabled: true,
     statusAutoLikeEnabled: true,
     statusLikeEmoji: '💚',
+    vivAutoSendToDm: true,
     deviceProfileLabel: 'Chrome · PHANTOM',
   });
   assert.match(menu, /PHANTOM MENU/);
@@ -156,7 +157,9 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
   assert.match(menu, /\.sticker/);
   assert.match(menu, /\.antisticker/);
   assert.match(menu, /\.tagall/);
-  assert.match(menu, /open/);
+  assert.match(menu, /• \*open\*/);
+  assert.doesNotMatch(menu, /\.vv|\.open/);
+  assert.match(menu, /Auto-Capture View-Once:.*ON \(Auto-Deliver\)/);
   assert.match(menu, /\.antispam/);
   assert.match(menu, /\.antidelete/);
   assert.match(menu, /\.antiedit/);

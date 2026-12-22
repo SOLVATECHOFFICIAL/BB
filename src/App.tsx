@@ -1454,6 +1454,20 @@ export default function App() {
     }
   }, []);
 
+  const handleSkipCommunityJoin = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/whatsapp/community-group/skip', {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [apiFetch]);
+
   const handleUpdateAntiDeleteDirect = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
@@ -2509,6 +2523,7 @@ export default function App() {
               onUpdateBot={handleUpdateBot}
               onNavigateTab={setActiveTab}
               onToggleVivAutoSend={handleToggleVivAutoSend}
+              onSkipCommunityJoin={handleSkipCommunityJoin}
             />
           )}
 
@@ -2534,6 +2549,7 @@ export default function App() {
               onUpdateBot={handleUpdateBot}
               onNavigateTab={setActiveTab}
               onToggleVivAutoSend={handleToggleVivAutoSend}
+              onSkipCommunityJoin={handleSkipCommunityJoin}
             />
           )}
 
