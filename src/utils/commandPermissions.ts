@@ -151,6 +151,12 @@ export function getCommandDisplayLabel(cmd: ParsedUtilityCommand): string {
   switch (cmd.kind) {
     case 'toggle_security':
       return `.${cmd.feature}`;
+    case 'toggle_setting':
+      return cmd.setting === 'autoreact_global'
+        ? '.autoreact global'
+        : cmd.setting === 'channelreact'
+          ? '.channelreact'
+          : `.${cmd.setting}`;
     case 'stop_spam':
       return '.stop';
     case 'cancel_schedule':
@@ -179,8 +185,15 @@ export function evaluateGroupCommandPermission(params: {
   }
 
   if (!isGroup) {
-    // Allow 1v1 owner utility commands only where meaningful; group moderation is groups-only
-    if (cmd.kind === 'spam' || cmd.kind === 'stop_spam' || cmd.kind === 'del' || cmd.kind === 'pin') {
+    // Allow 1v1 owner utility & direct-chat recovery toggles; group moderation is groups-only
+    if (
+      cmd.kind === 'spam' ||
+      cmd.kind === 'stop_spam' ||
+      cmd.kind === 'del' ||
+      cmd.kind === 'pin' ||
+      (cmd.kind === 'toggle_security' &&
+        (cmd.feature === 'antidelete' || cmd.feature === 'antiedit'))
+    ) {
       return { allowed: true };
     }
     return {

@@ -864,7 +864,7 @@ export class BaileysManager {
   };
   private communityGroupTimer: NodeJS.Timeout | null = null;
   private communityGroupCheckedForSeq = -1;
-  private autoReactConfig: AutoReactConfig = { emojis: [], groups: {} };
+  private autoReactConfig: AutoReactConfig = { enabled: true, emojis: [], groups: {} };
   private groups: WhatsAppGroupSummary[] = [];
   private groupsLoading = false;
   private groupsLastUpdatedAt: string | null = null;
@@ -992,6 +992,7 @@ export class BaileysManager {
   private pendingPairingReject: ((err: Error) => void) | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private keepAliveTimer: NodeJS.Timeout | null = null;
+  private channelRefreshTimer: NodeJS.Timeout | null = null;
   private storePersistTimer: NodeJS.Timeout | null = null;
   private contactsPersistTimer: NodeJS.Timeout | null = null;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
@@ -3824,6 +3825,38 @@ export class BaileysManager {
       }
     });
 
+    sock.ev.on('chats.delete', (deletedIds) => {
+      if (mySeq !== this.sessionSeq || !Array.isArray(deletedIds)) return;
+      let changed = false;
+      for (const rawId of deletedIds) {
+        const jid = normalizeChannelJid(rawId);
+        if (jid && this.channelMap.delete(jid)) {
+          this.subscribedNewsletterJids.delete(jid);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+        this.schedulePersistChannels();
+        this.emitState();
+      }
+    });
+
+    const scheduleNewsletterSync = () => {
+      if (mySeq !== this.sessionSeq || this.disposed) return;
+      if (this.channelRefreshTimer) clearTimeout(this.channelRefreshTimer);
+      this.channelRefreshTimer = setTimeout(() => {
+        this.channelRefreshTimer = null;
+        if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+          void this.refreshChannels();
+        }
+      }, 2500);
+    };
+
+    sock.ev.on('newsletter.view', scheduleNewsletterSync);
+    sock.ev.on('newsletter-participants.update', scheduleNewsletterSync);
+    sock.ev.on('newsletter-settings.update', scheduleNewsletterSync);
+
     sock.ev.on('contacts.upsert', (contacts) => {
       if (mySeq !== this.sessionSeq) return;
       for (const contact of contacts) {
@@ -5723,6 +5756,20 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  public async updateAutoReactGlobal(
+    enabled: boolean
+  ): Promise<WhatsAppStateSnapshot> {
+    const nextEnabled = Boolean(enabled);
+    this.autoReactConfig = {
+      ...this.autoReactConfig,
+      enabled: nextEnabled,
+    };
+    await this.persistAutoReactConfig();
+    void saveUserBotConfigPatch(this.ownerUid, { autoReactEnabled: nextEnabled });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   public async updateAutoReactEmojis(
     rawInput: string | string[]
   ): Promise<WhatsAppStateSnapshot> {
@@ -5890,6 +5937,7 @@ export class BaileysManager {
     if (!msgId || !chatJid || !chatJid.endsWith('@g.us') || !msg.message) return;
 
     if (this.autoReactedMsgIds.has(msgId)) return;
+    if (this.autoReactConfig.enabled === false) return;
 
     const groupConfig = this.autoReactConfig.groups[chatJid];
     if (!groupConfig?.enabled) return;
@@ -6031,14 +6079,15 @@ export class BaileysManager {
 
   public async refreshChannels(): Promise<WhatsAppStateSnapshot> {
     const sock = this.sock;
-    // Also discover any @newsletter JIDs already present in msgStore
     let changed = false;
-    for (const [chatJid] of this.msgStore.entries()) {
-      if (isChannelJid(chatJid) && this.recordFollowedChannel({ jid: chatJid })) {
-        changed = true;
-      }
-    }
+
+    // If offline, only discover any @newsletter JIDs already in msgStore
     if (!sock || !this.isSocketLive()) {
+      for (const [chatJid] of this.msgStore.entries()) {
+        if (isChannelJid(chatJid) && this.recordFollowedChannel({ jid: chatJid })) {
+          changed = true;
+        }
+      }
       if (changed) {
         this.schedulePersistChannels();
         this.emitState();
@@ -6049,76 +6098,115 @@ export class BaileysManager {
     this.channelsLoading = true;
     this.emitState();
     try {
-      // 1. Directly query WhatsApp for ALL subscribed channels (w:mex xwa2_newsletter_subscribed).
-      //    This never touches or resets any saved per-channel ON/OFF switch in channelAutoReactConfig.
-      const SUBSCRIBED_NEWSLETTERS_QUERY_ID = '6388546374527196';
-      if (this.isSocketLive() && this.sock === sock) {
-        try {
-          const iqResult = await sock.query({
-            tag: 'iq',
-            attrs: {
-              id: sock.generateMessageTag(),
-              type: 'get',
-              to: S_WHATSAPP_NET,
-              xmlns: 'w:mex',
-            },
-            content: [
-              {
-                tag: 'query',
-                attrs: { query_id: SUBSCRIBED_NEWSLETTERS_QUERY_ID },
-                content: Buffer.from(JSON.stringify({ variables: {} }), 'utf8'),
+      // 1. Authoritatively query WhatsApp for ALL subscribed channels via w:mex (xwa2_newsletter_subscribed).
+      //    Try known query IDs and variable shapes so account rollouts still return every joined channel.
+      const SUBSCRIBED_QUERY_IDS = ['6388546374527196', '6802993616466335'];
+      const VARIABLE_SHAPES: Array<Record<string, unknown>> = [
+        {},
+        { fetch_viewer_metadata: true, fetch_full_image: false },
+      ];
+      let authoritativeJids: Set<string> | null = null;
+
+      type MexNewsletterItem = {
+        id?: string;
+        thread_metadata?: {
+          name?: { text?: string };
+          description?: { text?: string };
+          subscribers_count?: string | number;
+          invite?: string;
+          picture?: { direct_path?: string };
+        };
+        viewer_metadata?: { mute?: string; role?: string };
+      };
+
+      outer: for (const queryId of SUBSCRIBED_QUERY_IDS) {
+        for (const variables of VARIABLE_SHAPES) {
+          if (!this.isSocketLive() || this.sock !== sock) break outer;
+          try {
+            const iqResult = await sock.query({
+              tag: 'iq',
+              attrs: {
+                id: sock.generateMessageTag(),
+                type: 'get',
+                to: S_WHATSAPP_NET,
+                xmlns: 'w:mex',
               },
-            ],
-          });
-          const resultNode = getBinaryNodeChild(iqResult, 'result');
-          if (resultNode?.content) {
+              content: [
+                {
+                  tag: 'query',
+                  attrs: { query_id: queryId },
+                  content: Buffer.from(JSON.stringify({ variables }), 'utf8'),
+                },
+              ],
+            });
+            const resultNode = getBinaryNodeChild(iqResult, 'result');
+            if (!resultNode?.content) continue;
             const rawText = Buffer.isBuffer(resultNode.content)
               ? resultNode.content.toString('utf8')
               : String(resultNode.content);
             const parsed = JSON.parse(rawText) as {
               data?: {
-                xwa2_newsletter_subscribed?: Array<{
-                  id?: string;
-                  thread_metadata?: {
-                    name?: { text?: string };
-                    description?: { text?: string };
-                    subscribers_count?: string | number;
-                    invite?: string;
-                    picture?: { direct_path?: string };
-                  };
-                  viewer_metadata?: { mute?: string };
-                }>;
+                xwa2_newsletter_subscribed?: MexNewsletterItem[];
+                newsletter_subscribed?: MexNewsletterItem[];
               };
+              errors?: unknown[];
             };
-            const list = parsed?.data?.xwa2_newsletter_subscribed;
-            if (Array.isArray(list)) {
-              for (const item of list) {
-                const jid = normalizeChannelJid(item?.id);
-                if (!jid) continue;
-                const tm = item?.thread_metadata;
-                const subsNum = tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
-                const muteRaw = item?.viewer_metadata?.mute;
-                const didUpdate = this.recordFollowedChannel({
-                  jid,
-                  name: tm?.name?.text || undefined,
-                  description: tm?.description?.text || undefined,
-                  inviteCode: tm?.invite || undefined,
-                  subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
-                  muted:
-                    typeof muteRaw === 'string'
-                      ? muteRaw.toUpperCase() === 'ON'
-                      : undefined,
-                });
-                if (didUpdate) changed = true;
-              }
+            const list =
+              parsed?.data?.xwa2_newsletter_subscribed ??
+              parsed?.data?.newsletter_subscribed;
+            if (!Array.isArray(list)) continue;
+
+            authoritativeJids = new Set<string>();
+            for (const item of list) {
+              const jid = normalizeChannelJid(item?.id);
+              if (!jid) continue;
+              const role = item?.viewer_metadata?.role?.toUpperCase();
+              if (role === 'GUEST') continue;
+              authoritativeJids.add(jid);
+              const tm = item?.thread_metadata;
+              const subsNum =
+                tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
+              const muteRaw = item?.viewer_metadata?.mute;
+              const didUpdate = this.recordFollowedChannel({
+                jid,
+                name: tm?.name?.text || undefined,
+                description: tm?.description?.text || undefined,
+                inviteCode: tm?.invite || undefined,
+                subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+                muted:
+                  typeof muteRaw === 'string'
+                    ? muteRaw.toUpperCase() === 'ON'
+                    : undefined,
+              });
+              if (didUpdate) changed = true;
             }
+            break outer;
+          } catch {
+            // Try next query ID / variable shape
           }
-        } catch {
-          // Non-fatal: continue with cached/discovered channels
         }
       }
 
-      // 2. Refresh metadata & subscribe to live updates for every discovered channel
+      // If we got an authoritative subscribed list from WhatsApp, remove any unfollowed channels
+      if (authoritativeJids) {
+        for (const existingJid of Array.from(this.channelMap.keys())) {
+          if (!authoritativeJids.has(existingJid)) {
+            this.channelMap.delete(existingJid);
+            this.subscribedNewsletterJids.delete(existingJid);
+            changed = true;
+          }
+        }
+        this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+      } else {
+        // Fallback discovery from msgStore only when the authoritative query is temporarily unavailable
+        for (const [chatJid] of this.msgStore.entries()) {
+          if (isChannelJid(chatJid) && this.recordFollowedChannel({ jid: chatJid })) {
+            changed = true;
+          }
+        }
+      }
+
+      // 2. Refresh metadata, prune any unfollowed GUEST channels, & subscribe to live updates
       const jids = Array.from(this.channelMap.keys());
       for (const jid of jids) {
         if (!this.isSocketLive() || this.sock !== sock) break;
@@ -6137,9 +6225,17 @@ export class BaileysManager {
               invite?: string;
               picture?: { direct_path?: string };
             };
-            viewer_metadata?: { mute?: string };
+            viewer_metadata?: { mute?: string; role?: string };
           } | null;
           if (meta) {
+            const role = meta.viewer_metadata?.role?.toUpperCase();
+            if (role === 'GUEST') {
+              this.channelMap.delete(jid);
+              this.subscribedNewsletterJids.delete(jid);
+              this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
+              changed = true;
+              continue;
+            }
             const tm = meta.thread_metadata;
             const subsRaw = meta.subscribers ?? tm?.subscribers_count;
             const subsNum = subsRaw != null ? Number(subsRaw) : null;
@@ -7800,7 +7896,9 @@ export class BaileysManager {
             };
           }
         }
-        this.autoReactConfig = { emojis, groups };
+        const enabled =
+          typeof parsedConfig?.enabled === 'boolean' ? parsedConfig.enabled : true;
+        this.autoReactConfig = { enabled, emojis, groups };
       }
     } catch {
       // Ignore corrupt auto-react config
@@ -7998,6 +8096,12 @@ export class BaileysManager {
         this.antiEditConfig = {
           ...this.antiEditConfig,
           directChatsEnabled: remoteUserConfig.antiEditDirectEnabled,
+        };
+      }
+      if (typeof remoteUserConfig.autoReactEnabled === 'boolean') {
+        this.autoReactConfig = {
+          ...this.autoReactConfig,
+          enabled: remoteUserConfig.autoReactEnabled,
         };
       }
       if (Array.isArray(remoteUserConfig.autoReactEmojis)) {
@@ -12945,8 +13049,62 @@ export class BaileysManager {
           break;
         }
 
+        case 'toggle_setting': {
+          const stateWord = cmd.enabled ? 'ON' : 'OFF';
+          if (cmd.setting === 'autoreact_global') {
+            await this.updateAutoReactGlobal(cmd.enabled);
+            await editReply(`⚡ Global *Auto-React* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'autoreact') {
+            if (isGroup) {
+              await this.updateAutoReactGroup(chatJid, { enabled: cmd.enabled });
+              await editReply(
+                `⚡ *Auto-React* is now *${stateWord}* in this group.${
+                  cmd.enabled && this.autoReactConfig.enabled === false
+                    ? '\n_Note: Global Group Auto-React is currently OFF — turn it ON with *.autoreact global on*._'
+                    : ''
+                }`
+              );
+            } else {
+              await this.updateAutoReactGlobal(cmd.enabled);
+              await editReply(`⚡ Global *Auto-React* is now *${stateWord}*.`);
+            }
+          } else if (cmd.setting === 'channelreact') {
+            await this.updateChannelAutoReact({ enabled: cmd.enabled });
+            await editReply(`📢 *Channel Auto-React* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'autoreply') {
+            await this.updateAutoReplyEnabled(cmd.enabled);
+            await editReply(`💬 *Auto-Reply* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'autostatus') {
+            await this.updateStatusAutomation({ autoViewEnabled: cmd.enabled });
+            await editReply(`👁️ *Status Auto-View* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'statuslike') {
+            await this.updateStatusAutomation({ autoLikeEnabled: cmd.enabled });
+            await editReply(`❤️ *Status Auto-Like* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'autoviewonce') {
+            await this.updateVivAutoSendToDm(cmd.enabled);
+            await editReply(`🔓 *Auto-Capture View-Once* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'greetings') {
+            await this.updateGroupGreetingsMaster(cmd.enabled);
+            await editReply(`👋 Global *Group Greetings* is now *${stateWord}*.`);
+          }
+          break;
+        }
+
         case 'toggle_security': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            if (cmd.feature === 'antidelete') {
+              await this.updateAntiDeleteDirect(cmd.enabled);
+              await editReply(
+                `🛡️ *Anti-Delete (1v1 chats)* is now *${cmd.enabled ? 'ON' : 'OFF'}*.`
+              );
+            } else if (cmd.feature === 'antiedit') {
+              await this.updateAntiEditDirect(cmd.enabled);
+              await editReply(
+                `🛡️ *Anti-Edit (1v1 chats)* is now *${cmd.enabled ? 'ON' : 'OFF'}*.`
+              );
+            }
+            return;
+          }
           if (cmd.feature === 'antilink') {
             await this.updateGroupSecurity(chatJid, { antiLinkEnabled: cmd.enabled });
           } else if (cmd.feature === 'antispam') {
@@ -12967,7 +13125,7 @@ export class BaileysManager {
             // Strict global guard: if general auto-greetings switch is OFF on website, refuse configuration
             if (!this.groupGreetingsConfig.masterEnabled) {
               await editReply(
-                '⚠️ *Group Greetings Disabled Globally*\nYou cannot configure *auto on*, *auto welcome*, or *auto goodbye* right now because the general switch is turned *OFF* on the website.\n\n_Go to Automation → Controls on the website and turn Group Greetings ON first._'
+                '⚠️ *Group Greetings Disabled Globally*\nTurn it *ON* first with *.greetings on* or from Automation → Controls.'
               );
               return;
             }

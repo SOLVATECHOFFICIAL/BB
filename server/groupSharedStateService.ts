@@ -67,6 +67,7 @@ export interface SharedGroupState {
 export interface PersistedUserBotConfig {
   antiDeleteDirectEnabled?: boolean;
   antiEditDirectEnabled?: boolean;
+  autoReactEnabled?: boolean;
   autoReactEmojis?: string[];
   channelAutoReactConfig?: ChannelAutoReactConfig;
   statusAutomationConfig?: StatusAutomationConfig;
@@ -949,6 +950,9 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
       : {}),
     ...(typeof data.antiEditDirectEnabled === 'boolean'
       ? { antiEditDirectEnabled: data.antiEditDirectEnabled }
+      : {}),
+    ...(typeof data.autoReactEnabled === 'boolean'
+      ? { autoReactEnabled: data.autoReactEnabled }
       : {}),
     ...(Array.isArray(data.autoReactEmojis)
       ? {

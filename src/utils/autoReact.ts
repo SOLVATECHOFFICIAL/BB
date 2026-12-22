@@ -10,6 +10,8 @@ export interface AutoReactGroupConfig {
 }
 
 export interface AutoReactConfig {
+  /** Global master switch for Group Auto-React. Defaults to true when omitted. */
+  enabled?: boolean;
   emojis: string[];
   groups: Record<string, AutoReactGroupConfig>;
 }

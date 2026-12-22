@@ -55,17 +55,13 @@ test('parseHideTagCommand and parseGroupMentionCommand distinguish visible .taga
   assert.equal(parseGroupMentionCommand('.ping'), null);
 });
 
-test('buildVisibleTagAllText lists visible mentions and getHideTagEditText shows only text', () => {
+test('buildVisibleTagAllText lists visible mentions vertically with numbering and getHideTagEditText shows only text', () => {
   const mentions = ['2348011112222@s.whatsapp.net', '333444555:2@lid'];
   const visible = buildVisibleTagAllText('Team update', mentions);
-  assert.match(visible, /^Team update\n\n/);
-  assert.match(visible, /@2348011112222/);
-  assert.match(visible, /@333444555/);
+  assert.equal(visible, 'Team update\n\n1. @2348011112222\n2. @333444555');
 
   const bareVisible = buildVisibleTagAllText('', mentions);
-  assert.match(bareVisible, /Tag All \(2\)/);
-  assert.match(bareVisible, /@2348011112222/);
-  assert.match(bareVisible, /@333444555/);
+  assert.equal(bareVisible, '📢 *Tag All (2)*\n\n1. @2348011112222\n2. @333444555');
 
   assert.equal(getHideTagEditText("  what's up?  ", 'quoted'), "what's up?");
   assert.equal(getHideTagEditText('', 'quoted msg'), 'quoted msg');

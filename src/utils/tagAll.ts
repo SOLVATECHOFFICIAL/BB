@@ -93,12 +93,13 @@ export function buildVisibleTagAllText(
   const MAX_LEN = 3900;
   let body = `${titleLine}\n\n`;
   let appended = 0;
-  for (const tag of tags) {
-    const piece = appended === 0 ? tag : ` ${tag}`;
+  for (let i = 0; i < tags.length; i++) {
+    const line = `${i + 1}. ${tags[i]}`;
+    const piece = appended === 0 ? line : `\n${line}`;
     if (body.length + piece.length > MAX_LEN) {
       const remaining = tags.length - appended;
       if (remaining > 0) {
-        body += `\n_+${remaining} more mentioned_`;
+        body += `\n\n_+${remaining} more mentioned_`;
       }
       break;
     }

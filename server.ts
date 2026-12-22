@@ -1756,6 +1756,26 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/whatsapp/auto-react/global', async (req, res) => {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide enabled as a boolean.' });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateAutoReactGlobal(enabled);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to update global group auto-react setting.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/auto-react/emojis', async (req, res) => {
     const raw = req.body?.emojis;
     if (typeof raw !== 'string' && !Array.isArray(raw)) {

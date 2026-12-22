@@ -901,6 +901,19 @@ export type ParsedUtilityCommand =
   | { kind: 'resetwarns' }
   | { kind: 'spam'; message: string; count: number }
   | { kind: 'stop_spam' }
+  | {
+      kind: 'toggle_setting';
+      setting:
+        | 'autoreact'
+        | 'autoreact_global'
+        | 'channelreact'
+        | 'autoreply'
+        | 'autostatus'
+        | 'statuslike'
+        | 'autoviewonce'
+        | 'greetings';
+      enabled: boolean;
+    }
   | { kind: 'schedules' }
   | { kind: 'cancel_schedule'; target: string };
 
@@ -1060,6 +1073,78 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
         return { kind: 'spam', message: tailMatch[1].trim(), count };
       }
       return { kind: 'spam', message: rest, count: 5 };
+    }
+    case '.autoreact':
+    case '.react': {
+      const subParts = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      if (subParts[0] === 'global' && (subParts[1] === 'on' || subParts[1] === 'off')) {
+        return { kind: 'toggle_setting', setting: 'autoreact_global', enabled: subParts[1] === 'on' };
+      }
+      if (subParts[0] === 'on' || subParts[0] === 'off') {
+        return { kind: 'toggle_setting', setting: 'autoreact', enabled: subParts[0] === 'on' };
+      }
+      return null;
+    }
+    case '.globalreact': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'autoreact_global', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.channelreact':
+    case '.autoreactchannel':
+    case '.channelautoreact': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'channelreact', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.channel': {
+      const subParts = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      if (subParts[0] === 'react' && (subParts[1] === 'on' || subParts[1] === 'off')) {
+        return { kind: 'toggle_setting', setting: 'channelreact', enabled: subParts[1] === 'on' };
+      }
+      return null;
+    }
+    case '.autoreply': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'autoreply', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.autostatus':
+    case '.statusview': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'autostatus', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.statuslike': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'statuslike', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.autoviewonce':
+    case '.autovv': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'autoviewonce', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.greetings':
+    case '.autogreetings': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'greetings', enabled: arg === 'on' };
+      }
+      return null;
     }
     case '.stop':
       return { kind: 'stop_spam' };

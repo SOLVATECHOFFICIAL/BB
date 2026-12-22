@@ -1334,6 +1334,27 @@ export default function App() {
     []
   );
 
+  const handleUpdateAutoReactGlobal = useCallback(async (enabled: boolean) => {
+    setWhatsappActionError(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/auto-react/global', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setWhatsappActionError(data.error || 'Failed to update group auto-react setting.');
+      } else {
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+      }
+    } catch {
+      setServerOnline(false);
+      setWhatsappActionError('Network error while updating group auto-react setting.');
+    }
+  }, []);
+
   const handleUpdateEmojis = useCallback(async (emojis: string[]) => {
     setWhatsappActionError(null);
     try {
@@ -2610,6 +2631,7 @@ export default function App() {
               statusHiddenState={whatsappState.statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE}
               channels={whatsappState.channels ?? []}
               channelsLoading={Boolean(whatsappState.channelsLoading)}
+              autoReactConfig={whatsappState.autoReactConfig}
               channelAutoReactConfig={
                 whatsappState.channelAutoReactConfig ?? DEFAULT_CHANNEL_AUTO_REACT_CONFIG
               }
@@ -2635,6 +2657,7 @@ export default function App() {
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
               onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
               onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
+              onUpdateAutoReactGlobal={handleUpdateAutoReactGlobal}
               onUpdateChannelAutoReact={handleUpdateChannelAutoReact}
               onUpdateChannelAutoReactChannel={handleUpdateChannelAutoReactChannel}
               onBulkUpdateChannelAutoReact={handleBulkUpdateChannelAutoReact}

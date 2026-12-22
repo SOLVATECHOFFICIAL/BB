@@ -35,6 +35,7 @@ import {
 } from '../utils/antiEdit';
 import {
   MAX_AUTO_REACT_EMOJIS,
+  type AutoReactConfig,
   parseEmojiPool,
 } from '../utils/autoReact';
 import {
@@ -118,6 +119,7 @@ interface AutomationTabViewProps {
   statusHiddenState: HiddenStatusState;
   channels: FollowedChannelSummary[];
   channelsLoading: boolean;
+  autoReactConfig: AutoReactConfig;
   channelAutoReactConfig: ChannelAutoReactConfig;
   channelAutoReactLogs: ChannelAutoReactLogEntry[];
   pendingStatuses: PendingStatusItem[];
@@ -141,6 +143,7 @@ interface AutomationTabViewProps {
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
   onRefreshHiddenStatuses: () => Promise<void>;
   onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
+  onUpdateAutoReactGlobal: (enabled: boolean) => void;
   onUpdateChannelAutoReact: (
     patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>
   ) => void;
@@ -194,7 +197,12 @@ const COMMANDS = [
   { cmd: '.link / .groupinfo', desc: 'Admin invite link & group audit' },
   { cmd: '.plans / .expire', desc: 'License plans & validity' },
   { cmd: '.owner / .share', desc: 'Owner info & bot share card' },
-  { cmd: '.tagall [msg]', desc: 'Visible mention of all members' },
+  { cmd: '.autoreact on|off', desc: 'Group auto-react (DM: global)' },
+  { cmd: '.channelreact on|off', desc: 'Channel auto-react global toggle' },
+  { cmd: '.autoreply / .greetings on|off', desc: 'Toggle auto-reply & greetings' },
+  { cmd: '.autostatus / .statuslike on|off', desc: 'Toggle status view & like' },
+  { cmd: '.autoviewonce on|off', desc: 'Toggle silent view-once capture' },
+  { cmd: '.tagall [msg]', desc: 'Numbered vertical mention list' },
   { cmd: '.hidetag / .hide tagall [msg]', desc: 'Silent hidden mention of all' },
 ];
 
@@ -221,6 +229,7 @@ export function AutomationTabView({
   statusHiddenState,
   channels,
   channelsLoading,
+  autoReactConfig,
   channelAutoReactConfig,
   channelAutoReactLogs,
   pendingStatuses,
@@ -244,6 +253,7 @@ export function AutomationTabView({
   onUpdateStatusAutomation,
   onRefreshHiddenStatuses,
   onSetHiddenStatusExemption,
+  onUpdateAutoReactGlobal,
   onUpdateChannelAutoReact,
   onUpdateChannelAutoReactChannel,
   onRefreshChannels,
@@ -952,23 +962,6 @@ export function AutomationTabView({
               </button>
             </div>
 
-            <div className="rounded-xl bg-[#0E0E15] border border-white/[0.08] px-3.5 py-2.5 flex items-center justify-between gap-3 shrink-0">
-              <div className="min-w-0">
-                <p className="text-xs font-semibold text-zinc-100">Auto-React</p>
-                <p className="text-[11px] text-zinc-500">
-                  {effectiveChannelConfig.enabled
-                    ? 'On — each channel uses its own switch below'
-                    : 'Off — paused for all channels (choices saved)'}
-                </p>
-              </div>
-              <ToggleSwitch
-                checked={effectiveChannelConfig.enabled}
-                label="Auto-React for all channels"
-                size="sm"
-                onChange={(next) => onUpdateChannelAutoReact({ enabled: next })}
-              />
-            </div>
-
             <div className="flex items-center gap-2 shrink-0">
               <div className="relative flex-1">
                 <Search
@@ -1281,6 +1274,33 @@ export function AutomationTabView({
               </button>
             </section>
 
+            {/* Group Auto-React (Global) */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Heart className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
+                    <p className="text-[10px] text-zinc-500 truncate">
+                      {autoReactConfig.enabled !== false
+                        ? 'Reacts in groups with their own switch ON'
+                        : 'Off globally (saved group switches kept)'}
+                    </p>
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={autoReactConfig.enabled !== false}
+                  label="Group Auto-React"
+                  size="sm"
+                  onChange={(next) => onUpdateAutoReactGlobal(next)}
+                />
+              </div>
+              <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                {Object.values(autoReactConfig.groups ?? {}).filter((g) => g?.enabled).length}/
+                {totalGroups} group{totalGroups === 1 ? '' : 's'} ON · Toggle per group under Groups
+              </p>
+            </section>
+
             {/* Channel Auto-React */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-3">
@@ -1368,7 +1388,7 @@ export function AutomationTabView({
                 type="button"
                 onClick={() => {
                   setChannelsModalOpen(true);
-                  if (connected && channels.length === 0 && !channelsLoading) {
+                  if (connected && !channelsLoading) {
                     void onRefreshChannels();
                   }
                 }}
@@ -1488,10 +1508,10 @@ export function AutomationTabView({
               <p className="text-[11px] text-zinc-400">
                 {groupGreetingsConfig.masterEnabled
                   ? 'Admin groups only. Default 10s sliding batch window — resets whenever another person joins/leaves so bulk events combine cleanly. One admin per group.'
-                  : 'Master is OFF — all group W switches are frozen until you turn this ON.'}
+                  : 'Global switch is OFF — all group Welcome & Goodbye switches are paused until you turn this ON.'}
               </p>
               <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                {greetingEnabledGroupCount} admin group{greetingEnabledGroupCount === 1 ? '' : 's'} configured · Pick groups under Groups → W
+                {greetingEnabledGroupCount} admin group{greetingEnabledGroupCount === 1 ? '' : 's'} configured · Toggle Welcome/Goodbye directly inside each group
               </p>
             </section>
           </div>

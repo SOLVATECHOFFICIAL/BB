@@ -198,7 +198,6 @@ export function GroupsTabView({
   onFetchGroupDetails,
   onUpdateEmojis,
   onUpdateGroup,
-  onBulkUpdateGroups,
   onUpdateAntiDeleteGroup,
   onBulkUpdateAntiDeleteGroups,
   onUpdateAntiEditGroup,
@@ -219,7 +218,7 @@ export function GroupsTabView({
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
   const [showBulk, setShowBulk] = useState(false);
-  const [bulkBusyKey, setBulkBusyKey] = useState<'react' | 'antiDelete' | 'antiEdit' | null>(null);
+  const [bulkBusyKey, setBulkBusyKey] = useState<'antiDelete' | 'antiEdit' | null>(null);
   const [bulkFeedback, setBulkFeedback] = useState<{
     tone: 'success' | 'warning' | 'error';
     text: string;
@@ -258,7 +257,11 @@ export function GroupsTabView({
       Boolean(config.groups[jid]?.enabled) ||
       Boolean(antiDeleteConfig.groups[jid]) ||
       Boolean(antiEditConfig.groups[jid]) ||
-      Boolean(groupGreetingsConfig.groups[jid]?.enabled) ||
+      Boolean(
+        groupGreetingsConfig.groups[jid]?.enabled &&
+          (groupGreetingsConfig.groups[jid]?.welcomeEnabled !== false ||
+            groupGreetingsConfig.groups[jid]?.goodbyeEnabled !== false)
+      ) ||
       Boolean(sec?.antiLinkEnabled) ||
       Boolean(sec?.antiSpamEnabled) ||
       Boolean(sec?.antiBotEnabled) ||
@@ -511,15 +514,13 @@ export function GroupsTabView({
         </div>
 
         {showBulk && shownJids.length > 0 && (() => {
-          const reactOnCount = shownJids.filter((jid) => Boolean(config.groups[jid]?.enabled)).length;
           const delOnCount = shownJids.filter((jid) => Boolean(antiDeleteConfig.groups[jid])).length;
           const editOnCount = shownJids.filter((jid) => Boolean(antiEditConfig.groups[jid])).length;
-          const allReactOn = reactOnCount === shownJids.length;
           const allDelOn = delOnCount === shownJids.length;
           const allEditOn = editOnCount === shownJids.length;
 
           const runBulk = async (
-            key: 'react' | 'antiDelete' | 'antiEdit',
+            key: 'antiDelete' | 'antiEdit',
             label: string,
             nextEnabled: boolean,
             action: () => Promise<BulkGroupUpdateOutcome> | void
@@ -572,28 +573,7 @@ export function GroupsTabView({
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-100 leading-tight">React</p>
-                    <p className="text-[10px] font-mono text-zinc-500 tabular-nums mt-0.5">
-                      {reactOnCount}/{shownJids.length} ON
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={allReactOn}
-                    disabled={bulkBusyKey !== null}
-                    label="Bulk Auto-React"
-                    testId="bulk-toggle-react"
-                    size="sm"
-                    onChange={(next) =>
-                      void runBulk('react', 'React', next, () =>
-                        onBulkUpdateGroups({ jids: shownJids, enabled: next })
-                      )
-                    }
-                  />
-                </div>
-
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div className="flex items-center justify-between gap-3 rounded-lg bg-[#0E0E15] border border-white/[0.07] px-3 py-2.5">
                   <div className="min-w-0">
                     <p className="text-xs font-semibold text-zinc-100 leading-tight">Anti-Delete</p>
@@ -973,8 +953,12 @@ function GroupDetailsPage({
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
-  const [welcomeOnDraft, setWelcomeOnDraft] = useState(greetingSettings.welcomeEnabled);
-  const [goodbyeOnDraft, setGoodbyeOnDraft] = useState(greetingSettings.goodbyeEnabled);
+  const [welcomeOnDraft, setWelcomeOnDraft] = useState(
+    Boolean(greetingSettings.enabled && greetingSettings.welcomeEnabled)
+  );
+  const [goodbyeOnDraft, setGoodbyeOnDraft] = useState(
+    Boolean(greetingSettings.enabled && greetingSettings.goodbyeEnabled)
+  );
   const [batchDraft, setBatchDraft] = useState(greetingSettings.batchWindowSeconds);
   const [savingGreeting, setSavingGreeting] = useState(false);
 
@@ -989,10 +973,11 @@ function GroupDetailsPage({
   useEffect(() => {
     setWelcomeDraft(greetingSettings.welcomeTemplate);
     setGoodbyeDraft(greetingSettings.goodbyeTemplate);
-    setWelcomeOnDraft(greetingSettings.welcomeEnabled);
-    setGoodbyeOnDraft(greetingSettings.goodbyeEnabled);
+    setWelcomeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.welcomeEnabled));
+    setGoodbyeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.goodbyeEnabled));
     setBatchDraft(greetingSettings.batchWindowSeconds);
   }, [
+    greetingSettings.enabled,
     greetingSettings.welcomeTemplate,
     greetingSettings.goodbyeTemplate,
     greetingSettings.welcomeEnabled,
@@ -1189,32 +1174,22 @@ function GroupDetailsPage({
 
         {/* Auto Welcome / Goodbye */}
         <div className="rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3.5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <UserPlus className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-              <div>
-                <p className="text-xs font-semibold text-zinc-200">
-                  Auto Welcome &amp; Goodbye
-                </p>
-                <p className="text-[11px] text-zinc-400">
-                  Supports <span className="font-mono text-zinc-300">{'{mentions}'}</span> and{' '}
-                  <span className="font-mono text-zinc-300">{'{group}'}</span> placeholders.
-                </p>
-              </div>
+          <div className="flex items-center gap-2 min-w-0">
+            <UserPlus className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
+            <div>
+              <p className="text-xs font-semibold text-zinc-200">
+                Welcome &amp; Goodbye
+              </p>
+              <p className="text-[11px] text-zinc-400">
+                Supports <span className="font-mono text-zinc-300">{'{mentions}'}</span> and{' '}
+                <span className="font-mono text-zinc-300">{'{group}'}</span> placeholders.
+              </p>
             </div>
-            <ToggleSwitch
-              checked={greetingSettings.enabled && group.isAdmin && !claimedByOther}
-              disabled={!group.isAdmin || claimedByOther || !groupGreetingsConfig.masterEnabled}
-              onChange={(next) => void onUpdateGreeting({ enabled: next })}
-              label="Auto Welcome and Goodbye"
-              size="md"
-              testId="toggle-greetings-master"
-            />
           </div>
 
           {!groupGreetingsConfig.masterEnabled && (
             <p className="text-[11px] text-amber-300">
-              Global Group Greetings master switch is OFF in Automation.
+              Global Group Greetings switch is OFF in Automation.
             </p>
           )}
           {claimedByOther && claim && (
@@ -1236,7 +1211,11 @@ function GroupDetailsPage({
                     testId="toggle-welcome"
                     onChange={(next) => {
                       setWelcomeOnDraft(next);
-                      void onUpdateGreeting({ welcomeEnabled: next });
+                      void onUpdateGreeting({
+                        enabled: next || goodbyeOnDraft,
+                        welcomeEnabled: next,
+                        goodbyeEnabled: goodbyeOnDraft,
+                      });
                     }}
                   />
                 </div>
@@ -1250,7 +1229,11 @@ function GroupDetailsPage({
                     testId="toggle-goodbye"
                     onChange={(next) => {
                       setGoodbyeOnDraft(next);
-                      void onUpdateGreeting({ goodbyeEnabled: next });
+                      void onUpdateGreeting({
+                        enabled: welcomeOnDraft || next,
+                        welcomeEnabled: welcomeOnDraft,
+                        goodbyeEnabled: next,
+                      });
                     }}
                   />
                 </div>
@@ -1299,6 +1282,7 @@ function GroupDetailsPage({
                     setSavingGreeting(true);
                     try {
                       await onUpdateGreeting({
+                        enabled: welcomeOnDraft || goodbyeOnDraft,
                         welcomeEnabled: welcomeOnDraft,
                         goodbyeEnabled: goodbyeOnDraft,
                         batchWindowSeconds: batchDraft,
