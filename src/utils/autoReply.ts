@@ -62,7 +62,7 @@ export interface AutoReplyMatchResult {
 }
 
 export const MAX_AUTO_REPLY_RULES = 50;
-export const DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS = 30;
+export const DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS = 10;
 export const MAX_AUTO_REPLY_COOLDOWN_SECONDS = 86400;
 export const DEFAULT_SIMILARITY_PERCENT = 50;
 

@@ -79,7 +79,7 @@ function GlowingChristmasTree({
         className="absolute inset-x-0 bottom-4 top-4 rounded-full pointer-events-none"
         style={{
           background:
-            'radial-gradient(circle, rgba(34,229,122,0.34) 0%, rgba(251,191,36,0.20) 40%, rgba(239,68,68,0.16) 65%, transparent 76%)',
+            'radial-gradient(circle, rgba(34,229,122,0.38) 0%, rgba(251,191,36,0.24) 38%, rgba(255,46,76,0.20) 62%, rgba(192,132,252,0.10) 74%, transparent 80%)',
         }}
       />
       <svg viewBox="0 0 140 200" className="relative w-full h-full overflow-visible" aria-hidden="true">
@@ -232,8 +232,10 @@ function ChristmasLightRope({
       className="season-layer-gpu pointer-events-none fixed inset-x-0 top-0 z-[45] h-[44px] sm:h-[54px] overflow-visible select-none"
       aria-hidden="true"
     >
-      {/* Vibrant multicolor top ribbon strip (static crisp gradient = zero paint lag) */}
-      <div className="season-top-rainbow-bar absolute inset-x-0 top-0 h-[3px]" />
+      {/* Vibrant multicolor top ribbon strip with GPU-only living shimmer */}
+      <div className="season-top-rainbow-bar absolute inset-x-0 top-0 h-[3px] overflow-hidden">
+        <div className="season-top-rainbow-sheen absolute inset-y-0 left-0 w-1/2" />
+      </div>
 
       <svg
         viewBox={`0 0 ${width} ${height}`}
@@ -318,7 +320,7 @@ interface SeasonalOverlayProps {
 export function SeasonalOverlay({ enabled, config = ACTIVE_SEASON_UPDATE }: SeasonalOverlayProps) {
   const bulbColors = config.decorations.bulbColors?.length
     ? config.decorations.bulbColors
-    : ['#FF3B3B', '#FFD93D', '#22E57A', '#38BDF8', '#FF69B4', '#FFF3C4'];
+    : ['#FF2E4C', '#FFD93D', '#22E57A', '#38BDF8', '#FF69B4', '#C084FC', '#FFF3C4'];
 
   const pieces = useMemo<FloatingPiece[]>(() => {
     if (!config.decorations.enabled || !config.decorations.showParticles) return [];
@@ -401,7 +403,7 @@ export function SeasonalOverlay({ enabled, config = ACTIVE_SEASON_UPDATE }: Seas
           className="absolute inset-0 pointer-events-none"
           style={{
             background:
-              'radial-gradient(ellipse 46% 36% at 10% 4%, rgba(239,68,68,0.28), transparent 70%), radial-gradient(ellipse 46% 36% at 90% 4%, rgba(16,185,129,0.25), transparent 70%), radial-gradient(ellipse 44% 26% at 50% 98%, rgba(251,191,36,0.18), transparent 72%), radial-gradient(ellipse 30% 24% at 12% 72%, rgba(236,72,153,0.14), transparent 70%)',
+              'radial-gradient(ellipse 46% 36% at 10% 4%, rgba(255,46,76,0.32), transparent 70%), radial-gradient(ellipse 46% 36% at 90% 4%, rgba(34,229,122,0.28), transparent 70%), radial-gradient(ellipse 46% 28% at 50% 98%, rgba(251,191,36,0.22), transparent 72%), radial-gradient(ellipse 32% 24% at 12% 72%, rgba(255,105,180,0.16), transparent 70%), radial-gradient(ellipse 34% 26% at 88% 70%, rgba(56,189,248,0.15), transparent 72%), radial-gradient(ellipse 28% 22% at 52% 24%, rgba(192,132,252,0.13), transparent 74%)',
           }}
         />
 
@@ -500,7 +502,7 @@ export function SeasonalBanner({
 
   const bulbColors = config.decorations.bulbColors?.length
     ? config.decorations.bulbColors
-    : ['#FF3B3B', '#FFD93D', '#22E57A', '#38BDF8', '#FF69B4'];
+    : ['#FF2E4C', '#FFD93D', '#22E57A', '#38BDF8', '#FF69B4', '#C084FC'];
 
   const miniBulbs = compact ? 10 : 16;
 

@@ -94,8 +94,11 @@ export function decodeBinaryNodeContentToText(content: unknown): string | null {
 }
 
 export interface MexNewsletterListItem {
-  id?: string;
+  id?: string | number;
   jid?: string;
+  newsletter_jid?: string;
+  key?: string;
+  newsletter?: MexNewsletterListItem;
   thread_metadata?: {
     name?: string | { text?: string };
     description?: string | { text?: string };
@@ -119,36 +122,110 @@ export function parseMexSubscribedNewslettersPayload(
     root.data && typeof root.data === 'object' && !Array.isArray(root.data)
       ? (root.data as Record<string, unknown>)
       : root;
+  const nestedData =
+    data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+      ? (data.data as Record<string, unknown>)
+      : null;
+  const sources = nestedData ? [data, nestedData] : [data];
 
-  const candidates = [
-    data.xwa2_newsletter_subscribed,
-    data.newsletter_subscribed,
-    data.xwa2_newsletter_list,
-    data.subscribed_newsletters,
+  const candidateKeys = [
+    'xwa2_newsletter_subscribed',
+    'xwa2_newsletters_subscribed',
+    'newsletter_subscribed',
+    'xwa2_newsletter_list',
+    'xwa2_newsletter_get_subscribed',
+    'xwa2_newsletter_my_newsletters',
+    'subscribed_newsletters',
+    'newsletters',
   ];
 
-  for (const candidate of candidates) {
-    if (Array.isArray(candidate)) {
-      return candidate as MexNewsletterListItem[];
-    }
-    if (candidate && typeof candidate === 'object') {
-      const obj = candidate as Record<string, unknown>;
-      if (Array.isArray(obj.nodes)) {
-        return obj.nodes as MexNewsletterListItem[];
+  for (const source of sources) {
+    for (const key of candidateKeys) {
+      const candidate = source[key];
+      if (!candidate) continue;
+      if (Array.isArray(candidate)) {
+        return candidate as MexNewsletterListItem[];
       }
-      if (Array.isArray(obj.edges)) {
-        return obj.edges
-          .map((edge) =>
-            edge && typeof edge === 'object' ? (edge as { node?: unknown }).node : null
-          )
-          .filter((node): node is MexNewsletterListItem => Boolean(node && typeof node === 'object'));
-      }
-      if (Array.isArray(obj.newsletters)) {
-        return obj.newsletters as MexNewsletterListItem[];
+      if (typeof candidate === 'object') {
+        const obj = candidate as Record<string, unknown>;
+        for (const listKey of ['nodes', 'newsletters', 'items', 'list', 'results']) {
+          if (Array.isArray(obj[listKey])) {
+            return obj[listKey] as MexNewsletterListItem[];
+          }
+        }
+        if (Array.isArray(obj.edges)) {
+          return obj.edges
+            .map((edge) =>
+              edge && typeof edge === 'object' ? (edge as { node?: unknown }).node : null
+            )
+            .filter((node): node is MexNewsletterListItem => Boolean(node && typeof node === 'object'));
+        }
       }
     }
   }
   return null;
+}
+
+/**
+ * Recursively walks an unknown WhatsApp JSON response to recover any newsletter
+ * objects or `@newsletter` JIDs when the top-level field name changes.
+ */
+export function extractChannelsDeepFromPayload(
+  raw: unknown,
+  maxDepth = 8
+): MexNewsletterListItem[] {
+  const results: MexNewsletterListItem[] = [];
+  const seenJids = new Set<string>();
+  const visited = new WeakSet<object>();
+
+  const walk = (node: unknown, depth: number) => {
+    if (depth > maxDepth || node == null) return;
+    if (typeof node === 'string') {
+      const jid = normalizeChannelJid(node);
+      if (jid && !seenJids.has(jid)) {
+        seenJids.add(jid);
+        results.push({ id: jid, jid });
+      }
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (visited.has(node as object)) return;
+    visited.add(node as object);
+
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+
+    const obj = node as Record<string, unknown>;
+    const maybeId = obj.id ?? obj.jid ?? obj.newsletter_jid;
+    const coerced =
+      typeof maybeId === 'string'
+        ? coerceChannelJid(maybeId)
+        : typeof maybeId === 'number' && Number.isFinite(maybeId)
+        ? coerceChannelJid(String(Math.floor(maybeId)))
+        : null;
+    if (
+      coerced &&
+      (obj.thread_metadata || obj.viewer_metadata || coerced.endsWith('@newsletter'))
+    ) {
+      if (!seenJids.has(coerced)) {
+        seenJids.add(coerced);
+        results.push({
+          ...(obj as MexNewsletterListItem),
+          id: coerced,
+          jid: coerced,
+        });
+      }
+    }
+
+    for (const val of Object.values(obj)) {
+      walk(val, depth + 1);
+    }
+  };
+
+  walk(raw, 0);
+  return results;
 }
 
 export function sanitizeChannelAutoReactConfig(

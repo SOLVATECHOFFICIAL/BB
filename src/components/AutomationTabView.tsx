@@ -6,9 +6,7 @@ import {
   Eye,
   EyeOff,
   Heart,
-  History,
   Info,
-  KeyRound,
   MessageSquareReply,
   Pencil,
   Play,
@@ -18,6 +16,7 @@ import {
   Search,
   Shield,
   ShieldAlert,
+  Shuffle,
   Square,
   Sticker,
   Trash2,
@@ -38,6 +37,7 @@ import {
   type AutoReactConfig,
   type AutoReactMode,
   parseEmojiPool,
+  pickRandomEmojis,
 } from '../utils/autoReact';
 import {
   DEFAULT_CHANNEL_AUTO_REACT_CONFIG,
@@ -56,6 +56,7 @@ import {
   type StatusAutomationLogEntry,
 } from '../utils/statusAutomation';
 import {
+  DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS,
   DEFAULT_SIMILARITY_PERCENT,
   type AutoReplyConfig,
   type AutoReplyGroupMode,
@@ -220,36 +221,40 @@ interface AutomationTabViewProps {
 }
 
 const COMMANDS = [
-  { cmd: '.menu / .help', desc: 'Full command directory' },
-  { cmd: '.ping / .uptime', desc: 'Latency & linked uptime' },
-  { cmd: '.ai [prompt]', desc: 'Smart AI text & image Q&A' },
-  { cmd: '.read', desc: 'Extract text from images & stickers' },
+  { cmd: '.menu / .help', desc: 'Full command directory with logo' },
+  { cmd: '.ping / .uptime', desc: 'Live latency & account uptime' },
+  { cmd: '.ai [prompt]', desc: 'Smart AI text & image assistant' },
+  { cmd: '.read', desc: 'Extract text from image or sticker' },
   { cmd: 'schedule / .schedule', desc: 'Queue post → set time on site' },
-  { cmd: '.schedules', desc: 'List queued & timed status' },
-  { cmd: '.cancelstatus <id>', desc: 'Cancel queued (>10s left)' },
+  { cmd: '.schedules', desc: 'List queued & timed status countdowns' },
+  { cmd: '.cancelstatus [id]', desc: 'Cancel queued status (>10s left)' },
   { cmd: '.send', desc: 'Reply to status → clean repost' },
-  { cmd: 'open', desc: 'Reveal View-Once privately (no dot)' },
   { cmd: '.sticker / .antisticker', desc: 'Convert media ↔ stickers' },
-  { cmd: '.spam [msg] [count]', desc: 'Fast burst (1–100 ms)' },
-  { cmd: '.stop', desc: 'Stop active burst immediately' },
-  { cmd: '.antilink / .antispam', desc: 'Group link & spam shields' },
-  { cmd: '.antibot / .antistatus', desc: 'Bot & status mention shields' },
-  { cmd: '.antidelete / .antiedit', desc: 'Private silent recovery toggles' },
-  { cmd: '.warn / .warns / .warnlimit', desc: 'Shared warning counter & limit' },
-  { cmd: '.profile', desc: 'Own or member profile card' },
-  { cmd: '.kick / .add / .lock', desc: 'Group admin actions' },
-  { cmd: '.promote / .demote', desc: 'Admin role controls' },
-  { cmd: '.pin / .del / .admins', desc: 'Pin, bulk delete & tag admins' },
-  { cmd: '.link / .groupinfo', desc: 'Admin invite link & group audit' },
-  { cmd: '.plans / .expire', desc: 'License plans & validity' },
-  { cmd: '.owner / .share', desc: 'Owner info & bot share card' },
-  { cmd: '.autoreact on|off', desc: 'Group auto-react (DM: global)' },
-  { cmd: '.channelreact on|off', desc: 'Channel auto-react global toggle' },
-  { cmd: '.autoreply / .greetings on|off', desc: 'Toggle auto-reply & greetings' },
-  { cmd: '.autostatus / .statuslike on|off', desc: 'Toggle status view & like' },
-  { cmd: '.autoviewonce on|off', desc: 'Toggle silent view-once capture' },
+  { cmd: 'open', desc: 'Reveal View-Once privately (no dot)' },
   { cmd: '.tagall [msg]', desc: 'Numbered vertical mention list' },
   { cmd: '.hidetag / .hide tagall [msg]', desc: 'Silent hidden mention of all' },
+  { cmd: '.autoreact on|off', desc: 'Group auto-react (DM: global)' },
+  { cmd: '.channelreact on|off', desc: 'Toggle Channel Auto-React' },
+  { cmd: '.autoreply on|off', desc: 'Toggle Keyword Auto-Reply' },
+  { cmd: '.autostatus / .statuslike on|off', desc: 'Toggle Status Auto-View & Like' },
+  { cmd: '.autoviewonce on|off', desc: 'Toggle Auto-Capture View-Once' },
+  { cmd: '.greetings on|off', desc: 'Toggle Global Group Greetings' },
+  { cmd: '.admins / .link / .groupinfo', desc: 'Admins, invite link & group audit' },
+  { cmd: '.profile [@user] / .add <phone>', desc: 'Inspect profile & add member' },
+  { cmd: '.anti', desc: 'View active group protections & limit' },
+  { cmd: '.pin [24h|7d|30d] / .del [n]', desc: 'Pin message or bulk delete' },
+  { cmd: '.kick / .promote / .demote', desc: 'Admin member role controls' },
+  { cmd: '.lock / .unlock', desc: 'Restrict or open group chat' },
+  { cmd: '.antilink / .antibot on|off', desc: 'Link & rogue bot shields' },
+  { cmd: '.antistatus / .antispam on|off', desc: 'Status mention & spam shields' },
+  { cmd: '.antidelete / .antiedit on|off', desc: 'Silent private recovery toggles' },
+  { cmd: '.warnlimit <1-20>', desc: 'Set shared max warning limit' },
+  { cmd: '.autowelcome / .autogoodbye on|off', desc: 'Toggle welcome or goodbye' },
+  { cmd: '.autoon on|off', desc: 'Toggle welcome & goodbye together' },
+  { cmd: '.warn / .warns / .clearwarns / .resetwarns', desc: 'Warning system controls' },
+  { cmd: '.spam [msg] [count] / .stop', desc: 'Fast burst (1–100 ms) & stop' },
+  { cmd: '.plan / .plans / .buy / .expire', desc: 'Packages, checkout & expiry' },
+  { cmd: '.owner / .share / .website / .signature', desc: 'Owner info, share & edition card' },
 ];
 
 const MODE_LABELS: Record<AutoReplyMatchMode, string> = {
@@ -295,8 +300,6 @@ export function AutomationTabView({
   scheduledStatuses,
   spamSettings,
   spamStatus,
-  licenseConfig,
-  offlineBackup,
   sendStatusLogs,
   stickerLogs,
   tagAllLogs,
@@ -323,11 +326,8 @@ export function AutomationTabView({
   onUpdateAutoReplyRule,
   onDeleteAutoReplyRule,
   onUpdateGreetingsMaster,
-  onUpdateOfflineBackupEnabled,
-  onRunOfflineBackupCatchUp,
   onUpdateSpamDelay,
   onStopSpam,
-  onUpdateLicenseConfig,
   onSetScheduledStatusTime,
   onTriggerScheduledStatusNow,
   onCancelScheduledStatus,
@@ -414,7 +414,7 @@ export function AutomationTabView({
   const [scope, setScope] = useState<AutoReplyScope>('all');
   const [groupReplyMode, setGroupReplyMode] = useState<AutoReplyGroupMode>('everyone');
   const [groupOnlyWhenReplied, setGroupOnlyWhenReplied] = useState(false);
-  const [cooldownSeconds, setCooldownSeconds] = useState(30);
+  const [cooldownSeconds, setCooldownSeconds] = useState(DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS);
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [formBusy, setFormBusy] = useState(false);
   const [testSample, setTestSample] = useState('');
@@ -424,10 +424,6 @@ export function AutomationTabView({
     clampSpamDelayMs(spamSettings.delayMs)
   );
   const [spamSaving, setSpamSaving] = useState(false);
-  const [licenseOpen, setLicenseOpen] = useState(false);
-  const [licenseDraft, setLicenseDraft] = useState<LicenseConfig>(licenseConfig);
-  const [licenseSaving, setLicenseSaving] = useState(false);
-  const [licenseSavedNotice, setLicenseSavedNotice] = useState(false);
 
   useEffect(() => {
     setPolicyDraft(policy);
@@ -436,10 +432,6 @@ export function AutomationTabView({
   useEffect(() => {
     setSpamDelayDraft(clampSpamDelayMs(spamSettings.delayMs));
   }, [spamSettings.delayMs]);
-
-  useEffect(() => {
-    setLicenseDraft(licenseConfig);
-  }, [licenseConfig]);
 
   useEffect(() => {
     const hasActive = scheduledStatuses.some(
@@ -466,16 +458,6 @@ export function AutomationTabView({
     sendStatusLogs.length +
     tagAllLogs.length;
 
-  const toDateTimeLocal = (iso: string | null) => {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
-      d.getHours()
-    )}:${pad(d.getMinutes())}`;
-  };
-
   const handleSaveSpamDelay = async (nextVal: number) => {
     const clamped = clampSpamDelayMs(nextVal);
     setSpamDelayDraft(clamped);
@@ -484,21 +466,6 @@ export function AutomationTabView({
       await onUpdateSpamDelay(clamped);
     } finally {
       setSpamSaving(false);
-    }
-  };
-
-  const handleSaveLicense = async (e: FormEvent) => {
-    e.preventDefault();
-    setLicenseSaving(true);
-    setLicenseSavedNotice(false);
-    try {
-      const ok = await onUpdateLicenseConfig(licenseDraft);
-      if (ok) {
-        setLicenseSavedNotice(true);
-        window.setTimeout(() => setLicenseSavedNotice(false), 2000);
-      }
-    } finally {
-      setLicenseSaving(false);
     }
   };
 
@@ -511,7 +478,7 @@ export function AutomationTabView({
     setScope('all');
     setGroupReplyMode('everyone');
     setGroupOnlyWhenReplied(false);
-    setCooldownSeconds(30);
+    setCooldownSeconds(DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS);
     setCaseSensitive(false);
     setShowForm(false);
   };
@@ -529,7 +496,7 @@ export function AutomationTabView({
     setScope('all');
     setGroupReplyMode('everyone');
     setGroupOnlyWhenReplied(false);
-    setCooldownSeconds(30);
+    setCooldownSeconds(DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS);
     setCaseSensitive(false);
     setShowForm(true);
   };
@@ -1648,6 +1615,27 @@ export function AutomationTabView({
                       <span className="text-[11px] font-medium text-zinc-300">
                         Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
                       </span>
+                      <button
+                        type="button"
+                        data-testid="randomize-channel-emojis"
+                        onClick={() => {
+                          const next = pickRandomEmojis(
+                            effectiveChannelConfig.emojis,
+                            MAX_AUTO_REACT_EMOJIS
+                          );
+                          onUpdateChannelAutoReact({ emojis: next });
+                          setChannelEmojiNotice(null);
+                        }}
+                        title={
+                          effectiveChannelConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
+                            ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - effectiveChannelConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
+                            : `Replace with ${MAX_AUTO_REACT_EMOJIS} fresh random emojis`
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-[#181824] hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors shrink-0"
+                      >
+                        <Shuffle className="w-3 h-3" aria-hidden="true" />
+                        Randomize
+                      </button>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {effectiveChannelConfig.emojis.map((emoji) => (
@@ -1744,6 +1732,27 @@ export function AutomationTabView({
                   <span className="text-[11px] font-medium text-zinc-300">
                     Group Emoji Pool ({autoReactConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
                   </span>
+                  <button
+                    type="button"
+                    data-testid="randomize-group-emojis"
+                    onClick={() => {
+                      const next = pickRandomEmojis(
+                        autoReactConfig.emojis,
+                        MAX_AUTO_REACT_EMOJIS
+                      );
+                      onUpdateAutoReactEmojis?.(next);
+                      setGroupEmojiNotice(null);
+                    }}
+                    title={
+                      autoReactConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
+                        ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - autoReactConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
+                        : `Replace with ${MAX_AUTO_REACT_EMOJIS} fresh random emojis`
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-[#181824] hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors shrink-0"
+                  >
+                    <Shuffle className="w-3 h-3" aria-hidden="true" />
+                    Randomize
+                  </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {autoReactConfig.emojis.map((emoji) => (
@@ -1891,53 +1900,6 @@ export function AutomationTabView({
               </p>
             </section>
 
-            {/* 24-Hour Offline Backup & Catch-Up */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <History className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-zinc-100 truncate">
-                    24h Backup &amp; Catch-Up
-                  </h2>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={!connected || offlineBackup.inProgress || !offlineBackup.enabled}
-                    onClick={() => void onRunOfflineBackupCatchUp()}
-                    className="min-h-[32px] inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#181824] hover:bg-[#222233] disabled:opacity-45 disabled:cursor-not-allowed text-[#C4B5FD] border border-white/[0.12] transition-colors"
-                  >
-                    <RefreshCw
-                      className={`w-3 h-3 ${offlineBackup.inProgress ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    {offlineBackup.inProgress ? 'Scanning' : 'Catch Up'}
-                  </button>
-                  <ToggleSwitch
-                    checked={offlineBackup.enabled}
-                    label="24h Backup and Catch-Up"
-                    size="sm"
-                    onChange={(next) => onUpdateOfflineBackupEnabled(next)}
-                  />
-                </div>
-              </div>
-
-              <p className="text-[11px] text-zinc-400">
-                {offlineBackup.enabled
-                  ? 'Catches missed deletes, edits, view-once (seen or not), offline commands & group joins/leaves on reconnect.'
-                  : 'Paused — turn ON to enable automatic & manual 24h catch-up.'}
-              </p>
-
-              <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                Del {offlineBackup.recoveredDeletes} · Edit {offlineBackup.recoveredEdits} · VO{' '}
-                {offlineBackup.recoveredViewOnce} · Cmd {offlineBackup.replayedCommands} · Greet{' '}
-                {offlineBackup.missedGreetings}
-                {offlineBackup.lastCatchUpAt
-                  ? ` · ${formatShortTime(offlineBackup.lastCatchUpAt)}`
-                  : ''}
-              </p>
-            </section>
-
             {/* Group Greetings Master */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -2022,8 +1984,8 @@ export function AutomationTabView({
             )}
           </section>
 
-          {/* Burst Spam Speed + License Controls */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Burst Spam Speed */}
+          <div className="grid grid-cols-1 gap-4">
             {/* Fast Burst Spam Control (1ms - 100ms) */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -2097,149 +2059,6 @@ export function AutomationTabView({
               </div>
             </section>
 
-            {/* License & Plans */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <KeyRound className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-zinc-100 truncate">
-                    License &amp; Plans
-                  </h2>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setLicenseOpen((v) => !v)}
-                  className="min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] shrink-0"
-                >
-                  {licenseOpen ? 'Close' : 'Configure'}
-                </button>
-              </div>
-
-              <div className="text-[11px] space-y-1">
-                <p className="font-mono text-zinc-300">
-                  {licenseConfig.active ? 'ACTIVE' : 'PAUSED'} · {licenseConfig.planName} ·{' '}
-                  <span className="text-zinc-400">
-                    {licenseConfig.source === 'firebase' ? 'Cloud Verified' : 'Active'}
-                  </span>
-                </p>
-                <p className="text-zinc-400">
-                  {licenseConfig.expiresAt
-                    ? `Expires ${new Date(licenseConfig.expiresAt).toLocaleString()}`
-                    : 'No expiry set'}
-                  {licenseConfig.ownerName ? ` · Owner: ${licenseConfig.ownerName}` : ''}
-                </p>
-                {licenseConfig.plans.length > 0 && (
-                  <div className="pt-1.5 flex flex-wrap gap-1.5">
-                    {licenseConfig.plans.map((plan) => (
-                      <span
-                        key={plan.id}
-                        className="px-2 py-0.5 rounded-md bg-[#0E0E15] border border-white/[0.08] text-[10px] font-mono text-zinc-300"
-                      >
-                        {plan.name}: {plan.priceLabel}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {licenseOpen && (
-                <form
-                  onSubmit={handleSaveLicense}
-                  className="pt-2 border-t border-white/[0.07] space-y-2.5 text-xs"
-                >
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={licenseDraft.planName}
-                      onChange={(e) =>
-                        setLicenseDraft((p) => ({ ...p, planName: e.target.value }))
-                      }
-                      placeholder="Plan name"
-                      aria-label="License plan name"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                    />
-                    <input
-                      type="datetime-local"
-                      value={toDateTimeLocal(licenseDraft.expiresAt)}
-                      onChange={(e) =>
-                        setLicenseDraft((p) => ({
-                          ...p,
-                          expiresAt: e.target.value
-                            ? new Date(e.target.value).toISOString()
-                            : null,
-                        }))
-                      }
-                      aria-label="License expiry date"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                    />
-                    <input
-                      type="text"
-                      value={licenseDraft.ownerName}
-                      onChange={(e) =>
-                        setLicenseDraft((p) => ({ ...p, ownerName: e.target.value }))
-                      }
-                      placeholder="Owner name"
-                      aria-label="Owner name"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                    />
-                    <input
-                      type="text"
-                      value={licenseDraft.ownerContact}
-                      onChange={(e) =>
-                        setLicenseDraft((p) => ({ ...p, ownerContact: e.target.value }))
-                      }
-                      placeholder="Owner contact / WhatsApp"
-                      aria-label="Owner contact"
-                      className="min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                    />
-                  </div>
-                  <input
-                    type="text"
-                    value={licenseDraft.ownerWebsite}
-                    onChange={(e) =>
-                      setLicenseDraft((p) => ({ ...p, ownerWebsite: e.target.value }))
-                    }
-                    placeholder="Website URL (shown in .owner & .share)"
-                    aria-label="Owner website"
-                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                  />
-                  <input
-                    type="text"
-                    value={licenseDraft.paymentNote}
-                    onChange={(e) =>
-                      setLicenseDraft((p) => ({ ...p, paymentNote: e.target.value }))
-                    }
-                    placeholder="Payment instructions (shown in .plans)"
-                    aria-label="Payment note"
-                    className="w-full min-h-[34px] px-2.5 py-1 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={licenseDraft.active}
-                        onChange={(e) =>
-                          setLicenseDraft((p) => ({ ...p, active: e.target.checked }))
-                        }
-                        className="accent-[#8B5CF6]"
-                      />
-                      <span>License Active</span>
-                    </label>
-                    <button
-                      type="submit"
-                      disabled={licenseSaving}
-                      className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white"
-                    >
-                      {licenseSaving
-                        ? 'Saving...'
-                        : licenseSavedNotice
-                        ? 'Saved'
-                        : 'Save License'}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </section>
           </div>
 
           {/* Compact Commands Grid */}
@@ -2374,9 +2193,9 @@ export function AutomationTabView({
                   </p>
                 </div>
                 <div className="rounded-lg bg-[#0E0E15] border border-white/[0.08] p-2.5 space-y-0.5">
-                  <p className="font-semibold text-zinc-200">Wait Time / Cooldown (default 30s)</p>
+                  <p className="font-semibold text-zinc-200">Wait Time / Cooldown (default 10s)</p>
                   <p className="text-zinc-400">
-                    After this rule replies in a chat, it waits that many seconds before replying to the same rule in that same chat again (prevents spam). Set <strong>0</strong> to reply every time; <strong>30</strong> = max once per 30 seconds per chat. <strong>All (Everyone)</strong> applies to both old and new contacts.
+                    After this rule replies in a chat, it waits that many seconds before replying to the same rule in that same chat again (prevents spam). Set <strong>0</strong> to reply every time; <strong>10</strong> = max once per 10 seconds per chat. <strong>All (Everyone)</strong> applies to both old and new contacts.
                   </p>
                 </div>
               </div>
@@ -2482,8 +2301,8 @@ export function AutomationTabView({
                       value={cooldownSeconds}
                       onChange={(e) => setCooldownSeconds(Number(e.target.value) || 0)}
                       aria-label="Wait cooldown in seconds per chat"
-                      title="Wait time in seconds before this rule can reply again in the same chat (default 30s, 0 = every time)"
-                      placeholder="30"
+                      title="Wait time in seconds before this rule can reply again in the same chat (default 10s, 0 = every time)"
+                      placeholder="10"
                       className="w-full min-h-[40px] pl-2 pr-6 py-1 text-[11px] font-mono rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-200 focus:outline-none focus:border-[#8B5CF6] tabular-nums"
                     />
                     <span className="pointer-events-none absolute right-2 text-[10px] font-mono text-zinc-500">
@@ -2493,65 +2312,83 @@ export function AutomationTabView({
                 </div>
               </div>
 
-              {/* Group Reply Trigger Options (shown for Everyone or Groups scope) */}
-              {(scope === 'all' || scope === 'groups') && (
-                <div className="rounded-lg bg-[#0E0E15] border border-white/[0.08] px-3 py-2.5 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-zinc-300">
-                      In groups, reply when:
-                    </span>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(
-                        [
-                          { id: 'everyone' as const, label: 'Everyone' },
-                          { id: 'mentioned_only' as const, label: 'Mentioned Only' },
-                          { id: 'both' as const, label: 'Both' },
-                        ]
-                      ).map((opt) => (
+              {/* Group Reply Trigger Options (shown ONLY for Everyone or Groups scope) */}
+              {(scope === 'all' || scope === 'groups') && (() => {
+                const mentionedOn = groupReplyMode === 'mentioned_only';
+                const replyOnlyOn = groupOnlyWhenReplied;
+                const everyoneOn = !mentionedOn && !replyOnlyOn;
+                return (
+                  <div className="rounded-lg bg-[#0E0E15] border border-white/[0.08] px-3 py-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-zinc-300">
+                        In groups, reply when:
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
-                          key={opt.id}
                           type="button"
-                          aria-pressed={groupReplyMode === opt.id}
-                          onClick={() => setGroupReplyMode(opt.id)}
+                          data-testid="autoreply-group-everyone"
+                          aria-pressed={everyoneOn}
+                          onClick={() => {
+                            setGroupReplyMode('everyone');
+                            setGroupOnlyWhenReplied(false);
+                          }}
                           className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
-                            groupReplyMode === opt.id
+                            everyoneOn
                               ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
                               : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
                           }`}
                         >
-                          {opt.label}
+                          Everyone
                         </button>
-                      ))}
-                      <button
-                        type="button"
-                        aria-pressed={groupOnlyWhenReplied}
-                        onClick={() => setGroupOnlyWhenReplied((v) => !v)}
-                        className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
-                          groupOnlyWhenReplied
-                            ? 'bg-emerald-600 text-white border-emerald-400 font-semibold'
-                            : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
-                        }`}
-                      >
-                        Only Reply to Me
-                      </button>
+                        <button
+                          type="button"
+                          data-testid="autoreply-group-mentioned"
+                          aria-pressed={mentionedOn}
+                          onClick={() => {
+                            if (mentionedOn) {
+                              setGroupReplyMode('everyone');
+                            } else {
+                              setGroupReplyMode('mentioned_only');
+                            }
+                          }}
+                          className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                            mentionedOn
+                              ? 'bg-[#8B5CF6] text-white border-[#A78BFA] font-semibold'
+                              : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
+                          }`}
+                        >
+                          Mentioned Only
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="autoreply-group-reply-only"
+                          aria-pressed={replyOnlyOn}
+                          onClick={() => {
+                            setGroupOnlyWhenReplied((v) => !v);
+                          }}
+                          className={`min-h-[30px] px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                            replyOnlyOn
+                              ? 'bg-emerald-600 text-white border-emerald-400 font-semibold'
+                              : 'bg-[#12121A] text-zinc-400 border-white/[0.08] hover:text-zinc-200'
+                          }`}
+                        >
+                          Only Reply to Me
+                        </button>
+                      </div>
                     </div>
+                    <p className="text-[10px] text-zinc-500">
+                      {mentionedOn && replyOnlyOn
+                        ? 'Replies in groups when your account is @mentioned OR when someone replies to your message.'
+                        : mentionedOn
+                        ? 'Replies in groups only when WhatsApp participant metadata explicitly mentions your account (ignores plain @text or mentions of other users).'
+                        : replyOnlyOn
+                        ? 'Replies in groups only when someone replies directly to your message.'
+                        : 'Replies to anyone in the group who sends this trigger. Turning on Mentioned Only or Only Reply to Me switches Everyone off automatically.'}
+                      {scope === 'all' ? ' Private 1v1 chats still reply normally.' : ''}
+                    </p>
                   </div>
-                  <p className="text-[10px] text-zinc-500">
-                    {groupReplyMode === 'mentioned_only'
-                      ? groupOnlyWhenReplied
-                        ? 'Replies in groups only when WhatsApp participant metadata mentions your account or someone replies to your message.'
-                        : 'Replies in groups only when WhatsApp participant metadata explicitly mentions your account (ignores plain @text or mentions of other users).'
-                      : groupReplyMode === 'both'
-                      ? groupOnlyWhenReplied
-                        ? 'Replies in groups when mentioned or replied to.'
-                        : 'Replies in groups whether mentioned or not.'
-                      : groupOnlyWhenReplied
-                      ? 'Replies in groups only when someone replies directly to your message.'
-                      : 'Replies to anyone in the group who sends this trigger.'}
-                    {scope === 'all' ? ' Private 1v1 chats still reply normally.' : ''}
-                  </p>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Similarity Percent Control (shown only for Similar mode) */}
               {matchMode === 'similar' && (

@@ -6,6 +6,7 @@ import {
   countChannelReactStats,
   createDefaultChannelAutoReactConfig,
   decodeBinaryNodeContentToText,
+  extractChannelsDeepFromPayload,
   extractNewsletterServerId,
   isChannelAutoReactActive,
   isChannelJid,
@@ -158,3 +159,22 @@ test('countChannelReactStats, pickChannelReactionEmoji, and sortChannelsForDispl
   const picked = pickChannelReactionEmoji({ ...cfg, emojis: ['🚀'] });
   assert.equal(picked, '🚀');
 });
+
+test('extractChannelsDeepFromPayload finds nested newsletter objects across arbitrary wrappers', () => {
+  const unusual = {
+    data: {
+      some_new_key: {
+        wrapper: [
+          { id: '120363111222333444@newsletter', thread_metadata: { name: { text: 'Tech Updates' } } },
+          { newsletter: { jid: '120363555666777888@newsletter', name: 'Daily News' } },
+          { id: '120363999888777666@g.us', name: 'Should Ignore Group' },
+        ],
+      },
+    },
+  };
+  const found = extractChannelsDeepFromPayload(unusual);
+  assert.equal(found.length, 2);
+  assert.ok(found.some((item) => item.id === '120363111222333444@newsletter'));
+  assert.ok(found.some((item) => item.jid === '120363555666777888@newsletter'));
+});
+

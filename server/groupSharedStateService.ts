@@ -1005,6 +1005,9 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
     ...(data.notificationPreferences && typeof data.notificationPreferences === 'object'
       ? { notificationPreferences: data.notificationPreferences as Record<string, unknown> }
       : {}),
+    ...(typeof data.vivAutoSendToDm === 'boolean'
+      ? { vivAutoSendToDm: data.vivAutoSendToDm }
+      : {}),
   };
 }
 

@@ -2,6 +2,42 @@ import { extractMessageText, extractQuotedContext, normalizeOwnerDmJid, unwrapCo
 
 export const MAX_AUTO_REACT_EMOJIS = 20;
 
+export const CURATED_RANDOM_EMOJIS: readonly string[] = [
+  '❤️', '🔥', '😂', '😍', '👍', '🎉', '👏', '🤩', '💯', '🙌',
+  '🥰', '😎', '✨', '🚀', '💎', '🥳', '🤣', '💥', '🌟', '⚡',
+  '🫶', '💖', '💙', '💚', '💜', '🧡', '💛', '👑', '🏆', '🎯',
+  '😄', '😁', '🤗', '😊', '😇', '😜', '🤪', '😮', '😱', '🤯',
+  '🙏', '💪', '👌', '✌️', '🤞', '🤙', '🫡', '💃', '🕺', '🎶',
+  '🎵', '🍀', '🌈', '☀️', '🌙', '💫', '🎊', '🎁', '💐', '🌹',
+  '🦋', '🦁', '🐼', '🍓', '🍕', '☕', '🥂', '💸', '📈', '✅',
+];
+
+/**
+ * Picks random unique emojis from the curated pool.
+ * - If `existing.length < max`, keeps all existing emojis and tops up with random unique emojis to reach `max`.
+ * - If `existing.length >= max`, returns a fresh shuffled set of `max` random unique emojis.
+ */
+export function pickRandomEmojis(
+  existing: readonly string[],
+  max: number = MAX_AUTO_REACT_EMOJIS
+): string[] {
+  const safeMax = Math.max(1, Math.floor(max));
+  const cleanedExisting = parseEmojiPool([...existing], safeMax);
+  const base = cleanedExisting.length >= safeMax ? [] : [...cleanedExisting];
+  const used = new Set(base);
+  const candidates = CURATED_RANDOM_EMOJIS.filter((e) => !used.has(e));
+  for (let i = candidates.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+  }
+  const result = [...base];
+  for (const emoji of candidates) {
+    if (result.length >= safeMax) break;
+    result.push(emoji);
+  }
+  return result;
+}
+
 export type AutoReactMode = 'all' | 'reply_or_mention';
 
 export interface AutoReactGroupConfig {

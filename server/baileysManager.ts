@@ -121,6 +121,7 @@ import {
   coerceChannelJid,
   createDefaultChannelAutoReactConfig,
   decodeBinaryNodeContentToText,
+  extractChannelsDeepFromPayload,
   isChannelJid,
   isReactableChannelPost,
   normalizeChannelJid,
@@ -2714,7 +2715,7 @@ export class BaileysManager {
     } catch {
       // Ignore local file write issues
     }
-    void saveUserBotConfigPatch(this.ownerUid, {
+    await saveUserBotConfigPatch(this.ownerUid, {
       vivAutoSendToDm: this.vivAutoSendToDm,
     });
     this.emitState();
@@ -6131,14 +6132,65 @@ export class BaileysManager {
     try {
       // 1. Authoritatively query WhatsApp for ALL subscribed channels via w:mex (xwa2_newsletter_subscribed).
       //    Try known query IDs and variable shapes so account rollouts still return every joined channel.
-      const SUBSCRIBED_QUERY_IDS = ['6388546374527196', '6802993616466335'];
+      //    Do NOT stop early when a query succeeds with 0 items — keep trying remaining shapes/IDs.
+      const SUBSCRIBED_QUERY_IDS = [
+        '6388546374527196',
+        '6802993616466335',
+        '6563316087068696',
+      ];
       const VARIABLE_SHAPES: Array<Record<string, unknown>> = [
         {},
         { fetch_viewer_metadata: true, fetch_full_image: false },
         { input: {} },
+        { fetch_creation_time: true, fetch_full_image: false, fetch_viewer_metadata: true },
       ];
       let authoritativeJids: Set<string> | null = null;
       let lastMexError: string | null = null;
+      const attemptNotes: string[] = [];
+
+      const ingestList = (list: ReturnType<typeof extractChannelsDeepFromPayload>): Set<string> => {
+        const foundJids = new Set<string>();
+        for (const rawItem of list) {
+          const item = rawItem?.newsletter ?? rawItem;
+          const rawId =
+            item?.id ?? item?.jid ?? item?.newsletter_jid ?? item?.key;
+          const jid = coerceChannelJid(
+            typeof rawId === 'number' && Number.isFinite(rawId)
+              ? String(Math.floor(rawId))
+              : rawId
+          );
+          if (!jid) continue;
+          const role = item?.viewer_metadata?.role?.toUpperCase();
+          if (role === 'GUEST') continue;
+          foundJids.add(jid);
+          const tm = item?.thread_metadata;
+          const nameText =
+            typeof tm?.name === 'string' ? tm.name : tm?.name?.text;
+          const descText =
+            typeof tm?.description === 'string' ? tm.description : tm?.description?.text;
+          const subsNum =
+            tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
+          const muteRaw = item?.viewer_metadata?.mute;
+          const picUrl =
+            typeof tm?.picture?.url === 'string' && tm.picture.url.startsWith('http')
+              ? tm.picture.url
+              : undefined;
+          const didUpdate = this.recordFollowedChannel({
+            jid,
+            name: nameText || undefined,
+            description: descText || undefined,
+            inviteCode: tm?.invite || undefined,
+            pictureUrl: picUrl,
+            subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
+            muted:
+              typeof muteRaw === 'string'
+                ? muteRaw.toUpperCase() === 'ON'
+                : undefined,
+          });
+          if (didUpdate) changed = true;
+        }
+        return foundJids;
+      };
 
       outer: for (const queryId of SUBSCRIBED_QUERY_IDS) {
         for (const variables of VARIABLE_SHAPES) {
@@ -6165,78 +6217,109 @@ export class BaileysManager {
               const code = errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error';
               const text = errorNode.attrs?.text || decodeBinaryNodeContentToText(errorNode.content) || '';
               lastMexError = `WhatsApp rejected channel query (${code}${text ? `: ${text}` : ''}).`;
+              attemptNotes.push(`${queryId}:err_${code}`);
               continue;
             }
             const resultNode = getBinaryNodeChild(iqResult, 'result');
             const rawText = decodeBinaryNodeContentToText(resultNode?.content);
             if (!rawText) {
               lastMexError = 'WhatsApp returned an empty channel response.';
+              attemptNotes.push(`${queryId}:empty`);
               continue;
             }
             const parsed = JSON.parse(rawText) as {
               data?: Record<string, unknown>;
               errors?: Array<{ message?: string; extensions?: { error_code?: number | string } }>;
             };
-            const list = parseMexSubscribedNewslettersPayload(parsed);
-            if (parsed?.errors && parsed.errors.length > 0 && !list) {
+            const structuredList = parseMexSubscribedNewslettersPayload(parsed);
+            const fallbackDeepList =
+              !structuredList || structuredList.length === 0
+                ? extractChannelsDeepFromPayload(parsed)
+                : [];
+            const list =
+              structuredList && structuredList.length > 0
+                ? structuredList
+                : fallbackDeepList.length > 0
+                ? fallbackDeepList
+                : structuredList;
+
+            if (parsed?.errors && parsed.errors.length > 0 && (!list || list.length === 0)) {
               const msg = parsed.errors
                 .map((e) => e?.message || `code ${e?.extensions?.error_code ?? 'unknown'}`)
                 .join('; ');
               lastMexError = `WhatsApp channel query error: ${msg}`;
+              attemptNotes.push(`${queryId}:gql_err`);
               console.warn('[channels] w:mex errors', { queryId, msg });
               continue;
             }
             if (!list) {
               const keys = parsed?.data ? Object.keys(parsed.data).join(',') : 'no_data';
               lastMexError = `Unexpected channel response format (${keys}).`;
+              attemptNotes.push(`${queryId}:shape_${keys}`);
               console.warn('[channels] unexpected w:mex shape', { queryId, keys });
               continue;
             }
 
-            const foundJids = new Set<string>();
-            for (const item of list) {
-              const jid = coerceChannelJid(item?.id ?? item?.jid);
-              if (!jid) continue;
-              const role = item?.viewer_metadata?.role?.toUpperCase();
-              if (role === 'GUEST') continue;
-              foundJids.add(jid);
-              const tm = item?.thread_metadata;
-              const nameText =
-                typeof tm?.name === 'string' ? tm.name : tm?.name?.text;
-              const descText =
-                typeof tm?.description === 'string' ? tm.description : tm?.description?.text;
-              const subsNum =
-                tm?.subscribers_count != null ? Number(tm.subscribers_count) : null;
-              const muteRaw = item?.viewer_metadata?.mute;
-              const picUrl =
-                typeof tm?.picture?.url === 'string' && tm.picture.url.startsWith('http')
-                  ? tm.picture.url
-                  : undefined;
-              const didUpdate = this.recordFollowedChannel({
-                jid,
-                name: nameText || undefined,
-                description: descText || undefined,
-                inviteCode: tm?.invite || undefined,
-                pictureUrl: picUrl,
-                subscribers: Number.isFinite(subsNum) ? subsNum : undefined,
-                muted:
-                  typeof muteRaw === 'string'
-                    ? muteRaw.toUpperCase() === 'ON'
-                    : undefined,
-              });
-              if (didUpdate) changed = true;
+            const foundJids = ingestList(list);
+            if (foundJids.size > 0) {
+              authoritativeJids = foundJids;
+              lastMexError = null;
+              break outer;
             }
-            authoritativeJids = foundJids;
-            lastMexError = null;
-            break outer;
+            attemptNotes.push(`${queryId}:0`);
+            if (!authoritativeJids) authoritativeJids = foundJids;
           } catch (err) {
             lastMexError =
               err instanceof Error ? err.message : 'Channel query failed.';
+            attemptNotes.push(`${queryId}:throw`);
             console.warn('[channels] w:mex attempt failed', {
               queryId,
               error: lastMexError,
             });
           }
+        }
+      }
+
+      // 1b. Secondary fallback: query legacy newsletter IQ namespace if w:mex found 0 channels
+      if (
+        (!authoritativeJids || authoritativeJids.size === 0) &&
+        this.isSocketLive() &&
+        this.sock === sock
+      ) {
+        try {
+          const nlIq = await sock.query({
+            tag: 'iq',
+            attrs: {
+              id: sock.generateMessageTag(),
+              type: 'get',
+              to: S_WHATSAPP_NET,
+              xmlns: 'newsletter',
+            },
+            content: [{ tag: 'subscribed', attrs: {} }],
+          });
+          const rawChildren = Array.isArray(nlIq?.content) ? nlIq.content : [];
+          const nlFound = new Set<string>();
+          const scanNode = (node: unknown) => {
+            if (!node || typeof node !== 'object') return;
+            const n = node as { tag?: string; attrs?: Record<string, string>; content?: unknown };
+            const cand = coerceChannelJid(n.attrs?.jid ?? n.attrs?.id ?? n.attrs?.from);
+            if (cand && (n.tag === 'newsletter' || cand.endsWith('@newsletter'))) {
+              nlFound.add(cand);
+              if (this.recordFollowedChannel({ jid: cand, name: n.attrs?.name || undefined })) {
+                changed = true;
+              }
+            }
+            if (Array.isArray(n.content)) {
+              for (const child of n.content) scanNode(child);
+            }
+          };
+          for (const child of rawChildren) scanNode(child);
+          if (nlFound.size > 0) {
+            authoritativeJids = nlFound;
+            lastMexError = null;
+          }
+        } catch {
+          // Non-fatal fallback
         }
       }
 
@@ -6264,7 +6347,7 @@ export class BaileysManager {
         }
         this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
       } else if (lastMexError && this.channelMap.size === 0) {
-        this.channelsLastError = lastMexError;
+        this.channelsLastError = `${lastMexError}${attemptNotes.length ? ` [${attemptNotes.slice(0, 4).join(', ')}]` : ''}`;
       } else if (authoritativeJids && authoritativeJids.size === 0 && msgStoreChannelJids.size === 0 && this.channelMap.size === 0) {
         this.channelsLastError =
           'WhatsApp returned 0 subscribed channels for this linked session. Make sure you are following channels on the primary phone and tap Refresh again.';

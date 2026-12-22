@@ -90,7 +90,7 @@
 @keyframes phantomViewEnter {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(5px);
   }
   to {
     opacity: 1;
@@ -99,7 +99,7 @@
 }
 
 .phantom-view-enter {
-  animation: phantomViewEnter 170ms cubic-bezier(0.16, 1, 0.3, 1);
+  animation: phantomViewEnter 200ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -204,47 +204,61 @@
   will-change: transform;
 }
 
-.season-bulb-a { animation: seasonBulbTwinkleA 1.15s ease-in-out infinite; }
-.season-bulb-b { animation: seasonBulbTwinkleB 1.4s ease-in-out infinite; }
-.season-bulb-c { animation: seasonBulbTwinkleC 1.65s ease-in-out infinite; }
-.season-star-pulse { animation: seasonStarPulse 1.8s ease-in-out infinite; }
-.season-garland-sway { animation: seasonGarlandSway 4s ease-in-out infinite; }
-.season-gift-bounce { animation: seasonGiftBounce 2.2s ease-in-out infinite; }
+.season-bulb-a { animation: seasonBulbTwinkleA 1.35s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.season-bulb-b { animation: seasonBulbTwinkleB 1.6s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.season-bulb-c { animation: seasonBulbTwinkleC 1.85s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.season-star-pulse { animation: seasonStarPulse 2.1s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.season-garland-sway { animation: seasonGarlandSway 4.4s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+.season-gift-bounce { animation: seasonGiftBounce 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
 
 .season-top-rainbow-bar {
   background: linear-gradient(
     90deg,
     #FF2E4C 0%,
-    #FFD93D 18%,
-    #22E57A 36%,
-    #38BDF8 54%,
-    #FF69B4 72%,
-    #FFD93D 88%,
+    #FFD93D 16%,
+    #22E57A 32%,
+    #38BDF8 48%,
+    #C084FC 64%,
+    #FF69B4 80%,
+    #FFD93D 92%,
     #FF2E4C 100%
   );
+}
+
+.season-top-rainbow-sheen {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: seasonShimmerSweep 3.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
 }
 
 .season-banner-frame {
   background: linear-gradient(
     115deg,
     #FF2E4C 0%,
-    #FFD93D 22%,
-    #22E57A 46%,
-    #38BDF8 70%,
-    #FF69B4 88%,
+    #FFD93D 18%,
+    #22E57A 38%,
+    #38BDF8 58%,
+    #C084FC 76%,
+    #FF69B4 90%,
     #FFD93D 100%
   );
-  box-shadow: 0 8px 26px rgba(239, 68, 68, 0.24);
+  box-shadow: 0 8px 26px rgba(255, 46, 76, 0.26);
 }
 
 .season-banner-shimmer {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.20) 50%,
+    rgba(255, 243, 196, 0.24) 45%,
+    rgba(255, 255, 255, 0.28) 52%,
     transparent 100%
   );
-  animation: seasonShimmerSweep 4.4s ease-in-out infinite;
+  animation: seasonShimmerSweep 4.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
   will-change: transform;
 }
 
@@ -256,7 +270,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .seasonal-overlay-layer .seasonal-float-item,
-  .season-banner-shimmer {
+  .season-banner-shimmer,
+  .season-top-rainbow-sheen {
     display: none;
   }
   .season-bulb-a,
@@ -279,10 +294,11 @@ html[data-season='christmas'] {
 html[data-season='christmas'] body {
   background-attachment: scroll;
   background-image:
-    radial-gradient(ellipse 68% 42% at 14% 0%, rgba(255, 46, 76, 0.28), transparent 64%),
-    radial-gradient(ellipse 62% 38% at 88% 0%, rgba(34, 229, 122, 0.24), transparent 62%),
-    radial-gradient(ellipse 50% 34% at 50% 100%, rgba(251, 191, 36, 0.16), transparent 66%),
-    linear-gradient(160deg, #16070D 0%, #0A1712 52%, #17090F 100%);
+    radial-gradient(ellipse 68% 42% at 14% 0%, rgba(255, 46, 76, 0.30), transparent 64%),
+    radial-gradient(ellipse 62% 38% at 88% 0%, rgba(34, 229, 122, 0.26), transparent 62%),
+    radial-gradient(ellipse 52% 34% at 50% 100%, rgba(251, 191, 36, 0.19), transparent 66%),
+    radial-gradient(ellipse 40% 28% at 85% 65%, rgba(192, 132, 252, 0.13), transparent 68%),
+    linear-gradient(160deg, #18080F 0%, #091913 52%, #190910 100%);
 }
 
 html[data-season='christmas'] header {
@@ -302,14 +318,15 @@ html[data-season='christmas'] input[type='range'] {
 }
 
 html[data-season='christmas'] .phantom-panel {
-  background: linear-gradient(155deg, rgba(36, 13, 20, 0.94) 0%, rgba(12, 26, 20, 0.94) 100%);
-  border: 1px solid rgba(251, 191, 36, 0.26);
+  background: linear-gradient(155deg, rgba(40, 14, 22, 0.94) 0%, rgba(12, 28, 22, 0.94) 100%);
+  border: 1px solid rgba(251, 191, 36, 0.30);
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
+  transition: border-color 180ms cubic-bezier(0.16, 1, 0.3, 1), background-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 html[data-season='christmas'] .phantom-panel-accent {
-  background: linear-gradient(145deg, rgba(50, 14, 22, 0.96) 0%, rgba(14, 34, 24, 0.96) 100%);
-  border-color: rgba(251, 191, 36, 0.48);
+  background: linear-gradient(145deg, rgba(56, 15, 25, 0.96) 0%, rgba(14, 37, 26, 0.96) 100%);
+  border-color: rgba(251, 191, 36, 0.52);
 }
 
 html[data-season='christmas'] .phantom-qr-frame {

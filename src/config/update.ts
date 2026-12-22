@@ -115,19 +115,20 @@ export const ACTIVE_SEASON_UPDATE: SeasonUpdateConfig = {
     enabled: true,
     showLightRope: true,
     bulbColors: [
-      '#FF3B3B', // Bright Christmas Red
+      '#FF2E4C', // Bright Christmas Crimson
       '#FFD93D', // Glowing Warm Gold
       '#22E57A', // Emerald Tree Green
-      '#38BDF8', // Ice Fairy Blue
+      '#38BDF8', // Ice Fairy Cyan
       '#FF69B4', // Candy Magenta
+      '#C084FC', // Festive Amethyst
       '#FFF3C4', // Warm Fairy White
     ],
-    ropeBulbCount: 24,
+    ropeBulbCount: 26,
     showTrees: true,
     showHangingGarlands: true,
     showParticles: true,
-    floatingCount: 20,
-    twinkleStarCount: 14,
+    floatingCount: 22,
+    twinkleStarCount: 16,
   },
 };
 

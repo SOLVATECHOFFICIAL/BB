@@ -286,8 +286,8 @@ test('matchAutoReplyRule enforces scope, match modes, similarity %, commands, se
   assert.equal(startHit.rule.id, 'starts');
 });
 
-test('default auto-reply cooldown is 30s and scope all matches old and new contacts across 1v1 and groups', () => {
-  assert.equal(DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS, 30);
+test('default auto-reply cooldown is 10s and scope all matches old and new contacts across 1v1 and groups', () => {
+  assert.equal(DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS, 10);
 
   const rule = sanitizeAutoReplyRule({
     id: 'everyone-rule',
@@ -297,7 +297,7 @@ test('default auto-reply cooldown is 30s and scope all matches old and new conta
     scope: 'all',
   });
   assert.ok(rule);
-  assert.equal(rule.cooldownSeconds, 30);
+  assert.equal(rule.cooldownSeconds, 10);
 
   const cfg: AutoReplyConfig = { enabled: true, rules: [rule] };
   assert.ok(

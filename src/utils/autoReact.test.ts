@@ -6,6 +6,7 @@ import {
   extractMentionedJids,
   isOwnerAdminInParticipants,
   parseEmojiPool,
+  pickRandomEmojis,
 } from './autoReact';
 
 test('parseEmojiPool splits consecutive and separated emojis, deduplicates, ignores ASCII, and caps at 20', () => {
@@ -179,3 +180,16 @@ test('isOwnerAdminInParticipants detects admin and superadmin across PN and LID'
     { isAdmin: false, isSuperAdmin: false }
   );
 });
+
+test('pickRandomEmojis tops up existing emojis uniquely to 20 and refreshes when full', () => {
+  const existing = ['🔥', '❤️', '😂'];
+  const toppedUp = pickRandomEmojis(existing, MAX_AUTO_REACT_EMOJIS);
+  assert.equal(toppedUp.length, MAX_AUTO_REACT_EMOJIS);
+  assert.equal(new Set(toppedUp).size, MAX_AUTO_REACT_EMOJIS);
+  assert.deepEqual(toppedUp.slice(0, 3), existing);
+
+  const refreshed = pickRandomEmojis(toppedUp, MAX_AUTO_REACT_EMOJIS);
+  assert.equal(refreshed.length, MAX_AUTO_REACT_EMOJIS);
+  assert.equal(new Set(refreshed).size, MAX_AUTO_REACT_EMOJIS);
+});
+
