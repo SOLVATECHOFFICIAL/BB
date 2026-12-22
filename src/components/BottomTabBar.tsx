@@ -14,6 +14,7 @@ const SETTINGS_SUB_TABS = new Set<AppTabId>([
   'automation',
   'security',
   'vault',
+  'channel_check',
   'subscription',
   'admin',
   'dashboard',

@@ -57,6 +57,7 @@ export type AppTabId =
   | 'automation'
   | 'security'
   | 'vault'
+  | 'channel_check'
   | 'subscription'
   | 'admin';
 

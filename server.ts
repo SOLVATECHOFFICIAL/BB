@@ -44,6 +44,11 @@ import {
 } from './server/subscriptionService.ts';
 import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
 import {
+  buildChannelInviteUrl,
+  parseChannelInviteCode,
+  parseOpenGraphChannelHtml,
+} from './src/utils/channelCheck.ts';
+import {
   PaymentOrderHttpError,
   approvePaymentOrderByAdmin,
   createPaymentOrder,
@@ -1789,6 +1794,81 @@ async function bootstrap() {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to refresh followed channels.',
       });
+    }
+  });
+
+  app.post('/api/whatsapp/channel-check', async (req, res) => {
+    const rawLink = typeof req.body?.url === 'string' ? req.body.url : '';
+    const inviteCode = parseChannelInviteCode(rawLink);
+    if (!inviteCode) {
+      res.status(400).json({
+        error: 'Paste a valid WhatsApp Channel link (e.g. https://whatsapp.com/channel/0029Va...).',
+      });
+      return;
+    }
+
+    // 1) Try connected WhatsApp worker first for richest metadata (role, followers, admin count)
+    let sessionError: string | null = null;
+    try {
+      const baileys = await getCustomerWorker(req);
+      const result = await baileys.inspectChannelByInvite(inviteCode);
+      res.json({ ok: true, channel: result });
+      return;
+    } catch (err) {
+      sessionError = err instanceof Error ? err.message : null;
+    }
+
+    // 2) Safe public web preview fallback (hardcoded host, timeout & byte limit — zero SSRF)
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const publicUrl = buildChannelInviteUrl(inviteCode);
+      const response = await fetch(publicUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (compatible; PhantomChannelCheck/1.0; +https://whatsapp.com)',
+          Accept: 'text/html,application/xhtml+xml',
+        },
+        redirect: 'follow',
+      });
+      if (!response.ok) {
+        res.status(404).json({
+          error: sessionError || 'Could not load that WhatsApp Channel link. Check that it is valid and public.',
+        });
+        return;
+      }
+      const reader = response.body?.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      const maxBytes = 256 * 1024;
+      if (reader) {
+        while (total < maxBytes) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          chunks.push(value);
+          total += value.byteLength;
+        }
+        await reader.cancel().catch(() => undefined);
+      }
+      const html = Buffer.concat(chunks).toString('utf8');
+      const result = parseOpenGraphChannelHtml(html, inviteCode);
+      if (!result.name && !result.description && !result.pictureUrl) {
+        res.status(404).json({
+          error: sessionError || 'WhatsApp did not return public info for this link. Connect your WhatsApp session and try again.',
+        });
+        return;
+      }
+      res.json({ ok: true, channel: result });
+    } catch {
+      res.status(502).json({
+        error:
+          sessionError ||
+          'Unable to reach WhatsApp right now. Connect your WhatsApp session and try again.',
+      });
+    } finally {
+      clearTimeout(timeout);
     }
   });
 

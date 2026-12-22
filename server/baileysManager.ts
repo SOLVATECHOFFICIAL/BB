@@ -34,6 +34,12 @@ import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.
 import { KeyedLaneDispatcher, resolveCommandLaneKey } from '../src/utils/commandDispatch.ts';
 import { GroupMetadataCache } from '../src/utils/groupMetadataCache.ts';
 import {
+  buildChannelInviteUrl,
+  formatChannelPhone,
+  type ChannelCheckResult,
+  type ChannelViewerRole,
+} from '../src/utils/channelCheck.ts';
+import {
   buildExpireCardText,
   buildOwnerCardText,
   buildPlansCardText,
@@ -5574,6 +5580,168 @@ export class BaileysManager {
       this.emitState();
     }
     return this.getSnapshot();
+  }
+
+  public async inspectChannelByInvite(inviteCode: string): Promise<ChannelCheckResult> {
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive()) {
+      throw new Error('WhatsApp is not connected right now.');
+    }
+
+    const meta = (await sock.newsletterMetadata('invite', inviteCode)) as {
+      id?: string;
+      owner?: string;
+      name?: string;
+      description?: string;
+      invite?: string;
+      creation_time?: number | string;
+      subscribers?: number;
+      verification?: 'VERIFIED' | 'UNVERIFIED';
+      picture?: { url?: string; directPath?: string };
+      state?: { type?: string };
+      thread_metadata?: {
+        creation_time?: number | string;
+        name?: string | { text?: string };
+        description?: string | { text?: string };
+        handle?: string | null;
+        invite?: string;
+        subscribers_count?: string | number;
+        verification?: 'VERIFIED' | 'UNVERIFIED';
+        picture?: { direct_path?: string } | null;
+        preview?: { direct_path?: string } | null;
+      };
+      viewer_metadata?: { role?: string } | null;
+    } | null;
+
+    if (!meta || !meta.id) {
+      throw new Error('Channel not found or invite link is invalid.');
+    }
+
+    const tm = meta.thread_metadata;
+    const rawName =
+      typeof meta.name === 'string' && meta.name.trim()
+        ? meta.name.trim()
+        : typeof tm?.name === 'string'
+        ? tm.name.trim()
+        : typeof tm?.name === 'object' && tm.name?.text
+        ? String(tm.name.text).trim()
+        : null;
+    const rawDesc =
+      typeof meta.description === 'string' && meta.description.trim()
+        ? meta.description.trim()
+        : typeof tm?.description === 'string'
+        ? tm.description.trim()
+        : typeof tm?.description === 'object' && tm.description?.text
+        ? String(tm.description.text).trim()
+        : null;
+    const subsRaw = meta.subscribers ?? tm?.subscribers_count;
+    const subsNum = subsRaw != null ? Number(subsRaw) : NaN;
+    const creationRaw = meta.creation_time ?? tm?.creation_time;
+    const creationNum = creationRaw != null ? Number(creationRaw) : NaN;
+    const createdAt =
+      Number.isFinite(creationNum) && creationNum > 0
+        ? new Date(creationNum > 1e12 ? creationNum : creationNum * 1000).toISOString()
+        : null;
+
+    const rawVerification = meta.verification ?? tm?.verification;
+    const verification: 'VERIFIED' | 'UNVERIFIED' | null =
+      rawVerification === 'VERIFIED' || rawVerification === 'UNVERIFIED' ? rawVerification : null;
+
+    const directPath =
+      meta.picture?.directPath || tm?.picture?.direct_path || tm?.preview?.direct_path || null;
+    const pictureUrl =
+      meta.picture?.url && /^https:\/\//i.test(meta.picture.url)
+        ? meta.picture.url
+        : directPath && directPath.startsWith('/')
+        ? `https://pps.whatsapp.net${directPath}`
+        : null;
+
+    const rawRole = String(meta.viewer_metadata?.role || '').toUpperCase();
+    const viewerRole: ChannelViewerRole | null =
+      rawRole === 'OWNER' ||
+      rawRole === 'ADMIN' ||
+      rawRole === 'SUBSCRIBER' ||
+      rawRole === 'GUEST'
+        ? (rawRole as ChannelViewerRole)
+        : null;
+
+    // Try real WhatsApp admin count (WhatsApp permits this mainly for channel owners/admins)
+    let adminCount: number | null = null;
+    if (typeof sock.newsletterAdminCount === 'function') {
+      try {
+        const count = await sock.newsletterAdminCount(meta.id);
+        if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {
+          adminCount = Math.floor(count);
+        }
+      } catch {
+        // Not permitted by WhatsApp for non-admin viewers
+      }
+    }
+
+    // Resolve owner info ONLY if WhatsApp actually supplied it (never invent/leak raw JIDs)
+    let ownerName: string | null = null;
+    let ownerPhone: string | null = null;
+    let ownerAvailable = false;
+    let ownerNote =
+      'WhatsApp does not share a Channel creator phone number or WhatsApp name from a channel link.';
+
+    if (typeof meta.owner === 'string' && meta.owner.trim()) {
+      const contact = this.lookupContactForSender(meta.owner);
+      const display = resolveSenderDisplay({ contact, senderJid: meta.owner });
+      const resolvedPhone = formatChannelPhone(meta.owner);
+      const cleanName =
+        display.displayName && !display.displayName.includes('@') && display.displayName !== 'unknown'
+          ? display.displayName.trim()
+          : null;
+      if (resolvedPhone || cleanName) {
+        ownerName = cleanName;
+        ownerPhone = resolvedPhone;
+        ownerAvailable = true;
+        ownerNote = resolvedPhone
+          ? 'Returned by WhatsApp for this channel.'
+          : 'Name resolved from your WhatsApp contacts; phone number is privacy-protected by WhatsApp.';
+      }
+    } else if (viewerRole === 'OWNER') {
+      const myId = sock.user?.id || '';
+      ownerPhone = formatChannelPhone(myId);
+      ownerName = (sock.user?.name || '').trim() || 'You';
+      ownerAvailable = true;
+      ownerNote = 'You are the owner of this channel.';
+    }
+
+    const adminsNote =
+      adminCount !== null
+        ? `WhatsApp reports ${adminCount} admin${adminCount === 1 ? '' : 's'} (individual admin phone numbers and names are kept private by WhatsApp).`
+        : viewerRole === 'ADMIN'
+        ? 'Your connected WhatsApp account is an admin on this channel. Other admins’ names and phone numbers are kept private by WhatsApp.'
+        : 'WhatsApp keeps Channel admin lists, names, and phone numbers private.';
+
+    return {
+      source: 'whatsapp_session',
+      inviteCode: (meta.invite || tm?.invite || inviteCode).trim(),
+      inviteUrl: buildChannelInviteUrl((meta.invite || tm?.invite || inviteCode).trim()),
+      name: rawName,
+      description: rawDesc,
+      handle: typeof tm?.handle === 'string' && tm.handle.trim() ? tm.handle.trim() : null,
+      subscribersCount: Number.isFinite(subsNum) && subsNum >= 0 ? Math.floor(subsNum) : null,
+      verification,
+      createdAt,
+      state: typeof meta.state?.type === 'string' ? meta.state.type : null,
+      pictureUrl,
+      viewerRole,
+      owner: {
+        name: ownerName,
+        phone: ownerPhone,
+        available: ownerAvailable,
+        note: ownerNote,
+      },
+      admins: {
+        count: adminCount,
+        available: adminCount !== null || viewerRole === 'ADMIN',
+        note: adminsNote,
+      },
+      fetchedAt: new Date().toISOString(),
+    };
   }
 
   public async updateChannelAutoReact(patch: {

@@ -14,6 +14,7 @@ import { SubscriptionTabView } from './components/SubscriptionTabView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
 import { NotificationsView } from './components/NotificationsView';
 import { SettingsHubView } from './components/SettingsHubView';
+import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { PhantomLogo } from './components/PhantomBrand';
 import { useAuth } from './contexts/AuthContext';
@@ -171,6 +172,7 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'automation' ||
     value === 'security' ||
     value === 'vault' ||
+    value === 'channel_check' ||
     value === 'subscription' ||
     value === 'admin'
   );
@@ -2654,6 +2656,14 @@ export default function App() {
                 setActiveTab('admin');
               }}
               onSignOut={() => void signOutUser()}
+            />
+          )}
+
+          {activeTab === 'channel_check' && (
+            <ChannelCheckView
+              authFetch={apiFetch}
+              whatsappConnected={whatsappState.status === 'connected'}
+              onBack={() => setActiveTab('settings')}
             />
           )}
 

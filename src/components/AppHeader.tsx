@@ -85,6 +85,8 @@ export function AppHeader({
       ? 'Notifications'
       : activeTab === 'settings'
       ? 'Settings'
+      : activeTab === 'channel_check'
+      ? 'Channel Check'
       : activeMeta?.label ?? 'Pair';
   const customerName =
     customerProfile?.fullName ||
