@@ -3036,7 +3036,7 @@ async function bootstrap() {
     });
   });
 
-  const AUTO_RECONNECT_CACHE_TTL_MS = 60_000;
+  const AUTO_RECONNECT_CACHE_TTL_MS = 10 * 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
       return false;
@@ -3071,11 +3071,11 @@ async function bootstrap() {
     }
   };
 
-  // Background server-side sweeps (Firestore sweep every 5m; zero-cost cached & live worker expiry check every 30s)
+  // Background server-side sweeps (Firestore sweep every 15m; zero-cost cached & live worker expiry check every 30s)
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
-  }, 5 * 60_000);
+  }, 15 * 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
   }
@@ -3088,7 +3088,7 @@ async function bootstrap() {
   }
   const reconnectTimer = setInterval(() => {
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
-  }, 2 * 60_000);
+  }, 5 * 60_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
   }

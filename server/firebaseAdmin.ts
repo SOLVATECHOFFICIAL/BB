@@ -403,10 +403,24 @@ export async function probeFirestoreConnectivity(timeoutMs = 4000): Promise<{
   }
 }
 
+const ADMIN_ROLE_CACHE_TTL_MS = 5 * 60_000;
+const ADMIN_ROLE_CACHE_MAX_ENTRIES = 500;
+const adminRoleCache = new Map<string, { isAdmin: boolean; cachedAt: number }>();
+const confirmedSuperAdminAnchors = new Set<string>();
+
+export function invalidateAdminRoleCache(uid?: string): void {
+  if (uid) {
+    adminRoleCache.delete(uid);
+  } else {
+    adminRoleCache.clear();
+  }
+}
+
 async function ensureSuperAdminAnchorIfEligible(
   authUser: VerifiedRequestUser | null | undefined
 ): Promise<boolean> {
   if (!authUser || !isSuperAdminUser(authUser)) return false;
+  if (confirmedSuperAdminAnchors.has(authUser.uid)) return true;
   const db = getAdminFirestore();
   if (!db) return true;
   try {
@@ -424,6 +438,7 @@ async function ensureSuperAdminAnchorIfEligible(
         { merge: true }
       );
     }
+    confirmedSuperAdminAnchors.add(authUser.uid);
   } catch {
     // Non-fatal: verified Firebase ID token still satisfies backend Super Admin check
   }
@@ -438,13 +453,24 @@ export async function isUserAdmin(
     await ensureSuperAdminAnchorIfEligible(authUser);
     return true;
   }
+  if (!uid) return false;
+  const cached = adminRoleCache.get(uid);
+  if (cached && Date.now() - cached.cachedAt < ADMIN_ROLE_CACHE_TTL_MS) {
+    return cached.isAdmin;
+  }
   const db = getAdminFirestore();
-  if (!db || !uid) return false;
+  if (!db) return false;
   try {
     const snap = await db.collection('admins').doc(uid).get();
-    return snap.exists;
+    const result = snap.exists;
+    if (adminRoleCache.size >= ADMIN_ROLE_CACHE_MAX_ENTRIES) {
+      const oldest = adminRoleCache.keys().next().value;
+      if (oldest) adminRoleCache.delete(oldest);
+    }
+    adminRoleCache.set(uid, { isAdmin: result, cachedAt: Date.now() });
+    return result;
   } catch {
-    return false;
+    return cached ? cached.isAdmin : false;
   }
 }
 

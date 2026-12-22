@@ -2371,7 +2371,6 @@ export async function runSubscriptionExpirySweep(
     const seenIds = new Set<string>();
 
     // Fast path: targeted expired-only queries (near-zero reads even with 600+ users)
-    let usedTargetedQuery = false;
     try {
       const [expiredActiveSnap, expiredTrialSnap] = await Promise.all([
         db
@@ -2387,7 +2386,6 @@ export async function runSubscriptionExpirySweep(
           .limit(100)
           .get(),
       ]);
-      usedTargetedQuery = true;
       for (const docSnap of [...expiredActiveSnap.docs, ...expiredTrialSnap.docs]) {
         if (seenIds.has(docSnap.id)) continue;
         seenIds.add(docSnap.id);
@@ -2407,10 +2405,10 @@ export async function runSubscriptionExpirySweep(
       // Composite index may not exist yet — fall through to paginated sweep below
     }
 
-    // Full paginated warm-up scan runs once per hour (or when targeted query lacks index)
-    // so all 600+ users stay cached and no user is ever skipped past 150 docs.
+    // Full paginated warm-up scan runs at most once per hour (even if composite index is absent)
+    // so all 600+ users stay cached without burning daily Firestore read quota on every sweep tick.
     const needsFullWarmSweep =
-      !usedTargetedQuery || nowMs - lastFullWarmSweepAtMs >= FULL_WARM_SWEEP_INTERVAL_MS;
+      nowMs - lastFullWarmSweepAtMs >= FULL_WARM_SWEEP_INTERVAL_MS;
 
     if (needsFullWarmSweep) {
       let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;

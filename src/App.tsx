@@ -611,10 +611,25 @@ export default function App() {
   // Fetch authoritative subscription status, admin flag & persistent notifications once signed in
   useEffect(() => {
     if (!isSignedInSession) return;
+    let lastNotifFetchMs = Date.now();
     void fetchSubscriptionSummary();
     void fetchNotifications();
-    const id = window.setInterval(() => void fetchNotifications(), 60_000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      lastNotifFetchMs = Date.now();
+      void fetchNotifications();
+    }, 5 * 60_000);
+    const onVisibility = () => {
+      if (!document.hidden && Date.now() - lastNotifFetchMs >= 2 * 60_000) {
+        lastNotifFetchMs = Date.now();
+        void fetchNotifications();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [isSignedInSession, fetchSubscriptionSummary, fetchNotifications]);
 
   // Admin-only RAM-backed WhatsApp broadcast progress tracker (runs across every tab)

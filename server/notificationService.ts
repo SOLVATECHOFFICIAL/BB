@@ -619,6 +619,11 @@ export async function createNotification(params: {
         linkTab: params.linkTab ?? null,
         createdAt: FieldValue.serverTimestamp(),
       });
+      if (params.recipientRole === 'admin') {
+        invalidateAdminNotificationCaches();
+      } else if (params.recipientUid) {
+        invalidateUserNotificationCache(params.recipientUid);
+      }
     } catch {
       // Non-fatal: never block core business transactions on notification write failure
     }
@@ -688,6 +693,7 @@ export async function createGlobalNotification(params: {
     createdAt: FieldValue.serverTimestamp(),
   };
   await ref.set(payload);
+  invalidateAllNotificationCaches();
 
   void sendPushNotification({
     recipientRole: 'all',
@@ -702,22 +708,66 @@ export async function createGlobalNotification(params: {
   return mapNotificationDoc(snap.id, snap.data() as Record<string, unknown>, false);
 }
 
+const GLOBAL_NOTIF_CACHE_TTL_MS = 5 * 60_000;
+const ADMIN_NOTIF_CACHE_TTL_MS = 60_000;
+const USER_NOTIF_CACHE_TTL_MS = 2 * 60_000;
+const USER_NOTIF_CACHE_MAX_ENTRIES = 500;
+
+let globalBroadcastCache: { items: CustomerNotification[]; cachedAt: number } | null = null;
+const userNotifCache = new Map<
+  string,
+  {
+    result: { notifications: CustomerNotification[]; unreadCount: number };
+    cachedAt: number;
+  }
+>();
+
+function invalidateUserNotificationCache(uid?: string): void {
+  if (uid) {
+    userNotifCache.delete(`${uid}:user`);
+    userNotifCache.delete(`${uid}:admin`);
+  } else {
+    userNotifCache.clear();
+  }
+}
+
+function invalidateAdminNotificationCaches(): void {
+  for (const key of userNotifCache.keys()) {
+    if (key.endsWith(':admin')) {
+      userNotifCache.delete(key);
+    }
+  }
+}
+
+function invalidateAllNotificationCaches(): void {
+  globalBroadcastCache = null;
+  userNotifCache.clear();
+}
+
 export async function listGlobalBroadcasts(limitCount = 25): Promise<CustomerNotification[]> {
+  const cap = Math.max(1, Math.min(50, limitCount));
+  if (
+    globalBroadcastCache &&
+    Date.now() - globalBroadcastCache.cachedAt < GLOBAL_NOTIF_CACHE_TTL_MS
+  ) {
+    return globalBroadcastCache.items.slice(0, cap);
+  }
   const db = getAdminFirestore();
   if (!db) return [];
-  const cap = Math.max(1, Math.min(50, limitCount));
   const snap = await db
     .collection('notifications')
     .where('recipientRole', '==', 'all')
     .orderBy('createdAt', 'desc')
-    .limit(cap)
+    .limit(30)
     .get()
     .catch(async () =>
-      db.collection('notifications').where('recipientRole', '==', 'all').limit(cap).get()
+      db.collection('notifications').where('recipientRole', '==', 'all').limit(30).get()
     );
-  return snap.docs
+  const items = snap.docs
     .map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>, true))
     .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+  globalBroadcastCache = { items, cachedAt: Date.now() };
+  return items.slice(0, cap);
 }
 
 async function getUserNotificationState(
@@ -751,11 +801,18 @@ export async function listNotificationsForUser(params: {
   isAdmin: boolean;
   limitCount?: number;
 }): Promise<{ notifications: CustomerNotification[]; unreadCount: number }> {
+  const cacheKey = `${params.uid}:${params.isAdmin ? 'admin' : 'user'}`;
+  const ttlMs = params.isAdmin ? ADMIN_NOTIF_CACHE_TTL_MS : USER_NOTIF_CACHE_TTL_MS;
+  const cached = userNotifCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < ttlMs) {
+    return cached.result;
+  }
+
   const db = getAdminFirestore();
   if (!db) return { notifications: [], unreadCount: 0 };
   const cap = Math.max(1, Math.min(100, params.limitCount ?? 50));
 
-  const [customerSnap, globalSnap, adminSnap, userState] = await Promise.all([
+  const [customerSnap, globalItems, adminSnap, userState] = await Promise.all([
     db
       .collection('notifications')
       .where('recipientUid', '==', params.uid)
@@ -765,15 +822,7 @@ export async function listNotificationsForUser(params: {
       .catch(async () =>
         db.collection('notifications').where('recipientUid', '==', params.uid).limit(cap).get()
       ),
-    db
-      .collection('notifications')
-      .where('recipientRole', '==', 'all')
-      .orderBy('createdAt', 'desc')
-      .limit(30)
-      .get()
-      .catch(async () =>
-        db.collection('notifications').where('recipientRole', '==', 'all').limit(30).get()
-      ),
+    listGlobalBroadcasts(30),
     params.isAdmin
       ? db
           .collection('notifications')
@@ -799,12 +848,11 @@ export async function listNotificationsForUser(params: {
     items.push(mapNotificationDoc(d.id, raw));
   }
 
-  for (const d of globalSnap.docs) {
-    if (seen.has(d.id)) continue;
-    if (userState.dismissedGlobalIds.has(d.id)) continue;
-    seen.add(d.id);
-    const raw = d.data() as Record<string, unknown>;
-    items.push(mapNotificationDoc(d.id, raw, userState.readGlobalIds.has(d.id)));
+  for (const item of globalItems) {
+    if (seen.has(item.id)) continue;
+    if (userState.dismissedGlobalIds.has(item.id)) continue;
+    seen.add(item.id);
+    items.push({ ...item, read: userState.readGlobalIds.has(item.id) });
   }
 
   if (adminSnap) {
@@ -819,10 +867,16 @@ export async function listNotificationsForUser(params: {
 
   items.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
   const bounded = items.slice(0, cap);
-  return {
+  const finalResult = {
     notifications: bounded,
     unreadCount: bounded.filter((n) => !n.read).length,
   };
+  if (userNotifCache.size >= USER_NOTIF_CACHE_MAX_ENTRIES) {
+    const oldest = userNotifCache.keys().next().value;
+    if (oldest) userNotifCache.delete(oldest);
+  }
+  userNotifCache.set(cacheKey, { result: finalResult, cachedAt: Date.now() });
+  return finalResult;
 }
 
 export async function markNotificationRead(params: {
@@ -851,6 +905,8 @@ export async function markNotificationRead(params: {
         },
         { merge: true }
       );
+    invalidateUserNotificationCache(`${params.uid}:user`);
+    invalidateUserNotificationCache(`${params.uid}:admin`);
     return true;
   }
 
@@ -860,6 +916,8 @@ export async function markNotificationRead(params: {
     return false;
   }
   await ref.update({ read: true });
+  invalidateUserNotificationCache(`${params.uid}:user`);
+  invalidateUserNotificationCache(`${params.uid}:admin`);
   return true;
 }
 
@@ -890,6 +948,8 @@ export async function dismissNotification(params: {
         },
         { merge: true }
       );
+    invalidateUserNotificationCache(`${params.uid}:user`);
+    invalidateUserNotificationCache(`${params.uid}:admin`);
     return true;
   }
 
@@ -899,6 +959,8 @@ export async function dismissNotification(params: {
     return false;
   }
   await ref.update({ read: true, dismissed: true });
+  invalidateUserNotificationCache(`${params.uid}:user`);
+  invalidateUserNotificationCache(`${params.uid}:admin`);
   return true;
 }
 
@@ -968,6 +1030,8 @@ export async function markAllNotificationsRead(params: {
 
   if (updated > 0) {
     await batch.commit();
+    invalidateUserNotificationCache(`${params.uid}:user`);
+    invalidateUserNotificationCache(`${params.uid}:admin`);
   }
   return updated;
 }
