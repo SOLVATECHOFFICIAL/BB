@@ -2,16 +2,17 @@
  * ============================================================================
  * PHANTOM — CENTRAL SEASONAL UPDATE FILE
  * ============================================================================
- * This is the SINGLE file that controls the active seasonal theme, floating
- * decorations, promo banner, and optional discount across the entire website.
+ * This is the SINGLE file that controls EVERYTHING for the active seasonal
+ * theme: color palette, glowing rope lights, Christmas trees, hanging garlands,
+ * ornaments, snowfall/particles, animated promo banner, and plan discount.
  *
  * How it works:
- * - Toggle Season ON in the Admin Dashboard → everything below activates live
- *   across the website AND checkout prices apply the discount automatically.
- * - Toggle Season OFF in the Admin Dashboard → website returns instantly to
- *   the normal PHANTOM look and normal base plan prices (base prices never change).
- * - To launch a future season (Easter, World Cup, Black Friday, etc.), simply
- *   replace ACTIVE_SEASON_UPDATE below.
+ * - Toggle Season ON in the Admin Console → the ENTIRE festive experience
+ *   activates live across every screen + checkout prices apply the discount.
+ * - Toggle Season OFF in the Admin Console → website returns instantly to
+ *   the normal PHANTOM look and untouched base plan prices.
+ * - For any future season (Easter, World Cup, Ramadan, Black Friday, etc.),
+ *   simply replace ACTIVE_SEASON_UPDATE below.
  * ============================================================================
  */
 
@@ -26,13 +27,36 @@ export interface SeasonThemePalette {
   secondary: string;
   /** Lighter readable text accent shade on dark backgrounds */
   light: string;
-  /** Optional festive highlight accent (e.g., gold for Christmas) */
+  /** Festive highlight accent (e.g., gold for Christmas) */
   accent: string;
+  /** Complementary festive accent (e.g., holly emerald green for Christmas) */
+  tertiary: string;
   /** Soft RGB values used for atmospheric glows and rings */
   glowRgb: string;
   secondaryGlowRgb: string;
+  tertiaryGlowRgb: string;
   /** Elevated card tint when highlighted */
   elevatedTint: string;
+}
+
+export interface SeasonDecorationsConfig {
+  enabled: boolean;
+  /** Glowing curved fairy-light rope across the top edge of the screen */
+  showLightRope: boolean;
+  /** Multicolor bulb colors used on ropes, trees, and banners */
+  bulbColors: string[];
+  /** Number of bulbs along the top viewport rope */
+  ropeBulbCount: number;
+  /** Glowing layered Christmas trees with lights, stars, and gifts */
+  showTrees: boolean;
+  /** Hanging corner ornament garlands gently swaying on gold threads */
+  showHangingGarlands: boolean;
+  /** Animated falling snow / sparkling seasonal particles */
+  showParticles: boolean;
+  /** Total falling animated pieces */
+  floatingCount: number;
+  /** Twinkling background sparkle stars */
+  twinkleStarCount: number;
 }
 
 export interface SeasonUpdateConfig {
@@ -49,15 +73,14 @@ export interface SeasonUpdateConfig {
   bannerTitle: string;
   /** Short banner description */
   bannerSubtitle: string;
+  /** Extra festive tagline strip shown inside the banner */
+  bannerTagline: string;
   /** Percentage discount applied to all paid plans while ON (0 = no discount) */
   discountPercent: number;
   /** Color palette applied while Season switch is ON */
   theme: SeasonThemePalette;
-  /** Floating festive decorative icons shown softly around the viewport */
-  decorations: {
-    enabled: boolean;
-    floatingCount: number;
-  };
+  /** Rich animated decorations shown while Season switch is ON */
+  decorations: SeasonDecorationsConfig;
 }
 
 export interface SeasonUpdatePublicStatus {
@@ -72,22 +95,39 @@ export const ACTIVE_SEASON_UPDATE: SeasonUpdateConfig = {
   name: 'Merry Christmas Update',
   shortLabel: 'Merry Christmas',
   badgeText: 'Christmas Special · 20% Off',
-  bannerTitle: 'Merry Christmas!',
-  bannerSubtitle: 'Enjoy 20% off every plan this festive season.',
+  bannerTitle: 'Merry Christmas & Happy Holidays!',
+  bannerSubtitle: 'Enjoy 20% off every plan while the lights are on this festive season.',
+  bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
   discountPercent: 20,
   theme: {
-    primary: '#DC2626',
-    primaryHover: '#B91C1C',
-    secondary: '#991B1B',
-    light: '#FCA5A5',
-    accent: '#F59E0B',
-    glowRgb: '220, 38, 38',
-    secondaryGlowRgb: '185, 28, 28',
-    elevatedTint: '#241215',
+    primary: '#EF4444',
+    primaryHover: '#DC2626',
+    secondary: '#10B981',
+    light: '#FECACA',
+    accent: '#FBBF24',
+    tertiary: '#22C55E',
+    glowRgb: '239, 68, 68',
+    secondaryGlowRgb: '251, 191, 36',
+    tertiaryGlowRgb: '16, 185, 129',
+    elevatedTint: '#261116',
   },
   decorations: {
     enabled: true,
-    floatingCount: 22,
+    showLightRope: true,
+    bulbColors: [
+      '#FF3B3B', // Bright Christmas Red
+      '#FFD93D', // Glowing Warm Gold
+      '#22E57A', // Emerald Tree Green
+      '#38BDF8', // Ice Fairy Blue
+      '#FF69B4', // Candy Magenta
+      '#FFF3C4', // Warm Fairy White
+    ],
+    ropeBulbCount: 28,
+    showTrees: true,
+    showHangingGarlands: true,
+    showParticles: true,
+    floatingCount: 38,
+    twinkleStarCount: 22,
   },
 };
 

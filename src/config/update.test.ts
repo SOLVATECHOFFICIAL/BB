@@ -67,3 +67,20 @@ test('Customer and admin UI copy no longer leaks Firebase, Firestore, or View-On
     assert.doesNotMatch(content, /Firebase Authentication|FIREBASE_SERVICE_ACCOUNT_JSON|FIREBASE_VAPID_KEY|Firebase Cloud Messaging|Firestore &amp; Cache|Firebase login|0 Firebase quota|3 days if unopened|auto-deletes after 24 hours/);
   }
 });
+
+test('Christmas seasonal update enables blinking light rope, glowing trees, hanging garlands, and multicolor bulbs', () => {
+  assert.equal(ACTIVE_SEASON_UPDATE.decorations.showLightRope, true);
+  assert.equal(ACTIVE_SEASON_UPDATE.decorations.showTrees, true);
+  assert.equal(ACTIVE_SEASON_UPDATE.decorations.showHangingGarlands, true);
+  assert.ok(ACTIVE_SEASON_UPDATE.decorations.bulbColors.length >= 5);
+
+  const overlaySrc = fs.readFileSync('src/components/SeasonalOverlay.tsx', 'utf8');
+  const cssSrc = fs.readFileSync('src/index.css', 'utf8');
+  assert.match(overlaySrc, /seasonal-light-rope/);
+  assert.match(overlaySrc, /GlowingChristmasTree/);
+  assert.match(overlaySrc, /HangingCornerGarland/);
+  assert.match(cssSrc, /seasonBulbTwinkleA/);
+  assert.match(cssSrc, /seasonStarPulse/);
+  assert.match(cssSrc, /seasonRainbowFlow/);
+});
+
