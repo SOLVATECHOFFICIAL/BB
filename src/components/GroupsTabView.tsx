@@ -198,8 +198,48 @@ export function GroupsTabView({
   onSelectJid,
 }: GroupsTabViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [groupFilter, setGroupFilter] = useState<GroupFilter>('all');
-  const [groupSort, setGroupSort] = useState<GroupSort>('smart');
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>(() => {
+    try {
+      const saved = localStorage.getItem('phantom_groups_filter_v1');
+      if (saved === 'all' || saved === 'admin' || saved === 'member' || saved === 'active') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'all';
+  });
+  const [groupSort, setGroupSort] = useState<GroupSort>(() => {
+    try {
+      const saved = localStorage.getItem('phantom_groups_sort_v1');
+      if (
+        saved === 'smart' ||
+        saved === 'admin' ||
+        saved === 'members' ||
+        saved === 'active' ||
+        saved === 'name'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'smart';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('phantom_groups_filter_v1', groupFilter);
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [groupFilter]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('phantom_groups_sort_v1', groupSort);
+    } catch {
+      // Ignore storage access errors
+    }
+  }, [groupSort]);
   const [internalSelectedJid, setInternalSelectedJid] = useState<string | null>(null);
   const selectedJid =
     controlledSelectedJid !== undefined ? controlledSelectedJid : internalSelectedJid;

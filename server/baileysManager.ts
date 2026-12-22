@@ -704,6 +704,7 @@ export class BaileysManager {
   private sessionLifecycleListener: {
     onRevoked?: (reason: string) => void;
     onConnected?: () => void;
+    onExpiredPause?: (reason: string) => void;
   } | null = null;
 
   public setAuthStateUpdateListener(listener: (() => void) | null): void {
@@ -711,7 +712,11 @@ export class BaileysManager {
   }
 
   public setSessionLifecycleListener(
-    listener: { onRevoked?: (reason: string) => void; onConnected?: () => void } | null
+    listener: {
+      onRevoked?: (reason: string) => void;
+      onConnected?: () => void;
+      onExpiredPause?: (reason: string) => void;
+    } | null
   ): void {
     this.sessionLifecycleListener = listener;
   }
@@ -790,6 +795,10 @@ export class BaileysManager {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.expiryGuardTimer) {
+      clearInterval(this.expiryGuardTimer);
+      this.expiryGuardTimer = null;
     }
     if (this.sharedGroupUnsubscribe) {
       this.sharedGroupUnsubscribe();
@@ -1005,6 +1014,8 @@ export class BaileysManager {
   private contactsPersistTimer: NodeJS.Timeout | null = null;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
   private mediaPruneTimer: NodeJS.Timeout | null = null;
+  private expiryGuardTimer: NodeJS.Timeout | null = null;
+  private expiryPauseInFlight = false;
   private manualDisconnect = false;
   private reconnectAttempts = 0;
   private groupFetchAuthFailCount = 0;
@@ -1035,6 +1046,7 @@ export class BaileysManager {
       void this.initExistingSession();
       this.startStatusScheduler();
     }
+    this.startExpiryGuard();
     this.sharedGroupUnsubscribe = subscribeSharedGroupUpdates((groupJid, shared) => {
       if (this.disposed) return;
       const tracksGroup =
@@ -3478,8 +3490,14 @@ export class BaileysManager {
   public async disconnect(resetAuth = false): Promise<WhatsAppStateSnapshot> {
     this.manualDisconnect = true;
     this.pendingPairingPhone = null;
-    if (resetAuth) {
-      await this.backupCurrentSession();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    // Always preserve credentials locally (without marking expired) before tearing down
+    await this.backupCurrentSession();
+    if (!resetAuth) {
+      this.authStateUpdateListener?.();
     }
     if (resetAuth && this.sock && this.status === 'connected') {
       try {
@@ -3501,6 +3519,93 @@ export class BaileysManager {
     this.lastError = null;
     this.emitState();
     return this.getSnapshot();
+  }
+
+  public isLicenseExpiredNow(): boolean {
+    const cfg = this.licenseConfig;
+    if (cfg.source !== 'firebase') return false;
+    if (cfg.isLifetime && cfg.active) return false;
+    if (!cfg.active) return true;
+    if (cfg.expiresAt) {
+      const expMs = Date.parse(cfg.expiresAt);
+      if (Number.isFinite(expMs) && Date.now() >= expMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private startExpiryGuard(): void {
+    if (this.expiryGuardTimer) return;
+    this.expiryGuardTimer = setInterval(() => {
+      if (this.disposed || this.expiryPauseInFlight) return;
+      if (!this.isSocketLive() && this.status !== 'connecting') return;
+      if (this.isLicenseExpiredNow()) {
+        void this.pauseForExpiredLicense(
+          'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
+        );
+      }
+    }, 20_000);
+    if (typeof this.expiryGuardTimer.unref === 'function') {
+      this.expiryGuardTimer.unref();
+    }
+  }
+
+  /**
+   * Stops an expired bot cleanly WITHOUT logging out from WhatsApp or deleting
+   * saved credentials. Archives credentials locally and notifies the session manager
+   * to flush them to cloud backup so renewal reconnects automatically with no pairing.
+   */
+  public async pauseForExpiredLicense(reason?: string): Promise<WhatsAppStateSnapshot> {
+    if (this.expiryPauseInFlight) return this.getSnapshot();
+    this.expiryPauseInFlight = true;
+    const message =
+      reason?.trim() ||
+      'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.';
+    try {
+      this.manualDisconnect = true;
+      this.pendingPairingPhone = null;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.keepAliveTimer) {
+        clearInterval(this.keepAliveTimer);
+        this.keepAliveTimer = null;
+      }
+      if (this.licenseConfig.source === 'firebase' && this.licenseConfig.active) {
+        this.licenseConfig = sanitizeLicenseConfig({
+          ...this.licenseConfig,
+          active: false,
+        });
+        await this.persistLicenseConfig().catch(() => undefined);
+      }
+      // Preserve credentials locally & trigger cloud backup listener BEFORE closing socket
+      await this.backupCurrentSession();
+      const hasLocal = await this.hasLocalRegisteredCreds().catch(() => false);
+      if (hasLocal) {
+        this.hasSavedSession = true;
+        this.hasEverConnected = true;
+      }
+      this.authStateUpdateListener?.();
+      this.sessionLifecycleListener?.onExpiredPause?.(message);
+
+      await this.teardownSocket();
+      this.status = 'disconnected';
+      this.qrDataUrl = null;
+      this.pairingCode = null;
+      this.pairingTargetPhone = null;
+      this.pairingConfirmedByServer = false;
+      this.connectedUser = null;
+      this.removedFromPhone = false;
+      this.failureCategory = 'none';
+      this.disconnectReason = message;
+      this.lastError = null;
+      this.emitState();
+      return this.getSnapshot();
+    } finally {
+      this.expiryPauseInFlight = false;
+    }
   }
 
   private coerceBinaryField(value: unknown): Buffer | unknown {
@@ -6131,19 +6236,55 @@ export class BaileysManager {
     this.emitState();
     try {
       // 1. Authoritatively query WhatsApp for ALL subscribed channels via w:mex (xwa2_newsletter_subscribed).
-      //    Try known query IDs and variable shapes so account rollouts still return every joined channel.
-      //    Do NOT stop early when a query succeeds with 0 items — keep trying remaining shapes/IDs.
+      //    Try confirmed query IDs, both IQ types ('get' and 'set'), and variable shapes with per-query timeouts
+      //    so one slow/unsupported variant never stalls the entire refresh.
       const SUBSCRIBED_QUERY_IDS = [
         '6388546374527196',
         '6802993616466335',
-        '6563316087068696',
       ];
       const VARIABLE_SHAPES: Array<Record<string, unknown>> = [
         {},
         { fetch_viewer_metadata: true, fetch_full_image: false },
         { input: {} },
-        { fetch_creation_time: true, fetch_full_image: false, fetch_viewer_metadata: true },
       ];
+      const IQ_TYPES: Array<'get' | 'set'> = ['get', 'set'];
+      const withQueryTimeout = <T,>(promise: Promise<T>, ms = 6000): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('timeout')), ms);
+          if (typeof timer.unref === 'function') timer.unref();
+          promise.then(
+            (val) => {
+              clearTimeout(timer);
+              resolve(val);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
+        });
+      const findJsonTextsInNode = (node: unknown, out: string[] = [], depth = 0): string[] => {
+        if (!node || depth > 5) return out;
+        if (typeof node === 'string' || Buffer.isBuffer(node) || ArrayBuffer.isView(node)) {
+          const text = decodeBinaryNodeContentToText(node)?.trim();
+          if (text && (text.startsWith('{') || text.startsWith('['))) {
+            out.push(text);
+          }
+          return out;
+        }
+        if (Array.isArray(node)) {
+          for (const item of node) findJsonTextsInNode(item, out, depth + 1);
+          return out;
+        }
+        if (typeof node === 'object') {
+          const n = node as { content?: unknown };
+          if (n.content !== undefined) {
+            findJsonTextsInNode(n.content, out, depth + 1);
+          }
+        }
+        return out;
+      };
+
       let authoritativeJids: Set<string> | null = null;
       let lastMexError: string | null = null;
       const attemptNotes: string[] = [];
@@ -6193,89 +6334,107 @@ export class BaileysManager {
       };
 
       outer: for (const queryId of SUBSCRIBED_QUERY_IDS) {
-        for (const variables of VARIABLE_SHAPES) {
-          if (!this.isSocketLive() || this.sock !== sock) break outer;
-          try {
-            const iqResult = await sock.query({
-              tag: 'iq',
-              attrs: {
-                id: sock.generateMessageTag(),
-                type: 'get',
-                to: S_WHATSAPP_NET,
-                xmlns: 'w:mex',
-              },
-              content: [
-                {
-                  tag: 'query',
-                  attrs: { query_id: queryId },
-                  content: Buffer.from(JSON.stringify({ variables }), 'utf8'),
-                },
-              ],
-            });
-            const errorNode = getBinaryNodeChild(iqResult, 'error');
-            if (errorNode) {
-              const code = errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error';
-              const text = errorNode.attrs?.text || decodeBinaryNodeContentToText(errorNode.content) || '';
-              lastMexError = `WhatsApp rejected channel query (${code}${text ? `: ${text}` : ''}).`;
-              attemptNotes.push(`${queryId}:err_${code}`);
-              continue;
-            }
-            const resultNode = getBinaryNodeChild(iqResult, 'result');
-            const rawText = decodeBinaryNodeContentToText(resultNode?.content);
-            if (!rawText) {
-              lastMexError = 'WhatsApp returned an empty channel response.';
-              attemptNotes.push(`${queryId}:empty`);
-              continue;
-            }
-            const parsed = JSON.parse(rawText) as {
-              data?: Record<string, unknown>;
-              errors?: Array<{ message?: string; extensions?: { error_code?: number | string } }>;
-            };
-            const structuredList = parseMexSubscribedNewslettersPayload(parsed);
-            const fallbackDeepList =
-              !structuredList || structuredList.length === 0
-                ? extractChannelsDeepFromPayload(parsed)
-                : [];
-            const list =
-              structuredList && structuredList.length > 0
-                ? structuredList
-                : fallbackDeepList.length > 0
-                ? fallbackDeepList
-                : structuredList;
+        for (const iqType of IQ_TYPES) {
+          for (const variables of VARIABLE_SHAPES) {
+            if (!this.isSocketLive() || this.sock !== sock) break outer;
+            try {
+              const iqResult = await withQueryTimeout(
+                sock.query({
+                  tag: 'iq',
+                  attrs: {
+                    id: sock.generateMessageTag(),
+                    type: iqType,
+                    to: S_WHATSAPP_NET,
+                    xmlns: 'w:mex',
+                  },
+                  content: [
+                    {
+                      tag: 'query',
+                      attrs: { query_id: queryId },
+                      content: Buffer.from(JSON.stringify({ variables }), 'utf8'),
+                    },
+                  ],
+                }),
+                6000
+              );
+              const errorNode = getBinaryNodeChild(iqResult, 'error');
+              if (errorNode) {
+                const code = errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error';
+                const text = errorNode.attrs?.text || decodeBinaryNodeContentToText(errorNode.content) || '';
+                lastMexError = `WhatsApp rejected channel query (${code}${text ? `: ${text}` : ''}).`;
+                attemptNotes.push(`${queryId}/${iqType}:err_${code}`);
+                // Skip remaining variable shapes if the server outright rejects this queryId/type with 4xx
+                if (String(code) === '400' || String(code) === '404' || String(code) === '403' || String(code) === '405') {
+                  break;
+                }
+                continue;
+              }
+              const resultNode = getBinaryNodeChild(iqResult, 'result');
+              const directText = decodeBinaryNodeContentToText(resultNode?.content);
+              const candidateTexts = directText
+                ? [directText]
+                : findJsonTextsInNode(iqResult);
+              if (candidateTexts.length === 0) {
+                lastMexError = 'WhatsApp returned an empty channel response.';
+                attemptNotes.push(`${queryId}/${iqType}:empty`);
+                continue;
+              }
+              const rawText = candidateTexts[0];
+              const parsed = JSON.parse(rawText) as {
+                data?: Record<string, unknown>;
+                errors?: Array<{ message?: string; extensions?: { error_code?: number | string } }>;
+              };
+              const structuredList = parseMexSubscribedNewslettersPayload(parsed);
+              const fallbackDeepList =
+                !structuredList || structuredList.length === 0
+                  ? extractChannelsDeepFromPayload(parsed)
+                  : [];
+              const list =
+                structuredList && structuredList.length > 0
+                  ? structuredList
+                  : fallbackDeepList.length > 0
+                  ? fallbackDeepList
+                  : structuredList;
 
-            if (parsed?.errors && parsed.errors.length > 0 && (!list || list.length === 0)) {
-              const msg = parsed.errors
-                .map((e) => e?.message || `code ${e?.extensions?.error_code ?? 'unknown'}`)
-                .join('; ');
-              lastMexError = `WhatsApp channel query error: ${msg}`;
-              attemptNotes.push(`${queryId}:gql_err`);
-              console.warn('[channels] w:mex errors', { queryId, msg });
-              continue;
-            }
-            if (!list) {
-              const keys = parsed?.data ? Object.keys(parsed.data).join(',') : 'no_data';
-              lastMexError = `Unexpected channel response format (${keys}).`;
-              attemptNotes.push(`${queryId}:shape_${keys}`);
-              console.warn('[channels] unexpected w:mex shape', { queryId, keys });
-              continue;
-            }
+              if (parsed?.errors && parsed.errors.length > 0 && (!list || list.length === 0)) {
+                const msg = parsed.errors
+                  .map((e) => e?.message || `code ${e?.extensions?.error_code ?? 'unknown'}`)
+                  .join('; ');
+                lastMexError = `WhatsApp channel query error: ${msg}`;
+                attemptNotes.push(`${queryId}/${iqType}:gql_err`);
+                console.warn('[channels] w:mex errors', { queryId, iqType, msg, snippet: rawText.slice(0, 260) });
+                continue;
+              }
+              if (!list) {
+                const keys = parsed?.data ? Object.keys(parsed.data).join(',') : 'no_data';
+                lastMexError = `Unexpected channel response format (${keys}).`;
+                attemptNotes.push(`${queryId}/${iqType}:shape_${keys}`);
+                console.warn('[channels] unexpected w:mex shape', { queryId, iqType, keys, snippet: rawText.slice(0, 260) });
+                continue;
+              }
 
-            const foundJids = ingestList(list);
-            if (foundJids.size > 0) {
-              authoritativeJids = foundJids;
-              lastMexError = null;
-              break outer;
+              const foundJids = ingestList(list);
+              if (foundJids.size > 0) {
+                authoritativeJids = foundJids;
+                lastMexError = null;
+                break outer;
+              }
+              attemptNotes.push(`${queryId}/${iqType}:0`);
+              if (!authoritativeJids) authoritativeJids = foundJids;
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : 'Channel query failed.';
+              lastMexError =
+                errMsg === 'timeout' ? 'WhatsApp channel query timed out.' : errMsg;
+              attemptNotes.push(`${queryId}/${iqType}:${errMsg === 'timeout' ? 'timeout' : 'throw'}`);
+              console.warn('[channels] w:mex attempt failed', {
+                queryId,
+                iqType,
+                error: errMsg,
+              });
+              if (errMsg === 'timeout') {
+                break;
+              }
             }
-            attemptNotes.push(`${queryId}:0`);
-            if (!authoritativeJids) authoritativeJids = foundJids;
-          } catch (err) {
-            lastMexError =
-              err instanceof Error ? err.message : 'Channel query failed.';
-            attemptNotes.push(`${queryId}:throw`);
-            console.warn('[channels] w:mex attempt failed', {
-              queryId,
-              error: lastMexError,
-            });
           }
         }
       }
@@ -6286,47 +6445,66 @@ export class BaileysManager {
         this.isSocketLive() &&
         this.sock === sock
       ) {
-        try {
-          const nlIq = await sock.query({
-            tag: 'iq',
-            attrs: {
-              id: sock.generateMessageTag(),
-              type: 'get',
-              to: S_WHATSAPP_NET,
-              xmlns: 'newsletter',
-            },
-            content: [{ tag: 'subscribed', attrs: {} }],
-          });
-          const rawChildren = Array.isArray(nlIq?.content) ? nlIq.content : [];
-          const nlFound = new Set<string>();
-          const scanNode = (node: unknown) => {
-            if (!node || typeof node !== 'object') return;
-            const n = node as { tag?: string; attrs?: Record<string, string>; content?: unknown };
-            const cand = coerceChannelJid(n.attrs?.jid ?? n.attrs?.id ?? n.attrs?.from);
-            if (cand && (n.tag === 'newsletter' || cand.endsWith('@newsletter'))) {
-              nlFound.add(cand);
-              if (this.recordFollowedChannel({ jid: cand, name: n.attrs?.name || undefined })) {
-                changed = true;
+        const legacyTags = ['subscribed', 'newsletters'] as const;
+        for (const tagName of legacyTags) {
+          if (!this.isSocketLive() || this.sock !== sock) break;
+          try {
+            const nlIq = await withQueryTimeout(
+              sock.query({
+                tag: 'iq',
+                attrs: {
+                  id: sock.generateMessageTag(),
+                  type: 'get',
+                  to: S_WHATSAPP_NET,
+                  xmlns: 'newsletter',
+                },
+                content: [{ tag: tagName, attrs: {} }],
+              }),
+              5000
+            );
+            const rawChildren = Array.isArray(nlIq?.content) ? nlIq.content : [];
+            const nlFound = new Set<string>();
+            const scanNode = (node: unknown) => {
+              if (!node || typeof node !== 'object') return;
+              const n = node as { tag?: string; attrs?: Record<string, string>; content?: unknown };
+              const cand = coerceChannelJid(n.attrs?.jid ?? n.attrs?.id ?? n.attrs?.from);
+              if (cand && (n.tag === 'newsletter' || cand.endsWith('@newsletter'))) {
+                nlFound.add(cand);
+                if (this.recordFollowedChannel({ jid: cand, name: n.attrs?.name || undefined })) {
+                  changed = true;
+                }
               }
+              if (Array.isArray(n.content)) {
+                for (const child of n.content) scanNode(child);
+              }
+            };
+            for (const child of rawChildren) scanNode(child);
+            if (nlFound.size > 0) {
+              authoritativeJids = nlFound;
+              lastMexError = null;
+              break;
             }
-            if (Array.isArray(n.content)) {
-              for (const child of n.content) scanNode(child);
-            }
-          };
-          for (const child of rawChildren) scanNode(child);
-          if (nlFound.size > 0) {
-            authoritativeJids = nlFound;
-            lastMexError = null;
+            attemptNotes.push(`nl_${tagName}:0`);
+          } catch {
+            attemptNotes.push(`nl_${tagName}:err`);
           }
-        } catch {
-          // Non-fatal fallback
         }
       }
 
-      // Always merge any @newsletter JIDs already seen in msgStore so live channels are never hidden
+      // Always merge any @newsletter JIDs already seen in msgStore / groups / voVault so live channels are never hidden
       const msgStoreChannelJids = new Set<string>();
       for (const [chatJid] of this.msgStore.entries()) {
         const normalized = normalizeChannelJid(chatJid);
+        if (normalized) {
+          msgStoreChannelJids.add(normalized);
+          if (this.recordFollowedChannel({ jid: normalized })) {
+            changed = true;
+          }
+        }
+      }
+      for (const [vaultKey] of this.voVault.entries()) {
+        const maybeJid = vaultKey.split(':')[0];
+        const normalized = normalizeChannelJid(maybeJid);
         if (normalized) {
           msgStoreChannelJids.add(normalized);
           if (this.recordFollowedChannel({ jid: normalized })) {
@@ -6347,10 +6525,14 @@ export class BaileysManager {
         }
         this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
       } else if (lastMexError && this.channelMap.size === 0) {
-        this.channelsLastError = `${lastMexError}${attemptNotes.length ? ` [${attemptNotes.slice(0, 4).join(', ')}]` : ''}`;
+        const summary = attemptNotes.slice(0, 6).join(', ');
+        this.channelsLastError = `${lastMexError}${summary ? ` [${summary}]` : ''}`;
+        console.warn('[channels] sync returned 0', { error: this.channelsLastError });
       } else if (authoritativeJids && authoritativeJids.size === 0 && msgStoreChannelJids.size === 0 && this.channelMap.size === 0) {
+        const summary = attemptNotes.slice(0, 6).join(', ');
         this.channelsLastError =
-          'WhatsApp returned 0 subscribed channels for this linked session. Make sure you are following channels on the primary phone and tap Refresh again.';
+          `WhatsApp returned 0 subscribed channels for this linked session${summary ? ` [${summary}]` : ''}. New channel posts will appear automatically as they arrive.`;
+        console.warn('[channels] sync returned 0 empty', { notes: attemptNotes });
       }
 
       // 2. Refresh metadata in small parallel batches, prune any unfollowed GUEST channels, & subscribe to live updates
@@ -11794,6 +11976,11 @@ export class BaileysManager {
   ): Promise<WhatsAppStateSnapshot> {
     this.licenseConfig = sanitizeLicenseConfig({ ...this.licenseConfig, ...patch });
     await this.persistLicenseConfig();
+    if (this.isLicenseExpiredNow() && (this.isSocketLive() || this.status === 'connecting')) {
+      return this.pauseForExpiredLicense(
+        'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
+      );
+    }
     this.emitState();
     return this.getSnapshot();
   }

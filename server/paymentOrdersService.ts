@@ -41,6 +41,8 @@ export interface CustomerSessionHooks {
   disconnectCustomerNonDestructive(uid: string): Promise<void>;
   updateCustomerLicenseIfLoaded(uid: string, config: Record<string, unknown>): Promise<void>;
   reconnectCustomerIfLoaded(uid: string): Promise<boolean>;
+  ensureCustomerReconnected?(uid: string, licenseConfig?: Record<string, unknown>): Promise<boolean>;
+  onAccessChanged?(uid: string): void;
 }
 
 function sha256Hex(value: string): string {
@@ -606,17 +608,22 @@ export async function approvePaymentOrderByAdmin(params: {
   });
 
   invalidatePaidAccessCache(outcome.uid);
+  params.hooks.onAccessChanged?.(outcome.uid);
   // Check if customer is currently suspended before reconnecting worker
   const susp = await isAccountSuspended(outcome.uid);
-  await params.hooks.updateCustomerLicenseIfLoaded(outcome.uid, {
+  const licensePayload = {
     source: 'firebase',
     active: !susp.suspended,
     planName: outcome.planName,
     expiresAt: outcome.expiresAtIso,
-  });
+    isLifetime: outcome.isLifetime,
+  };
+  await params.hooks.updateCustomerLicenseIfLoaded(outcome.uid, licensePayload);
   const reconnected = susp.suspended
     ? false
-    : await params.hooks.reconnectCustomerIfLoaded(outcome.uid);
+    : params.hooks.ensureCustomerReconnected
+      ? await params.hooks.ensureCustomerReconnected(outcome.uid, licensePayload)
+      : await params.hooks.reconnectCustomerIfLoaded(outcome.uid);
 
   return { ...outcome, reconnected };
 }

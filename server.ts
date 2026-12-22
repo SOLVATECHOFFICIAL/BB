@@ -28,6 +28,7 @@ import {
   generateLicenseCodeByAdmin,
   getAdminOverview,
   getBankPaymentDetails,
+  getCachedPaidAccessExpiryMs,
   getCustomerSubscriptionDashboard,
   getPlans,
   grantTimeToUserByAdmin,
@@ -223,6 +224,11 @@ async function bootstrap() {
     sessionBackups,
   });
 
+  const autoReconnectCache = new Map<string, { allowed: boolean; expiresAtMs: number }>();
+  const clearAutoReconnectCache = (uid: string) => {
+    autoReconnectCache.delete(uid);
+  };
+
   const sessionHooks: CustomerSessionHooks = {
     disconnectCustomerNonDestructive: (uid) =>
       sessionManager.disconnectCustomerNonDestructive(uid),
@@ -230,6 +236,9 @@ async function bootstrap() {
       sessionManager.updateCustomerLicenseIfLoaded(uid, config),
     reconnectCustomerIfLoaded: (uid) =>
       sessionManager.ensureCustomerReconnected(uid),
+    ensureCustomerReconnected: (uid, licenseConfig) =>
+      sessionManager.ensureCustomerReconnected(uid, licenseConfig),
+    onAccessChanged: (uid) => clearAutoReconnectCache(uid),
   };
 
   // --- Public Readiness, Auth Health, Safe Diagnostics & SEO Crawlers ---
@@ -777,7 +786,7 @@ async function bootstrap() {
         return;
       }
       const customerBaileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid);
-      const result = await redeemLicenseCode(req.authUser!, code, customerBaileys);
+      const result = await redeemLicenseCode(req.authUser!, code, customerBaileys, sessionHooks);
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to redeem licence code.', 'SUBSCRIPTION_ERROR');
@@ -982,6 +991,7 @@ async function bootstrap() {
         paymentId: req.params.paymentId,
         note,
         baileys: targetBaileys,
+        hooks: sessionHooks,
       });
       res.json(result);
     } catch (err) {
@@ -2705,8 +2715,7 @@ async function bootstrap() {
     });
   });
 
-  const autoReconnectCache = new Map<string, { allowed: boolean; expiresAtMs: number }>();
-  const AUTO_RECONNECT_CACHE_TTL_MS = 5 * 60_000;
+  const AUTO_RECONNECT_CACHE_TTL_MS = 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
       return false;
@@ -2726,9 +2735,14 @@ async function bootstrap() {
           if (v.expiresAtMs <= nowMs) autoReconnectCache.delete(k);
         }
       }
+      const subExpiryMs = access.allowed ? getCachedPaidAccessExpiryMs(uid) : null;
+      const cacheUntilMs =
+        subExpiryMs !== null && Number.isFinite(subExpiryMs)
+          ? Math.min(nowMs + AUTO_RECONNECT_CACHE_TTL_MS, subExpiryMs)
+          : nowMs + AUTO_RECONNECT_CACHE_TTL_MS;
       autoReconnectCache.set(uid, {
         allowed: access.allowed,
-        expiresAtMs: nowMs + AUTO_RECONNECT_CACHE_TTL_MS,
+        expiresAtMs: cacheUntilMs,
       });
       return access.allowed;
     } catch {
@@ -2736,18 +2750,18 @@ async function bootstrap() {
     }
   };
 
-  // Background server-side sweeps (quota-friendly intervals; live API requests still enforce expiry immediately)
+  // Background server-side sweeps (Firestore sweep every 5m; zero-cost cached & live worker expiry check every 30s)
   const sweepTimer = setInterval(() => {
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
-  }, 15 * 60_000);
+  }, 5 * 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
   }
-  // Zero-Firestore-cost cached expiry check runs every 5 minutes so expired cached users pause promptly
   const cachedExpiryTimer = setInterval(() => {
     void runCachedSubscriptionExpirySweep(sessionHooks);
-  }, 5 * 60_000);
+    void sessionManager.enforceExpiredLicensesOnLoadedWorkers();
+  }, 30_000);
   if (typeof cachedExpiryTimer.unref === 'function') {
     cachedExpiryTimer.unref();
   }

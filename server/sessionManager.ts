@@ -33,10 +33,16 @@ export interface ManagedWorkerHandle {
   subscribe(listener: (snapshot: WhatsAppStateSnapshot) => void): () => void;
   setAuthStateUpdateListener(listener: (() => void) | null): void;
   setSessionLifecycleListener?(
-    listener: { onRevoked?: (reason: string) => void; onConnected?: () => void } | null
+    listener: {
+      onRevoked?: (reason: string) => void;
+      onConnected?: () => void;
+      onExpiredPause?: (reason: string) => void;
+    } | null
   ): void;
   hasLocalRegisteredCreds?(): Promise<boolean>;
   markRevokedFromMetadata?(reason?: string | null): void;
+  isLicenseExpiredNow?(): boolean;
+  pauseForExpiredLicense?(reason?: string): Promise<WhatsAppStateSnapshot>;
   disconnect(resetAuth?: boolean): Promise<WhatsAppStateSnapshot>;
   reconnect(): Promise<WhatsAppStateSnapshot>;
   forceReconnectWithAuthOnDisk?(): Promise<WhatsAppStateSnapshot>;
@@ -527,6 +533,10 @@ export class MultiCustomerSessionManager {
               linkTab: 'pair',
             }).catch(() => undefined);
           },
+          onExpiredPause: () => {
+            this.reconnectionQueue.remove(safeUid);
+            void this.backupSessionNow(safeUid);
+          },
         });
 
         const nowMs = Date.now();
@@ -561,11 +571,61 @@ export class MultiCustomerSessionManager {
     return worker.subscribe(listener);
   }
 
-  public async disconnectCustomerNonDestructive(uid: string): Promise<void> {
+  public async backupSessionNow(uid: string): Promise<void> {
+    if (!this.sessionBackups || !this.isCloudBackupReady()) return;
     const safeUid = assertValidUid(uid);
     const entry = this.workers.get(safeUid);
     if (!entry) return;
+    try {
+      const hasLocal = await this.hasLocalRegisteredCredsFile(entry.worker.getAuthDir());
+      if (!hasLocal) return;
+      if (typeof this.sessionBackups.backupSessionFromDir === 'function') {
+        await this.sessionBackups.backupSessionFromDir({
+          uid: safeUid,
+          sessionId: 'primary',
+          authDir: entry.worker.getAuthDir(),
+        });
+      }
+    } catch {
+      // Non-fatal; local archive copy still exists
+    }
+  }
+
+  public async disconnectCustomerNonDestructive(uid: string): Promise<void> {
+    const safeUid = assertValidUid(uid);
+    this.reconnectionQueue.remove(safeUid);
+    const entry = this.workers.get(safeUid);
+    if (!entry) return;
+    await this.backupSessionNow(safeUid);
+    if (typeof entry.worker.pauseForExpiredLicense === 'function') {
+      await entry.worker
+        .pauseForExpiredLicense(
+          'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
+        )
+        .catch(() => undefined);
+      return;
+    }
     await entry.worker.disconnect(false).catch(() => undefined);
+  }
+
+  /**
+   * Zero-Firestore-cost sweep across all loaded workers: pauses any active or
+   * connecting bot whose server-managed licence/trial timestamp has elapsed while
+   * safely preserving local + cloud WhatsApp credentials for auto-reconnect.
+   */
+  public async enforceExpiredLicensesOnLoadedWorkers(): Promise<number> {
+    let paused = 0;
+    for (const [uid, entry] of Array.from(this.workers.entries())) {
+      const snap = entry.worker.getSnapshot();
+      if (!snap.socketLive && snap.status !== 'connected' && snap.status !== 'connecting') {
+        continue;
+      }
+      if (typeof entry.worker.isLicenseExpiredNow === 'function' && entry.worker.isLicenseExpiredNow()) {
+        await this.disconnectCustomerNonDestructive(uid);
+        paused += 1;
+      }
+    }
+    return paused;
   }
 
   public async updateCustomerLicenseIfLoaded(
@@ -1298,10 +1358,17 @@ export class MultiCustomerSessionManager {
         const existing = this.workers.get(uid);
         if (existing) {
           const snap = existing.worker.getSnapshot();
+          if (snap.socketLive || snap.status === 'connected' || snap.status === 'connecting') {
+            if (canReconnectUid) {
+              const stillEligible = await canReconnectUid(uid).catch(() => true);
+              if (!stillEligible) {
+                await this.disconnectCustomerNonDestructive(uid);
+              }
+            }
+            skipped += 1;
+            return;
+          }
           if (
-            snap.socketLive ||
-            snap.status === 'connected' ||
-            snap.status === 'connecting' ||
             snap.status === 'qr' ||
             snap.status === 'pairing' ||
             (snap.removedFromPhone && snap.failureCategory === 'auth_revoked')

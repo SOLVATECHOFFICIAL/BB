@@ -886,6 +886,7 @@ export async function approvePaymentByAdmin(params: {
   paymentId: string;
   note?: string;
   baileys: BaileysManager;
+  hooks?: CustomerSessionHooks;
 }) {
   const db = requireDb();
   const paymentRef = db.collection('paymentSubmissions').doc(params.paymentId);
@@ -1005,13 +1006,17 @@ export async function approvePaymentByAdmin(params: {
   });
 
   invalidatePaidAccessCache(outcome.uid);
-  await params.baileys.updateLicenseConfig({
-    source: 'firebase',
+  params.hooks?.onAccessChanged?.(outcome.uid);
+  const licensePayload = {
+    source: 'firebase' as const,
     active: true,
     planName: outcome.planName,
     expiresAt: outcome.expiresAtIso,
-  });
-  const reconnected = await tryReconnectAfterRenewal(params.baileys);
+  };
+  await params.baileys.updateLicenseConfig(licensePayload);
+  const reconnected = params.hooks?.ensureCustomerReconnected
+    ? await params.hooks.ensureCustomerReconnected(outcome.uid, licensePayload)
+    : await tryReconnectAfterRenewal(params.baileys);
 
   return { ...outcome, reconnected };
 }
@@ -1265,7 +1270,8 @@ export async function revokeLicenseCodeByAdmin(
 export async function redeemLicenseCode(
   user: VerifiedRequestUser,
   rawCode: string,
-  baileys: BaileysManager
+  baileys: BaileysManager,
+  hooks?: CustomerSessionHooks
 ) {
   const formatErr = validateLicenseCodeFormat(rawCode);
   if (formatErr) {
@@ -1409,14 +1415,18 @@ export async function redeemLicenseCode(
   });
 
   invalidatePaidAccessCache(user.uid);
-  await baileys.updateLicenseConfig({
-    source: 'firebase',
+  hooks?.onAccessChanged?.(user.uid);
+  const licensePayload = {
+    source: 'firebase' as const,
     active: true,
     planName: outcome.planName,
     expiresAt: outcome.expiresAtIso,
     isLifetime: outcome.isLifetime,
-  });
-  const reconnected = await tryReconnectAfterRenewal(baileys);
+  };
+  await baileys.updateLicenseConfig(licensePayload);
+  const reconnected = hooks?.ensureCustomerReconnected
+    ? await hooks.ensureCustomerReconnected(user.uid, licensePayload)
+    : await tryReconnectAfterRenewal(baileys);
 
   return { ...outcome, reconnected };
 }
@@ -1623,18 +1633,22 @@ export async function grantTimeToUserByAdmin(params: {
   });
 
   let reconnected = false;
+  invalidatePaidAccessCache(cleanUid);
+  params.hooks.onAccessChanged?.(cleanUid);
   if (outcome.status === 'active') {
-    await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
+    const licensePayload = {
       source: 'firebase',
       active: true,
       planName: outcome.planName,
       expiresAt: outcome.expiresAtIso,
       isLifetime: outcome.isLifetime,
-    });
-    reconnected = await params.hooks.reconnectCustomerIfLoaded(cleanUid);
+    };
+    await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, licensePayload);
+    reconnected = params.hooks.ensureCustomerReconnected
+      ? await params.hooks.ensureCustomerReconnected(cleanUid, licensePayload)
+      : await params.hooks.reconnectCustomerIfLoaded(cleanUid);
   }
 
-  invalidatePaidAccessCache(cleanUid);
   return { ...outcome, reconnected };
 }
 
@@ -1989,6 +2003,10 @@ function resolveSubscriptionExpiryMs(sub: CustomerSubscription): number | null {
 function setCachedPaidAccess(uid: string, entry: Omit<CachedPaidAccessEntry, 'cachedAtMs'>): void {
   paidAccessCache.set(uid, { ...entry, cachedAtMs: Date.now() });
   schedulePersistAccessCache();
+}
+
+export function getCachedPaidAccessExpiryMs(uid: string): number | null {
+  return paidAccessCache.get(uid)?.expiresAtMs ?? null;
 }
 
 async function disconnectUidSafely(
