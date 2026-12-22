@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Clock3, Gift, X } from 'lucide-react';
+import { AlertTriangle, Clock3, Gift, Radio, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
 import { BottomTabBar } from './components/BottomTabBar';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { DashboardView } from './components/DashboardView';
-import { EmailVerificationScreen } from './components/EmailVerificationScreen';
+import { VerifyEmailBanner } from './components/VerifyEmailBanner';
 import { PairTabView } from './components/PairTabView';
 import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView, type AutomationSubTab } from './components/AutomationTabView';
@@ -210,6 +210,7 @@ export default function App() {
     authFetch,
   } = useAuth();
   const season = useSeason();
+  const isSignedInSession = Boolean(authReady && user);
   const isVerifiedSession = Boolean(authReady && user && emailVerified);
   const authFetchRef = useRef(authFetch);
   authFetchRef.current = authFetch;
@@ -389,6 +390,17 @@ export default function App() {
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [dismissedBannerNotifIds, setDismissedBannerNotifIds] = useState<string[]>([]);
   const [adminInitialSection, setAdminInitialSection] = useState<AdminSectionTab>('users');
+  const [adminBroadcastJob, setAdminBroadcastJob] = useState<{
+    id: string;
+    status: 'running' | 'done' | 'cancelled' | 'failed';
+    total: number;
+    sent: number;
+    failed: number;
+    skipped: number;
+    currentRecipientName: string | null;
+    messagePreview: string;
+    errors: string[];
+  } | null>(null);
   const [showInstallPromptManual, setShowInstallPromptManual] = useState(false);
   const [trialCongratsDismissedForUid, setTrialCongratsDismissedForUid] = useState<string | null>(
     null
@@ -468,7 +480,7 @@ export default function App() {
   }, [user]);
 
   const fetchSubscriptionSummary = useCallback(async () => {
-    if (!isVerifiedSession) return;
+    if (!isSignedInSession) return;
     try {
       const res = await apiFetch('/api/subscriptions/me', { cache: 'no-store' });
       if (!res.ok) return;
@@ -502,10 +514,10 @@ export default function App() {
     } finally {
       setAdminStatusChecked(true);
     }
-  }, [isVerifiedSession, apiFetch]);
+  }, [isSignedInSession, apiFetch]);
 
   const fetchNotifications = useCallback(async () => {
-    if (!isVerifiedSession) return;
+    if (!isSignedInSession) return;
     try {
       const res = await apiFetch('/api/notifications', { cache: 'no-store' });
       if (!res.ok) return;
@@ -595,14 +607,48 @@ export default function App() {
     [apiFetch, notifications]
   );
 
-  // Fetch authoritative subscription status, admin flag & persistent notifications once verified
+  // Fetch authoritative subscription status, admin flag & persistent notifications once signed in
   useEffect(() => {
-    if (!isVerifiedSession) return;
+    if (!isSignedInSession) return;
     void fetchSubscriptionSummary();
     void fetchNotifications();
     const id = window.setInterval(() => void fetchNotifications(), 60_000);
     return () => window.clearInterval(id);
-  }, [isVerifiedSession, fetchSubscriptionSummary, fetchNotifications]);
+  }, [isSignedInSession, fetchSubscriptionSummary, fetchNotifications]);
+
+  // Admin-only RAM-backed WhatsApp broadcast progress tracker (runs across every tab)
+  const fetchAdminBroadcastStatus = useCallback(async () => {
+    if (!isVerifiedSession || !isAdmin) return;
+    try {
+      const res = await apiFetch('/api/admin/whatsapp-broadcast/active', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { job?: typeof adminBroadcastJob };
+      setAdminBroadcastJob(data.job ?? null);
+    } catch {
+      // Ignore transient poll glitches
+    }
+  }, [isVerifiedSession, isAdmin, apiFetch]);
+
+  useEffect(() => {
+    if (!isVerifiedSession || !isAdmin) {
+      setAdminBroadcastJob(null);
+      return;
+    }
+    void fetchAdminBroadcastStatus();
+    const onStarted = () => {
+      void fetchAdminBroadcastStatus();
+    };
+    window.addEventListener('phantom:broadcast-started', onStarted);
+    return () => window.removeEventListener('phantom:broadcast-started', onStarted);
+  }, [isVerifiedSession, isAdmin, fetchAdminBroadcastStatus]);
+
+  useEffect(() => {
+    if (!isVerifiedSession || !isAdmin || adminBroadcastJob?.status !== 'running') return;
+    const id = window.setInterval(() => {
+      void fetchAdminBroadcastStatus();
+    }, 1200);
+    return () => window.clearInterval(id);
+  }, [isVerifiedSession, isAdmin, adminBroadcastJob?.status, fetchAdminBroadcastStatus]);
 
   // Refresh/sync existing FCM token & listen for foreground messages ONLY when permission is already granted (never auto-prompts)
   useEffect(() => {
@@ -2478,10 +2524,6 @@ export default function App() {
     return <AuthScreen />;
   }
 
-  if (!emailVerified) {
-    return <EmailVerificationScreen />;
-  }
-
   return (
     <div
       data-testid="app-shell"
@@ -2518,6 +2560,122 @@ export default function App() {
         />
 
         <main className="flex-1 w-full max-w-[1600px] mx-auto px-3.5 sm:px-6 lg:px-8 xl:px-10 pt-4 sm:pt-6 pb-24 lg:pb-10">
+          {!emailVerified && <VerifyEmailBanner variant="banner" />}
+
+          {isAdmin && adminBroadcastJob && (
+            <div
+              role="status"
+              data-testid="global-admin-broadcast-banner"
+              className={`mb-4 rounded-2xl border px-4 py-3 space-y-2 ${
+                adminBroadcastJob.status === 'running'
+                  ? 'bg-[#19142B] border-[#8B5CF6]/50 text-zinc-100'
+                  : adminBroadcastJob.status === 'done'
+                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-100'
+                  : adminBroadcastJob.status === 'cancelled'
+                  ? 'bg-amber-500/10 border-amber-500/40 text-amber-100'
+                  : 'bg-rose-500/10 border-rose-500/40 text-rose-100'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs sm:text-sm">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Radio
+                    className={`w-4 h-4 shrink-0 ${
+                      adminBroadcastJob.status === 'running'
+                        ? 'text-[#A78BFA] animate-pulse'
+                        : adminBroadcastJob.status === 'done'
+                        ? 'text-emerald-400'
+                        : adminBroadcastJob.status === 'cancelled'
+                        ? 'text-amber-300'
+                        : 'text-rose-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="font-semibold truncate">
+                    {adminBroadcastJob.status === 'running'
+                      ? `Sending WhatsApp broadcast: ${adminBroadcastJob.sent} / ${adminBroadcastJob.total} sent`
+                      : adminBroadcastJob.status === 'done'
+                      ? `Broadcast finished: ${adminBroadcastJob.sent} / ${adminBroadcastJob.total} sent`
+                      : adminBroadcastJob.status === 'cancelled'
+                      ? `Broadcast stopped: ${adminBroadcastJob.sent} / ${adminBroadcastJob.total} sent`
+                      : `Broadcast failed: ${adminBroadcastJob.sent} / ${adminBroadcastJob.total} sent`}
+                  </span>
+                  {adminBroadcastJob.failed > 0 && (
+                    <span className="text-[11px] font-medium text-rose-300 shrink-0">
+                      ({adminBroadcastJob.failed} failed)
+                    </span>
+                  )}
+                  {adminBroadcastJob.status === 'running' &&
+                    adminBroadcastJob.currentRecipientName && (
+                      <span className="hidden sm:inline text-xs text-zinc-400 truncate">
+                        · Sending to {adminBroadcastJob.currentRecipientName}
+                      </span>
+                    )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {adminBroadcastJob.status === 'running' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void apiFetch(
+                          `/api/admin/whatsapp-broadcast/${encodeURIComponent(adminBroadcastJob.id)}/cancel`,
+                          { method: 'POST' }
+                        ).then(() => void fetchAdminBroadcastStatus());
+                      }}
+                      className="min-h-[30px] px-2.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-xs font-semibold text-rose-200"
+                    >
+                      Cancel
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const jobId = adminBroadcastJob.id;
+                        setAdminBroadcastJob(null);
+                        void apiFetch(
+                          `/api/admin/whatsapp-broadcast/${encodeURIComponent(jobId)}`,
+                          { method: 'DELETE' }
+                        );
+                      }}
+                      aria-label="Dismiss broadcast banner"
+                      className="min-h-[30px] px-2 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-xs font-semibold text-zinc-200 inline-flex items-center gap-1"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-zinc-800/90 overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    adminBroadcastJob.status === 'done'
+                      ? 'bg-emerald-400'
+                      : adminBroadcastJob.status === 'failed'
+                      ? 'bg-rose-400'
+                      : adminBroadcastJob.status === 'cancelled'
+                      ? 'bg-amber-400'
+                      : 'bg-[#8B5CF6]'
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        ((adminBroadcastJob.sent + adminBroadcastJob.failed) /
+                          Math.max(1, adminBroadcastJob.total)) *
+                          100
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+              {adminBroadcastJob.status !== 'running' && adminBroadcastJob.errors.length > 0 && (
+                <p className="text-[11px] text-rose-200/90 truncate">
+                  {adminBroadcastJob.errors[0]}
+                </p>
+              )}
+            </div>
+          )}
+
           {effectivelySuspended && (
             <div
               role="alert"
@@ -2700,7 +2858,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'pair' && (
+          {activeTab === 'pair' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="WhatsApp Linking" />
+            ) : (
             <PairTabView
               state={whatsappState}
               serverOnline={serverOnline}
@@ -2724,9 +2885,12 @@ export default function App() {
               onToggleVivAutoSend={handleToggleVivAutoSend}
               onSkipCommunityJoin={handleSkipCommunityJoin}
             />
-          )}
+            ))}
 
-          {activeTab === 'groups' && (
+          {activeTab === 'groups' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="Groups & Moderation" />
+            ) : (
             <GroupsTabView
               connected={isReallyConnected}
               connectedAdminJid={whatsappState.connectedUser?.jid ?? ''}
@@ -2759,11 +2923,23 @@ export default function App() {
               selectedJid={groupsSelectedJid}
               onSelectJid={handleSelectGroupJid}
             />
-          )}
+            ))}
 
           {(activeTab === 'automation' ||
             activeTab === 'security' ||
-            activeTab === 'autoreply') && (
+            activeTab === 'autoreply') &&
+            (!emailVerified ? (
+              <VerifyEmailBanner
+                variant="card"
+                featureLabel={
+                  activeTab === 'security'
+                    ? 'Security Controls'
+                    : activeTab === 'autoreply'
+                    ? 'Auto-Reply Rules'
+                    : 'Automation Controls'
+                }
+              />
+            ) : (
             <AutomationTabView
               key={activeTab}
               section={
@@ -2855,9 +3031,12 @@ export default function App() {
               onDeleteScheduledStatus={handleDeleteScheduledStatus}
               onOpenAutoReplyTab={() => handleNavigateTab('autoreply')}
             />
-          )}
+            ))}
 
-          {activeTab === 'vault' && (
+          {activeTab === 'vault' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="View-Once Vault" />
+            ) : (
             <VaultTabView
               connected={isReallyConnected}
               decryptedMedia={whatsappState.decryptedMedia}
@@ -2865,7 +3044,7 @@ export default function App() {
               onDeleteMedia={handleDeleteMedia}
               authFetch={apiFetch}
             />
-          )}
+            ))}
 
           {activeTab === 'notifications' && (
             <NotificationsView
@@ -2880,7 +3059,10 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'settings' && (
+          {activeTab === 'settings' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="Account Settings" />
+            ) : (
             <SettingsHubView
               userName={profile?.fullName || user.displayName}
               userEmail={profile?.email || user.email}
@@ -2897,7 +3079,7 @@ export default function App() {
               }}
               onSignOut={() => void signOutUser()}
             />
-          )}
+            ))}
 
           {activeTab === 'channel_check' && (
             <ChannelCheckView
@@ -2911,6 +3093,7 @@ export default function App() {
             <SubscriptionTabView
               authFetch={apiFetch}
               isAdmin={isAdmin}
+              emailVerified={emailVerified}
               onOpenAdminLicenses={() => {
                 setAdminInitialSection('licenses');
                 handleNavigateTab('admin');

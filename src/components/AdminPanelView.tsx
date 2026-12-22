@@ -11,6 +11,7 @@ import {
   Infinity as InfinityIcon,
   KeyRound,
   Megaphone,
+  MessageCircle,
   Minus,
   Phone,
   Plus,
@@ -24,8 +25,10 @@ import {
   Users,
   Wifi,
   WifiOff,
+  X,
   XCircle,
 } from 'lucide-react';
+import { ModalPortal } from './ModalPortal';
 import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
@@ -63,7 +66,7 @@ interface AdminPanelViewProps {
   initialSection?: AdminSectionTab;
 }
 
-type UserFilter = 'all' | 'connected' | 'active' | 'expired' | 'suspended';
+type UserFilter = 'all' | 'unverified' | 'connected' | 'active' | 'expired' | 'suspended';
 
 interface GlobalBroadcastItem {
   id: string;
@@ -183,6 +186,7 @@ interface AdminUserRow {
   trialExpiresAt: string | null;
   hasSavedSession: boolean;
   sessionRevoked: boolean;
+  emailVerified?: boolean;
   createdAt: string | null;
   botStatus: 'connected' | 'connecting' | 'offline' | 'revoked' | 'no_session';
   socketLive: boolean;
@@ -291,6 +295,12 @@ export function AdminPanelView({
   const [editPhoneInput, setEditPhoneInput] = useState('');
   const [revokeLicenseUid, setRevokeLicenseUid] = useState<string | null>(null);
   const [deleteUserUid, setDeleteUserUid] = useState<string | null>(null);
+  const [selectedUserUids, setSelectedUserUids] = useState<Set<string>>(() => new Set());
+  const [composeRecipients, setComposeRecipients] = useState<AdminUserRow[] | null>(null);
+  const [composeMessage, setComposeMessage] = useState('');
+  const [composeError, setComposeError] = useState<string | null>(null);
+  const [sendingWaBroadcast, setSendingWaBroadcast] = useState(false);
+  const [adminBotConnected, setAdminBotConnected] = useState<boolean | null>(null);
 
   const season = useSeason();
   const [togglingSeason, setTogglingSeason] = useState(false);
@@ -543,25 +553,39 @@ export function AdminPanelView({
     [users]
   );
 
+  const isUserUnverified = (u: AdminUserRow): boolean =>
+    u.emailVerified === false || (u.emailVerified === undefined && u.accountStatus === 'pending_verification');
+
+  const isUserExpired = (u: AdminUserRow): boolean =>
+    u.subscriptionStatus === 'expired' || u.subscriptionStatus === 'trial_expired';
+
+  const isUserActiveSub = (u: AdminUserRow): boolean =>
+    u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active';
+
+  const userFilterCounts = useMemo(() => {
+    let unverified = 0;
+    let connected = 0;
+    let active = 0;
+    let expired = 0;
+    let suspended = 0;
+    for (const u of users) {
+      if (isUserUnverified(u)) unverified += 1;
+      if (u.botStatus === 'connected') connected += 1;
+      if (isUserActiveSub(u)) active += 1;
+      if (isUserExpired(u)) expired += 1;
+      if (u.accountStatus === 'suspended') suspended += 1;
+    }
+    return { all: users.length, unverified, connected, active, expired, suspended };
+  }, [users]);
+
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     return users.filter((u) => {
+      if (userFilter === 'unverified' && !isUserUnverified(u)) return false;
       if (userFilter === 'connected' && u.botStatus !== 'connected') return false;
       if (userFilter === 'suspended' && u.accountStatus !== 'suspended') return false;
-      if (
-        userFilter === 'active' &&
-        u.subscriptionStatus !== 'active' &&
-        u.subscriptionStatus !== 'trial_active'
-      ) {
-        return false;
-      }
-      if (
-        userFilter === 'expired' &&
-        u.subscriptionStatus !== 'expired' &&
-        u.subscriptionStatus !== 'trial_expired'
-      ) {
-        return false;
-      }
+      if (userFilter === 'active' && !isUserActiveSub(u)) return false;
+      if (userFilter === 'expired' && !isUserExpired(u)) return false;
       if (!q) return true;
       return (
         u.fullName.toLowerCase().includes(q) ||
@@ -571,6 +595,116 @@ export function AdminPanelView({
       );
     });
   }, [users, userSearch, userFilter]);
+
+  const selectableUsersMap = useMemo(() => {
+    const map = new Map<string, AdminUserRow>();
+    for (const u of users) {
+      if (u.phoneNumberNormalized && u.phoneNumberNormalized.replace(/\D/g, '').length >= 7) {
+        map.set(u.uid, u);
+      }
+    }
+    return map;
+  }, [users]);
+
+  const selectedUsersList = useMemo(() => {
+    const list: AdminUserRow[] = [];
+    for (const uid of selectedUserUids) {
+      const row = selectableUsersMap.get(uid);
+      if (row) list.push(row);
+    }
+    return list;
+  }, [selectedUserUids, selectableUsersMap]);
+
+  const toggleSelectUser = (u: AdminUserRow) => {
+    if (!selectableUsersMap.has(u.uid)) return;
+    setSelectedUserUids((prev) => {
+      const next = new Set(prev);
+      if (next.has(u.uid)) next.delete(u.uid);
+      else next.add(u.uid);
+      return next;
+    });
+  };
+
+  const selectUsersByPredicate = (predicate: (u: AdminUserRow) => boolean, source = users) => {
+    const next = new Set<string>();
+    for (const u of source) {
+      if (selectableUsersMap.has(u.uid) && predicate(u)) {
+        next.add(u.uid);
+      }
+    }
+    setSelectedUserUids(next);
+  };
+
+  const openComposeModal = useCallback(
+    async (recipients: AdminUserRow[], defaultTemplate?: string) => {
+      const valid = recipients.filter(
+        (u) => u.phoneNumberNormalized && u.phoneNumberNormalized.replace(/\D/g, '').length >= 7
+      );
+      if (valid.length === 0) {
+        setNotice({
+          tone: 'error',
+          text: 'Selected user(s) do not have a valid phone number saved.',
+        });
+        return;
+      }
+      setComposeError(null);
+      setComposeRecipients(valid);
+      if (defaultTemplate !== undefined) setComposeMessage(defaultTemplate);
+      try {
+        const res = await authFetch('/api/admin/whatsapp-broadcast/active', { cache: 'no-store' });
+        if (res.ok) {
+          const data = (await res.json()) as { adminBotConnected?: boolean };
+          setAdminBotConnected(Boolean(data.adminBotConnected));
+        }
+      } catch {
+        setAdminBotConnected(null);
+      }
+    },
+    [authFetch]
+  );
+
+  const handleSendWhatsappBroadcast = async () => {
+    if (!composeRecipients || composeRecipients.length === 0) return;
+    const cleanMsg = composeMessage.trim();
+    if (!cleanMsg) {
+      setComposeError('Please type a message before sending.');
+      return;
+    }
+    setSendingWaBroadcast(true);
+    setComposeError(null);
+    try {
+      const res = await authFetch('/api/admin/whatsapp-broadcast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: cleanMsg,
+          recipients: composeRecipients.map((u) => ({
+            uid: u.uid,
+            name: u.fullName,
+            email: u.email,
+            phone: u.phoneNumberNormalized,
+          })),
+        }),
+      });
+      const data = (await res.json()) as { error?: string; job?: { total: number } };
+      if (!res.ok) {
+        setComposeError(data.error || 'Could not start WhatsApp broadcast.');
+        return;
+      }
+      setComposeRecipients(null);
+      setComposeMessage('');
+      setSelectedUserUids(new Set());
+      window.dispatchEvent(new Event('phantom:broadcast-started'));
+      setNotice({
+        tone: 'ok',
+        text: `Sending WhatsApp message to ${data.job?.total ?? composeRecipients.length} user(s) in the background. Live progress is shown at the top of the screen.`,
+      });
+    } catch {
+      setComposeError('Network error while starting WhatsApp broadcast.');
+    } finally {
+      setSendingWaBroadcast(false);
+    }
+  };
 
   const handleGrantTime = async (
     uid: string,
@@ -1587,11 +1721,12 @@ export function AdminPanelView({
           <div className="flex flex-wrap gap-1.5">
             {(
               [
-                { id: 'all', label: 'All' },
-                { id: 'connected', label: 'Connected Bots' },
-                { id: 'active', label: 'Active Licence' },
-                { id: 'expired', label: 'Expired' },
-                { id: 'suspended', label: 'Suspended' },
+                { id: 'all', label: `All (${userFilterCounts.all})` },
+                { id: 'unverified', label: `Unverified (${userFilterCounts.unverified})` },
+                { id: 'connected', label: `Connected (${userFilterCounts.connected})` },
+                { id: 'active', label: `Active (${userFilterCounts.active})` },
+                { id: 'expired', label: `Expired (${userFilterCounts.expired})` },
+                { id: 'suspended', label: `Suspended (${userFilterCounts.suspended})` },
               ] as const
             ).map((f) => (
               <button
@@ -1600,13 +1735,93 @@ export function AdminPanelView({
                 onClick={() => setUserFilter(f.id)}
                 className={`min-h-[32px] px-3 rounded-lg text-xs font-medium border transition-colors ${
                   userFilter === f.id
-                    ? 'bg-[#8B5CF6]/20 border-[#8B5CF6]/50 text-[#C4B5FD]'
+                    ? f.id === 'unverified'
+                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-200'
+                      : 'bg-[#8B5CF6]/20 border-[#8B5CF6]/50 text-[#C4B5FD]'
                     : 'bg-[#181824] border-zinc-800 text-zinc-400 hover:text-zinc-200'
                 }`}
               >
                 {f.label}
               </button>
             ))}
+          </div>
+
+          {/* One-tap category selection chips for WhatsApp messaging */}
+          <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400 flex items-center gap-1.5">
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                Select Users to Message on WhatsApp (No DB Storage)
+              </p>
+              {selectedUsersList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedUserUids(new Set())}
+                  className="text-[11px] font-semibold text-zinc-400 hover:text-white"
+                >
+                  Clear ({selectedUsersList.length})
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate(() => true, filteredUsers)}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#181824] hover:bg-zinc-800 border border-zinc-700 text-[11px] font-medium text-zinc-200"
+              >
+                All Visible
+              </button>
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate((u) => isUserUnverified(u))}
+                className="min-h-[30px] px-2.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-[11px] font-medium text-amber-200"
+              >
+                Unverified Email
+              </button>
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate((u) => isUserExpired(u))}
+                className="min-h-[30px] px-2.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 text-[11px] font-medium text-rose-200"
+              >
+                Expired Licence
+              </button>
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate((u) => isUserActiveSub(u))}
+                className="min-h-[30px] px-2.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/35 text-[11px] font-medium text-emerald-200"
+              >
+                Active Licence
+              </button>
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate((u) => u.botStatus === 'connected')}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#8B5CF6]/10 hover:bg-[#8B5CF6]/20 border border-[#8B5CF6]/35 text-[11px] font-medium text-[#C4B5FD]"
+              >
+                Connected Bot
+              </button>
+              <button
+                type="button"
+                onClick={() => selectUsersByPredicate((u) => u.accountStatus === 'suspended')}
+                className="min-h-[30px] px-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-[11px] font-medium text-zinc-200"
+              >
+                Suspended
+              </button>
+            </div>
+            {selectedUsersList.length > 0 && (
+              <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">
+                  {selectedUsersList.length} user{selectedUsersList.length === 1 ? '' : 's'} selected
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void openComposeModal(selectedUsersList)}
+                  className="min-h-[36px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                >
+                  <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  Send WhatsApp Message
+                </button>
+              </div>
+            )}
           </div>
 
           {filteredUsers.length === 0 ? (
@@ -1635,33 +1850,53 @@ export function AdminPanelView({
                   ? 'Paused (Suspended)'
                   : 'No Licence';
 
+                const isUnverified = isUserUnverified(u);
+                const hasValidPhone = selectableUsersMap.has(u.uid);
+                const isSelected = selectedUserUids.has(u.uid);
+
                 return (
                   <article
                     key={u.uid}
                     data-testid={`admin-user-row-${u.uid}`}
-                    className="rounded-xl bg-[#181824] border border-zinc-800 p-4 space-y-3"
+                    className={`rounded-xl bg-[#181824] border p-4 space-y-3 transition-colors ${
+                      isSelected ? 'border-emerald-500/55 bg-emerald-500/[0.04]' : 'border-zinc-800'
+                    }`}
                   >
                     <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                          <span className="text-sm font-bold text-white truncate">
-                            {u.fullName || 'Unnamed User'}
-                          </span>
-                          {u.role === 'admin' && (
-                            <span className="text-[10px] font-semibold uppercase tracking-wide text-[#C4B5FD] bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 px-2 py-0.5 rounded-md">
-                              Admin
+                      <div className="flex items-start gap-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={!hasValidPhone}
+                          onChange={() => toggleSelectUser(u)}
+                          aria-label={`Select ${u.fullName || u.email || u.uid} for WhatsApp message`}
+                          className="mt-1 h-4 w-4 rounded border-zinc-600 bg-[#0D0D14] text-emerald-500 focus:ring-emerald-500 disabled:opacity-30 shrink-0 cursor-pointer"
+                        />
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                            <span className="text-sm font-bold text-white truncate">
+                              {u.fullName || 'Unnamed User'}
                             </span>
-                          )}
-                          <span
-                            className={`text-xs font-semibold ${
-                              isSuspended ? 'text-rose-400' : 'text-emerald-400'
-                            }`}
-                          >
-                            {isSuspended ? 'Suspended' : 'Account Active'}
-                          </span>
-                          <span className="text-zinc-700">·</span>
-                          {renderBotStatusLabel(u.botStatus)}
-                        </div>
+                            {u.role === 'admin' && (
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-[#C4B5FD] bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 px-2 py-0.5 rounded-md">
+                                Admin
+                              </span>
+                            )}
+                            {isUnverified && (
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-200 bg-amber-500/15 border border-amber-500/40 px-2 py-0.5 rounded-md">
+                                Unverified email
+                              </span>
+                            )}
+                            <span
+                              className={`text-xs font-semibold ${
+                                isSuspended ? 'text-rose-400' : 'text-emerald-400'
+                              }`}
+                            >
+                              {isSuspended ? 'Suspended' : 'Account Active'}
+                            </span>
+                            <span className="text-zinc-700">·</span>
+                            {renderBotStatusLabel(u.botStatus)}
+                          </div>
 
                         <p className="text-xs text-zinc-300 break-all">
                           {u.email || '—'}{' '}
@@ -1689,10 +1924,21 @@ export function AdminPanelView({
                             <span className="text-rose-300"> · {u.suspensionReason}</span>
                           ) : null}
                         </p>
+                        </div>
                       </div>
 
                       {/* Quick Row Controls — Admin / Self accounts are protected */}
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {hasValidPhone && (
+                          <button
+                            type="button"
+                            onClick={() => void openComposeModal([u])}
+                            className="min-h-[34px] px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/45 text-xs font-semibold text-emerald-200 inline-flex items-center gap-1"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            Message
+                          </button>
+                        )}
                         {isProtectedAdmin ? (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 text-[11px] font-semibold text-[#C4B5FD]">
                             <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
@@ -2899,6 +3145,145 @@ export function AdminPanelView({
             )}
           </section>
         </div>
+      )}
+
+      {/* WhatsApp Direct Message / Broadcast Compose Modal (RAM-only / Zero DB storage) */}
+      {composeRecipients && (
+        <ModalPortal>
+          <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="wa-broadcast-modal-title"
+              className="w-full max-w-lg rounded-2xl bg-[#12121A] border border-zinc-700/90 shadow-2xl p-5 sm:p-6 space-y-4"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0">
+                  <h3
+                    id="wa-broadcast-modal-title"
+                    className="text-base font-bold text-white flex items-center gap-2"
+                  >
+                    <MessageCircle className="w-5 h-5 text-emerald-400 shrink-0" aria-hidden="true" />
+                    {composeRecipients.length === 1
+                      ? `Message ${composeRecipients[0].fullName || composeRecipients[0].phoneNumberNormalized}`
+                      : `Send WhatsApp Message to ${composeRecipients.length} Users`}
+                  </h3>
+                  <p className="text-xs text-zinc-400">
+                    Sends directly from <strong>your linked WhatsApp bot</strong> in the background.
+                    Nothing is saved to Firebase or MongoDB.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setComposeRecipients(null)}
+                  aria-label="Close message composer"
+                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              {adminBotConnected === false && (
+                <div className="rounded-xl bg-amber-500/15 border border-amber-500/40 px-3.5 py-2.5 text-xs text-amber-200 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    Your WhatsApp bot is currently offline. Link or reconnect it in Pair / Connect
+                    before sending.
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+                  Quick Templates
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComposeMessage(
+                        'Hi {name}, you have not verified your email ({email}) for your PHANTOM bot account yet. Please check your inbox or Spam folder, click the link, and tap "I\'ve Verified — Check Now" inside the dashboard to unlock linking and your 30-min free trial!'
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/35 text-[11px] font-medium text-amber-200"
+                  >
+                    Verify Email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComposeMessage(
+                        'Hi {name}, your PHANTOM bot licence has expired. Log in to your dashboard and open the Subscription tab to renew and keep your bot running!'
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/35 text-[11px] font-medium text-rose-200"
+                  >
+                    Expired Licence
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setComposeMessage(
+                        'Hi {name}, there is a new update available on PHANTOM! Log in to your dashboard to check it out.'
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 border border-[#8B5CF6]/35 text-[11px] font-medium text-[#C4B5FD]"
+                  >
+                    New Update
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                  <label htmlFor="wa-broadcast-textarea" className="font-semibold">
+                    Message Text
+                  </label>
+                  <span>
+                    Use <code className="text-zinc-200">{'{name}'}</code> or{' '}
+                    <code className="text-zinc-200">{'{email}'}</code>
+                  </span>
+                </div>
+                <textarea
+                  id="wa-broadcast-textarea"
+                  rows={5}
+                  value={composeMessage}
+                  onChange={(e) => setComposeMessage(e.target.value)}
+                  placeholder="Type your custom WhatsApp message here..."
+                  className="w-full rounded-xl bg-[#0D0D14] border border-zinc-700 focus:border-emerald-500 focus:outline-none px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-500 resize-y"
+                />
+              </div>
+
+              {composeError && (
+                <div className="rounded-xl bg-rose-500/15 border border-rose-500/40 px-3 py-2 text-xs text-rose-200">
+                  {composeError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={sendingWaBroadcast}
+                  onClick={() => setComposeRecipients(null)}
+                  className="min-h-[38px] px-4 rounded-xl bg-[#181824] hover:bg-zinc-800 border border-zinc-700 text-xs font-semibold text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={sendingWaBroadcast || !composeMessage.trim()}
+                  onClick={() => void handleSendWhatsappBroadcast()}
+                  className="min-h-[38px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white inline-flex items-center gap-2 disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                  {sendingWaBroadcast
+                    ? 'Starting...'
+                    : `Send via My WhatsApp (${composeRecipients.length})`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
       )}
     </div>
   );

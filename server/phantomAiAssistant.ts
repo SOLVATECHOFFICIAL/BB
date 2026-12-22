@@ -1469,6 +1469,9 @@ export async function runPhantomSupportAssistant(params: {
   }
 
   const ensureBaileys = async (): Promise<BaileysManager> => {
+    if (!params.user.emailVerified) {
+      throw new Error('Please verify your email address in the top banner before connecting or controlling WhatsApp.');
+    }
     if (!baileys) {
       baileys = await params.sessionManager.getOrCreateBaileys(params.user.uid);
     }
@@ -1501,6 +1504,9 @@ export async function runPhantomSupportAssistant(params: {
   let subscriptionChanged = false;
 
   const ensureWritable = async (toolName: string): Promise<string | null> => {
+    if (!params.user.emailVerified) {
+      return 'Your email address is not verified yet. Tap "Verify your email" in the top banner inside your dashboard to unlock WhatsApp linking, bot controls, payments, licences, and your 30-minute free trial.';
+    }
     const susp = await checkSuspended();
     if (susp.suspended) {
       showAdminChatButton = true;
@@ -2520,7 +2526,10 @@ export async function runPhantomSupportAssistant(params: {
     }
   };
 
-  const systemInstruction = `${PHANTOM_KNOWLEDGE_BASE}\n\nLIVE ACCOUNT CONTEXT:\n${summarizeSnapshotForPrompt(initialSnapshot, params.currentTab, accountMeta)}`;
+  const emailVerifyNote = params.user.emailVerified
+    ? ''
+    : '\n\nEMAIL VERIFICATION STATUS: UNVERIFIED.\nThe user is inside the dashboard preview before verifying their email. You are in read-only guidance mode: do NOT attempt to pair, edit bot settings, start payments, or grant trials. Briefly answer their question and remind them to tap the verification link in their inbox/Spam folder and hit "I\'ve Verified — Check Now" in the top banner to unlock everything (including their 30-minute free trial).';
+  const systemInstruction = `${PHANTOM_KNOWLEDGE_BASE}\n\nLIVE ACCOUNT CONTEXT:\n${summarizeSnapshotForPrompt(initialSnapshot, params.currentTab, accountMeta)}${emailVerifyNote}`;
   const promptText = formatHistoryAsContext(safeHistory, userMessage);
 
   type InteractionStepInput = Record<string, unknown>;

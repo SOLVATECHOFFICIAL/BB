@@ -50,6 +50,7 @@ import {
 interface SubscriptionTabViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   isAdmin?: boolean;
+  emailVerified?: boolean;
   onOpenAdminLicenses?: () => void;
   onDashboardSync?: (info: {
     isAdmin: boolean;
@@ -92,6 +93,7 @@ function formatOrderStatusLabel(status: PaymentOrder['status']): string {
 export function SubscriptionTabView({
   authFetch,
   isAdmin = false,
+  emailVerified = true,
   onOpenAdminLicenses,
   onDashboardSync,
 }: SubscriptionTabViewProps) {
@@ -160,11 +162,15 @@ export function SubscriptionTabView({
         const [meRes, plansRes, bankRes, ordersRes] = await Promise.all([
           authFetch('/api/subscriptions/me', { cache: 'no-store' }),
           authFetch('/api/subscriptions/plans', { cache: 'no-store' }),
-          authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
-          authFetch('/api/subscriptions/payment-orders', { cache: 'no-store' }).catch(() => null),
+          emailVerified
+            ? authFetch('/api/subscriptions/payment-details', { cache: 'no-store' })
+            : Promise.resolve(null),
+          emailVerified
+            ? authFetch('/api/subscriptions/payment-orders', { cache: 'no-store' }).catch(() => null)
+            : Promise.resolve(null),
         ]);
 
-        if (!meRes.ok || !plansRes.ok || !bankRes.ok) {
+        if (!meRes.ok || !plansRes.ok || (emailVerified && bankRes && !bankRes.ok)) {
           throw new Error('Unable to load subscription details from server.');
         }
 
@@ -180,10 +186,13 @@ export function SubscriptionTabView({
           plans: SubscriptionPlan[];
           adminConfigured: boolean;
         };
-        const bankData = (await bankRes.json()) as {
-          details: BankPaymentDetails;
-          adminConfigured: boolean;
-        };
+        const bankData =
+          bankRes && bankRes.ok
+            ? ((await bankRes.json()) as {
+                details: BankPaymentDetails;
+                adminConfigured: boolean;
+              })
+            : { details: EMPTY_BANK_DETAILS, adminConfigured: true };
         const ordersData =
           ordersRes && ordersRes.ok
             ? ((await ordersRes.json()) as { orders?: PaymentOrder[] })
@@ -236,7 +245,7 @@ export function SubscriptionTabView({
         setRefreshing(false);
       }
     },
-    [authFetch, onDashboardSync]
+    [authFetch, emailVerified, onDashboardSync]
   );
 
   useEffect(() => {
@@ -313,6 +322,13 @@ export function SubscriptionTabView({
       : 'text-zinc-300';
 
   const handleTapPlan = async (plan: SubscriptionPlan) => {
+    if (!emailVerified) {
+      setOrderError(
+        'Please verify your email address in the top banner first before starting a payment order.'
+      );
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     if (status === 'suspended') {
       setOrderError('Your account is suspended. Contact customer care for assistance.');
       return;
@@ -441,6 +457,14 @@ export function SubscriptionTabView({
   const handleRedeemLicense = async (event: React.FormEvent) => {
     event.preventDefault();
     setLicenseMessage(null);
+    if (!emailVerified) {
+      setLicenseMessage({
+        tone: 'error',
+        text: 'Please verify your email address in the top banner first before redeeming a licence code.',
+      });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
 
     const err = validateLicenseCodeFormat(licenseInput);
     if (err) {

@@ -1366,3 +1366,34 @@ export async function deleteCustomerAccountByAdmin(params: {
     authDeleteWarning,
   };
 }
+
+/**
+ * Fetches authoritative emailVerified flags from Firebase Auth in batches of 100.
+ * Never throws: returns an empty Map if Admin Auth is unavailable.
+ */
+export async function getEmailVerifiedByUidMap(
+  uids: string[]
+): Promise<Map<string, boolean>> {
+  const result = new Map<string, boolean>();
+  const uniqueUids = Array.from(new Set(uids.map((u) => u.trim()).filter(Boolean)));
+  if (uniqueUids.length === 0) return result;
+
+  try {
+    initAdminResources();
+    if (!adminApp) return result;
+    const adminAuth = getAuth(adminApp);
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < uniqueUids.length; i += BATCH_SIZE) {
+      const slice = uniqueUids.slice(i, i + BATCH_SIZE).map((uid) => ({ uid }));
+      const batch = await adminAuth.getUsers(slice);
+      for (const user of batch.users) {
+        result.set(user.uid, Boolean(user.emailVerified));
+      }
+    }
+  } catch {
+    // Graceful fallback: caller falls back to Firestore accountStatus
+  }
+
+  return result;
+}
+

@@ -13727,4 +13727,52 @@ export class BaileysManager {
       }
     }
   }
+
+  /**
+   * Sends a plain WhatsApp text message through this user's own live Baileys socket.
+   * Used by admin direct-message / broadcast jobs (zero database persistence).
+   */
+  public async sendDirectTextMessage(phoneOrJid: string, text: string): Promise<void> {
+    const cleanText = text.trim();
+    if (!cleanText) {
+      throw new Error('Message cannot be empty.');
+    }
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive() || this.status !== 'connected') {
+      throw new Error('Your WhatsApp bot is not connected right now. Please link or reconnect it first.');
+    }
+
+    const raw = phoneOrJid.trim();
+    let targetJid = '';
+    if (raw.includes('@')) {
+      targetJid = raw;
+    } else {
+      let digits = raw.replace(/\D/g, '');
+      if (digits.length === 11 && digits.startsWith('0')) {
+        digits = `234${digits.slice(1)}`;
+      }
+      if (digits.length < 7 || digits.length > 16) {
+        throw new Error('Invalid phone number.');
+      }
+      targetJid = `${digits}@s.whatsapp.net`;
+      try {
+        const lookup = await sock.onWhatsApp(targetJid);
+        if (Array.isArray(lookup) && lookup[0]?.exists && lookup[0]?.jid) {
+          targetJid = lookup[0].jid;
+        }
+      } catch {
+        // Fallback to standard JID format if lookup fails transiently
+      }
+    }
+
+    const sent = await sock.sendMessage(targetJid, { text: cleanText });
+    const sentId = sent?.key?.id;
+    if (sentId) {
+      this.sendSentIds.add(sentId);
+      if (this.sendSentIds.size > 500) {
+        const oldest = this.sendSentIds.values().next().value;
+        if (oldest) this.sendSentIds.delete(oldest);
+      }
+    }
+  }
 }

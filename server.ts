@@ -10,6 +10,7 @@ import {
   deleteCustomerAccountByAdmin,
   getAuthHealth,
   getCustomerPermanentPhone,
+  getEmailVerifiedByUidMap,
   isUserAdmin,
   probeFirestoreConnectivity,
   registerCustomerAccount,
@@ -20,6 +21,14 @@ import {
   syncAndGetServerProfile,
   verifyIdTokenString,
 } from './server/firebaseAdmin.ts';
+import {
+  BroadcastConflictError,
+  cancelAdminBroadcast,
+  dismissAdminBroadcast,
+  getActiveAdminBroadcast,
+  startAdminWhatsappBroadcast,
+  type BroadcastRecipient,
+} from './server/adminBroadcastStore.ts';
 import {
   SubscriptionHttpError,
   approvePaymentByAdmin,
@@ -469,7 +478,7 @@ async function bootstrap() {
   });
 
   // --- Phase 5: Persistent Customer & Admin Notification Center ---
-  app.get('/api/notifications', requireVerifiedUser, async (req, res) => {
+  app.get('/api/notifications', requireAuthenticatedUser, async (req, res) => {
     try {
       const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
       const data = await listNotificationsForUser({
@@ -482,7 +491,7 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/notifications/:id/read', requireVerifiedUser, async (req, res) => {
+  app.post('/api/notifications/:id/read', requireAuthenticatedUser, async (req, res) => {
     try {
       const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
       const ok = await markNotificationRead({
@@ -500,7 +509,7 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/notifications/read-all', requireVerifiedUser, async (req, res) => {
+  app.post('/api/notifications/read-all', requireAuthenticatedUser, async (req, res) => {
     try {
       const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
       const updated = await markAllNotificationsRead({
@@ -513,7 +522,7 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/notifications/:id/dismiss', requireVerifiedUser, async (req, res) => {
+  app.post('/api/notifications/:id/dismiss', requireAuthenticatedUser, async (req, res) => {
     try {
       const admin = await isUserAdmin(req.authUser!.uid, req.authUser);
       const ok = await dismissNotification({
@@ -532,7 +541,7 @@ async function bootstrap() {
   });
 
   // --- Notification Preferences (Per-User, Persisted Server-Side) ---
-  app.get('/api/notifications/preferences', requireVerifiedUser, async (req, res) => {
+  app.get('/api/notifications/preferences', requireAuthenticatedUser, async (req, res) => {
     try {
       const preferences = await getNotificationPreferences(req.authUser!.uid);
       res.setHeader('Cache-Control', 'no-store');
@@ -542,7 +551,7 @@ async function bootstrap() {
     }
   });
 
-  app.put('/api/notifications/preferences', requireVerifiedUser, async (req, res) => {
+  app.put('/api/notifications/preferences', requireAuthenticatedUser, async (req, res) => {
     try {
       const preferences = await saveNotificationPreferences(req.authUser!.uid, req.body ?? {});
       res.json({ preferences });
@@ -659,7 +668,7 @@ async function bootstrap() {
   });
 
   // --- Phase 3 & 5: Customer Subscription, OPay Payment Orders & Licence Endpoints ---
-  app.get('/api/subscriptions/plans', requireVerifiedUser, async (_req, res) => {
+  app.get('/api/subscriptions/plans', requireAuthenticatedUser, async (_req, res) => {
     try {
       const [result, seasonUpdate] = await Promise.all([
         getPlans(false),
@@ -680,7 +689,7 @@ async function bootstrap() {
     }
   });
 
-  app.get('/api/subscriptions/me', requireVerifiedUser, async (req, res) => {
+  app.get('/api/subscriptions/me', requireAuthenticatedUser, async (req, res) => {
     try {
       const dashboard = await getCustomerSubscriptionDashboard(req.authUser!, sessionHooks);
       res.json(dashboard);
@@ -961,7 +970,7 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/ai/support-chat', requireVerifiedUser, async (req, res) => {
+  app.post('/api/ai/support-chat', requireAuthenticatedUser, async (req, res) => {
     const uid = req.authUser!.uid;
     const nowMs = Date.now();
     const recent = (aiSupportRateMap.get(uid) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
@@ -1332,6 +1341,7 @@ async function bootstrap() {
         getAdminPaymentOrdersAndSuspensions(),
         Promise.resolve(sessionManager.getAdminWorkersOverview()),
       ]);
+      const verifiedMap = await getEmailVerifiedByUidMap(data.customers.map((c) => c.uid));
       const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
       const users = data.customers.map((c) => {
         const w = workerByUid.get(c.uid);
@@ -1346,8 +1356,12 @@ async function bootstrap() {
         } else if (w?.hasSavedSession || c.hasSavedSession) {
           botStatus = 'offline';
         }
+        const emailVerified = verifiedMap.has(c.uid)
+          ? Boolean(verifiedMap.get(c.uid))
+          : c.accountStatus !== 'pending_verification';
         return {
           ...c,
+          emailVerified,
           botStatus,
           socketLive: Boolean(w?.socketLive),
           workerStatus: w?.status ?? null,
@@ -1357,6 +1371,87 @@ async function bootstrap() {
     } catch (err) {
       sendKnownError(res, err, 'Failed to load registered users.', 'ADMIN_USERS_ERROR');
     }
+  });
+
+  // --- Admin WhatsApp Broadcast & Direct Message (Pure RAM / Zero Database Storage) ---
+  app.get('/api/admin/whatsapp-broadcast/active', (req, res) => {
+    const job = getActiveAdminBroadcast(req.authUser!.uid);
+    const worker = sessionManager.getExistingWorker(req.authUser!.uid);
+    const snap = worker ? worker.getSnapshot() : null;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      job,
+      adminBotConnected: Boolean(snap?.socketLive && snap?.status === 'connected'),
+    });
+  });
+
+  app.post('/api/admin/whatsapp-broadcast', (req, res) => {
+    const worker = sessionManager.getExistingWorker(req.authUser!.uid);
+    const snap = worker ? worker.getSnapshot() : null;
+    if (!worker || !snap?.socketLive || snap.status !== 'connected') {
+      res.status(409).json({
+        error: 'Link your WhatsApp bot first in Pair / Connect before sending WhatsApp broadcasts.',
+        code: 'ADMIN_BOT_NOT_CONNECTED',
+      });
+      return;
+    }
+
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message : '';
+    const rawRecipients = Array.isArray(req.body?.recipients) ? req.body.recipients : [];
+    const recipients: BroadcastRecipient[] = rawRecipients
+      .filter((r: unknown): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+      .map((r: Record<string, unknown>) => ({
+        uid: typeof r.uid === 'string' ? r.uid : '',
+        name: typeof r.name === 'string' ? r.name : '',
+        email: typeof r.email === 'string' ? r.email : '',
+        phone: typeof r.phone === 'string' ? r.phone : '',
+      }));
+
+    if (typeof worker.sendDirectTextMessage !== 'function') {
+      res.status(503).json({
+        error: 'WhatsApp direct messaging is unavailable on this worker right now.',
+        code: 'ADMIN_BOT_UNAVAILABLE',
+      });
+      return;
+    }
+
+    try {
+      const sendDirect = worker.sendDirectTextMessage.bind(worker);
+      const job = startAdminWhatsappBroadcast({
+        adminUid: req.authUser!.uid,
+        recipients,
+        messageTemplate: rawMessage,
+        sendTextMessage: (phoneDigits, text) => sendDirect(phoneDigits, text),
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      if (err instanceof BroadcastConflictError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: unknown }).statusCode) || 400
+          : 400;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Failed to start WhatsApp broadcast.',
+        code: 'BROADCAST_START_ERROR',
+      });
+    }
+  });
+
+  app.post('/api/admin/whatsapp-broadcast/:jobId/cancel', (req, res) => {
+    const job = cancelAdminBroadcast(req.authUser!.uid, req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Broadcast job not found.', code: 'NOT_FOUND' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/admin/whatsapp-broadcast/:jobId', (req, res) => {
+    const ok = dismissAdminBroadcast(req.authUser!.uid, req.params.jobId);
+    res.json({ ok });
   });
 
   app.post('/api/admin/users/:uid/add-time', async (req, res) => {

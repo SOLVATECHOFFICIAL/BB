@@ -47,6 +47,7 @@ export interface ManagedWorkerHandle {
   reconnect(): Promise<WhatsAppStateSnapshot>;
   forceReconnectWithAuthOnDisk?(): Promise<WhatsAppStateSnapshot>;
   updateLicenseConfig(config: Record<string, unknown>): Promise<unknown>;
+  sendDirectTextMessage?(phoneOrJid: string, text: string): Promise<void>;
   shutdown(): Promise<void>;
 }
 
