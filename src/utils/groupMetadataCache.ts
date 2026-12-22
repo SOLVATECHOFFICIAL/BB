@@ -30,6 +30,10 @@ export class GroupMetadataCache<T> {
     return entry.data;
   }
 
+  public getStale(groupJid: string): T | null {
+    return this.entries.get(groupJid)?.data ?? null;
+  }
+
   public set(groupJid: string, data: T, nowMs = Date.now()): void {
     if (this.entries.has(groupJid)) {
       this.entries.delete(groupJid);

@@ -7,6 +7,7 @@ import {
 } from './geminiService.ts';
 import {
   type VerifiedRequestUser,
+  getCustomerPermanentPhone,
   isUserAdmin,
 } from './firebaseAdmin.ts';
 import { listNotificationsForUser } from './notificationService.ts';
@@ -71,6 +72,24 @@ const TAB_LABELS: Record<AppTabId, string> = {
 
 const MIN_USER_TURNS_FOR_ADMIN_ESCALATION = 3;
 
+interface CachedAccountMeta {
+  suspended?: boolean;
+  suspensionReason?: string | null;
+  subscriptionStatus?: string | null;
+  expiresAt?: string | null;
+  isAdmin?: boolean;
+  cachedAt: number;
+}
+
+const ACCOUNT_META_CACHE_TTL_MS = 15_000;
+const ACCOUNT_META_LOOKUP_TIMEOUT_MS = 1200;
+const ACCOUNT_META_MAX_ENTRIES = 500;
+const accountMetaCache = new Map<string, CachedAccountMeta>();
+
+function invalidateAccountMetaCache(uid: string): void {
+  accountMetaCache.delete(uid);
+}
+
 const PHANTOM_KNOWLEDGE_BASE = `
 You are **PHANTOM Support AI** inside PHANTOM by PSYCHO.
 
@@ -99,8 +118,10 @@ ACCURACY & CONFIRMATIONS:
 - If account is suspended/expired/trial_expired or \`auth_revoked\`, say why in 1 short sentence and attach the button right away.
 
 QUICK FACTS:
+- Pairing: when a user asks to link WhatsApp or "give me my pairing code", call \`requestPairingCode\` automatically (it uses their permanent registered phone number — never ask them to change it).
 - View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once in Controls.
-- Commands: \`.menu\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
+- Group open/close: \`.open\` / \`.unlock\` opens a group to all members; \`.close\` / \`.lock\` closes it to admins only (dotless \`open\` is View-Once only).
+- Commands: \`.menu\`, \`.open\`, \`.close\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
 - Payments: show plans (\`getPaymentPlansAndBankDetails\`), confirm → create 5-min order (\`createPaymentOrder\`) → give bank details & button → confirm sender details → \`submitPaymentTransferDetails\`.
 - Never dump JSON or internal tool names.
@@ -154,6 +175,8 @@ function friendlyToolStatus(name: string): string {
       return 'Checking notifications...';
     case 'reconnectWhatsApp':
       return 'Reconnecting WhatsApp...';
+    case 'requestPairingCode':
+      return 'Getting pairing code...';
     case 'refreshGroupsOrChannels':
       return 'Refreshing list...';
     case 'setAutoReplyEnabled':
@@ -1076,6 +1099,22 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
   },
   {
     type: 'function',
+    name: 'requestPairingCode',
+    description:
+      'Generate a fresh WhatsApp 8-character pairing code automatically using the user’s permanent registered phone number. Call directly when the user asks to link WhatsApp or asks for their pairing code.',
+    parameters: {
+      type: 'object',
+      properties: {
+        deviceProfile: {
+          type: 'string',
+          enum: ['ubuntu', 'android'],
+          description: 'Optional WhatsApp linked device profile. Defaults to "ubuntu".',
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
     name: 'addNavigationLink',
     description:
       'Render a sleek branded clickable box button inside the chat that jumps directly to a website tab OR straight into a specific WhatsApp group’s settings! ALWAYS use this when guiding a user to any page or group.',
@@ -1452,20 +1491,46 @@ export async function runPhantomSupportAssistant(params: {
     expiresAt?: string | null;
     isAdmin?: boolean;
   } = {};
-  try {
-    const [susp, dash] = await Promise.all([
-      isAccountSuspended(params.user.uid).catch(() => ({ suspended: false, reason: null })),
-      getCustomerSubscriptionDashboard(params.user, params.sessionHooks).catch(() => null),
-    ]);
+  const cachedMeta = accountMetaCache.get(params.user.uid);
+  if (cachedMeta && Date.now() - cachedMeta.cachedAt < ACCOUNT_META_CACHE_TTL_MS) {
     accountMeta = {
-      suspended: susp.suspended || Boolean(dash?.accountSuspended),
-      suspensionReason: susp.reason || dash?.suspensionReason || null,
-      subscriptionStatus: dash?.subscription?.status || null,
-      expiresAt: dash?.subscription?.expiresAt || dash?.subscription?.trialExpiresAt || null,
-      isAdmin: Boolean(dash?.isAdmin),
+      suspended: cachedMeta.suspended,
+      suspensionReason: cachedMeta.suspensionReason,
+      subscriptionStatus: cachedMeta.subscriptionStatus,
+      expiresAt: cachedMeta.expiresAt,
+      isAdmin: cachedMeta.isAdmin,
     };
-  } catch {
-    accountMeta = {};
+  } else {
+    try {
+      const lookupPromise = Promise.all([
+        isAccountSuspended(params.user.uid).catch(() => ({ suspended: false, reason: null })),
+        getCustomerSubscriptionDashboard(params.user, params.sessionHooks).catch(() => null),
+      ]);
+      const raced = await Promise.race([
+        lookupPromise,
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), ACCOUNT_META_LOOKUP_TIMEOUT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+      if (raced) {
+        const [susp, dash] = raced;
+        accountMeta = {
+          suspended: susp.suspended || Boolean(dash?.accountSuspended),
+          suspensionReason: susp.reason || dash?.suspensionReason || null,
+          subscriptionStatus: dash?.subscription?.status || null,
+          expiresAt: dash?.subscription?.expiresAt || dash?.subscription?.trialExpiresAt || null,
+          isAdmin: Boolean(dash?.isAdmin),
+        };
+        if (accountMetaCache.size >= ACCOUNT_META_MAX_ENTRIES) {
+          const oldestKey = accountMetaCache.keys().next().value;
+          if (oldestKey) accountMetaCache.delete(oldestKey);
+        }
+        accountMetaCache.set(params.user.uid, { ...accountMeta, cachedAt: Date.now() });
+      }
+    } catch {
+      accountMeta = {};
+    }
   }
 
   const ensureBaileys = async (): Promise<BaileysManager> => {
@@ -1795,6 +1860,7 @@ export async function runPhantomSupportAssistant(params: {
             };
           }
           const created = await createPaymentOrder(params.user, planId);
+          invalidateAccountMetaCache(params.user.uid);
           const bankRes = await getBankPaymentDetails().catch(() => ({ details: null }));
           subscriptionChanged = true;
           const summary = `Started payment order ${created.order.id} (${created.order.planName})`;
@@ -1844,6 +1910,7 @@ export async function runPhantomSupportAssistant(params: {
                 ? rawArgs.transactionReference.trim()
                 : undefined,
           });
+          invalidateAccountMetaCache(params.user.uid);
           subscriptionChanged = true;
           const summary = `Submitted payment proof for order ${submitted.id}`;
           executedActions.push({ tool: name, summary, ok: true });
@@ -1870,6 +1937,7 @@ export async function runPhantomSupportAssistant(params: {
           }
           const b = await ensureBaileys();
           const result = await redeemLicenseCode(params.user, code, b, params.sessionHooks);
+          invalidateAccountMetaCache(params.user.uid);
           subscriptionChanged = true;
           stateChanged = true;
           const summary = 'Redeemed licence code';
@@ -2437,6 +2505,60 @@ export async function runPhantomSupportAssistant(params: {
           return { ok: true, status: updated.status, summary };
         }
 
+        case 'requestPairingCode': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          const profile = rawArgs.deviceProfile === 'android' ? 'android' : 'ubuntu';
+          pushUniqueLink(links, {
+            label: 'Open Pair & Connect',
+            description: 'Enter your pairing code or use QR linking',
+            tab: 'pair',
+            badge: 'Link',
+          });
+          const freshCheck = await params.sessionManager.canStartFreshPairing(params.user.uid);
+          if (!freshCheck.allowed) {
+            executedActions.push({ tool: name, summary: freshCheck.error, ok: false });
+            return {
+              ok: false,
+              code: freshCheck.code,
+              error: freshCheck.error,
+            };
+          }
+          const permanent = await getCustomerPermanentPhone(params.user.uid);
+          if (!permanent.adminConfigured) {
+            const msg =
+              'Permanent phone verification requires Firebase Admin credentials on the server. Please use QR Code pairing in the Pair & Connect tab.';
+            executedActions.push({ tool: name, summary: 'Pairing code unavailable (use QR)', ok: false });
+            return { ok: false, code: 'ADMIN_NOT_CONFIGURED', error: msg };
+          }
+          if (!permanent.phoneNumberNormalized) {
+            const msg =
+              'No permanent registered phone number was found for this account. Please contact support.';
+            executedActions.push({ tool: name, summary: 'No registered phone number', ok: false });
+            return { ok: false, code: 'PHONE_NOT_REGISTERED', error: msg };
+          }
+          const pairingPhone = permanent.phoneNumberNormalized.replace(
+            /^\+2340([789]\d{9})$/,
+            '+234$1'
+          );
+          const b = await ensureBaileys();
+          const state = await b.connectWithPairingCode(pairingPhone, profile);
+          invalidateAccountMetaCache(params.user.uid);
+          stateChanged = true;
+          const pairingCode =
+            (state as { pairingCode?: string | null }).pairingCode || null;
+          const summary = pairingCode
+            ? `Generated pairing code ${pairingCode}`
+            : 'Started pairing code session';
+          executedActions.push({ tool: name, summary, ok: true });
+          return {
+            ok: true,
+            pairingCode,
+            status: state.status,
+            summary,
+          };
+        }
+
         case 'addNavigationLink': {
           const label = typeof rawArgs.label === 'string' ? redactAdminPhone(rawArgs.label).trim().slice(0, 72) : '';
           const groupJid =
@@ -2518,7 +2640,8 @@ export async function runPhantomSupportAssistant(params: {
         name.startsWith('redeem') ||
         name.startsWith('manage') ||
         name === 'clearGroupWarnings' ||
-        name === 'reconnectWhatsApp'
+        name === 'reconnectWhatsApp' ||
+        name === 'requestPairingCode'
       ) {
         executedActions.push({ tool: name, summary: redactAdminPhone(msg), ok: false });
       }
@@ -2586,21 +2709,26 @@ export async function runPhantomSupportAssistant(params: {
       break;
     }
 
-    const resultSteps: InteractionStepInput[] = [];
-    for (const call of functionCalls) {
-      emit({ type: 'status', text: friendlyToolStatus(call.name) });
-      const argsObj =
-        call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
-          ? (call.arguments as Record<string, unknown>)
-          : {};
-      const result = await executeTool(call.name, argsObj);
-      resultSteps.push({
-        type: 'function_result',
-        call_id: call.id,
-        name: call.name,
-        result: JSON.stringify(result),
-      });
+    if (functionCalls.length === 1) {
+      emit({ type: 'status', text: friendlyToolStatus(functionCalls[0].name) });
+    } else {
+      emit({ type: 'status', text: 'Running actions...' });
     }
+    const resultSteps: InteractionStepInput[] = await Promise.all(
+      functionCalls.map(async (call) => {
+        const argsObj =
+          call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
+            ? (call.arguments as Record<string, unknown>)
+            : {};
+        const result = await executeTool(call.name, argsObj);
+        return {
+          type: 'function_result',
+          call_id: call.id,
+          name: call.name,
+          result: JSON.stringify(result),
+        };
+      })
+    );
 
     conversationSteps.push(...steps, ...resultSteps);
     if (round === MAX_TOOL_ROUNDS - 1 && turn.outputText) {

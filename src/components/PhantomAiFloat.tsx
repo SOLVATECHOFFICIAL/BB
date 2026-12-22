@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   Bell,
   CheckCircle2,
@@ -120,7 +121,7 @@ function createWelcomeMessage(mode: 'guest' | 'authenticated'): PhantomAiChatMes
     timestamp: new Date().toISOString(),
     text:
       "Hey! I'm **PHANTOM Customer Support**.\n\n" +
-      'Ask me anything about your bot, commands, groups, View-Once, or licence payments. I can also turn features ON/OFF safely or jump you straight to any page or group.\n\n' +
+      'Ask me anything about your bot, commands (`.open`, `.close`, View-Once `open`), groups, or licence payments. I can also **turn features ON/OFF** or **generate your WhatsApp pairing code** automatically.\n\n' +
       'If I ever reach a limit or cannot solve something, tap **Chat Real Admin on WhatsApp** to message the admin directly.\n\n' +
       'Your chat stays saved right here in **Chrome** only — never stored on our database.',
   };
@@ -274,6 +275,10 @@ export function PhantomAiFloat({
   const [streamingText, setStreamingText] = useState('');
   const [streamStatus, setStreamStatus] = useState('Thinking...');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [showIdleNudge, setShowIdleNudge] = useState(false);
+  const idleTimerRef = useRef<number | null>(null);
+  const lastActivityRef = useRef<number>(Date.now());
+  const idleDelayRef = useRef<number>(30_000);
 
   const dragRef = useRef<{
     pointerId: number;
@@ -320,6 +325,67 @@ export function PhantomAiFloat({
     }
     return undefined;
   }, [open]);
+
+  // Allow any banner or shortcut anywhere in the app to open PHANTOM AI chat directly
+  useEffect(() => {
+    const handleExternalOpen = () => {
+      setShowIdleNudge(false);
+      setOpen(true);
+    };
+    window.addEventListener('phantom:open-ai-chat', handleExternalOpen);
+    return () => window.removeEventListener('phantom:open-ai-chat', handleExternalOpen);
+  }, []);
+
+  // Friendly idle nudge after 30s of inactivity while the chat is closed
+  useEffect(() => {
+    if (open) {
+      setShowIdleNudge(false);
+      idleDelayRef.current = 30_000;
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      return undefined;
+    }
+
+    const scheduleIdle = (delayMs: number) => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+      idleTimerRef.current = window.setTimeout(() => {
+        setShowIdleNudge(true);
+      }, delayMs);
+    };
+
+    const handleActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityRef.current < 1000) return;
+      lastActivityRef.current = now;
+      if (!showIdleNudge) {
+        scheduleIdle(idleDelayRef.current);
+      }
+    };
+
+    if (!showIdleNudge) {
+      scheduleIdle(idleDelayRef.current);
+    }
+
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity, { passive: true });
+    window.addEventListener('scroll', handleActivity, { passive: true });
+    window.addEventListener('touchstart', handleActivity, { passive: true });
+
+    return () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+        idleTimerRef.current = null;
+      }
+      window.removeEventListener('pointerdown', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      window.removeEventListener('scroll', handleActivity);
+      window.removeEventListener('touchstart', handleActivity);
+    };
+  }, [open, showIdleNudge]);
 
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLButtonElement>) => {
@@ -630,36 +696,142 @@ export function PhantomAiFloat({
     mode === 'guest' ? PHANTOM_AI_GUEST_QUICK_PROMPTS : PHANTOM_AI_QUICK_PROMPTS;
   const showQuickPrompts = messages.length <= 1 && !sending;
 
+  const isOnLeftHalf =
+    typeof window !== 'undefined' && pos.x < window.innerWidth / 2;
+  const isNearTop = typeof window !== 'undefined' && pos.y < 150;
+  const dismissIdleNudge = () => {
+    setShowIdleNudge(false);
+    idleDelayRef.current = 90_000;
+    lastActivityRef.current = Date.now();
+  };
+
   return (
     <>
-      {/* Unmistakable Draggable Customer Support Headset Launcher */}
+      {/* Unmistakable Draggable Customer Support Headset Launcher + Corner Prompt + Idle Nudge */}
       {!open && (
-        <button
-          type="button"
-          data-testid="phantom-ai-fab"
-          aria-label="Open PHANTOM Customer Support AI"
-          title="Drag to move · Tap for PHANTOM Support"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerUp}
-          style={{
-            left: `${pos.x}px`,
-            top: `${pos.y}px`,
-            width: `${FAB_WIDTH}px`,
-            touchAction: 'none',
-          }}
-          className={`fixed z-40 flex flex-col items-center gap-1 select-none transition-transform ${
-            dragging ? 'scale-105 cursor-grabbing' : 'hover:scale-105 active:scale-95 cursor-grab'
-          }`}
-        >
-          <span className="relative flex items-center justify-center">
-            <SupportAvatar size="lg" />
-          </span>
-          <span className="px-2 py-0.5 rounded-full bg-[#151522]/95 border border-[#8B5CF6]/45 text-[9px] font-bold uppercase tracking-wider text-zinc-100 shadow-lg">
-            Support
-          </span>
-        </button>
+        <>
+          {/* 30-second idle nudge bubble pointing directly at the Support button */}
+          {showIdleNudge && (
+            <div
+              role="status"
+              aria-live="polite"
+              style={{
+                top: isNearTop
+                  ? `${pos.y + FAB_HEIGHT + 12}px`
+                  : `${Math.max(12, pos.y - 118)}px`,
+                ...(isOnLeftHalf
+                  ? { left: `${Math.max(VIEWPORT_MARGIN, pos.x)}px` }
+                  : {
+                      right: `${Math.max(
+                        VIEWPORT_MARGIN,
+                        (typeof window !== 'undefined' ? window.innerWidth : 400) -
+                          pos.x -
+                          FAB_WIDTH
+                      )}px`,
+                    }),
+              }}
+              className="fixed z-40 w-[236px] max-w-[calc(100vw-24px)] rounded-2xl bg-[#181529] border border-[#8B5CF6]/70 shadow-[0_14px_38px_rgba(124,58,237,0.38)] p-3 text-left transition-all duration-300"
+            >
+              <button
+                type="button"
+                aria-label="Dismiss AI reminder"
+                onClick={dismissIdleNudge}
+                className="absolute top-2 right-2 w-6 h-6 rounded-md flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <div className="flex items-center gap-1.5 pr-5">
+                <span
+                  aria-hidden="true"
+                  className="w-2 h-2 rounded-full bg-emerald-400 motion-safe:animate-pulse shrink-0"
+                />
+                <p className="text-xs font-bold text-white leading-snug">
+                  Oops, confused? Chat the AI!
+                </p>
+              </div>
+              <p className="text-[11px] text-zinc-300 mt-1 leading-snug">
+                I can explain any command, turn switches ON/OFF, or get your pairing code.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowIdleNudge(false);
+                  setOpen(true);
+                }}
+                className="mt-2.5 w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-[11px] font-semibold transition-colors cursor-pointer"
+              >
+                <Headset className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Chat AI Now</span>
+              </button>
+            </div>
+          )}
+
+          {/* Permanent non-intrusive corner prompt pointing to the AI launcher */}
+          {!showIdleNudge && (
+            <button
+              type="button"
+              onClick={() => setOpen(true)}
+              aria-label="Confused? Chat the AI"
+              style={{
+                top: `${pos.y + 10}px`,
+                ...(isOnLeftHalf
+                  ? { left: `${pos.x + FAB_WIDTH + 8}px` }
+                  : {
+                      right: `${Math.max(
+                        VIEWPORT_MARGIN,
+                        (typeof window !== 'undefined' ? window.innerWidth : 400) - pos.x + 8
+                      )}px`,
+                    }),
+              }}
+              className="fixed z-40 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#151522]/95 hover:bg-[#1E1A33] border border-[#8B5CF6]/55 text-[11px] font-semibold text-zinc-100 shadow-[0_8px_24px_rgba(0,0,0,0.5)] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {isOnLeftHalf && (
+                <ArrowLeft
+                  className="w-3.5 h-3.5 text-[#A78BFA] motion-safe:animate-pulse shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+              <span>Confused? Chat AI</span>
+              {!isOnLeftHalf && (
+                <ArrowRight
+                  className="w-3.5 h-3.5 text-[#A78BFA] motion-safe:animate-pulse shrink-0"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="phantom-ai-fab"
+            aria-label="Open PHANTOM Customer Support AI"
+            title="Drag to move · Tap for PHANTOM Support"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            style={{
+              left: `${pos.x}px`,
+              top: `${pos.y}px`,
+              width: `${FAB_WIDTH}px`,
+              touchAction: 'none',
+            }}
+            className={`fixed z-40 flex flex-col items-center gap-1 select-none transition-transform ${
+              dragging ? 'scale-105 cursor-grabbing' : 'hover:scale-105 active:scale-95 cursor-grab'
+            }`}
+          >
+            <span className="relative flex items-center justify-center">
+              <span
+                aria-hidden="true"
+                className="absolute inset-0 rounded-full bg-[#8B5CF6]/35 motion-safe:animate-ping pointer-events-none"
+              />
+              <SupportAvatar size="lg" />
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-[#151522]/95 border border-[#8B5CF6]/45 text-[9px] font-bold uppercase tracking-wider text-zinc-100 shadow-lg">
+              Support
+            </span>
+          </button>
+        </>
       )}
 
       {/* Chrome-Persisted PHANTOM Support Drawer */}

@@ -976,8 +976,10 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
     case '.demote':
       return { kind: 'demote' };
     case '.lock':
+    case '.close':
       return { kind: 'lock' };
     case '.unlock':
+    case '.open':
       return { kind: 'unlock' };
     case '.anti': {
       if (!rest) return { kind: 'anti_status' };

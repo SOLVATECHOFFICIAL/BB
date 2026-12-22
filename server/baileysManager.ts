@@ -818,6 +818,10 @@ export class BaileysManager {
       clearTimeout(this.groupRefreshTimer);
       this.groupRefreshTimer = null;
     }
+    if (this.emitStateTimer) {
+      clearTimeout(this.emitStateTimer);
+      this.emitStateTimer = null;
+    }
     for (const timer of this.pendingWarnLimitTimers.values()) clearTimeout(timer);
     this.pendingWarnLimitTimers.clear();
     for (const timer of this.greetingFlushTimers.values()) clearTimeout(timer);
@@ -1001,7 +1005,7 @@ export class BaileysManager {
   >();
   private groupNames = new Map<string, string>();
   private readonly groupMetadataCache = new GroupMetadataCache<GroupMetadata>({
-    defaultTtlMs: 60_000,
+    defaultTtlMs: 120_000,
     maxEntries: 300,
   });
   private pendingPairingPhone: string | null = null;
@@ -1011,7 +1015,12 @@ export class BaileysManager {
   private keepAliveTimer: NodeJS.Timeout | null = null;
   private channelRefreshTimer: NodeJS.Timeout | null = null;
   private storePersistTimer: NodeJS.Timeout | null = null;
+  private storePersistInFlight = false;
+  private storePersistDirty = false;
   private contactsPersistTimer: NodeJS.Timeout | null = null;
+  private contactsPersistInFlight = false;
+  private contactsPersistDirty = false;
+  private emitStateTimer: NodeJS.Timeout | null = null;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
   private mediaPruneTimer: NodeJS.Timeout | null = null;
   private expiryGuardTimer: NodeJS.Timeout | null = null;
@@ -1233,31 +1242,48 @@ export class BaileysManager {
     }
   }
 
-  private schedulePersistStore(): void {
-    if (this.storePersistTimer) return;
+  private schedulePersistStore(urgent = false): void {
+    const targetDelay = urgent ? 800 : 4000;
+    if (this.storePersistTimer) {
+      if (!urgent) return;
+      clearTimeout(this.storePersistTimer);
+    }
     this.storePersistTimer = setTimeout(() => {
       this.storePersistTimer = null;
       void this.persistMessageStore();
-    }, 1000);
+    }, targetDelay);
+    if (typeof this.storePersistTimer.unref === 'function') {
+      this.storePersistTimer.unref();
+    }
   }
 
   private async persistMessageStore(): Promise<void> {
+    if (this.storePersistInFlight) {
+      this.storePersistDirty = true;
+      return;
+    }
+    this.storePersistInFlight = true;
     try {
-      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
-      const values = Array.from(this.msgStore.values());
-      await fs.writeFile(
-        this.paths.MSG_STORE_PATH,
-        JSON.stringify(values, BufferJSON.replacer),
-        'utf8'
-      );
-      const vaultValues = Array.from(this.voVault.values());
-      await fs.writeFile(
-        this.paths.VO_VAULT_PATH,
-        JSON.stringify(vaultValues, BufferJSON.replacer),
-        'utf8'
-      );
+      do {
+        this.storePersistDirty = false;
+        await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+        const values = Array.from(this.msgStore.values());
+        await fs.writeFile(
+          this.paths.MSG_STORE_PATH,
+          JSON.stringify(values, BufferJSON.replacer),
+          'utf8'
+        );
+        const vaultValues = Array.from(this.voVault.values());
+        await fs.writeFile(
+          this.paths.VO_VAULT_PATH,
+          JSON.stringify(vaultValues, BufferJSON.replacer),
+          'utf8'
+        );
+      } while (this.storePersistDirty);
     } catch {
       // Ignore disk write issues
+    } finally {
+      this.storePersistInFlight = false;
     }
   }
 
@@ -1327,7 +1353,7 @@ export class BaileysManager {
       await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
         this.paths.CHANNELS_CACHE_PATH,
-        JSON.stringify(this.channels, null, 2),
+        JSON.stringify(this.channels),
         'utf8'
       );
     } catch {
@@ -1366,22 +1392,35 @@ export class BaileysManager {
     this.contactsPersistTimer = setTimeout(() => {
       this.contactsPersistTimer = null;
       void this.persistContactsCache();
-    }, 1500);
+    }, 4000);
+    if (typeof this.contactsPersistTimer.unref === 'function') {
+      this.contactsPersistTimer.unref();
+    }
   }
 
   private async persistContactsCache(): Promise<void> {
+    if (this.contactsPersistInFlight) {
+      this.contactsPersistDirty = true;
+      return;
+    }
+    this.contactsPersistInFlight = true;
     try {
-      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
-      await fs.writeFile(
-        this.paths.CONTACTS_CACHE_PATH,
-        JSON.stringify({
-          contacts: Array.from(this.contactDirectory.entries()),
-          lidToPn: Array.from(this.lidToPn.entries()),
-        }),
-        'utf8'
-      );
+      do {
+        this.contactsPersistDirty = false;
+        await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+        await fs.writeFile(
+          this.paths.CONTACTS_CACHE_PATH,
+          JSON.stringify({
+            contacts: Array.from(this.contactDirectory.entries()),
+            lidToPn: Array.from(this.lidToPn.entries()),
+          }),
+          'utf8'
+        );
+      } while (this.contactsPersistDirty);
     } catch {
       // Ignore disk write issues
+    } finally {
+      this.contactsPersistInFlight = false;
     }
   }
 
@@ -1488,7 +1527,7 @@ export class BaileysManager {
             if (!oldestId) break;
             this.voVault.delete(oldestId);
           }
-          void this.persistMessageStore();
+          this.schedulePersistStore(true);
           this.notifyPdoWaiters(qId, syntheticMsg);
         }
       }
@@ -1509,8 +1548,8 @@ export class BaileysManager {
         this.notifyPdoWaiters(msgId, msg);
       }
       if (enteredVault) {
-        void this.persistMessageStore();
-        this.emitState();
+        this.schedulePersistStore(true);
+        this.scheduleEmitState();
       }
       return;
     }
@@ -1536,8 +1575,8 @@ export class BaileysManager {
     }
 
     if (enteredVault) {
-      void this.persistMessageStore();
-      this.emitState();
+      this.schedulePersistStore(true);
+      this.scheduleEmitState();
     } else if (persist) {
       this.schedulePersistStore();
     }
@@ -1749,11 +1788,34 @@ export class BaileysManager {
     chatJid: string,
     options?: { ttlMs?: number; forceRefresh?: boolean }
   ): Promise<GroupMetadata> {
-    const metadata = await this.groupMetadataCache.getOrFetch(
-      chatJid,
-      () => sock.groupMetadata(chatJid),
-      options
-    );
+    let metadata: GroupMetadata;
+    try {
+      metadata = await this.groupMetadataCache.getOrFetch(
+        chatJid,
+        () =>
+          new Promise<GroupMetadata>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              reject(new Error('groupMetadata timed out'));
+            }, 4000);
+            if (typeof timer.unref === 'function') timer.unref();
+            sock.groupMetadata(chatJid).then(
+              (result) => {
+                clearTimeout(timer);
+                resolve(result);
+              },
+              (err) => {
+                clearTimeout(timer);
+                reject(err);
+              }
+            );
+          }),
+        options
+      );
+    } catch (err) {
+      const stale = this.groupMetadataCache.getStale(chatJid);
+      if (stale) return stale;
+      throw err;
+    }
     const subject = metadata?.subject?.trim();
     if (subject) {
       this.groupNames.set(chatJid, subject);
@@ -2590,9 +2652,24 @@ export class BaileysManager {
   }
 
   private emitState(): void {
+    if (this.emitStateTimer) {
+      clearTimeout(this.emitStateTimer);
+      this.emitStateTimer = null;
+    }
     const snapshot = this.getSnapshot();
     for (const listener of this.listeners) {
       listener(snapshot);
+    }
+  }
+
+  private scheduleEmitState(delayMs = 100): void {
+    if (this.emitStateTimer) return;
+    this.emitStateTimer = setTimeout(() => {
+      this.emitStateTimer = null;
+      this.emitState();
+    }, delayMs);
+    if (typeof this.emitStateTimer.unref === 'function') {
+      this.emitStateTimer.unref();
     }
   }
 
@@ -4599,12 +4676,19 @@ export class BaileysManager {
           continue;
         }
 
-        // 0e. Keyword Auto-Reply (isolated per-user lane; ignores self, statuses, channels, bot commands, and other bots)
-        if (type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
-          this.dispatchForUser(msg, () => this.handleAutoReply(sock, msg, text));
+        const scheduleCmd = parseScheduleCommand(text);
+        const extCmd = parseExtendedCommand(text);
+        const isOwnerExtOrViv =
+          fromOwner &&
+          type === 'notify' &&
+          (Boolean(scheduleCmd) || Boolean(extCmd) || isVivCommand(text));
+
+        // 0e. Keyword Auto-Reply (background lane so owner commands like .open/.close never queue behind it)
+        if (!isOwnerExtOrViv && type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
+          this.dispatchBackground(msg, () => this.handleAutoReply(sock, msg, text));
         }
 
-        // 0f. Group Activity tracking + Security enforcement (Anti-Link / Anti-Spam / Anti-Bot / Anti-Status)
+        // 0f. Group Activity tracking + Security enforcement (background lane so owner commands stay instant)
         if (type === 'notify' && msgIsGroup) {
           const prevAct = this.groupActivityMap.get(msgChatJid);
           const nowIso = new Date().toISOString();
@@ -4612,11 +4696,12 @@ export class BaileysManager {
             score: (prevAct?.score ?? 0) + 1,
             lastAt: nowIso,
           });
-          this.dispatchForUser(msg, () => this.enforceGroupSecurity(sock, msg, text));
+          if (!isOwnerExtOrViv) {
+            this.dispatchBackground(msg, () => this.enforceGroupSecurity(sock, msg, text));
+          }
         }
 
         // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue
-        const scheduleCmd = parseScheduleCommand(text);
         if (fromOwner && type === 'notify' && scheduleCmd) {
           this.markHandledCommand(msgId);
           this.dispatchForUser(msg, () =>
@@ -4626,7 +4711,6 @@ export class BaileysManager {
         }
 
         // 0h. Extended utility, AI/OCR, security, admin, spam, and license commands — strictly owner-only
-        const extCmd = parseExtendedCommand(text);
         if (fromOwner && type === 'notify' && extCmd) {
           this.markHandledCommand(msgId);
           this.dispatchForUser(msg, () => this.handleExtendedCommand(sock, msg, extCmd));
@@ -4660,7 +4744,7 @@ export class BaileysManager {
         const triggerEditPromise = this.editOpenTriggerMessage(sock, chatJid, msg.key, text).catch(
           () => ({ edited: false, editText: '' })
         );
-        const chatLabel = await this.resolveGroupLabel(sock, chatJid);
+        let chatLabel = this.groupNames.get(chatJid) || chatJid;
 
         const quotedCtx = extractQuotedContext(msg.message);
         const targetSender = quotedCtx.participant || senderJid;
@@ -4676,7 +4760,6 @@ export class BaileysManager {
           if (!primaryDmJid) return false;
           const fallbackDmJid =
             ownerLidJid && ownerLidJid !== primaryDmJid ? ownerLidJid : null;
-          const editResult = await triggerEditPromise;
           try {
             const meta = await this.formatViewOnceDmMeta({
               chatJid,
@@ -4744,6 +4827,13 @@ export class BaileysManager {
               openedAt: new Date().toISOString(),
             });
             this.markDeliveredViewOnce(quotedCtx.stanzaId);
+            const editResult = await Promise.race([
+              triggerEditPromise,
+              new Promise<{ edited: boolean; editText: string }>((resolve) => {
+                const t = setTimeout(() => resolve({ edited: false, editText: '' }), 1200);
+                if (typeof t.unref === 'function') t.unref();
+              }),
+            ]);
             this.pushVivLog({
               status: 'decrypted',
               triggerWord,
@@ -4774,6 +4864,7 @@ export class BaileysManager {
         if (await tryForwardFromViewOnceCache()) {
           return;
         }
+        chatLabel = await this.resolveGroupLabel(sock, chatJid);
 
         // Fast Path B: If this View-Once was already decrypted into our Vault earlier, forward it privately to Self DM
         const tryForwardFromVault = async (): Promise<boolean> => {
@@ -13400,15 +13491,15 @@ export class BaileysManager {
           );
           await editReply(
             cmd.kind === 'lock'
-              ? '🔒 Group locked — only admins can send messages.'
-              : '🔓 Group unlocked — all members can send messages.'
+              ? '🔒 Group closed (locked) — only admins can send messages.'
+              : '🔓 Group opened (unlocked) — all members can send messages.'
           );
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
             actorJid: ownerJid,
             action: cmd.kind,
-            detail: cmd.kind === 'lock' ? 'Locked group' : 'Unlocked group',
+            detail: cmd.kind === 'lock' ? 'Closed (locked) group' : 'Opened (unlocked) group',
           });
           break;
         }

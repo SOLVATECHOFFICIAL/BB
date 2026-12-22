@@ -413,6 +413,7 @@ export function formatActionLabel(action: PhantomAiActionResult): string {
 }
 
 export const PHANTOM_AI_QUICK_PROMPTS: readonly string[] = [
+  'Get my pairing code',
   'Check my bot status & license',
   'Help me pay for a license',
   'Turn on my auto-reply',

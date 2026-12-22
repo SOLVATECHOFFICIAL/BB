@@ -885,10 +885,15 @@ export async function claimRandomGroupAction(params: {
 
   if (!groupJid || !eventKey || !ownerUid) return true;
 
-  // Randomized jitter so multiple admins in the same group compete randomly
-  const jitter = Math.floor(Math.random() * Math.max(0, maxJitterMs));
-  if (jitter > 0) {
-    await new Promise((resolve) => setTimeout(resolve, jitter));
+  const useDistributedClaims = process.env.ENABLE_DISTRIBUTED_GROUP_CLAIMS === 'true';
+
+  // Randomized jitter is only needed when multiple server replicas race on Firestore.
+  // In single-server mode, process-local memoryEventClaims elects atomically at 0ms.
+  if (useDistributedClaims) {
+    const jitter = Math.floor(Math.random() * Math.max(0, maxJitterMs));
+    if (jitter > 0) {
+      await new Promise((resolve) => setTimeout(resolve, jitter));
+    }
   }
 
   const nowMs = Date.now();
@@ -900,10 +905,6 @@ export async function claimRandomGroupAction(params: {
     return memExisting.ownerUid === ownerUid;
   }
 
-  // On single-server deployments (default), process-local memoryEventClaims elects
-  // exactly one worker per event with zero Firestore reads/writes. Set
-  // ENABLE_DISTRIBUTED_GROUP_CLAIMS=true only when running multiple server replicas.
-  const useDistributedClaims = process.env.ENABLE_DISTRIBUTED_GROUP_CLAIMS === 'true';
   const db = useDistributedClaims ? getAdminFirestore() : null;
   if (!db) {
     memoryEventClaims.set(id, { ownerUid, expiresAtMs: nowMs + ttlMs });
@@ -912,23 +913,32 @@ export async function claimRandomGroupAction(params: {
 
   const ref = db.collection('groupEventClaims').doc(id);
   try {
-    const won = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      if (snap.exists) {
-        const data = snap.data() as { ownerUid?: string; expiresAt?: Timestamp };
-        const expMs = data.expiresAt instanceof Timestamp ? data.expiresAt.toMillis() : 0;
-        if (expMs > nowMs) {
-          return data.ownerUid === ownerUid;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const won = await Promise.race([
+      db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        if (snap.exists) {
+          const data = snap.data() as { ownerUid?: string; expiresAt?: Timestamp };
+          const expMs = data.expiresAt instanceof Timestamp ? data.expiresAt.toMillis() : 0;
+          if (expMs > nowMs) {
+            return data.ownerUid === ownerUid;
+          }
         }
-      }
-      tx.set(ref, {
-        groupJid,
-        kind,
-        ownerUid,
-        createdAt: FieldValue.serverTimestamp(),
-        expiresAt: Timestamp.fromDate(new Date(nowMs + ttlMs)),
-      });
-      return true;
+        tx.set(ref, {
+          groupJid,
+          kind,
+          ownerUid,
+          createdAt: FieldValue.serverTimestamp(),
+          expiresAt: Timestamp.fromDate(new Date(nowMs + ttlMs)),
+        });
+        return true;
+      }),
+      new Promise<boolean>((_, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('claim_timeout')), 2500);
+        if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
+      }),
+    ]).finally(() => {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
     });
     if (won) {
       memoryEventClaims.set(id, { ownerUid, expiresAtMs: nowMs + ttlMs });
@@ -937,7 +947,7 @@ export async function claimRandomGroupAction(params: {
     }
     return won;
   } catch {
-    // If Firestore is temporarily unreachable, allow local memory claim to avoid dropping moderation
+    // If Firestore is temporarily unreachable or slow, allow local memory claim immediately
     memoryEventClaims.set(id, { ownerUid, expiresAtMs: nowMs + ttlMs });
     return true;
   }

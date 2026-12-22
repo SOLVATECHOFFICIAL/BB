@@ -18,6 +18,7 @@ import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { ModalPortal } from './components/ModalPortal';
 import { PhantomLogo } from './components/PhantomBrand';
+import { AiHelpBanner } from './components/AiHelpBanner';
 import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { useAuth } from './contexts/AuthContext';
@@ -2561,6 +2562,7 @@ export default function App() {
 
         <main className="flex-1 w-full max-w-[1600px] mx-auto px-3.5 sm:px-6 lg:px-8 xl:px-10 pt-4 sm:pt-6 pb-24 lg:pb-10">
           {!emailVerified && <VerifyEmailBanner variant="banner" />}
+          <AiHelpBanner />
 
           {isAdmin && adminBroadcastJob && (
             <div
