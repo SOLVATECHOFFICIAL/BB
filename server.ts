@@ -40,6 +40,7 @@ import {
   revokeLicenseCodeByAdmin,
   runCachedSubscriptionExpirySweep,
   runSubscriptionExpirySweep,
+  setPricingRulerStepByAdmin,
   submitBankTransferPayment,
   updateBankDetailsByAdmin,
   upsertPlanByAdmin,
@@ -1149,10 +1150,19 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/admin/plans/ruler', async (req, res) => {
+    try {
+      const result = await setPricingRulerStepByAdmin(req.authUser!, req.body?.step);
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update price ruler.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
   app.post('/api/admin/plans/reset', async (req, res) => {
     try {
-      const plans = await resetPlansToDefaultByAdmin(req.authUser!);
-      res.json({ plans });
+      const result = await resetPlansToDefaultByAdmin(req.authUser!);
+      res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reset subscription prices.', 'SUBSCRIPTION_ERROR');
     }

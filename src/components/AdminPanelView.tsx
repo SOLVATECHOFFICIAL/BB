@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -11,6 +11,7 @@ import {
   Infinity as InfinityIcon,
   KeyRound,
   Megaphone,
+  Minus,
   Phone,
   Plus,
   RefreshCw,
@@ -36,9 +37,14 @@ import {
   LIFETIME_PLAN_NAME,
   OFFICIAL_SUPPORT_WHATSAPP,
   PHANTOM_PRICING_PLANS,
+  PRICING_RULER_MAX_STEP,
+  PRICING_RULER_MIN_STEP,
+  applyPricingRulerToPrice,
   autoGeneratePlanDetails,
+  clampPricingRulerStep,
   formatDurationBreakdown,
   formatPlanPrice,
+  getPricingRulerMultiplier,
   sortPlansLowestFirst,
   type BankPaymentDetails,
   type LicenseCodeRecord,
@@ -339,6 +345,11 @@ export function AdminPanelView({
   const [savingPlan, setSavingPlan] = useState(false);
   const [showResetDefaults, setShowResetDefaults] = useState(false);
   const [resettingPlans, setResettingPlans] = useState(false);
+  const [rulerStep, setRulerStep] = useState(0);
+  const [rulerSyncState, setRulerSyncState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [rulerError, setRulerError] = useState<string | null>(null);
+  const rulerSyncTimerRef = useRef<number | null>(null);
+  const rulerSavedFadeRef = useRef<number | null>(null);
 
   const [bankForm, setBankForm] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
   const [savingBank, setSavingBank] = useState(false);
@@ -415,7 +426,7 @@ export function AdminPanelView({
           auditLogs: PaymentAuditEntry[];
         };
         const plansData = plansRes.ok
-          ? ((await plansRes.json()) as { plans: SubscriptionPlan[] })
+          ? ((await plansRes.json()) as { plans: SubscriptionPlan[]; rulerStep?: number })
           : { plans: [] };
         const bankData = bankRes.ok
           ? ((await bankRes.json()) as { details: BankPaymentDetails })
@@ -466,6 +477,9 @@ export function AdminPanelView({
         setLicenses(overview.licenses || []);
         setAuditLogs(overview.auditLogs || []);
         setPlans(resolvedPlans);
+        if (typeof plansData.rulerStep === 'number') {
+          setRulerStep(clampPricingRulerStep(plansData.rulerStep));
+        }
         setBankForm({
           ...EMPTY_BANK_DETAILS,
           ...(bankData.details || {}),
@@ -510,14 +524,11 @@ export function AdminPanelView({
     return autoGeneratePlanDetails(numPrice, numDays);
   }, [planDuration, planPrice]);
 
-  // Preset plans for code generation (always sorted lowest price first)
+  // Always sync Code Generator strictly from the live Plans list (sorted lowest price first)
+  // Private ∞ Unlimited (Lifetime) stays admin-only right in the selector.
   const licensePlanOptions = useMemo(() => {
-    const byId = new Map<string, SubscriptionPlan>();
-    for (const p of PHANTOM_PRICING_PLANS) byId.set(p.id, p);
-    for (const p of plans) {
-      if (p.id !== LIFETIME_PLAN_ID) byId.set(p.id, p);
-    }
-    return sortPlansLowestFirst(Array.from(byId.values()));
+    const source = plans.length > 0 ? plans : PHANTOM_PRICING_PLANS;
+    return sortPlansLowestFirst(source.filter((p) => p.id !== LIFETIME_PLAN_ID));
   }, [plans]);
 
   const pendingOrdersCount = useMemo(
@@ -899,9 +910,15 @@ export function AdminPanelView({
       }
       setShowResetDefaults(false);
       handleResetPlanForm();
+      setRulerStep(0);
+      setRulerSyncState('idle');
+      setRulerError(null);
+      if (Array.isArray(data.plans) && data.plans.length > 0) {
+        setPlans(sortPlansLowestFirst(data.plans));
+      }
       setNotice({
         tone: 'ok',
-        text: 'All prices have been reset to the 11 default PHANTOM tiers and published to customers.',
+        text: `All prices have been reset to the ${PHANTOM_PRICING_PLANS.length} default PHANTOM tiers (ruler back to 0 / ×1.0) and published to customers.`,
       });
       await loadAdminData(true);
     } catch {
@@ -910,6 +927,93 @@ export function AdminPanelView({
       setResettingPlans(false);
     }
   };
+
+  useEffect(() => {
+    return () => {
+      if (rulerSyncTimerRef.current !== null) window.clearTimeout(rulerSyncTimerRef.current);
+      if (rulerSavedFadeRef.current !== null) window.clearTimeout(rulerSavedFadeRef.current);
+    };
+  }, []);
+
+  const syncRulerToServer = useCallback(
+    async (stepValue: number) => {
+      setRulerSyncState('saving');
+      setRulerError(null);
+      try {
+        const res = await authFetch('/api/admin/plans/ruler', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ step: stepValue }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setRulerSyncState('error');
+          setRulerError(data.error || 'Could not sync price ruler.');
+          return;
+        }
+        if (Array.isArray(data.plans)) {
+          setPlans(sortPlansLowestFirst(data.plans));
+        }
+        setRulerStep(clampPricingRulerStep(Number(data.step ?? stepValue)));
+        setRulerSyncState('saved');
+        if (rulerSavedFadeRef.current !== null) window.clearTimeout(rulerSavedFadeRef.current);
+        rulerSavedFadeRef.current = window.setTimeout(() => {
+          setRulerSyncState((curr) => (curr === 'saved' ? 'idle' : curr));
+        }, 2600);
+      } catch {
+        setRulerSyncState('error');
+        setRulerError('Network error while syncing ruler.');
+      }
+    },
+    [authFetch]
+  );
+
+  const handleRulerStepChange = useCallback(
+    (rawNext: number, immediate = false) => {
+      const nextStep = clampPricingRulerStep(rawNext);
+      setRulerStep(nextStep);
+      setRulerSyncState('saving');
+      setRulerError(null);
+      // Instant live preview computed cleanly from each plan's basePrice (zero compounding drift)
+      setPlans((prev) =>
+        sortPlansLowestFirst(
+          prev.map((p) => {
+            const base =
+              typeof p.basePrice === 'number' && p.basePrice > 0
+                ? p.basePrice
+                : typeof p.price === 'number' && p.price > 0
+                ? p.price
+                : 0;
+            if (base <= 0) return p;
+            const scaled = applyPricingRulerToPrice(base, nextStep);
+            const auto = autoGeneratePlanDetails(scaled, p.durationDays);
+            return {
+              ...p,
+              basePrice: base,
+              price: scaled,
+              sortOrder: scaled,
+              description: auto.description,
+            };
+          })
+        )
+      );
+      if (rulerSyncTimerRef.current !== null) {
+        window.clearTimeout(rulerSyncTimerRef.current);
+        rulerSyncTimerRef.current = null;
+      }
+      if (immediate) {
+        void syncRulerToServer(nextStep);
+      } else {
+        rulerSyncTimerRef.current = window.setTimeout(() => {
+          rulerSyncTimerRef.current = null;
+          void syncRulerToServer(nextStep);
+        }, 380);
+      }
+    },
+    [syncRulerToServer]
+  );
+
+  const rulerMultiplier = getPricingRulerMultiplier(rulerStep);
 
   const handleSaveBank = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -2381,9 +2485,116 @@ export function AdminPanelView({
             <div>
               <h2 className="text-base font-semibold text-white">Customer Plans (Lowest First)</h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                All plans are in Naira (₦) and automatically sorted from lowest amount to highest.
+                All plans are in Naira (₦), auto-named uniquely, sorted lowest-first, and synced
+                straight to your Code Generator & customer screens.
               </p>
             </div>
+
+            {/* 0–90 Price Multiplier Ruler with +1 / −1 buttons & automatic Firestore sync */}
+            <div
+              data-testid="price-ruler-card"
+              className="rounded-xl bg-[#161522] border border-[#8B5CF6]/35 p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-white">
+                    Price Ruler{' '}
+                    <span className="text-[#C4B5FD] tabular-nums">
+                      Step {rulerStep} · ×{rulerMultiplier.toFixed(1)}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-zinc-400 tabular-nums">
+                    {rulerStep === 0
+                      ? 'Base prices (+0%)'
+                      : rulerStep === 10
+                      ? 'Double base prices (+100%)'
+                      : rulerStep === 90
+                      ? 'Maximum 10× base prices (+900%)'
+                      : `+${rulerStep * 10}% above base prices`}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {rulerSyncState === 'saving' && (
+                    <span className="text-[10px] font-medium text-amber-300">Syncing...</span>
+                  )}
+                  {rulerSyncState === 'saved' && (
+                    <span className="text-[10px] font-medium text-emerald-300 inline-flex items-center gap-1">
+                      <Check className="w-3 h-3" aria-hidden="true" />
+                      Synced
+                    </span>
+                  )}
+                  {rulerSyncState === 'error' && (
+                    <span className="text-[10px] font-medium text-rose-300">Sync failed</span>
+                  )}
+                  {rulerStep > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRulerStepChange(0, true)}
+                      className="text-[10px] font-medium text-zinc-400 hover:text-white underline underline-offset-2 cursor-pointer"
+                    >
+                      Back to 0
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  data-testid="ruler-minus-1-btn"
+                  aria-label="Decrease price ruler by 1"
+                  disabled={rulerStep <= PRICING_RULER_MIN_STEP}
+                  onClick={() => handleRulerStepChange(rulerStep - 1, true)}
+                  className="shrink-0 min-h-[38px] min-w-[44px] px-2.5 rounded-lg bg-[#0D0D14] hover:bg-zinc-800 border border-zinc-700 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                >
+                  <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>1</span>
+                </button>
+
+                <div className="flex-1 min-w-0 space-y-1">
+                  <input
+                    type="range"
+                    data-testid="price-ruler-slider"
+                    aria-label="Price multiplier ruler from 0 to 90"
+                    min={PRICING_RULER_MIN_STEP}
+                    max={PRICING_RULER_MAX_STEP}
+                    step={1}
+                    value={rulerStep}
+                    onChange={(e) => handleRulerStepChange(Number(e.target.value), false)}
+                    onPointerUp={(e) =>
+                      handleRulerStepChange(Number((e.target as HTMLInputElement).value), true)
+                    }
+                    className="w-full accent-[#8B5CF6] cursor-pointer h-2 rounded-lg"
+                  />
+                  <div className="flex items-center justify-between text-[9px] text-zinc-500 font-mono tabular-nums select-none">
+                    <span>0·×1</span>
+                    <span>10·×2</span>
+                    <span>20·×3</span>
+                    <span>40·×5</span>
+                    <span>60·×7</span>
+                    <span>90·×10</span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="ruler-plus-1-btn"
+                  aria-label="Increase price ruler by 1"
+                  disabled={rulerStep >= PRICING_RULER_MAX_STEP}
+                  onClick={() => handleRulerStepChange(rulerStep + 1, true)}
+                  className="shrink-0 min-h-[38px] min-w-[44px] px-2.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>1</span>
+                </button>
+              </div>
+
+              {rulerError && (
+                <p className="text-[11px] text-rose-300">{rulerError}</p>
+              )}
+            </div>
+
             <div className="space-y-2 max-h-[380px] overflow-y-auto terminal-scroll pr-1">
               {sortPlansLowestFirst(plans).map((p) => (
                 <div
@@ -2519,7 +2730,10 @@ export function AdminPanelView({
               ) : (
                 <div className="rounded-xl bg-[#181824] border border-zinc-700/80 p-3 space-y-2.5">
                   <p className="text-[11px] text-zinc-300 leading-relaxed">
-                    Restore all prices back to the 11 saved default PHANTOM tiers (1 Day ₦200 up to 2 Months ₦5,500) and distribute them to all users? You can still edit or add custom licences anytime after.
+                    Restore all prices back to the {PHANTOM_PRICING_PLANS.length} saved default
+                    PHANTOM tiers (1 Day ₦200 up to 1 Year ₦22,000), reset the ruler to 0, and
+                    distribute them to all users? You can still edit or add custom licences anytime
+                    after.
                   </p>
                   <div className="flex flex-wrap items-center gap-2">
                     <button

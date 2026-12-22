@@ -27,6 +27,8 @@ export interface SubscriptionPlan {
   name: string;
   /** Null until explicitly configured by an administrator. Never invented automatically. */
   price: number | null;
+  /** Base price at ruler step 0 (×1.0) so moving the ruler never compounds rounding drift. */
+  basePrice?: number | null;
   currency: string;
   durationDays: number;
   description: string;
@@ -229,24 +231,56 @@ export const OFFICIAL_SUPPORT_WHATSAPP = '09063285877';
 export const LIFETIME_PLAN_ID = 'lifetime_unlimited';
 export const LIFETIME_PLAN_NAME = 'Unlimited (Lifetime)';
 
+export const PRICING_RULER_MIN_STEP = 0;
+export const PRICING_RULER_MAX_STEP = 90; // Step 90 = 1 + 90/10 = ×10.0 (+900%)
+
+export function clampPricingRulerStep(raw: number): number {
+  if (!Number.isFinite(raw)) return PRICING_RULER_MIN_STEP;
+  return Math.max(
+    PRICING_RULER_MIN_STEP,
+    Math.min(PRICING_RULER_MAX_STEP, Math.round(raw))
+  );
+}
+
+/** Step 0 = ×1.0 (+0%), Step 1 = ×1.1 (+10%), Step 10 = ×2.0 (double), Step 90 = ×10.0. */
+export function getPricingRulerMultiplier(step: number): number {
+  const safe = clampPricingRulerStep(step);
+  return Number((1 + safe / 10).toFixed(1));
+}
+
+export function applyPricingRulerToPrice(basePrice: number, step: number): number {
+  const cleanBase = Math.max(1, Math.round(Number(basePrice) || 0));
+  const multiplier = getPricingRulerMultiplier(step);
+  return Math.max(1, Math.round(cleanBase * multiplier));
+}
+
 /**
- * Official default PHANTOM Naira pricing plans ("The longer, the cheaper!").
+ * Official 16 default PHANTOM Naira pricing plans ("The longer, the cheaper!").
  * Unlimited / Lifetime is intentionally excluded — admins generate it privately.
- * Names, descriptions, and features use autoGeneratePlanDetails so defaults stay
- * 100% consistent whenever an admin edits or adds another licence.
+ * Every tier has its own unique name; custom days blend surrounding tier names automatically.
  */
-const DEFAULT_PRICE_TIERS: ReadonlyArray<{ id: string; durationDays: number; price: number }> = [
-  { id: 'plan_1d', durationDays: 1, price: 200 },
-  { id: 'plan_2d', durationDays: 2, price: 350 },
-  { id: 'plan_3d', durationDays: 3, price: 500 },
-  { id: 'plan_5d', durationDays: 5, price: 750 },
-  { id: 'plan_7d', durationDays: 7, price: 1000 },
-  { id: 'plan_10d', durationDays: 10, price: 1350 },
-  { id: 'plan_14d', durationDays: 14, price: 1800 },
-  { id: 'plan_21d', durationDays: 21, price: 2400 },
-  { id: 'plan_30d', durationDays: 30, price: 3200 },
-  { id: 'plan_45d', durationDays: 45, price: 4500 },
-  { id: 'plan_60d', durationDays: 60, price: 5500 },
+export const DEFAULT_PRICE_TIERS: ReadonlyArray<{
+  id: string;
+  durationDays: number;
+  price: number;
+  tierWord: string;
+}> = [
+  { id: 'plan_1d', durationDays: 1, price: 200, tierWord: 'Spark' },
+  { id: 'plan_2d', durationDays: 2, price: 350, tierWord: 'Pulse' },
+  { id: 'plan_3d', durationDays: 3, price: 500, tierWord: 'Dash' },
+  { id: 'plan_5d', durationDays: 5, price: 750, tierWord: 'Lite' },
+  { id: 'plan_7d', durationDays: 7, price: 1000, tierWord: 'Core' },
+  { id: 'plan_10d', durationDays: 10, price: 1350, tierWord: 'Boost' },
+  { id: 'plan_14d', durationDays: 14, price: 1800, tierWord: 'Plus' },
+  { id: 'plan_21d', durationDays: 21, price: 2400, tierWord: 'Surge' },
+  { id: 'plan_30d', durationDays: 30, price: 3200, tierWord: 'Pro' },
+  { id: 'plan_45d', durationDays: 45, price: 4500, tierWord: 'Prime' },
+  { id: 'plan_60d', durationDays: 60, price: 5500, tierWord: 'Nova' },
+  { id: 'plan_90d', durationDays: 90, price: 7500, tierWord: 'Apex' },
+  { id: 'plan_120d', durationDays: 120, price: 9600, tierWord: 'Diamond' },
+  { id: 'plan_180d', durationDays: 180, price: 13500, tierWord: 'Elite' },
+  { id: 'plan_270d', durationDays: 270, price: 18000, tierWord: 'Obsidian' },
+  { id: 'plan_365d', durationDays: 365, price: 22000, tierWord: 'Sovereign' },
 ];
 
 export const PHANTOM_PRICING_PLANS: SubscriptionPlan[] = DEFAULT_PRICE_TIERS.map((tier) => {
@@ -255,6 +289,7 @@ export const PHANTOM_PRICING_PLANS: SubscriptionPlan[] = DEFAULT_PRICE_TIERS.map
     id: tier.id,
     name: auto.name,
     price: tier.price,
+    basePrice: tier.price,
     currency: auto.currency,
     durationDays: tier.durationDays,
     description: auto.description,
@@ -348,15 +383,30 @@ export function formatDurationBreakdown(rawDays: number): string {
   return `${days} ${days === 1 ? 'day' : 'days'}`;
 }
 
+/**
+ * Assigns a unique name to every one of the 16 default durations, and automatically
+ * blends the surrounding tier names for any custom day count in between
+ * (e.g. 3d = PHANTOM Dash, 5d = PHANTOM Lite -> 4d = PHANTOM Dash–Lite).
+ */
 export function autoGeneratePlanName(durationDays: number): string {
   const days = Math.max(1, Math.floor(Number(durationDays) || 1));
-  if (days <= 7) return 'PHANTOM Lite';
-  if (days <= 14) return 'PHANTOM Plus';
-  if (days <= 29) return 'PHANTOM Pro';
-  if (days <= 89) return 'PHANTOM Diamond';
-  if (days <= 179) return 'PHANTOM Elite';
-  if (days <= 364) return 'PHANTOM Obsidian';
-  return 'PHANTOM Sovereign';
+  const exact = DEFAULT_PRICE_TIERS.find((t) => t.durationDays === days);
+  if (exact) return `PHANTOM ${exact.tierWord}`;
+
+  const last = DEFAULT_PRICE_TIERS[DEFAULT_PRICE_TIERS.length - 1];
+  if (days > last.durationDays) {
+    return `PHANTOM ${last.tierWord}+`;
+  }
+
+  for (let i = 0; i < DEFAULT_PRICE_TIERS.length - 1; i += 1) {
+    const low = DEFAULT_PRICE_TIERS[i];
+    const high = DEFAULT_PRICE_TIERS[i + 1];
+    if (days > low.durationDays && days < high.durationDays) {
+      return `PHANTOM ${low.tierWord}–${high.tierWord}`;
+    }
+  }
+
+  return `PHANTOM ${DEFAULT_PRICE_TIERS[0].tierWord}`;
 }
 
 export function autoGeneratePlanDetails(
@@ -661,6 +711,7 @@ export interface PlanInput {
   id?: string;
   name?: string;
   price: number | null;
+  basePrice?: number | null;
   currency?: string;
   durationDays: number;
   description?: string;

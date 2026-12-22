@@ -27,8 +27,14 @@ import {
   LIFETIME_PLAN_NAME,
   OFFICIAL_SUPPORT_WHATSAPP,
   PHANTOM_PRICING_PLANS,
+  PRICING_RULER_MAX_STEP,
+  PRICING_RULER_MIN_STEP,
+  applyPricingRulerToPrice,
+  autoGeneratePlanDetails,
   calculateNextExpiryMs,
+  clampPricingRulerStep,
   formatDurationBreakdown,
+  getPricingRulerMultiplier,
   maskLicenseCode,
   normalizeLicenseCode,
   sortPlansLowestFirst,
@@ -123,10 +129,16 @@ async function appendAuditLog(
 }
 
 function mapPlanDoc(id: string, data: Record<string, unknown>): SubscriptionPlan {
+  const price = typeof data.price === 'number' && Number.isFinite(data.price) ? data.price : null;
+  const basePrice =
+    typeof data.basePrice === 'number' && Number.isFinite(data.basePrice) && data.basePrice > 0
+      ? data.basePrice
+      : price;
   return {
     id,
     name: typeof data.name === 'string' ? data.name : id,
-    price: typeof data.price === 'number' && Number.isFinite(data.price) ? data.price : null,
+    price,
+    basePrice,
     currency: typeof data.currency === 'string' ? data.currency : 'NGN',
     durationDays: typeof data.durationDays === 'number' ? data.durationDays : 30,
     description: typeof data.description === 'string' ? data.description : '',
@@ -332,10 +344,23 @@ export async function ensureOneTimeTrialIfEligible(
   return result.sub;
 }
 
+async function readPricingRulerStep(db: Firestore): Promise<number> {
+  try {
+    const rulerSnap = await db.doc('appConfig/pricingRuler').get();
+    if (!rulerSnap.exists) return PRICING_RULER_MIN_STEP;
+    const raw = rulerSnap.data()?.step;
+    return typeof raw === 'number' ? clampPricingRulerStep(raw) : PRICING_RULER_MIN_STEP;
+  } catch {
+    return PRICING_RULER_MIN_STEP;
+  }
+}
+
 export async function getPlans(includeInactive = false): Promise<{
   plans: SubscriptionPlan[];
   source: 'firestore' | 'base_templates';
   adminConfigured: boolean;
+  rulerStep: number;
+  rulerMultiplier: number;
 }> {
   const db = getAdminFirestore();
   if (!db) {
@@ -343,15 +368,36 @@ export async function getPlans(includeInactive = false): Promise<{
       plans: sortPlansLowestFirst(PHANTOM_PRICING_PLANS),
       source: 'base_templates',
       adminConfigured: false,
+      rulerStep: 0,
+      rulerMultiplier: 1,
     };
   }
 
-  const snap = await db.collection('subscriptionPlans').get();
+  const [snap, rulerStep] = await Promise.all([
+    db.collection('subscriptionPlans').get(),
+    readPricingRulerStep(db),
+  ]);
+  const rulerMultiplier = getPricingRulerMultiplier(rulerStep);
+
   if (snap.empty) {
+    const scaledDefaults = PHANTOM_PRICING_PLANS.map((p) => {
+      const base = p.basePrice ?? p.price ?? 0;
+      const nextPrice = applyPricingRulerToPrice(base, rulerStep);
+      const auto = autoGeneratePlanDetails(nextPrice, p.durationDays);
+      return {
+        ...p,
+        price: nextPrice,
+        basePrice: base,
+        description: auto.description,
+        sortOrder: nextPrice,
+      };
+    });
     return {
-      plans: sortPlansLowestFirst(PHANTOM_PRICING_PLANS),
+      plans: sortPlansLowestFirst(scaledDefaults),
       source: 'base_templates',
       adminConfigured: true,
+      rulerStep,
+      rulerMultiplier,
     };
   }
 
@@ -365,6 +411,8 @@ export async function getPlans(includeInactive = false): Promise<{
     plans: includeInactive ? mapped : mapped.filter((p) => p.active),
     source: 'firestore',
     adminConfigured: true,
+    rulerStep,
+    rulerMultiplier,
   };
 }
 
@@ -1109,10 +1157,17 @@ export async function upsertPlanByAdmin(
   }
   const db = requireDb();
   const plan = validated.data;
+  const rulerStep = await readPricingRulerStep(db);
+  const multiplier = getPricingRulerMultiplier(rulerStep);
+  const computedBasePrice =
+    typeof input.basePrice === 'number' && Number.isFinite(input.basePrice) && input.basePrice > 0
+      ? Math.round(input.basePrice)
+      : Math.max(1, Math.round((plan.price ?? 1) / multiplier));
   const planRef = db.collection('subscriptionPlans').doc(plan.id);
   await planRef.set(
     {
       ...plan,
+      basePrice: computedBasePrice,
       updatedAt: FieldValue.serverTimestamp(),
     },
     { merge: true }
@@ -1127,19 +1182,121 @@ export async function upsertPlanByAdmin(
 }
 
 /**
- * Replaces all non-lifetime subscription plans in Firestore with the 11 official
- * default PHANTOM Naira tiers ("The longer, the cheaper!") using auto-generated names.
+ * Sets the global price multiplier ruler (step 0..90 -> ×1.0..×10.0) in Firestore
+ * and atomically updates every non-lifetime plan from its stored basePrice so
+ * moving the ruler back and forth never compounds rounding drift.
+ */
+export async function setPricingRulerStepByAdmin(
+  adminUser: VerifiedRequestUser,
+  rawStep: unknown
+): Promise<{ step: number; multiplier: number; plans: SubscriptionPlan[] }> {
+  const parsed = Number(rawStep);
+  if (
+    !Number.isFinite(parsed) ||
+    !Number.isInteger(parsed) ||
+    parsed < PRICING_RULER_MIN_STEP ||
+    parsed > PRICING_RULER_MAX_STEP
+  ) {
+    throw new SubscriptionHttpError(
+      400,
+      'INVALID_RULER_STEP',
+      `Ruler step must be a whole number between ${PRICING_RULER_MIN_STEP} and ${PRICING_RULER_MAX_STEP}.`
+    );
+  }
+
+  const step = clampPricingRulerStep(parsed);
+  const multiplier = getPricingRulerMultiplier(step);
+  const db = requireDb();
+  const collectionRef = db.collection('subscriptionPlans');
+  const existingSnap = await collectionRef.get();
+  const batch = db.batch();
+
+  batch.set(db.doc('appConfig/pricingRuler'), {
+    step,
+    multiplier,
+    updatedBy: adminUser.uid,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
+  if (existingSnap.empty) {
+    for (const plan of PHANTOM_PRICING_PLANS) {
+      const basePrice = plan.basePrice ?? plan.price ?? 0;
+      const nextPrice = applyPricingRulerToPrice(basePrice, step);
+      const auto = autoGeneratePlanDetails(nextPrice, plan.durationDays);
+      batch.set(collectionRef.doc(plan.id), {
+        id: plan.id,
+        name: plan.name,
+        price: nextPrice,
+        basePrice,
+        currency: 'NGN',
+        durationDays: plan.durationDays,
+        description: auto.description,
+        features: plan.features,
+        active: true,
+        sortOrder: nextPrice,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+    }
+  } else {
+    for (const doc of existingSnap.docs) {
+      if (doc.id === LIFETIME_PLAN_ID) continue;
+      const mapped = mapPlanDoc(doc.id, doc.data() as Record<string, unknown>);
+      const defaultMatch = PHANTOM_PRICING_PLANS.find((p) => p.id === doc.id);
+      const basePrice =
+        mapped.basePrice && mapped.basePrice > 0
+          ? Math.round(mapped.basePrice)
+          : mapped.price && mapped.price > 0
+          ? Math.round(mapped.price)
+          : defaultMatch?.basePrice ?? defaultMatch?.price ?? 0;
+      if (basePrice <= 0) continue;
+      const nextPrice = applyPricingRulerToPrice(basePrice, step);
+      const auto = autoGeneratePlanDetails(nextPrice, mapped.durationDays);
+      batch.set(
+        doc.ref,
+        {
+          price: nextPrice,
+          basePrice,
+          sortOrder: nextPrice,
+          description: auto.description,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+  }
+
+  await batch.commit();
+  await appendAuditLog(db, {
+    action: 'plan_updated',
+    actorUid: adminUser.uid,
+    note: `Price ruler set to ${step} (×${multiplier.toFixed(1)}, +${step * 10}%).`,
+  });
+
+  const refreshed = await getPlans(true);
+  return { step, multiplier, plans: refreshed.plans };
+}
+
+/**
+ * Replaces all non-lifetime subscription plans in Firestore with the 16 official
+ * default PHANTOM Naira tiers ("The longer, the cheaper!") and resets the ruler to 0.
  * Preserves any admin-only LIFETIME_PLAN_ID record.
  */
 export async function resetPlansToDefaultByAdmin(
   adminUser: VerifiedRequestUser
-): Promise<SubscriptionPlan[]> {
+): Promise<{ step: number; multiplier: number; plans: SubscriptionPlan[] }> {
   const db = requireDb();
   const collectionRef = db.collection('subscriptionPlans');
   const existingSnap = await collectionRef.get();
   const defaultIds = new Set(PHANTOM_PRICING_PLANS.map((p) => p.id));
 
   const batch = db.batch();
+  batch.set(db.doc('appConfig/pricingRuler'), {
+    step: 0,
+    multiplier: 1,
+    updatedBy: adminUser.uid,
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+
   for (const doc of existingSnap.docs) {
     if (doc.id === LIFETIME_PLAN_ID) continue;
     if (!defaultIds.has(doc.id)) {
@@ -1152,6 +1309,7 @@ export async function resetPlansToDefaultByAdmin(
       id: plan.id,
       name: plan.name,
       price: plan.price,
+      basePrice: plan.basePrice ?? plan.price,
       currency: plan.currency,
       durationDays: plan.durationDays,
       description: plan.description,
@@ -1166,11 +1324,11 @@ export async function resetPlansToDefaultByAdmin(
   await appendAuditLog(db, {
     action: 'plan_updated',
     actorUid: adminUser.uid,
-    note: `Reset all subscription prices to the ${PHANTOM_PRICING_PLANS.length} default PHANTOM tiers.`,
+    note: `Reset all subscription prices to the ${PHANTOM_PRICING_PLANS.length} default PHANTOM tiers (ruler reset to 0 / ×1.0).`,
   });
 
   const refreshed = await getPlans(true);
-  return refreshed.plans;
+  return { step: 0, multiplier: 1, plans: refreshed.plans };
 }
 
 export async function updateBankDetailsByAdmin(
