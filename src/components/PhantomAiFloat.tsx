@@ -270,6 +270,8 @@ export function PhantomAiFloat({
   const [messages, setMessages] = useState<PhantomAiChatMessage[]>(() => loadSavedMessages(mode));
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [streamingText, setStreamingText] = useState('');
+  const [streamStatus, setStreamStatus] = useState('Thinking...');
   const [confirmClear, setConfirmClear] = useState(false);
 
   const dragRef = useRef<{
@@ -306,7 +308,7 @@ export function PhantomAiFloat({
   useEffect(() => {
     if (!open) return;
     scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [open, messages, sending]);
+  }, [open, messages, sending, streamingText, streamStatus]);
 
   // Focus input when opening on desktop
   useEffect(() => {
@@ -427,45 +429,16 @@ export function PhantomAiFloat({
       setMessages((prev) => [...prev, userMsg].slice(-MAX_AI_SAVED_MESSAGES));
       setDraft('');
       setSending(true);
+      setStreamingText('');
+      setStreamStatus('Thinking...');
       setConfirmClear(false);
 
-      try {
-        let res: Response;
-        if (mode === 'authenticated' && apiFetch) {
-          res = await apiFetch('/api/ai/support-chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              message: trimmed,
-              history: historyPayload,
-              currentTab: activeTab,
-            }),
-          });
-        } else {
-          res = await fetch('/api/ai/guest-chat', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              message: trimmed,
-              history: historyPayload,
-              authContext,
-            }),
-          });
-        }
-
-        const data = (await res.json().catch(() => ({}))) as Partial<PhantomAiChatResponse> & {
-          error?: string;
-        };
-
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not reach PHANTOM Support right now. Please try again.');
-        }
-
+      const finalizeAssistant = (data: Partial<PhantomAiChatResponse>) => {
         const aiMsg: PhantomAiChatMessage = {
           id: `a-${Date.now()}`,
           role: 'assistant',
           text: redactAdminPhone(
-            data.reply || 'Done! Let me know if you want me to check or change anything else.'
+            data.reply || 'Done! Let me know if you need anything else.'
           ),
           timestamp: new Date().toISOString(),
           actions: Array.isArray(data.executedActions) ? data.executedActions : [],
@@ -488,12 +461,119 @@ export function PhantomAiFloat({
         } else if (data.navigateTab && onNavigateTab) {
           onNavigateTab(data.navigateTab);
         }
+      };
+
+      try {
+        let res: Response;
+        const reqHeaders = {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+        };
+        if (mode === 'authenticated' && apiFetch) {
+          res = await apiFetch('/api/ai/support-chat', {
+            method: 'POST',
+            headers: reqHeaders,
+            body: JSON.stringify({
+              message: trimmed,
+              history: historyPayload,
+              currentTab: activeTab,
+              stream: true,
+            }),
+          });
+        } else {
+          res = await fetch('/api/ai/guest-chat', {
+            method: 'POST',
+            headers: reqHeaders,
+            body: JSON.stringify({
+              message: trimmed,
+              history: historyPayload,
+              authContext,
+              stream: true,
+            }),
+          });
+        }
+
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let gotDone = false;
+          let accumulated = '';
+
+          const handleEventBlock = (block: string) => {
+            const lines = block.split('\n');
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const jsonText = line.slice(5).trim();
+              if (!jsonText) continue;
+              let evt: {
+                type?: string;
+                text?: string;
+                response?: Partial<PhantomAiChatResponse>;
+                error?: string;
+              };
+              try {
+                evt = JSON.parse(jsonText) as typeof evt;
+              } catch {
+                continue;
+              }
+              if (evt.type === 'status' && typeof evt.text === 'string' && evt.text) {
+                setStreamStatus(evt.text);
+              } else if (evt.type === 'delta' && typeof evt.text === 'string' && evt.text) {
+                accumulated += evt.text;
+                setStreamStatus('');
+                setStreamingText(redactAdminPhone(accumulated));
+              } else if (evt.type === 'done' && evt.response) {
+                gotDone = true;
+                setStreamingText('');
+                setStreamStatus('');
+                finalizeAssistant(evt.response);
+              } else if (evt.type === 'error') {
+                throw new Error(evt.error || 'Support AI is busy right now. Please try again.');
+              }
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const parts = buffer.split('\n\n');
+            buffer = parts.pop() ?? '';
+            for (const part of parts) {
+              if (part.trim()) handleEventBlock(part);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) handleEventBlock(buffer);
+
+          if (!gotDone) {
+            if (accumulated.trim()) {
+              finalizeAssistant({ reply: accumulated.trim() });
+            } else {
+              throw new Error('Connection closed before the reply finished. Please try again.');
+            }
+          }
+          return;
+        }
+
+        const data = (await res.json().catch(() => ({}))) as Partial<PhantomAiChatResponse> & {
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not reach PHANTOM Support right now. Please try again.');
+        }
+
+        finalizeAssistant(data);
       } catch (err) {
         const rawErr =
           err instanceof Error ? err.message : 'Something went wrong talking to PHANTOM Support.';
-        const isLimitOrQuota = /limit|quota|too many|429|capacity|exhaust/i.test(rawErr);
+        const isLimitOrQuota = /limit|quota|too many|429|capacity|exhaust|high traffic|busy/i.test(rawErr);
         const errorText = isLimitOrQuota
-          ? `${redactAdminPhone(rawErr)}\n\nPlease tap **Chat Real Admin on WhatsApp** below so the admin can assist you directly.`
+          ? `${redactAdminPhone(rawErr)}\n\nTap **Chat Real Admin on WhatsApp** below if you need help right now.`
           : redactAdminPhone(rawErr);
         setMessages((prev) =>
           [
@@ -511,6 +591,8 @@ export function PhantomAiFloat({
         );
       } finally {
         setSending(false);
+        setStreamingText('');
+        setStreamStatus('Thinking...');
       }
     },
     [
@@ -782,10 +864,29 @@ export function PhantomAiFloat({
                 )}
 
                 {sending && (
-                  <div className="flex items-start">
-                    <div className="px-3.5 py-2.5 rounded-2xl rounded-bl-sm bg-[#191926] border border-zinc-800/80 text-zinc-300 text-xs inline-flex items-center gap-2">
-                      <Headset className="w-3.5 h-3.5 text-[#A78BFA] animate-pulse" />
-                      <span>Support AI is checking...</span>
+                  <div className="flex items-start gap-2">
+                    <SupportAvatar size="sm" />
+                    <div className="max-w-[85%] rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed shadow-sm bg-[#191926] border border-zinc-800/80 text-zinc-100 rounded-bl-sm">
+                      {streamingText ? (
+                        <div>
+                          <SafeMessageText text={streamingText} />
+                          <span
+                            aria-hidden="true"
+                            className="inline-block w-1.5 h-3.5 bg-[#A78BFA] ml-1 align-middle animate-pulse rounded-xs"
+                          />
+                          {streamStatus && (
+                            <div className="mt-1.5 inline-flex items-center gap-1.5 text-[10px] text-zinc-400">
+                              <Headset className="w-3 h-3 text-[#A78BFA] animate-pulse" />
+                              <span>{streamStatus}</span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-zinc-300 text-xs inline-flex items-center gap-2">
+                          <Headset className="w-3.5 h-3.5 text-[#A78BFA] animate-pulse" />
+                          <span>{streamStatus || 'Thinking...'}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}

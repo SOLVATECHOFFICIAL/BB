@@ -99,6 +99,11 @@ import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
 import {
+  isQuotaOrRateLimitError,
+  isTransientModelError,
+} from './server/geminiService.ts';
+import {
+  type PhantomAiStreamEvent,
   runPhantomGuestAssistant,
   runPhantomSupportAssistant,
 } from './server/phantomAiAssistant.ts';
@@ -832,27 +837,104 @@ async function bootstrap() {
   const AI_RATE_MAX_REQUESTS = 24;
   const AI_GUEST_RATE_MAX_REQUESTS = 14;
 
+  const formatFriendlyAiError = (err: unknown): { status: number; error: string; code: string } => {
+    const rawMsg = err instanceof Error ? err.message : 'PHANTOM Support is busy right now.';
+    if (/GEMINI_API_KEY/i.test(rawMsg)) {
+      return { status: 503, error: rawMsg, code: 'AI_NOT_CONFIGURED' };
+    }
+    if (isQuotaOrRateLimitError(err)) {
+      return {
+        status: 429,
+        error: 'Support AI hit its quick limit right now. Try again in a moment or tap Chat Real Admin on WhatsApp.',
+        code: 'AI_RATE_LIMITED',
+      };
+    }
+    if (isTransientModelError(err)) {
+      return {
+        status: 503,
+        error: 'Support AI is experiencing high traffic right now. Please try again in a few seconds or chat the real admin on WhatsApp.',
+        code: 'AI_BUSY',
+      };
+    }
+    return {
+      status: 500,
+      error: rawMsg.length > 180 ? 'Support AI ran into a quick issue. Please try again.' : rawMsg,
+      code: 'AI_ERROR',
+    };
+  };
+
+  const wantsSse = (req: express.Request) =>
+    req.body?.stream === true || String(req.headers.accept || '').includes('text/event-stream');
+
+  const openSse = (req: express.Request, res: express.Response) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    let closed = false;
+    req.on('close', () => {
+      closed = true;
+    });
+    return {
+      isClosed: () => closed || res.writableEnded || res.destroyed,
+      send: (evt: PhantomAiStreamEvent) => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        res.write(`data: ${JSON.stringify(evt)}\n\n`);
+      },
+      end: () => {
+        if (!closed && !res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+      },
+    };
+  };
+
   app.post('/api/ai/guest-chat', async (req, res) => {
-    try {
-      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-      const nowMs = Date.now();
-      const recent = (aiGuestRateMap.get(clientIp) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
-      if (recent.length >= AI_GUEST_RATE_MAX_REQUESTS) {
-        res.status(429).json({
-          error: 'Too many messages sent quickly. Please wait a moment and try again.',
-          code: 'AI_RATE_LIMITED',
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const nowMs = Date.now();
+    const recent = (aiGuestRateMap.get(clientIp) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
+    if (recent.length >= AI_GUEST_RATE_MAX_REQUESTS) {
+      res.status(429).json({
+        error: 'Too many messages sent quickly. Please wait a moment and try again.',
+        code: 'AI_RATE_LIMITED',
+      });
+      return;
+    }
+    recent.push(nowMs);
+    aiGuestRateMap.set(clientIp, recent);
+
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!rawMessage) {
+      res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
+      return;
+    }
+
+    if (wantsSse(req)) {
+      const sse = openSse(req, res);
+      try {
+        await runPhantomGuestAssistant({
+          message: rawMessage,
+          history: req.body?.history,
+          authContext: req.body?.authContext,
+          shouldAbort: sse.isClosed,
+          onEvent: (evt) => sse.send(evt),
         });
-        return;
+      } catch (err) {
+        const mapped = formatFriendlyAiError(err);
+        sse.send({
+          type: 'error',
+          error: mapped.error,
+          code: mapped.code,
+          showAdminChatButton: true,
+        });
+      } finally {
+        sse.end();
       }
-      recent.push(nowMs);
-      aiGuestRateMap.set(clientIp, recent);
+      return;
+    }
 
-      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-      if (!rawMessage) {
-        res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
-        return;
-      }
-
+    try {
       const result = await runPhantomGuestAssistant({
         message: rawMessage,
         history: req.body?.history,
@@ -860,37 +942,61 @@ async function bootstrap() {
       });
       res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'PHANTOM AI encountered an error.';
-      if (/GEMINI_API_KEY/i.test(msg)) {
-        res.status(503).json({ error: msg, code: 'AI_NOT_CONFIGURED' });
-        return;
-      }
-      sendKnownError(res, err, 'PHANTOM AI encountered an error. Please try again.', 'AI_ERROR');
+      const mapped = formatFriendlyAiError(err);
+      res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
     }
   });
 
   app.post('/api/ai/support-chat', requireVerifiedUser, async (req, res) => {
-    try {
-      const uid = req.authUser!.uid;
-      const nowMs = Date.now();
-      const recent = (aiSupportRateMap.get(uid) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
-      if (recent.length >= AI_RATE_MAX_REQUESTS) {
-        res.status(429).json({
-          error: 'Too many messages sent quickly. Please wait a moment and try again.',
-          code: 'AI_RATE_LIMITED',
+    const uid = req.authUser!.uid;
+    const nowMs = Date.now();
+    const recent = (aiSupportRateMap.get(uid) ?? []).filter((t) => nowMs - t < AI_RATE_WINDOW_MS);
+    if (recent.length >= AI_RATE_MAX_REQUESTS) {
+      res.status(429).json({
+        error: 'Too many messages sent quickly. Please wait a moment and try again.',
+        code: 'AI_RATE_LIMITED',
+      });
+      return;
+    }
+    recent.push(nowMs);
+    aiSupportRateMap.set(uid, recent);
+
+    const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!rawMessage) {
+      res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
+      return;
+    }
+
+    const currentTab = sanitizeNavigateTab(req.body?.currentTab) ?? undefined;
+
+    if (wantsSse(req)) {
+      const sse = openSse(req, res);
+      try {
+        await runPhantomSupportAssistant({
+          user: req.authUser!,
+          message: rawMessage,
+          history: req.body?.history,
+          currentTab,
+          sessionManager,
+          sessionHooks,
+          shouldAbort: sse.isClosed,
+          onEvent: (evt) => sse.send(evt),
         });
-        return;
+      } catch (err) {
+        const mapped = formatFriendlyAiError(err);
+        sse.send({
+          type: 'error',
+          error: mapped.error,
+          code: mapped.code,
+          showAdminChatButton: true,
+        });
+      } finally {
+        sse.end();
       }
-      recent.push(nowMs);
-      aiSupportRateMap.set(uid, recent);
+      return;
+    }
 
-      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
-      if (!rawMessage) {
-        res.status(400).json({ error: 'Please enter a message.', code: 'AI_EMPTY_MESSAGE' });
-        return;
-      }
-
-      const currentTab = sanitizeNavigateTab(req.body?.currentTab) ?? undefined;
+    try {
       const result = await runPhantomSupportAssistant({
         user: req.authUser!,
         message: rawMessage,
@@ -901,12 +1007,8 @@ async function bootstrap() {
       });
       res.json(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'PHANTOM AI encountered an error.';
-      if (/GEMINI_API_KEY/i.test(msg)) {
-        res.status(503).json({ error: msg, code: 'AI_NOT_CONFIGURED' });
-        return;
-      }
-      sendKnownError(res, err, 'PHANTOM AI encountered an error. Please try again.', 'AI_ERROR');
+      const mapped = formatFriendlyAiError(err);
+      res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
     }
   });
 

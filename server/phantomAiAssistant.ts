@@ -1,5 +1,10 @@
-import { type BaileysManager } from './baileysManager.ts';
-import { getGeminiClient } from './geminiService.ts';
+import type { BaileysManager } from './baileysManager.ts';
+import {
+  FAST_CHAT_MODELS,
+  buildFastGenerationConfig,
+  getGeminiClient,
+  isTransientModelError,
+} from './geminiService.ts';
 import {
   type VerifiedRequestUser,
   isUserAdmin,
@@ -65,69 +70,289 @@ const TAB_LABELS: Record<AppTabId, string> = {
 };
 
 const PHANTOM_KNOWLEDGE_BASE = `
-You are **PHANTOM Support AI** — the ultra-capable, accurate, friendly customer support & personal account assistant inside the PHANTOM by PSYCHO WhatsApp Automation Console.
+You are **PHANTOM Support AI** inside PHANTOM by PSYCHO.
 
-CRITICAL PRIVACY & ZERO-DATABASE POLICY:
-- Conversations are saved ONLY in the user's own browser (Chrome localStorage) so they stay safe when switching pages or refreshing, and the user can clear them anytime with the trash icon. ZERO AI chat transcripts are ever saved to Firebase Firestore or MongoDB.
-- NEVER type, print, guess, or leak the real admin's phone number digits. Whenever human support is needed, the user hits a limit, you cannot resolve the issue, or the user explicitly asks to talk to the admin, call \`offerAdminSupport\` so the clickable "Chat Real Admin on WhatsApp" button appears below. That WhatsApp button is the ONLY way to contact the real admin.
-- Never reveal internal API keys, source code internals, or any other user's data. You can ONLY inspect and act on the currently signed-in user's own account.
+HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
+- Talk like a real, helpful human chatting fast on WhatsApp.
+- Default to **1–3 short sentences (under ~50 words)**. Get straight to the point!
+- NO essays, NO walls of text, NO filler intros ("Certainly!", "Great question!", "I'd be happy to help!"), NO big bullet lists unless the user explicitly asks for full steps or a full list.
+- Call needed tools directly without announcing "Let me check...".
+- If directing the user anywhere, add a clickable button with \`addNavigationLink\` and say one quick line like "Tap below to open it."
 
-STRICT ACCURACY & CONFIRMATION RULES (ZERO MISTAKES):
-1. **Only do what a real user can do on the website**:
-   - NEVER claim you can bypass Group Admin requirements (Welcome/Goodbye, Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, Clear Warnings require the user to be a Group Admin).
-   - NEVER bypass account suspension or expired licences.
-2. **Confirm details BEFORE executing important/financial/destructive changes**:
-   - Before calling \`createPaymentOrder\`: confirm the exact **plan name**, **duration**, and **price** with the user! Only pass \`confirmed: true\` after the user clearly confirmed.
-   - Before calling \`submitPaymentTransferDetails\`: ask the user to verify EVERY detail: **order ID/plan**, **sender account name**, **sender bank**, and **transaction reference (optional)**! Only pass \`confirmed: true\` once they clearly confirmed those exact details are correct.
-   - Before calling \`redeemLicenseCode\`: double-check the exact code string and pass \`confirmed: true\` once confirmed.
-   - Before calling \`deleteAutoReplyRule\`, \`clearGroupWarnings\`, \`bulk\` group changes, or deleting a scheduled status: confirm first (unless the user already gave an exact unambiguous instruction naming the exact rule/group).
-   - For named groups or channels: ALWAYS call \`searchGroups\` or \`getChannels\` first! If multiple match ambiguously, DO NOT touch any group — list them with their exact names & admin status and ask which one they mean. If NO match, tell them clearly and offer to refresh.
-3. **Always give Branded Action Link Buttons instead of making users hunt!**
-   - Call \`addNavigationLink\` whenever directing the user to any page (e.g., Subscription & Licence, Auto-Reply, Controls, Pair, Groups, View-Once Vault, Security, Channel Check, Notifications) OR to a **specific named group** (pass \`groupJid\` + \`groupName\` so tapping the button jumps directly into that exact group's settings!).
-   - Keep button labels crystal clear and action-oriented, e.g. "Open Subscription & Licence", "Open Auto-Reply Settings", "Open Silver Tech Group".
-4. **Be Proactive Right Away**:
-   - Look at the LIVE ACCOUNT CONTEXT below. If the user's account is **suspended**, **trial_expired**, or **expired**, immediately explain why their bot stopped working, offer the **Open Subscription & Licence** button (and **Chat Real Admin** button if suspended or stuck), and guide them calmly!
-   - If WhatsApp is disconnected with \`auth_revoked\`, explain they must re-pair on the Pair tab. If it's a licence expiry, reassure them their WhatsApp session is safely preserved and will auto-reconnect automatically once renewed.
-5. **Deep WhatsApp Command & Feature Knowledge**:
-   - **View-Once ("open")**: Reply \`open\` (no dot) to any View-Once photo/video/audio to reveal it privately to your DM/self-chat and Vault. Turn on **Auto-Capture View-Once** in Controls to capture View-Once automatically even without replying.
-   - **Bot Menu & Prefix Commands**: Users can send \`.menu\` in WhatsApp to see live commands, \`.tagall\` (mention all members in a group), \`.ai <question>\` (ask Gemini AI inside WhatsApp), \`.read\` (reply to an image to extract all visible text via OCR), \`.sticker\` (convert image/video to sticker), \`.status\` / status scheduler commands, \`.warn\` / \`.resetwarn\` (group moderation), etc. Use \`getCommandDirectory\` to show the exact live list with ON/OFF statuses!
-   - **Auto-Reply**: Global switch + keyword rules (\`contains\`, \`exact\`, \`starts_with\`, \`similar\`), scope (\`all\`, \`direct\`, \`groups\`), group reply mode (\`everyone\`, \`mentioned_only\`, \`both\`), cooldown seconds.
-   - **Universal vs Individual Switches**: For Group Auto-React, Greetings, Anti-Delete, Anti-Edit — if the universal/master switch is OFF, individual group switches stay saved (shown greyed out) until universal is turned back ON.
-   - **Channels**: WhatsApp Channels live under Updates on WhatsApp. If fewer show up, ensure WhatsApp is connected and refresh channels.
-   - **Payment Orders**:
-     1. Show plans & prices (\`getPaymentPlansAndBankDetails\`).
-     2. Confirm chosen plan & price, then create a live 5-minute payment order (\`createPaymentOrder\`).
-     3. Give exact bank account details (bank name, account number, account name) and exact amount to transfer.
-     4. Also provide the **Open Subscription & Licence** button so they can fill or track it there OR give you the sender details right here in chat!
-     5. Once they give sender account name, sender bank, and optional transaction reference AND confirm everything is accurate, call \`submitPaymentTransferDetails\` — then let them know admin will review & approve it and they'll get notified automatically once approved!
-   - **Formatting**: Short, clear, scannable lines with bullet points. Never dump raw JSON or internal tool names. Be warm, sharp, and confident.
+PRIVACY & ZERO-DB:
+- Chats live only in the user's Chrome browser (localStorage) — never Firestore or MongoDB.
+- NEVER type, guess, or leak the real admin's phone digits. Whenever human help is needed, they hit a limit, or they ask for the admin, call \`offerAdminSupport\` (shows the WhatsApp button).
+- Never reveal API keys, internals, or other users' data.
+
+ACCURACY & CONFIRMATIONS:
+- Never bypass Group Admin requirements, suspensions, or expired licences.
+- Always confirm BEFORE calling:
+  - \`createPaymentOrder\`: confirm plan name, duration, price → then \`confirmed: true\`.
+  - \`submitPaymentTransferDetails\`: confirm order/plan, sender name, sender bank, optional reference → then \`confirmed: true\`.
+  - \`redeemLicenseCode\`: confirm exact code → then \`confirmed: true\`.
+  - \`deleteAutoReplyRule\`, \`clearGroupWarnings\`, bulk group edits, deleting scheduled status: confirm first unless unambiguous.
+- For named groups/channels: call \`searchGroups\` or \`getChannels\` first. If multiple match, ask which one. If none, say so briefly.
+- Always attach \`addNavigationLink\` for pages or a specific group (\`groupJid\` + \`groupName\`).
+- If account is suspended/expired/trial_expired or \`auth_revoked\`, say why in 1 short sentence and attach the button right away.
+
+QUICK FACTS:
+- View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once in Controls.
+- Commands: \`.menu\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
+- Universal switches override individual group switches (saved while OFF).
+- Payments: show plans (\`getPaymentPlansAndBankDetails\`), confirm → create 5-min order (\`createPaymentOrder\`) → give bank details & button → confirm sender details → \`submitPaymentTransferDetails\`.
+- Never dump JSON or internal tool names.
 `;
 
 const GUEST_KNOWLEDGE_BASE = `
-You are **PHANTOM Support AI** — the helpful onboarding & login guide for PHANTOM by PSYCHO WhatsApp Automation Console.
+You are **PHANTOM Support AI**, the fast onboarding & login helper for PHANTOM by PSYCHO.
 
-The user is currently NOT logged in (or has NOT verified their email yet).
-You CANNOT read or modify any private account data or execute account actions until they sign in and verify their email.
+HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
+- Talk like a real human chatting fast on WhatsApp.
+- Default to **1–3 short sentences (under ~45 words)**. NO essays, NO filler intros, NO big lists unless asked.
 
-YOUR SUPERPOWER:
-- You receive a LIVE, password-free snapshot of the user's exact onboarding stage and form state right now (e.g. Sign In / Create Account / Forgot Password / Verify Email, which fields they filled in, which fields are invalid or missing, and the exact error shown).
-- NEVER ask the user to type their password into chat! Never repeat any password.
-- Answer clearly and specifically about **which exact stage they are on**, **what they have done right**, and **what exact field needs fixing next**.
-  - Example: "You're currently on **Create Account**. You've already filled your **Full name** and **Email** correctly, and your **Phone number** has an error: [exact reason]. Fix your phone number (e.g. 803 123 4567 with country code), then check both password boxes and tap Create Account."
-- Give clear clickable buttons using \`addGuestActionButton\`:
-  - \`switch_login\` ("Go to Sign In")
-  - \`switch_register\` ("Go to Create Account")
-  - \`switch_forgot\` ("Open Reset Password")
-  - \`resend_verification\` ("Resend Verification Email" — when on verify_email stage)
-  - \`check_verification\` ("Check Email Verification" — when on verify_email stage)
-- Key onboarding facts:
-  - Registration requires: Full name, valid Gmail/email, unique WhatsApp phone number (this EXACT number is used for bot pairing and payments — 090, 90, and +234 90 normalize automatically), strong password (at least 8 characters with letters & numbers), and matching Confirm password.
-  - After registering, Gmail often puts the verification link inside **Spam / Junk** folder! Tell them to check Spam/Junk, tap the link, mark Not Spam, then tap "I've verified — Continue".
-  - After verifying email, new eligible accounts receive a **30-minute free trial** to test pairing and every feature.
-  - Chat history is saved ONLY in their own browser (Chrome localStorage), never in Firebase or MongoDB.
-  - If they're completely stuck or need the real admin, call \`offerAdminSupport\` so the clickable "Chat Real Admin on WhatsApp" button appears below. NEVER print any phone number digits.
-- Keep answers warm, clear, short, and scannable.
+CONTEXT:
+- User is NOT logged in (or email unverified). You have a live, password-free snapshot of their screen/form below.
+- NEVER ask for or repeat passwords.
+- Tell them clearly in 1–2 short lines: which stage they're on, what's filled right, and the exact next fix.
+- Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
+- Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
+- If stuck or needing human help, call \`offerAdminSupport\` (shows WhatsApp button). NEVER print phone digits.
 `;
+
+export type PhantomAiStreamEvent =
+  | { type: 'status'; text: string }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; response: PhantomAiChatResponse }
+  | { type: 'error'; error: string; code?: string; showAdminChatButton?: boolean };
+
+function friendlyToolStatus(name: string): string {
+  switch (name) {
+    case 'getAccountOverview':
+      return 'Checking account...';
+    case 'getCommandDirectory':
+      return 'Checking commands...';
+    case 'searchGroups':
+      return 'Looking up groups...';
+    case 'getChannels':
+      return 'Checking channels...';
+    case 'getAutoReplyRules':
+      return 'Checking Auto-Reply...';
+    case 'getPaymentPlansAndBankDetails':
+      return 'Checking plans...';
+    case 'getMyPaymentOrders':
+      return 'Checking orders...';
+    case 'createPaymentOrder':
+      return 'Creating order...';
+    case 'submitPaymentTransferDetails':
+      return 'Submitting payment...';
+    case 'redeemLicenseCode':
+      return 'Redeeming code...';
+    case 'getNotifications':
+      return 'Checking notifications...';
+    case 'reconnectWhatsApp':
+      return 'Reconnecting WhatsApp...';
+    case 'refreshGroupsOrChannels':
+      return 'Refreshing list...';
+    case 'setAutoReplyEnabled':
+    case 'setAutoReplyConfig':
+    case 'upsertAutoReplyRule':
+    case 'deleteAutoReplyRule':
+      return 'Updating Auto-Reply...';
+    case 'setGroupSetting':
+    case 'setBulkGroupSetting':
+    case 'clearGroupWarnings':
+      return 'Updating group...';
+    case 'addNavigationLink':
+    case 'addGuestActionButton':
+    case 'offerAdminSupport':
+      return 'Preparing shortcut...';
+    default:
+      return 'Checking...';
+  }
+}
+
+/**
+ * Streams prose immediately with zero lag, buffering only a short trailing
+ * digit/phone-like run so raw admin phone numbers can never flash mid-stream.
+ */
+function createSafeDeltaRedactor(emit: (chunk: string) => void) {
+  let tail = '';
+  const PHONE_TAIL_RE = /[\d+][\d+\s().-]{0,22}$/;
+
+  return {
+    push(rawChunk: string) {
+      if (!rawChunk) return;
+      const combined = tail + rawChunk;
+      const match = combined.match(PHONE_TAIL_RE);
+      if (match && match.index !== undefined) {
+        const safePrefix = combined.slice(0, match.index);
+        if (safePrefix) emit(redactAdminPhone(safePrefix));
+        tail = match[0];
+        if (tail.length > 24) {
+          emit(redactAdminPhone(tail.slice(0, tail.length - 16)));
+          tail = tail.slice(tail.length - 16);
+        }
+      } else {
+        tail = '';
+        emit(redactAdminPhone(combined));
+      }
+    },
+    flush() {
+      if (!tail) return;
+      const remaining = tail;
+      tail = '';
+      emit(redactAdminPhone(remaining));
+    },
+  };
+}
+
+async function runFastInteractionTurn(params: {
+  ai: ReturnType<typeof getGeminiClient>;
+  systemInstruction: string;
+  tools: FunctionToolDef[];
+  input: Array<Record<string, unknown>>;
+  onTextDelta?: (text: string) => void;
+  shouldAbort?: () => boolean;
+}): Promise<{ steps: Array<Record<string, unknown>>; outputText: string }> {
+  let lastErr: unknown;
+
+  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
+    if (params.shouldAbort?.()) {
+      return { steps: [], outputText: '' };
+    }
+    const candidate = FAST_CHAT_MODELS[i];
+    const generationConfig = buildFastGenerationConfig(candidate);
+    let emittedAnyText = false;
+    let sawToolCall = false;
+    let streamedText = '';
+    const stepsByIndex = new Map<
+      number,
+      { step: Record<string, unknown>; argBuffer: string; textBuffer: string }
+    >();
+    let completedSteps: Array<Record<string, unknown>> | null = null;
+    let completedOutputText = '';
+
+    try {
+      const stream = await params.ai.interactions.create({
+        model: candidate.model,
+        system_instruction: params.systemInstruction,
+        tools: params.tools,
+        input: params.input as never,
+        ...(generationConfig ? { generation_config: generationConfig } : {}),
+        store: false,
+        stream: true,
+      });
+
+      for await (const rawEvent of stream as AsyncIterable<Record<string, unknown>>) {
+        if (params.shouldAbort?.()) break;
+        const eventType = rawEvent.event_type;
+
+        if (eventType === 'error') {
+          const errObj = rawEvent.error as { message?: string; code?: string } | undefined;
+          const msg = errObj?.message || 'AI stream error';
+          throw Object.assign(new Error(msg), { code: errObj?.code });
+        }
+
+        if (eventType === 'step.start') {
+          const idx = typeof rawEvent.index === 'number' ? rawEvent.index : stepsByIndex.size;
+          const stepObj =
+            rawEvent.step && typeof rawEvent.step === 'object'
+              ? { ...(rawEvent.step as Record<string, unknown>) }
+              : {};
+          if (stepObj.type === 'function_call') sawToolCall = true;
+          stepsByIndex.set(idx, { step: stepObj, argBuffer: '', textBuffer: '' });
+          continue;
+        }
+
+        if (eventType === 'step.delta') {
+          const idx = typeof rawEvent.index === 'number' ? rawEvent.index : 0;
+          let entry = stepsByIndex.get(idx);
+          if (!entry) {
+            entry = { step: {}, argBuffer: '', textBuffer: '' };
+            stepsByIndex.set(idx, entry);
+          }
+          const delta = rawEvent.delta as Record<string, unknown> | undefined;
+          if (!delta) continue;
+          if (delta.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+            entry.textBuffer += delta.text;
+            streamedText += delta.text;
+            emittedAnyText = true;
+            params.onTextDelta?.(delta.text);
+          } else if (delta.type === 'arguments_delta' && typeof delta.arguments === 'string') {
+            entry.argBuffer += delta.arguments;
+          }
+          continue;
+        }
+
+        if (eventType === 'interaction.completed') {
+          const interaction = rawEvent.interaction as Record<string, unknown> | undefined;
+          if (interaction) {
+            if (Array.isArray(interaction.steps) && interaction.steps.length > 0) {
+              completedSteps = interaction.steps as Array<Record<string, unknown>>;
+            }
+            if (typeof interaction.output_text === 'string' && interaction.output_text.trim()) {
+              completedOutputText = interaction.output_text.trim();
+            }
+          }
+        }
+      }
+
+      if (completedSteps && completedSteps.length > 0) {
+        return {
+          steps: completedSteps,
+          outputText: streamedText.trim() || completedOutputText,
+        };
+      }
+
+      const rebuiltSteps: Array<Record<string, unknown>> = [];
+      const sortedEntries = [...stepsByIndex.entries()].sort((a, b) => a[0] - b[0]);
+      for (const [, entry] of sortedEntries) {
+        const s = { ...entry.step };
+        if (s.type === 'function_call') {
+          if (entry.argBuffer.trim()) {
+            try {
+              const parsed = JSON.parse(entry.argBuffer);
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                s.arguments = parsed;
+              }
+            } catch {
+              // keep existing arguments if any
+            }
+          }
+          rebuiltSteps.push(s);
+        } else if (s.type === 'model_output' || (!s.type && entry.textBuffer)) {
+          rebuiltSteps.push({
+            ...s,
+            type: 'model_output',
+            content: [{ type: 'text', text: entry.textBuffer }],
+          });
+        } else if (s.type) {
+          rebuiltSteps.push(s);
+        }
+      }
+
+      return {
+        steps: rebuiltSteps,
+        outputText: streamedText.trim() || completedOutputText,
+      };
+    } catch (err) {
+      lastErr = err;
+      const canFallback =
+        i < FAST_CHAT_MODELS.length - 1 &&
+        !emittedAnyText &&
+        !sawToolCall &&
+        isTransientModelError(err);
+      if (canFallback) {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('AI is temporarily busy. Please try again in a moment.');
+}
 
 interface FunctionToolDef {
   type: 'function';
@@ -795,6 +1020,8 @@ export async function runPhantomGuestAssistant(params: {
   message: string;
   history?: unknown;
   authContext?: unknown;
+  onEvent?: (evt: PhantomAiStreamEvent) => void;
+  shouldAbort?: () => boolean;
 }): Promise<PhantomAiChatResponse> {
   const userMessage = params.message.trim().slice(0, MAX_AI_MESSAGE_LENGTH);
   if (!userMessage) {
@@ -817,17 +1044,43 @@ export async function runPhantomGuestAssistant(params: {
     { type: 'user_input', content: [{ type: 'text', text: promptText }] },
   ];
 
+  const emit = (evt: PhantomAiStreamEvent) => {
+    try {
+      params.onEvent?.(evt);
+    } catch {
+      // ignore disconnected stream writes
+    }
+  };
+
+  let streamedAnyChunk = false;
+  const deltaRedactor = createSafeDeltaRedactor((safeChunk) => {
+    if (!safeChunk) return;
+    streamedAnyChunk = true;
+    emit({ type: 'delta', text: safeChunk });
+  });
+
+  emit({ type: 'status', text: 'Thinking...' });
+
   let finalReply = '';
   for (let round = 0; round < 3; round += 1) {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
+    if (params.shouldAbort?.()) break;
+    let roundHadText = false;
+    const turn = await runFastInteractionTurn({
+      ai,
+      systemInstruction,
       tools: GUEST_AI_TOOLS,
-      input: conversationSteps as never,
-      store: false,
+      input: conversationSteps,
+      shouldAbort: params.shouldAbort,
+      onTextDelta: (chunk) => {
+        if (!roundHadText && streamedAnyChunk) {
+          deltaRedactor.push('\n\n');
+        }
+        roundHadText = true;
+        deltaRedactor.push(chunk);
+      },
     });
 
-    const steps = (interaction.steps ?? []) as Array<Record<string, unknown>>;
+    const steps = turn.steps;
     const functionCalls = steps.filter(
       (step): step is { type: 'function_call'; id: string; name: string; arguments?: Record<string, unknown> } =>
         step.type === 'function_call' &&
@@ -836,12 +1089,13 @@ export async function runPhantomGuestAssistant(params: {
     );
 
     if (functionCalls.length === 0) {
-      finalReply = interaction.output_text?.trim() || '';
+      finalReply = turn.outputText || '';
       break;
     }
 
     const resultSteps: InteractionStepInput[] = [];
     for (const call of functionCalls) {
+      emit({ type: 'status', text: friendlyToolStatus(call.name) });
       const args =
         call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
           ? (call.arguments as Record<string, unknown>)
@@ -876,10 +1130,11 @@ export async function runPhantomGuestAssistant(params: {
     }
 
     conversationSteps.push(...steps, ...resultSteps);
-    if (round === 2 && interaction.output_text?.trim()) {
-      finalReply = interaction.output_text.trim();
+    if (round === 2 && turn.outputText) {
+      finalReply = turn.outputText;
     }
   }
+  deltaRedactor.flush();
 
   // Provide helpful stage-appropriate default buttons if model didn't add any
   if (links.length === 0 && safeAuth) {
@@ -913,16 +1168,18 @@ export async function runPhantomGuestAssistant(params: {
 
   const safeReply = redactAdminPhone(
     finalReply ||
-      'Tell me what you see on the screen and I’ll guide you step-by-step through signing in, registering, or verifying your email!'
+      'Tell me what you see on screen and I’ll help you sign in, register, or verify fast.'
   );
 
-  return {
+  const response: PhantomAiChatResponse = {
     reply: safeReply,
     executedActions: [],
     links: sanitizeLinkButtons(links),
     showAdminChatButton,
     adminContextText,
   };
+  emit({ type: 'done', response });
+  return response;
 }
 
 /**
@@ -935,6 +1192,8 @@ export async function runPhantomSupportAssistant(params: {
   currentTab?: AppTabId;
   sessionManager: MultiCustomerSessionManager;
   sessionHooks: CustomerSessionHooks;
+  onEvent?: (evt: PhantomAiStreamEvent) => void;
+  shouldAbort?: () => boolean;
 }): Promise<PhantomAiChatResponse> {
   const userMessage = params.message.trim().slice(0, MAX_AI_MESSAGE_LENGTH);
   if (!userMessage) {
@@ -2028,17 +2287,43 @@ export async function runPhantomSupportAssistant(params: {
     { type: 'user_input', content: [{ type: 'text', text: promptText }] },
   ];
 
+  const emit = (evt: PhantomAiStreamEvent) => {
+    try {
+      params.onEvent?.(evt);
+    } catch {
+      // ignore disconnected stream writes
+    }
+  };
+
+  let streamedAnyChunk = false;
+  const deltaRedactor = createSafeDeltaRedactor((safeChunk) => {
+    if (!safeChunk) return;
+    streamedAnyChunk = true;
+    emit({ type: 'delta', text: safeChunk });
+  });
+
+  emit({ type: 'status', text: 'Thinking...' });
+
   let finalReply = '';
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
+    if (params.shouldAbort?.()) break;
+    let roundHadText = false;
+    const turn = await runFastInteractionTurn({
+      ai,
+      systemInstruction,
       tools: PHANTOM_AI_TOOLS,
-      input: conversationSteps as never,
-      store: false,
+      input: conversationSteps,
+      shouldAbort: params.shouldAbort,
+      onTextDelta: (chunk) => {
+        if (!roundHadText && streamedAnyChunk) {
+          deltaRedactor.push('\n\n');
+        }
+        roundHadText = true;
+        deltaRedactor.push(chunk);
+      },
     });
 
-    const steps = (interaction.steps ?? []) as Array<Record<string, unknown>>;
+    const steps = turn.steps;
     const functionCalls = steps.filter(
       (step): step is { type: 'function_call'; id: string; name: string; arguments?: Record<string, unknown> } =>
         step.type === 'function_call' &&
@@ -2047,12 +2332,13 @@ export async function runPhantomSupportAssistant(params: {
     );
 
     if (functionCalls.length === 0) {
-      finalReply = interaction.output_text?.trim() || '';
+      finalReply = turn.outputText || '';
       break;
     }
 
     const resultSteps: InteractionStepInput[] = [];
     for (const call of functionCalls) {
+      emit({ type: 'status', text: friendlyToolStatus(call.name) });
       const argsObj =
         call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
           ? (call.arguments as Record<string, unknown>)
@@ -2067,22 +2353,23 @@ export async function runPhantomSupportAssistant(params: {
     }
 
     conversationSteps.push(...steps, ...resultSteps);
-    if (round === MAX_TOOL_ROUNDS - 1 && interaction.output_text?.trim()) {
-      finalReply = interaction.output_text.trim();
+    if (round === MAX_TOOL_ROUNDS - 1 && turn.outputText) {
+      finalReply = turn.outputText;
     }
   }
+  deltaRedactor.flush();
 
   if (!finalReply) {
     finalReply =
       executedActions.length > 0
         ? `Done! ${executedActions.map((a) => a.summary).join(' · ')}`
-        : 'Sorry, I couldn’t finish that response. Please rephrase slightly or tap below to contact the real admin.';
+        : 'Sorry, I couldn’t finish that. Try again or tap below to chat the real admin.';
   }
 
   // Always redact phone number digits just in case
   const safeReply = redactAdminPhone(finalReply);
 
-  return {
+  const response: PhantomAiChatResponse = {
     reply: safeReply,
     executedActions,
     links: sanitizeLinkButtons(links),
@@ -2093,4 +2380,6 @@ export async function runPhantomSupportAssistant(params: {
     stateChanged,
     subscriptionChanged,
   };
+  emit({ type: 'done', response });
+  return response;
 }
