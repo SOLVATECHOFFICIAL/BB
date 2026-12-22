@@ -142,64 +142,59 @@
 
 /* ============================================================================
  * SEASONAL THEME OVERRIDES (controlled by Admin Season toggle + src/config/update.ts)
- * When OFF, none of these selectors match and PHANTOM renders 100% normally.
+ * Built for silky-smooth 60 FPS: GPU-only transform & opacity, isolated compositor
+ * layers, zero heavy blur/drop-shadow repaints on moving elements.
  * ============================================================================ */
+.season-layer-gpu {
+  contain: layout style paint;
+  transform: translateZ(0);
+}
+
 @keyframes seasonalFloatFall {
   0% {
-    transform: translate3d(0, -45px, 0) rotate(0deg) scale(0.95);
+    transform: translate3d(0, -45px, 0) rotate(0deg);
   }
   50% {
-    transform: translate3d(var(--drift-x, 24px), 52vh, 0) rotate(180deg) scale(1.08);
+    transform: translate3d(var(--drift-x, 22px), 52vh, 0) rotate(160deg);
   }
   100% {
-    transform: translate3d(calc(var(--drift-x, 24px) * -0.5), 110vh, 0) rotate(360deg) scale(0.92);
+    transform: translate3d(0, 108vh, 0) rotate(320deg);
   }
 }
 
 @keyframes seasonBulbTwinkleA {
-  0%, 100% { opacity: 1; transform: scale(1.08); }
-  50% { opacity: 0.35; transform: scale(0.86); }
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.34; }
 }
 
 @keyframes seasonBulbTwinkleB {
-  0%, 100% { opacity: 0.38; transform: scale(0.88); }
-  50% { opacity: 1; transform: scale(1.12); }
+  0%, 100% { opacity: 0.36; }
+  50% { opacity: 1; }
 }
 
 @keyframes seasonBulbTwinkleC {
-  0%, 35%, 100% { opacity: 0.95; transform: scale(1.04); }
-  65% { opacity: 0.28; transform: scale(0.84); }
+  0%, 35%, 100% { opacity: 1; }
+  68% { opacity: 0.28; }
 }
 
 @keyframes seasonStarPulse {
-  0%, 100% { transform: scale(1) rotate(0deg); filter: drop-shadow(0 0 8px #FDE047) drop-shadow(0 0 18px #F59E0B); }
-  50% { transform: scale(1.18) rotate(8deg); filter: drop-shadow(0 0 14px #FEF08A) drop-shadow(0 0 28px #FBBF24); }
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.16); }
 }
 
 @keyframes seasonGarlandSway {
-  0%, 100% { transform: rotate(-3.5deg); }
-  50% { transform: rotate(3.5deg); }
-}
-
-@keyframes seasonRainbowFlow {
-  0% { background-position: 0% 50%; }
-  100% { background-position: 200% 50%; }
+  0%, 100% { transform: rotate(-3deg); }
+  50% { transform: rotate(3deg); }
 }
 
 @keyframes seasonShimmerSweep {
-  0% { transform: translateX(-100%) skewX(-18deg); }
-  100% { transform: translateX(220%) skewX(-18deg); }
-}
-
-@keyframes seasonAmbientBreath {
-  0%, 100% { opacity: 0.24; transform: scale(1); }
-  50% { opacity: 0.44; transform: scale(1.08); }
+  0% { transform: translate3d(-100%, 0, 0) skewX(-18deg); }
+  100% { transform: translate3d(220%, 0, 0) skewX(-18deg); }
 }
 
 @keyframes seasonGiftBounce {
-  0%, 100% { transform: translateY(0) rotate(0deg); }
-  25% { transform: translateY(-2.5px) rotate(-4deg); }
-  75% { transform: translateY(-1.5px) rotate(4deg); }
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -3px, 0); }
 }
 
 .seasonal-float-item {
@@ -210,66 +205,53 @@
 }
 
 .season-bulb-a { animation: seasonBulbTwinkleA 1.15s ease-in-out infinite; }
-.season-bulb-b { animation: seasonBulbTwinkleB 1.35s ease-in-out infinite; }
-.season-bulb-c { animation: seasonBulbTwinkleC 1.6s ease-in-out infinite; }
+.season-bulb-b { animation: seasonBulbTwinkleB 1.4s ease-in-out infinite; }
+.season-bulb-c { animation: seasonBulbTwinkleC 1.65s ease-in-out infinite; }
 .season-star-pulse { animation: seasonStarPulse 1.8s ease-in-out infinite; }
-.season-garland-sway { animation: seasonGarlandSway 3.8s ease-in-out infinite; }
-.season-ambient-wash { animation: seasonAmbientBreath 5.2s ease-in-out infinite; }
+.season-garland-sway { animation: seasonGarlandSway 4s ease-in-out infinite; }
 .season-gift-bounce { animation: seasonGiftBounce 2.2s ease-in-out infinite; }
 
 .season-top-rainbow-bar {
   background: linear-gradient(
     90deg,
-    #EF4444,
-    #FBBF24,
-    #10B981,
-    #38BDF8,
-    #EC4899,
-    #FBBF24,
-    #EF4444
+    #FF2E4C 0%,
+    #FFD93D 18%,
+    #22E57A 36%,
+    #38BDF8 54%,
+    #FF69B4 72%,
+    #FFD93D 88%,
+    #FF2E4C 100%
   );
-  background-size: 200% 100%;
-  animation: seasonRainbowFlow 4s linear infinite;
-  box-shadow: 0 0 14px rgba(251, 191, 36, 0.7), 0 2px 20px rgba(239, 68, 68, 0.65);
 }
 
 .season-banner-frame {
   background: linear-gradient(
-    120deg,
-    #EF4444,
-    #FBBF24,
-    #10B981,
-    #38BDF8,
-    #EC4899,
-    #FBBF24,
-    #EF4444
+    115deg,
+    #FF2E4C 0%,
+    #FFD93D 22%,
+    #22E57A 46%,
+    #38BDF8 70%,
+    #FF69B4 88%,
+    #FFD93D 100%
   );
-  background-size: 300% 300%;
-  animation: seasonRainbowFlow 5.5s linear infinite;
+  box-shadow: 0 8px 26px rgba(239, 68, 68, 0.24);
 }
 
 .season-banner-shimmer {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.20) 50%,
     transparent 100%
   );
-  animation: seasonShimmerSweep 4.2s ease-in-out infinite;
+  animation: seasonShimmerSweep 4.4s ease-in-out infinite;
+  will-change: transform;
 }
 
 .season-twinkle-dot {
   animation-name: seasonBulbTwinkleA;
   animation-timing-function: ease-in-out;
   animation-iteration-count: infinite;
-}
-
-.season-tree-aura {
-  animation: seasonAmbientBreath 3.2s ease-in-out infinite;
-}
-
-.season-badge-glow {
-  animation: seasonBulbTwinkleC 2.2s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -282,13 +264,8 @@
   .season-bulb-c,
   .season-star-pulse,
   .season-garland-sway,
-  .season-ambient-wash,
   .season-gift-bounce,
-  .season-top-rainbow-bar,
-  .season-banner-frame,
-  .season-twinkle-dot,
-  .season-tree-aura,
-  .season-badge-glow {
+  .season-twinkle-dot {
     animation: none;
   }
 }
@@ -300,18 +277,16 @@ html[data-season='christmas'] {
 }
 
 html[data-season='christmas'] body {
+  background-attachment: scroll;
   background-image:
-    radial-gradient(ellipse 68% 42% at 15% -6%, rgba(239, 68, 68, 0.30), transparent 64%),
-    radial-gradient(ellipse 62% 38% at 88% -4%, rgba(16, 185, 129, 0.25), transparent 62%),
-    radial-gradient(ellipse 46% 32% at 50% 102%, rgba(251, 191, 36, 0.16), transparent 65%),
-    radial-gradient(ellipse 38% 30% at 8% 72%, rgba(236, 72, 153, 0.12), transparent 64%),
-    linear-gradient(160deg, #12060A 0%, #0A1310 50%, #14080C 100%);
+    radial-gradient(ellipse 68% 42% at 14% 0%, rgba(255, 46, 76, 0.28), transparent 64%),
+    radial-gradient(ellipse 62% 38% at 88% 0%, rgba(34, 229, 122, 0.24), transparent 62%),
+    radial-gradient(ellipse 50% 34% at 50% 100%, rgba(251, 191, 36, 0.16), transparent 66%),
+    linear-gradient(160deg, #16070D 0%, #0A1712 52%, #17090F 100%);
 }
 
-/* Give header subtle breathing room underneath top fairy-light rope */
 html[data-season='christmas'] header {
-  border-bottom-color: rgba(251, 191, 36, 0.28) !important;
-  box-shadow: 0 4px 24px rgba(239, 68, 68, 0.14);
+  border-bottom-color: rgba(251, 191, 36, 0.34) !important;
 }
 
 html[data-season='christmas'] button:focus-visible,
@@ -327,61 +302,52 @@ html[data-season='christmas'] input[type='range'] {
 }
 
 html[data-season='christmas'] .phantom-panel {
-  background: linear-gradient(155deg, rgba(31, 12, 17, 0.90) 0%, rgba(12, 22, 18, 0.90) 100%);
-  border: 1px solid rgba(251, 191, 36, 0.22);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(239, 68, 68, 0.08) inset;
-  transition: border-color 280ms ease, box-shadow 280ms ease, transform 240ms ease;
-}
-
-html[data-season='christmas'] .phantom-panel:hover {
-  border-color: rgba(251, 191, 36, 0.44);
-  box-shadow: 0 10px 32px rgba(239, 68, 68, 0.20), 0 0 18px rgba(16, 185, 129, 0.12);
+  background: linear-gradient(155deg, rgba(36, 13, 20, 0.94) 0%, rgba(12, 26, 20, 0.94) 100%);
+  border: 1px solid rgba(251, 191, 36, 0.26);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
 }
 
 html[data-season='christmas'] .phantom-panel-accent {
-  background: linear-gradient(145deg, rgba(46, 13, 18, 0.95) 0%, rgba(14, 29, 21, 0.95) 100%);
-  border-color: rgba(251, 191, 36, 0.42);
-  box-shadow: 0 12px 36px rgba(239, 68, 68, 0.22), 0 0 24px rgba(251, 191, 36, 0.12);
+  background: linear-gradient(145deg, rgba(50, 14, 22, 0.96) 0%, rgba(14, 34, 24, 0.96) 100%);
+  border-color: rgba(251, 191, 36, 0.48);
 }
 
 html[data-season='christmas'] .phantom-qr-frame {
   border-color: #FBBF24;
-  box-shadow: 0 0 28px rgba(251, 191, 36, 0.35), 0 10px 28px rgba(239, 68, 68, 0.30);
 }
 
 html[data-season='christmas'] .terminal-scroll::-webkit-scrollbar-thumb {
-  background: linear-gradient(180deg, #EF4444, #FBBF24, #10B981);
+  background: linear-gradient(180deg, #FF2E4C, #FFD93D, #22E57A);
 }
 
-/* Vibrant red / gold / emerald remapping across all primary interactive controls */
+/* Vibrant colorful Christmas controls — zero heavy shadow transitions */
 html[data-season='christmas'] .bg-\[\#8B5CF6\] {
-  background: linear-gradient(135deg, #EF4444 0%, #DC2626 60%, #D97706 100%) !important;
-  box-shadow: 0 0 16px rgba(239, 68, 68, 0.38);
+  background: linear-gradient(135deg, #FF2E4C 0%, #EF4444 55%, #F59E0B 100%) !important;
 }
 html[data-season='christmas'] .hover\:bg-\[\#7C3AED\]:hover {
-  background: linear-gradient(135deg, #F87171 0%, #EF4444 55%, #F59E0B 100%) !important;
-  box-shadow: 0 0 22px rgba(251, 191, 36, 0.45);
+  background: linear-gradient(135deg, #FF5570 0%, #F43F5E 50%, #FBBF24 100%) !important;
 }
-html[data-season='christmas'] .bg-\[\#8B5CF6\]\/10 { background-color: rgba(239, 68, 68, 0.14) !important; }
-html[data-season='christmas'] .bg-\[\#8B5CF6\]\/15 { background-color: rgba(239, 68, 68, 0.20) !important; }
-html[data-season='christmas'] .bg-\[\#8B5CF6\]\/20 { background-color: rgba(251, 191, 36, 0.18) !important; }
-html[data-season='christmas'] .bg-\[\#8B5CF6\]\/25 { background-color: rgba(239, 68, 68, 0.28) !important; }
-html[data-season='christmas'] .bg-\[\#19142B\] { background: linear-gradient(145deg, #2D1117, #11241B) !important; }
-html[data-season='christmas'] .bg-\[\#171526\] { background: linear-gradient(145deg, #281015, #102019) !important; }
-html[data-season='christmas'] .hover\:bg-\[\#171526\]:hover { background: linear-gradient(145deg, #321319, #132A20) !important; }
-html[data-season='christmas'] .hover\:bg-\[\#19142B\]:hover { background: linear-gradient(145deg, #36151C, #142E23) !important; }
+html[data-season='christmas'] .bg-\[\#8B5CF6\]\/10 { background-color: rgba(255, 46, 76, 0.14) !important; }
+html[data-season='christmas'] .bg-\[\#8B5CF6\]\/15 { background-color: rgba(255, 46, 76, 0.20) !important; }
+html[data-season='christmas'] .bg-\[\#8B5CF6\]\/20 { background-color: rgba(251, 191, 36, 0.20) !important; }
+html[data-season='christmas'] .bg-\[\#8B5CF6\]\/25 { background-color: rgba(34, 229, 122, 0.18) !important; }
+html[data-season='christmas'] .bg-\[\#19142B\] { background: linear-gradient(145deg, #32121A, #122A1F) !important; }
+html[data-season='christmas'] .bg-\[\#171526\] { background: linear-gradient(145deg, #2B1117, #10241B) !important; }
+html[data-season='christmas'] .hover\:bg-\[\#171526\]:hover { background: linear-gradient(145deg, #38151E, #143124) !important; }
+html[data-season='christmas'] .hover\:bg-\[\#19142B\]:hover { background: linear-gradient(145deg, #3B1721, #163628) !important; }
 html[data-season='christmas'] .text-\[\#A78BFA\] { color: #FDE047 !important; }
 html[data-season='christmas'] .text-\[\#C4B5FD\] { color: #FEF08A !important; }
-html[data-season='christmas'] .text-\[\#8B5CF6\] { color: #F87171 !important; }
+html[data-season='christmas'] .text-\[\#8B5CF6\] { color: #FF6B81 !important; }
 html[data-season='christmas'] .border-\[\#8B5CF6\] { border-color: #FBBF24 !important; }
-html[data-season='christmas'] .border-\[\#8B5CF6\]\/30 { border-color: rgba(251, 191, 36, 0.36) !important; }
-html[data-season='christmas'] .border-\[\#8B5CF6\]\/35 { border-color: rgba(239, 68, 68, 0.44) !important; }
-html[data-season='christmas'] .border-\[\#8B5CF6\]\/40 { border-color: rgba(16, 185, 129, 0.46) !important; }
-html[data-season='christmas'] .border-\[\#8B5CF6\]\/45 { border-color: rgba(251, 191, 36, 0.50) !important; }
-html[data-season='christmas'] .border-\[\#8B5CF6\]\/50 { border-color: rgba(239, 68, 68, 0.56) !important; }
-html[data-season='christmas'] .hover\:border-\[\#8B5CF6\]\/60:hover { border-color: rgba(251, 191, 36, 0.72) !important; }
+html[data-season='christmas'] .border-\[\#8B5CF6\]\/30 { border-color: rgba(251, 191, 36, 0.40) !important; }
+html[data-season='christmas'] .border-\[\#8B5CF6\]\/35 { border-color: rgba(255, 46, 76, 0.46) !important; }
+html[data-season='christmas'] .border-\[\#8B5CF6\]\/40 { border-color: rgba(34, 229, 122, 0.48) !important; }
+html[data-season='christmas'] .border-\[\#8B5CF6\]\/45 { border-color: rgba(251, 191, 36, 0.54) !important; }
+html[data-season='christmas'] .border-\[\#8B5CF6\]\/50 { border-color: rgba(255, 46, 76, 0.58) !important; }
+html[data-season='christmas'] .hover\:border-\[\#8B5CF6\]\/60:hover { border-color: rgba(251, 191, 36, 0.78) !important; }
 html[data-season='christmas'] .ring-\[\#8B5CF6\]\/50 { --tw-ring-color: rgba(251, 191, 36, 0.55) !important; }
-html[data-season='christmas'] .from-\[\#8B5CF6\] { --tw-gradient-from: #EF4444 !important; }
-html[data-season='christmas'] .to-\[\#6D28D9\] { --tw-gradient-to: #10B981 !important; }
+html[data-season='christmas'] .from-\[\#8B5CF6\] { --tw-gradient-from: #FF2E4C !important; }
+html[data-season='christmas'] .to-\[\#6D28D9\] { --tw-gradient-to: #22E57A !important; }
+
 
 

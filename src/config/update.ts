@@ -122,12 +122,12 @@ export const ACTIVE_SEASON_UPDATE: SeasonUpdateConfig = {
       '#FF69B4', // Candy Magenta
       '#FFF3C4', // Warm Fairy White
     ],
-    ropeBulbCount: 28,
+    ropeBulbCount: 24,
     showTrees: true,
     showHangingGarlands: true,
     showParticles: true,
-    floatingCount: 38,
-    twinkleStarCount: 22,
+    floatingCount: 20,
+    twinkleStarCount: 14,
   },
 };
 

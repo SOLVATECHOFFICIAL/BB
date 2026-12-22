@@ -81,6 +81,9 @@ test('Christmas seasonal update enables blinking light rope, glowing trees, hang
   assert.match(overlaySrc, /HangingCornerGarland/);
   assert.match(cssSrc, /seasonBulbTwinkleA/);
   assert.match(cssSrc, /seasonStarPulse/);
-  assert.match(cssSrc, /seasonRainbowFlow/);
+  assert.match(cssSrc, /\.season-layer-gpu/);
+  assert.match(cssSrc, /contain:\s*layout style paint/);
+  assert.match(cssSrc, /seasonShimmerSweep/);
+  assert.doesNotMatch(cssSrc, /seasonRainbowFlow|seasonAmbientBreath/);
 });
 
