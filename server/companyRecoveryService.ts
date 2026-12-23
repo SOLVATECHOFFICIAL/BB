@@ -17,6 +17,7 @@ import {
   type RecoveryUserItem,
 } from '../src/utils/companyRecovery.ts';
 import { sanitizeTemplateLinkKey } from '../src/utils/adminMessageTemplates.ts';
+import type { CompanyQueueContext } from '../src/utils/connectingQueue.ts';
 import {
   isMongoAppStateConfigured,
   mongoGetBotConfigDocStrict,
@@ -487,8 +488,35 @@ function cleanPhoneDigits(raw: string): string {
 function classifyCustomerWithWorker(
   customer: CompanyCustomerRecord,
   worker: CompanyWorkerSummary | undefined,
-  nowMs: number
+  nowMs: number,
+  queueContext?: CompanyQueueContext
 ) {
+  let queueState: 'active' | 'connected' | 'needs_attention' | 'logged_out' | null = null;
+  let queueReason: string | null = null;
+  if (queueContext) {
+    const workerExplicitlyDown = Boolean(
+      worker &&
+        !worker.socketLive &&
+        (worker.status === 'error' ||
+          worker.status === 'disconnected' ||
+          worker.failureCategory === 'auth_revoked')
+    );
+    if (
+      worker?.socketLive ||
+      worker?.status === 'connected' ||
+      (!workerExplicitlyDown && queueContext.connectedUids.has(customer.uid))
+    ) {
+      queueState = 'connected';
+    } else if (queueContext.loggedOutByUid.has(customer.uid)) {
+      queueState = 'logged_out';
+      queueReason = queueContext.loggedOutByUid.get(customer.uid) ?? null;
+    } else if (queueContext.needsAttentionByUid.has(customer.uid)) {
+      queueState = 'needs_attention';
+      queueReason = queueContext.needsAttentionByUid.get(customer.uid) ?? null;
+    } else if (queueContext.activeUids.has(customer.uid)) {
+      queueState = 'active';
+    }
+  }
   return classifyRecoveryCandidate({
     uid: customer.uid,
     role: customer.role,
@@ -508,6 +536,8 @@ function classifyCustomerWithWorker(
     retryAttempts: worker?.retryAttempts ?? 0,
     lastError: worker?.disconnectReason ?? null,
     lastConnectedAt: worker?.lastRecoveryAt ?? worker?.lastMessageProcessedAt ?? null,
+    queueState,
+    queueReason,
     nowMs,
   });
 }
@@ -522,7 +552,8 @@ function reconcileState(
   state: StoredHubState,
   customers: CompanyCustomerRecord[],
   workersByUid: Map<string, CompanyWorkerSummary>,
-  nowMs: number
+  nowMs: number,
+  queueContext?: CompanyQueueContext
 ): {
   changed: boolean;
   classifiedByUid: Map<string, { customer: CompanyCustomerRecord; result: NonNullable<ReturnType<typeof classifyRecoveryCandidate>> }>;
@@ -536,15 +567,17 @@ function reconcileState(
 
   for (const customer of customers) {
     const worker = workersByUid.get(customer.uid);
-    const result = classifyCustomerWithWorker(customer, worker, nowMs);
+    const result = classifyCustomerWithWorker(customer, worker, nowMs, queueContext);
     const existing = state.tracking[customer.uid];
 
     if (!result) {
-      // User is healthy/connected/renewed OR suspended/admin.
-      if (existing && !existing.resolvedAt && existing.reminderCount > 0) {
+      // User is solved/healthy/connected/renewed, actively connecting in queue, OR suspended/admin.
+      if (existing && !existing.resolvedAt) {
         existing.resolvedAt = nowIso;
         existing.updatedAt = nowIso;
-        state.recoveredTotal += 1;
+        if (existing.reminderCount > 0 && !queueContext?.activeUids.has(customer.uid)) {
+          state.recoveredTotal += 1;
+        }
         changed = true;
       }
       continue;
@@ -616,12 +649,19 @@ export async function getCompanyHubSnapshot(params: {
   workers: CompanyWorkerSummary[];
   adminBotConnected: boolean;
   siteUrl?: string | null;
+  queueContext?: CompanyQueueContext;
   nowMs?: number;
 }): Promise<CompanyHubSnapshot> {
   const nowMs = params.nowMs ?? Date.now();
   const state = await ensureLoaded();
   const workersByUid = new Map(params.workers.map((w) => [w.uid, w]));
-  const { changed, classifiedByUid } = reconcileState(state, params.customers, workersByUid, nowMs);
+  const { changed, classifiedByUid } = reconcileState(
+    state,
+    params.customers,
+    workersByUid,
+    nowMs,
+    params.queueContext
+  );
   if (changed) {
     schedulePersist(state);
   }
@@ -911,6 +951,7 @@ export async function dispatchCompanyRecoveryMessages(params: {
   sendTextMessage: ((phoneDigits: string, text: string) => Promise<void>) | null;
   queueIfOffline?: boolean;
   forceResend?: boolean;
+  queueContext?: CompanyQueueContext;
 }): Promise<{
   sent: number;
   queued: number;
@@ -922,7 +963,13 @@ export async function dispatchCompanyRecoveryMessages(params: {
   const nowMs = Date.now();
   const state = await ensureLoaded();
   const workersByUid = new Map(params.workers.map((w) => [w.uid, w]));
-  const { classifiedByUid } = reconcileState(state, params.customers, workersByUid, nowMs);
+  const { classifiedByUid } = reconcileState(
+    state,
+    params.customers,
+    workersByUid,
+    nowMs,
+    params.queueContext
+  );
 
   const targetUids = params.fromPendingQueue
     ? Array.from(new Set(state.pendingQueue.map((q) => q.uid)))
@@ -1083,6 +1130,7 @@ export async function runCompanyAutoSendTick(params: {
   siteUrl?: string | null;
   sendTextMessage: ((phoneDigits: string, text: string) => Promise<void>) | null;
   delayMs?: number;
+  queueContext?: CompanyQueueContext;
 }): Promise<{ sent: number; queued: number }> {
   if (autoTickInFlight || params.customers.length === 0) {
     return { sent: 0, queued: 0 };
@@ -1096,7 +1144,13 @@ export async function runCompanyAutoSendTick(params: {
     const state = await ensureLoaded();
     const hasAnyAuto = RECOVERY_GROUPS.some((m) => state.rules[m.id]?.autoSend);
     const workersByUid = new Map(params.workers.map((w) => [w.uid, w]));
-    const { changed, classifiedByUid } = reconcileState(state, params.customers, workersByUid, nowMs);
+    const { changed, classifiedByUid } = reconcileState(
+      state,
+      params.customers,
+      workersByUid,
+      nowMs,
+      params.queueContext
+    );
 
     if (!hasAnyAuto) {
       if (changed) schedulePersist(state);

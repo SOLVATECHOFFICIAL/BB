@@ -3,6 +3,8 @@ import {
   classifyUserForConnectingQueue,
   computeConnectingCounts,
   computeProcessedCount,
+  getAttemptTimeoutMsForPass,
+  type CompanyQueueContext,
   type ConnectingCandidateInput,
   type ConnectingQueueSnapshot,
   type ConnectingQueueUser,
@@ -18,14 +20,15 @@ export const CONNECTING_QUEUE_DOC_ID = 'connecting_queue:current';
 const DEFAULT_CONCURRENCY = 3;
 const MAX_ALLOWED_CONCURRENCY = 25;
 const DEFAULT_STAGGER_MS = 2500;
-const DEFAULT_MAX_ATTEMPTS_PER_PASS = 3;
+const DEFAULT_MAX_PASSES = 3;
+const DEFAULT_MAX_ATTEMPTS_PER_PASS = 2;
 const DEFAULT_BETWEEN_USERS_MS = 800;
-const DEFAULT_BETWEEN_RETRIES_MS = 2500;
-const DEFAULT_MAX_PASS_COOLDOWN_MS = 60_000;
+const DEFAULT_BETWEEN_RETRIES_MS = 3000;
 
 export type ReconnectOneOutcome =
   | { status: 'connected' }
   | { status: 'logged_out'; reason?: string }
+  | { status: 'needs_attention'; reason?: string }
   | { status: 'retry'; reason?: string; skipRetriesInPass?: boolean };
 
 export type PrioritizeUserResult =
@@ -34,14 +37,24 @@ export type PrioritizeUserResult =
   | { action: 'prioritized'; position: number; queueStatus: CustomerQueueStatus }
   | { action: 'not_in_queue' };
 
+export interface ReconnectOneContext {
+  passNumber: number;
+  timeoutMs: number;
+  isCancelled: () => boolean;
+}
+
 export interface ConnectingQueueDeps {
   loadCandidates: () => Promise<ConnectingCandidateInput[]>;
-  reconnectOne: (uid: string) => Promise<ReconnectOneOutcome>;
+  reconnectOne: (uid: string, ctx?: ReconnectOneContext) => Promise<ReconnectOneOutcome>;
   notifyLoggedOut?: (uid: string, reason: string) => Promise<void>;
+  notifyNeedsAttention?: (uid: string, reason: string) => Promise<void>;
   /** Maximum concurrent handshakes (default 3; clamped 1..25). */
   concurrency?: number;
   /** Minimum delay between launching consecutive handshake slots (default 2500ms). */
   staggerMs?: number;
+  /** Maximum automatic passes before stopping (default 3 — never loops forever). */
+  maxPasses?: number;
+  /** Attempts per user inside each pass (default 2). */
   maxAttemptsPerPass?: number;
   betweenUsersMs?: number;
   betweenRetriesMs?: number;
@@ -54,6 +67,12 @@ export function resolveConnectingQueueConcurrency(raw?: number | string | null):
   return Math.max(1, Math.min(MAX_ALLOWED_CONCURRENCY, Math.floor(num)));
 }
 
+function defaultPassCooldownMs(nextPassNumber: number): number {
+  // Pass 2 waits 45s; Pass 3 (final) waits 120s
+  if (nextPassNumber <= 2) return 45_000;
+  return 120_000;
+}
+
 export class ConnectingQueueService {
   private deps: ConnectingQueueDeps;
   private snapshot: ConnectingQueueSnapshot | null = null;
@@ -63,6 +82,7 @@ export class ConnectingQueueService {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private sleepTimers = new Set<ReturnType<typeof setTimeout>>();
   private cooldownResolve: (() => void) | null = null;
+  private cancelledUidsForPairing = new Set<string>();
   private lastLaunchAtMs = 0;
   private loadedFromMongo = false;
 
@@ -76,6 +96,10 @@ export class ConnectingQueueService {
     );
   }
 
+  public getMaxPasses(): number {
+    return Math.max(1, this.deps.maxPasses ?? DEFAULT_MAX_PASSES);
+  }
+
   public async getSnapshot(): Promise<ConnectingQueueSnapshot> {
     if (!this.snapshot && !this.loadedFromMongo) {
       this.loadedFromMongo = true;
@@ -87,6 +111,7 @@ export class ConnectingQueueService {
         runId: 'idle',
         phase: 'idle',
         passNumber: 0,
+        maxPasses: this.getMaxPasses(),
         maxAttemptsPerPass: this.deps.maxAttemptsPerPass ?? DEFAULT_MAX_ATTEMPTS_PER_PASS,
         concurrency: this.getConcurrency(),
         startedAt: nowIso,
@@ -109,6 +134,46 @@ export class ConnectingQueueService {
   }
 
   /**
+   * Synchronizes Connecting Queue state directly into Company Recovery Hub so:
+   * - Solved/connected users are NEVER listed as problems or messaged.
+   * - Users still actively being tried in Passes 1..3 are held back cleanly (no false alarms).
+   * - Users who genuinely failed all 3 passes (needs_attention) or logged out appear with real errors.
+   */
+  public getCompanyQueueContext(): CompanyQueueContext {
+    const ctx: CompanyQueueContext = {
+      activeUids: new Set<string>(),
+      connectedUids: new Set<string>(),
+      needsAttentionByUid: new Map<string, string>(),
+      loggedOutByUid: new Map<string, string>(),
+    };
+    const snap = this.snapshot;
+    if (!snap) return ctx;
+    const isQueueActive =
+      this.running &&
+      (snap.phase === 'eliminating' ||
+        snap.phase === 'connecting' ||
+        snap.phase === 'cooling_down');
+    for (const u of snap.users) {
+      if (u.status === 'connected') {
+        ctx.connectedUids.add(u.uid);
+      } else if (u.status === 'logged_out') {
+        ctx.loggedOutByUid.set(u.uid, u.lastError || 'Logged out on WhatsApp');
+      } else if (u.status === 'needs_attention') {
+        ctx.needsAttentionByUid.set(
+          u.uid,
+          u.lastError || 'Could not reconnect automatically after 3 passes'
+        );
+      } else if (
+        isQueueActive &&
+        (u.status === 'waiting' || u.status === 'connecting' || u.status === 'paused')
+      ) {
+        ctx.activeUids.add(u.uid);
+      }
+    }
+    return ctx;
+  }
+
+  /**
    * Lightweight status for a single authenticated customer — never leaks other users' data.
    */
   public getUserStatus(uid: string): CustomerQueueStatus {
@@ -124,6 +189,8 @@ export class ConnectingQueueService {
       return {
         queueActive: false,
         phase: 'idle',
+        passNumber: 0,
+        maxPasses: this.getMaxPasses(),
         status: null,
         position: null,
         waitingTotal: 0,
@@ -137,10 +204,13 @@ export class ConnectingQueueService {
     }
     const waitingUsers = snap.users.filter((u) => u.status === 'waiting');
     const user = snap.users.find((u) => u.uid === uid) ?? null;
-    const idx = user && user.status === 'waiting' ? waitingUsers.findIndex((u) => u.uid === uid) : -1;
+    const idx =
+      user && user.status === 'waiting' ? waitingUsers.findIndex((u) => u.uid === uid) : -1;
     return {
       queueActive,
       phase: snap.phase,
+      passNumber: snap.passNumber,
+      maxPasses: snap.maxPasses ?? this.getMaxPasses(),
       status: user?.status ?? null,
       position: idx >= 0 ? idx + 1 : null,
       waitingTotal: waitingUsers.length,
@@ -151,6 +221,50 @@ export class ConnectingQueueService {
       lastError: user?.lastError ?? null,
       nextPassAt: snap.nextPassAt ?? null,
     };
+  }
+
+  /**
+   * Removes a user from the connecting queue when they start requesting a fresh
+   * pairing code or QR, so the old queue never fights or interrupts their new link.
+   */
+  public cancelUserForFreshPairing(uid: string): void {
+    this.cancelledUidsForPairing.add(uid);
+    const snap = this.snapshot;
+    if (!snap) return;
+    const idx = snap.users.findIndex((u) => u.uid === uid);
+    if (idx < 0) return;
+    const u = snap.users[idx];
+    if (u.status === 'connected') return;
+    snap.users.splice(idx, 1);
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    snap.currentUid = snap.activeUids[0] ?? null;
+    snap.totalUsers = snap.users.length;
+    this.refreshCounters();
+    this.schedulePersist();
+  }
+
+  /**
+   * Marks a user as solved/connected immediately (e.g. after pairing a new code or
+   * manual reconnect) so both the Connecting tab and Company Hub update instantly.
+   */
+  public markUserConnected(uid: string): void {
+    this.cancelledUidsForPairing.delete(uid);
+    const snap = this.snapshot;
+    if (!snap) return;
+    const u = snap.users.find((item) => item.uid === uid);
+    if (!u || u.status === 'connected') return;
+    const nowIso = new Date().toISOString();
+    u.status = 'connected';
+    u.connectedAt = nowIso;
+    u.lastError = null;
+    u.priority = false;
+    u.priorityRequestedAt = null;
+    u.providerMismatch = null;
+    u.updatedAt = nowIso;
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    snap.currentUid = snap.activeUids[0] ?? null;
+    this.refreshCounters();
+    this.schedulePersist();
   }
 
   /**
@@ -177,12 +291,12 @@ export class ConnectingQueueService {
       user.status === 'eliminated_no_license' ||
       user.status === 'eliminated_suspended' ||
       user.status === 'eliminated_never_linked' ||
-      user.status === 'logged_out'
+      user.status === 'logged_out' ||
+      user.status === 'needs_attention'
     ) {
       return { action: 'not_in_queue' };
     }
 
-    // Move to the very front of the queue and clear paused retry counter
     user.status = 'waiting';
     user.priority = true;
     user.priorityRequestedAt = new Date().toISOString();
@@ -193,7 +307,6 @@ export class ConnectingQueueService {
     this.refreshCounters();
     this.schedulePersist();
 
-    // If queue is currently cooling down between passes, wake it immediately!
     if (this.cooldownResolve) {
       const wake = this.cooldownResolve;
       this.cooldownResolve = null;
@@ -267,17 +380,16 @@ export class ConnectingQueueService {
     const isCancelled = () => this.stopped || this.runToken !== token;
     const concurrency = this.getConcurrency();
     const staggerMs = Math.max(0, this.deps.staggerMs ?? DEFAULT_STAGGER_MS);
+    const maxPasses = this.getMaxPasses();
     const maxAttempts = Math.max(
       1,
       this.deps.maxAttemptsPerPass ?? DEFAULT_MAX_ATTEMPTS_PER_PASS
     );
     const betweenUsersMs = Math.max(0, this.deps.betweenUsersMs ?? DEFAULT_BETWEEN_USERS_MS);
     const betweenRetriesMs = Math.max(0, this.deps.betweenRetriesMs ?? DEFAULT_BETWEEN_RETRIES_MS);
-    const getCooldownMs =
-      this.deps.passCooldownMs ??
-      ((nextPass) =>
-        Math.min(DEFAULT_MAX_PASS_COOLDOWN_MS, Math.max(15_000, (nextPass - 1) * 15_000)));
+    const getCooldownMs = this.deps.passCooldownMs ?? defaultPassCooldownMs;
 
+    this.cancelledUidsForPairing.clear();
     const nowIso = new Date().toISOString();
     const runId = `conn_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     this.lastLaunchAtMs = 0;
@@ -285,6 +397,7 @@ export class ConnectingQueueService {
       runId,
       phase: 'eliminating',
       passNumber: 1,
+      maxPasses,
       maxAttemptsPerPass: maxAttempts,
       concurrency,
       startedAt: nowIso,
@@ -300,7 +413,6 @@ export class ConnectingQueueService {
     };
     await this.persistNow();
 
-    // 1. Load all users from cache/MongoDB/storage scan & run FAST elimination phase
     let candidates: ConnectingCandidateInput[] = [];
     try {
       candidates = await this.deps.loadCandidates();
@@ -333,13 +445,13 @@ export class ConnectingQueueService {
         updatedAt: nowIso,
         connectedAt: status === 'connected' ? nowIso : null,
         notifiedLoggedOut: false,
+        notifiedNeedsAttention: false,
         priority: false,
         priorityRequestedAt: null,
         providerMismatch,
       });
     }
 
-    // Prioritize most recently active accounts so active groups come back first
     const lastActiveByUid = new Map<string, number>();
     for (const c of candidates) {
       if (c?.uid && typeof c.lastActiveAtMs === 'number' && Number.isFinite(c.lastActiveAtMs)) {
@@ -360,7 +472,6 @@ export class ConnectingQueueService {
     this.snapshot.totalUsers = users.length;
     this.refreshCounters();
 
-    // Notify users already detected as logged out during discovery
     for (const u of users) {
       if (isCancelled()) return;
       if (u.status === 'logged_out' && !u.notifiedLoggedOut && this.deps.notifyLoggedOut) {
@@ -377,7 +488,19 @@ export class ConnectingQueueService {
     this.snapshot.phase = 'connecting';
     await this.persistNow();
 
-    // Helper: pick the next waiting user (priority website visitors ALWAYS go first)
+    const markNeedsAttention = (user: ConnectingQueueUser, reason: string) => {
+      const doneAt = new Date().toISOString();
+      user.status = 'needs_attention';
+      user.priority = false;
+      user.priorityRequestedAt = null;
+      user.lastError = reason;
+      user.updatedAt = doneAt;
+      if (!user.notifiedNeedsAttention && this.deps.notifyNeedsAttention) {
+        user.notifiedNeedsAttention = true;
+        void this.deps.notifyNeedsAttention(user.uid, reason).catch(() => undefined);
+      }
+    };
+
     const claimNextWaitingUser = (): ConnectingQueueUser | null => {
       if (!this.snapshot) return null;
       const waiting = this.snapshot.users.filter((u) => u.status === 'waiting');
@@ -405,11 +528,16 @@ export class ConnectingQueueService {
       return next;
     };
 
-    // Helper: process one user completely across up to maxAttempts inside a single pool slot
     const processOneUser = async (user: ConnectingQueueUser): Promise<void> => {
+      const currentPass = this.snapshot?.passNumber ?? 1;
+      const attemptTimeoutMs = getAttemptTimeoutMsForPass(currentPass);
+      const userCancelled = () =>
+        isCancelled() ||
+        this.cancelledUidsForPairing.has(user.uid) ||
+        user.status === 'connected';
       let resolved = false;
       try {
-        while (!isCancelled() && user.attemptsInPass < maxAttempts) {
+        while (!userCancelled() && user.attemptsInPass < maxAttempts) {
           user.attemptsInPass += 1;
           user.totalAttempts += 1;
           user.updatedAt = new Date().toISOString();
@@ -417,14 +545,18 @@ export class ConnectingQueueService {
 
           let outcome: ReconnectOneOutcome;
           try {
-            outcome = await this.deps.reconnectOne(user.uid);
+            outcome = await this.deps.reconnectOne(user.uid, {
+              passNumber: currentPass,
+              timeoutMs: attemptTimeoutMs,
+              isCancelled: userCancelled,
+            });
           } catch (err) {
             outcome = {
               status: 'retry',
               reason: err instanceof Error ? err.message : 'Connection error',
             };
           }
-          if (isCancelled()) return;
+          if (userCancelled()) return;
 
           if (outcome.status === 'connected') {
             const doneAt = new Date().toISOString();
@@ -433,6 +565,7 @@ export class ConnectingQueueService {
             user.lastError = null;
             user.priority = false;
             user.priorityRequestedAt = null;
+            user.providerMismatch = null;
             user.updatedAt = doneAt;
             resolved = true;
             break;
@@ -457,9 +590,21 @@ export class ConnectingQueueService {
             break;
           }
 
+          if (outcome.status === 'needs_attention') {
+            markNeedsAttention(
+              user,
+              outcome.reason ||
+                'We could not reconnect your bot automatically. Open Pair to reconnect or link a new code.'
+            );
+            resolved = true;
+            break;
+          }
+
           user.lastError = outcome.reason || 'Temporary connection error';
           user.updatedAt = new Date().toISOString();
           if (outcome.skipRetriesInPass) {
+            markNeedsAttention(user, user.lastError);
+            resolved = true;
             break;
           }
           if (user.attemptsInPass < maxAttempts && betweenRetriesMs > 0) {
@@ -468,12 +613,21 @@ export class ConnectingQueueService {
           }
         }
 
-        if (isCancelled()) return;
+        if (userCancelled()) return;
         if (!resolved) {
-          user.status = 'paused';
-          user.priority = false;
-          user.priorityRequestedAt = null;
-          user.updatedAt = new Date().toISOString();
+          if (currentPass >= maxPasses) {
+            // Hard stop after final pass (Pass 3) — zero infinite retries!
+            markNeedsAttention(
+              user,
+              user.lastError ||
+                `Could not reconnect after ${maxPasses} passes. Try reconnecting or link a new code in Pair.`
+            );
+          } else {
+            user.status = 'paused';
+            user.priority = false;
+            user.priorityRequestedAt = null;
+            user.updatedAt = new Date().toISOString();
+          }
         }
       } finally {
         if (this.snapshot) {
@@ -488,7 +642,6 @@ export class ConnectingQueueService {
       }
     };
 
-    // 2. Gentle staggered sliding-window pool across Pass 1, Pass 2, Pass 3...
     let staggerQueue: Promise<void> = Promise.resolve();
     const waitForStagger = async (): Promise<void> => {
       if (staggerMs <= 0) return;
@@ -506,6 +659,7 @@ export class ConnectingQueueService {
       await next;
     };
 
+    // Finite pass loop (maxPasses = 3): Pass 1 (75s) -> Pass 2 (120s) -> Pass 3 (120s) -> STOP!
     while (!isCancelled()) {
       const hasWaiting = this.snapshot.users.some((u) => u.status === 'waiting');
       if (hasWaiting) {
@@ -518,7 +672,7 @@ export class ConnectingQueueService {
                 const nextUser = claimNextWaitingUser();
                 if (!nextUser) return;
                 await waitForStagger();
-                if (isCancelled()) return;
+                if (isCancelled() || this.cancelledUidsForPairing.has(nextUser.uid)) continue;
                 await processOneUser(nextUser);
               }
             })()
@@ -529,16 +683,12 @@ export class ConnectingQueueService {
 
       if (isCancelled()) return;
 
-      // If a website visitor prioritized themselves while the last slot was wrapping up, loop right away!
       if (this.snapshot.users.some((u) => u.status === 'waiting')) {
         continue;
       }
 
-      // Check if any licensed, non-suspended, linked users are paused waiting for retry
-      // Do NOT keep retrying permanent provider mismatches endlessly if nothing else is paused — still let admin see them clearly.
       const pausedUsers = this.snapshot.users.filter((u) => u.status === 'paused');
-      const retryablePaused = pausedUsers.filter((u) => !u.providerMismatch);
-      if (retryablePaused.length === 0) {
+      if (pausedUsers.length === 0) {
         this.snapshot.phase = 'completed';
         this.snapshot.currentUid = null;
         this.snapshot.activeUids = [];
@@ -549,9 +699,27 @@ export class ConnectingQueueService {
         return;
       }
 
-      // Prepare next pass for retryable paused users (can be woken early by prioritizeUser!)
+      // If we somehow reached maxPasses with paused users remaining, finalize them cleanly.
+      if (this.snapshot.passNumber >= maxPasses) {
+        for (const u of pausedUsers) {
+          markNeedsAttention(
+            u,
+            u.lastError ||
+              `Could not reconnect after ${maxPasses} passes. Try reconnecting or link a new code in Pair.`
+          );
+        }
+        this.snapshot.phase = 'completed';
+        this.snapshot.currentUid = null;
+        this.snapshot.activeUids = [];
+        this.snapshot.nextPassAt = null;
+        this.snapshot.finishedAt = new Date().toISOString();
+        this.refreshCounters();
+        await this.persistNow();
+        return;
+      }
+
       const nextPass = this.snapshot.passNumber + 1;
-      const cooldownMs = getCooldownMs(nextPass);
+      const cooldownMs = Math.max(0, getCooldownMs(nextPass));
       this.snapshot.phase = 'cooling_down';
       this.snapshot.currentUid = null;
       this.snapshot.activeUids = [];
@@ -564,9 +732,8 @@ export class ConnectingQueueService {
       }
       if (isCancelled()) return;
 
-      // Re-queue paused retryable users if nobody already jumped in as waiting
-      for (const u of retryablePaused) {
-        if (u.status === 'paused') {
+      for (const u of pausedUsers) {
+        if (u.status === 'paused' && !this.cancelledUidsForPairing.has(u.uid)) {
           u.status = 'waiting';
           u.attemptsInPass = 0;
           u.updatedAt = new Date().toISOString();
@@ -590,7 +757,12 @@ export class ConnectingQueueService {
   private cloneSnapshot(s: ConnectingQueueSnapshot): ConnectingQueueSnapshot {
     return {
       ...s,
-      activeUids: Array.isArray(s.activeUids) ? [...s.activeUids] : s.currentUid ? [s.currentUid] : [],
+      maxPasses: s.maxPasses ?? this.getMaxPasses(),
+      activeUids: Array.isArray(s.activeUids)
+        ? [...s.activeUids]
+        : s.currentUid
+          ? [s.currentUid]
+          : [],
       concurrency: s.concurrency ?? this.getConcurrency(),
       counts: { ...s.counts },
       users: s.users.map((u) => ({ ...u })),
@@ -631,6 +803,7 @@ export class ConnectingQueueService {
         const parsed = doc as unknown as ConnectingQueueSnapshot;
         this.snapshot = {
           ...parsed,
+          maxPasses: parsed.maxPasses ?? this.getMaxPasses(),
           concurrency: parsed.concurrency ?? this.getConcurrency(),
           activeUids: Array.isArray(parsed.activeUids)
             ? parsed.activeUids

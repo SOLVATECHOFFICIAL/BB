@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Loader2,
   PauseCircle,
@@ -29,6 +30,7 @@ type FilterKey =
   | 'active_queue'
   | 'connected'
   | 'paused'
+  | 'needs_attention'
   | 'logged_out'
   | 'eliminated_no_license'
   | 'eliminated_suspended'
@@ -84,6 +86,12 @@ function statusMeta(status: ConnectingEntryStatus): {
         label: 'Paused · Will retry',
         color: 'text-amber-300 bg-amber-500/12 border-amber-500/25',
         dot: 'bg-amber-400',
+      };
+    case 'needs_attention':
+      return {
+        label: 'Needs attention · Stopped',
+        color: 'text-rose-300 bg-rose-500/15 border-rose-500/35',
+        dot: 'bg-rose-400',
       };
     case 'logged_out':
       return {
@@ -192,11 +200,12 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
       connecting: 0,
       waiting: 1,
       paused: 2,
-      logged_out: 3,
-      connected: 4,
-      eliminated_suspended: 5,
-      eliminated_no_license: 6,
-      eliminated_never_linked: 7,
+      needs_attention: 3,
+      logged_out: 4,
+      connected: 5,
+      eliminated_suspended: 6,
+      eliminated_no_license: 7,
+      eliminated_never_linked: 8,
     };
     return [...list].sort((a, b) => priority[a.status] - priority[b.status]);
   }, [data, filter]);
@@ -206,15 +215,17 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
   const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
 
   const concurrency = data?.concurrency ?? 3;
+  const maxPasses = data?.maxPasses ?? 3;
+  const passTimeoutText = (data?.passNumber ?? 1) <= 1 ? '75s wait' : '2m wait';
   const phaseLabel =
     data?.phase === 'eliminating'
       ? 'Checking licenses & eliminating inactive accounts…'
       : data?.phase === 'connecting'
-      ? `Connecting up to ${concurrency} at a time · Pass ${data.passNumber}`
+      ? `Connecting up to ${concurrency} at a time · Pass ${data.passNumber} of ${maxPasses} (${passTimeoutText})`
       : data?.phase === 'cooling_down'
-      ? `Waiting briefly before retry Pass ${data.passNumber + 1}`
+      ? `Waiting briefly before retry Pass ${data.passNumber + 1} of ${maxPasses}`
       : data?.phase === 'completed'
-      ? 'All eligible users processed'
+      ? 'Queue finished — zero background retries running'
       : 'Waiting to start';
 
   const counts = data?.counts ?? {
@@ -222,6 +233,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
     waiting: 0,
     connecting: 0,
     paused: 0,
+    needsAttention: 0,
     loggedOut: 0,
     eliminatedNoLicense: 0,
     eliminatedSuspended: 0,
@@ -354,6 +366,13 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
             activeClass: 'border-amber-500/60 bg-amber-500/10',
           },
           {
+            key: 'needs_attention' as FilterKey,
+            label: 'Needs Attention',
+            count: counts.needsAttention,
+            icon: <AlertTriangle className="w-4 h-4 text-rose-400" />,
+            activeClass: 'border-rose-500/60 bg-rose-500/12',
+          },
+          {
             key: 'logged_out' as FilterKey,
             label: 'Logged Out (WhatsApp)',
             count: counts.loggedOut,
@@ -457,6 +476,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                     </p>
                     {user.lastError &&
                       (user.status === 'paused' ||
+                        user.status === 'needs_attention' ||
                         user.status === 'logged_out' ||
                         user.status === 'waiting' ||
                         user.status === 'connecting') && (

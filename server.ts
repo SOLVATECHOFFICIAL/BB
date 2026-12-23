@@ -1753,6 +1753,7 @@ async function bootstrap() {
         workers: workersOverview.workers,
         adminBotConnected: connected,
         siteUrl: resolvePublicSiteUrl(req),
+        queueContext: connectingQueue.getCompanyQueueContext(),
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json(snapshot);
@@ -1815,6 +1816,7 @@ async function bootstrap() {
         siteUrl: resolvePublicSiteUrl(req),
         sendTextMessage,
         queueIfOffline,
+        queueContext: connectingQueue.getCompanyQueueContext(),
       });
       res.json(result);
     } catch (err) {
@@ -2240,7 +2242,11 @@ async function bootstrap() {
       const uid = req.authUser!.uid;
       const existing = sessionManager.getExistingWorker(uid);
       if (existing) {
-        res.json(await enrichStatusSnapshot(uid, existing.getSnapshot()));
+        const snap = existing.getSnapshot();
+        if (snap.socketLive || snap.status === 'connected') {
+          connectingQueue.markUserConnected(uid);
+        }
+        res.json(await enrichStatusSnapshot(uid, snap));
         return;
       }
       const suspended = await isAccountSuspended(uid);
@@ -2293,6 +2299,7 @@ async function bootstrap() {
         res.status(freshCheck.status).json({ code: freshCheck.code, error: freshCheck.error });
         return;
       }
+      connectingQueue.cancelUserForFreshPairing(req.authUser!.uid);
       const baileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid, {
         skipCloudRestore: true,
       });
@@ -2363,6 +2370,7 @@ async function bootstrap() {
         }
       }
 
+      connectingQueue.cancelUserForFreshPairing(req.authUser!.uid);
       const pairingPhone = permanent.phoneNumberNormalized.replace(/^\+2340([789]\d{9})$/, '+234$1');
       const baileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid, {
         skipCloudRestore: true,
@@ -2476,6 +2484,9 @@ async function bootstrap() {
       }
 
       const state = await sessionManager.reconnectWithR2Restore(uid);
+      if (state.socketLive || state.status === 'connected') {
+        connectingQueue.markUserConnected(uid);
+      }
       res.json(state);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reconnect WhatsApp session.', 'RECONNECT_FAILED');
@@ -3902,9 +3913,11 @@ async function bootstrap() {
   const connectingQueue = new ConnectingQueueService({
     concurrency: resolveConnectingQueueConcurrency(process.env.CONNECTING_QUEUE_CONCURRENCY),
     staggerMs: 2500,
-    maxAttemptsPerPass: 3,
+    maxPasses: 3,
+    maxAttemptsPerPass: 2,
     betweenUsersMs: 800,
     betweenRetriesMs: 3000,
+    passCooldownMs: (nextPass) => (nextPass <= 2 ? 45_000 : 120_000),
     loadCandidates: async () => {
       const currentProvider = sessionBackups.getProviderKind();
       const [customers, metaList, storageScan] = await Promise.all([
@@ -3966,7 +3979,9 @@ async function bootstrap() {
         };
       });
     },
-    reconnectOne: async (uid: string) => {
+    reconnectOne: async (uid: string, ctx) => {
+      const waitTimeoutMs = Math.max(60_000, ctx?.timeoutMs ?? 75_000);
+      const maxPolls = Math.max(1, Math.ceil(waitTimeoutMs / 1500));
       const existingBefore = sessionManager.getExistingWorker(uid);
       let alreadyConnecting = false;
       if (existingBefore) {
@@ -4014,11 +4029,10 @@ async function bootstrap() {
         }
       }
 
-      // Wait up to 60s (40 × 1.5s) matching Baileys' connectTimeoutMs: 60000
-      // NEVER tear down an active connecting handshake mid-flight!
+      // Pass 1 waits up to 75s; Pass 2 & Pass 3 wait up to 120s (2 minutes) without killing live handshakes.
       let nonConnectingStreak = 0;
-      for (let i = 0; i < 40; i += 1) {
-        if (shuttingDown) return { status: 'retry', reason: 'Server restarting' };
+      for (let i = 0; i < maxPolls; i += 1) {
+        if (shuttingDown || ctx?.isCancelled()) return { status: 'retry', reason: 'Cancelled' };
         const worker = sessionManager.getExistingWorker(uid);
         if (worker) {
           const snap = worker.getSnapshot();
@@ -4049,13 +4063,14 @@ async function bootstrap() {
         await new Promise((r) => setTimeout(r, 1500));
       }
 
+      const secs = Math.round(waitTimeoutMs / 1000);
       const finalSnap = sessionManager.getExistingWorker(uid)?.getSnapshot();
       const finalReason =
         (finalSnap?.lastError && finalSnap.lastError.trim()) ||
         (finalSnap?.disconnectReason && finalSnap.disconnectReason.trim()) ||
         (finalSnap?.status === 'connecting'
-          ? 'Handshake still pending after 60s (WhatsApp slow to respond)'
-          : `Timed out after 60s (status: ${finalSnap?.status ?? 'unknown'})`);
+          ? `Handshake still pending after ${secs}s (WhatsApp slow to respond)`
+          : `Timed out after ${secs}s (status: ${finalSnap?.status ?? 'unknown'})`);
       return { status: 'retry', reason: finalReason };
     },
     notifyLoggedOut: async (uid: string, reason: string) => {
@@ -4065,6 +4080,18 @@ async function bootstrap() {
         type: 'whatsapp_disconnected',
         title: 'WhatsApp Disconnected',
         message: reason,
+        severity: 'important',
+        linkTab: 'pair',
+        persistInApp: true,
+      });
+    },
+    notifyNeedsAttention: async (uid: string, reason: string) => {
+      await createNotification({
+        recipientUid: uid,
+        recipientRole: 'customer',
+        type: 'whatsapp_disconnected',
+        title: 'Reconnect Needs Your Attention',
+        message: `We tried reconnecting your bot automatically and could not finish (${reason.slice(0, 180)}). Open Pair to try again or link a new code.`,
         severity: 'important',
         linkTab: 'pair',
         persistInApp: true,
@@ -4113,6 +4140,7 @@ async function bootstrap() {
           workers: workersOverview.workers,
           siteUrl: resolvePublicSiteUrl(),
           sendTextMessage: sendFn,
+          queueContext: connectingQueue.getCompanyQueueContext(),
         });
       } catch {
         // Non-fatal background check

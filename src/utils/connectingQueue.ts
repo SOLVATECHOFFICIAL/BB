@@ -3,6 +3,7 @@ export type ConnectingEntryStatus =
   | 'connecting'
   | 'connected'
   | 'paused'
+  | 'needs_attention'
   | 'logged_out'
   | 'eliminated_no_license'
   | 'eliminated_suspended'
@@ -27,6 +28,8 @@ export interface ConnectingQueueUser {
   updatedAt: string;
   connectedAt: string | null;
   notifiedLoggedOut: boolean;
+  /** True once a single polite "couldn't reconnect automatically" notification was sent. */
+  notifiedNeedsAttention?: boolean;
   /** True when user actively tapped "Reconnect now" on the website and jumped to the front. */
   priority?: boolean;
   /** Timestamp used to order priority users ahead of standard queue entries. */
@@ -40,6 +43,7 @@ export interface ConnectingQueueCounts {
   waiting: number;
   connecting: number;
   paused: number;
+  needsAttention: number;
   loggedOut: number;
   eliminatedNoLicense: number;
   eliminatedSuspended: number;
@@ -50,6 +54,7 @@ export interface ConnectingQueueSnapshot {
   runId: string;
   phase: ConnectingQueuePhase;
   passNumber: number;
+  maxPasses: number;
   maxAttemptsPerPass: number;
   concurrency: number;
   startedAt: string;
@@ -67,6 +72,8 @@ export interface ConnectingQueueSnapshot {
 export interface CustomerQueueStatus {
   queueActive: boolean;
   phase: ConnectingQueuePhase;
+  passNumber: number;
+  maxPasses: number;
   status: ConnectingEntryStatus | null;
   /** 1-based position among users currently waiting to connect, or null if not waiting. */
   position: number | null;
@@ -99,6 +106,26 @@ export interface ConnectingCandidateInput {
   lastActiveAtMs?: number | null;
 }
 
+export interface CompanyQueueContext {
+  /** Users currently being handled inside an active 3-pass queue run (do NOT alarm or message yet). */
+  activeUids: Set<string>;
+  /** Users marked connected in the latest queue run (solved!). */
+  connectedUids: Set<string>;
+  /** Users stopped permanently after 3 passes or non-retryable backup error. */
+  needsAttentionByUid: Map<string, string>;
+  /** Users confirmed logged out on WhatsApp during discovery or reconnect. */
+  loggedOutByUid: Map<string, string>;
+}
+
+/**
+ * Default tiered per-attempt timeout:
+ * - Pass 1: 75s (fast clean pass, slightly above WhatsApp's 60s connect timeout)
+ * - Pass 2+: 120s (patient 2-minute window for stubborn slow accounts)
+ */
+export function getAttemptTimeoutMsForPass(passNumber: number): number {
+  return passNumber <= 1 ? 75_000 : 120_000;
+}
+
 export function isCandidateLicenseActive(
   c: ConnectingCandidateInput,
   nowMs = Date.now()
@@ -119,15 +146,6 @@ export function isCandidateLicenseActive(
   return false;
 }
 
-/**
- * Deterministic fast elimination order:
- * 1. Suspended -> eliminated_suspended
- * 2. Already connected -> connected
- * 3. No active license -> eliminated_no_license
- * 4. Never linked WhatsApp before -> eliminated_never_linked
- * 5. Logged out / revoked on WhatsApp -> logged_out
- * 6. Eligible linked user -> waiting
- */
 export function classifyUserForConnectingQueue(
   c: ConnectingCandidateInput,
   nowMs = Date.now()
@@ -156,6 +174,7 @@ export function computeConnectingCounts(users: ConnectingQueueUser[]): Connectin
     waiting: 0,
     connecting: 0,
     paused: 0,
+    needsAttention: 0,
     loggedOut: 0,
     eliminatedNoLicense: 0,
     eliminatedSuspended: 0,
@@ -174,6 +193,9 @@ export function computeConnectingCounts(users: ConnectingQueueUser[]): Connectin
         break;
       case 'paused':
         counts.paused += 1;
+        break;
+      case 'needs_attention':
+        counts.needsAttention += 1;
         break;
       case 'logged_out':
         counts.loggedOut += 1;
@@ -195,6 +217,7 @@ export function computeConnectingCounts(users: ConnectingQueueUser[]): Connectin
 export function computeProcessedCount(counts: ConnectingQueueCounts): number {
   return (
     counts.connected +
+    counts.needsAttention +
     counts.loggedOut +
     counts.eliminatedNoLicense +
     counts.eliminatedSuspended +

@@ -191,6 +191,9 @@ export interface RecoveryClassificationInput {
   retryAttempts?: number;
   lastError?: string | null;
   lastConnectedAt?: string | null;
+  /** Optional Connecting Queue state so solved/connecting users never appear as Company problems. */
+  queueState?: 'active' | 'connected' | 'needs_attention' | 'logged_out' | null;
+  queueReason?: string | null;
   nowMs?: number;
 }
 
@@ -281,27 +284,36 @@ export function classifyRecoveryCandidate(
 
   const isActiveAccess =
     subStatus === 'active' || subStatus === 'trial_active' || Boolean(input.isLifetime);
-  const isConnected = Boolean(input.socketLive || input.workerStatus === 'connected');
+  const isConnected = Boolean(
+    input.socketLive || input.workerStatus === 'connected' || input.queueState === 'connected'
+  );
   if (isConnected) return null;
 
   // Priority 5: Genuine WhatsApp unlink (401 logout / removedFromPhone / sessionRevoked)
   if (
     input.sessionRevoked ||
     input.removedFromPhone ||
-    input.failureCategory === 'auth_revoked'
+    input.failureCategory === 'auth_revoked' ||
+    input.queueState === 'logged_out'
   ) {
     const startedIso = input.lastConnectedAt || input.createdAt || new Date(nowMs).toISOString();
     return {
       groupId: 'whatsapp_unlinked',
       incidentKey: 'whatsapp_unlinked:active',
       incidentStartedAt: startedIso,
-      reasonDetail: input.lastError || 'Unlinked from WhatsApp Linked Devices',
+      reasonDetail: input.queueReason || input.lastError || 'Unlinked from WhatsApp Linked Devices',
     };
   }
 
-  // Priority 6: Reconnect failed / stuck / missing or unreadable backup
+  // While the 3-pass reconnect queue is still actively handling this user, hold off on alarming/messaging them.
+  if (isActiveAccess && input.queueState === 'active') {
+    return null;
+  }
+
+  // Priority 6: Reconnect failed / stuck / missing or unreadable backup (or stopped after all 3 passes)
   const retries = input.retryAttempts ?? 0;
   const isFailedState =
+    input.queueState === 'needs_attention' ||
     input.failureCategory === 'backup_unavailable' ||
     input.failureCategory === 'forbidden' ||
     input.workerStatus === 'error' ||
@@ -313,6 +325,7 @@ export function classifyRecoveryCandidate(
       incidentKey: 'reconnect_failed:active',
       incidentStartedAt: startedIso,
       reasonDetail:
+        input.queueReason ||
         input.lastError ||
         (input.failureCategory === 'backup_unavailable'
           ? 'Saved session backup unavailable'

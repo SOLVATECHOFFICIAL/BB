@@ -3367,9 +3367,7 @@ export default function App() {
                     {customerQueueStatus.status === 'connecting'
                       ? 'Connecting your bot now… please wait a moment.'
                       : customerQueueStatus.status === 'paused'
-                        ? customerQueueStatus.lastError
-                          ? `Waiting to retry your bot: ${customerQueueStatus.lastError}`
-                          : 'Waiting briefly before retrying your bot automatically.'
+                        ? `Waiting briefly before retrying your bot (Pass ${customerQueueStatus.passNumber || 1} of ${customerQueueStatus.maxPasses || 3})…`
                         : customerQueueStatus.priority
                           ? `You're prioritized (#${customerQueueStatus.position ?? 1} in line) — connecting your bot next.`
                           : `Server just restarted — we're reconnecting bots automatically. You're #${customerQueueStatus.position ?? '?'} in line.`}
@@ -3385,6 +3383,49 @@ export default function App() {
                     Reconnect now
                   </button>
                 )}
+              </div>
+            )}
+
+          {serverOnline &&
+            !whatsappState.socketLive &&
+            activeTab !== 'admin' &&
+            activeTab !== 'pair' &&
+            (customerQueueStatus?.status === 'needs_attention' ||
+              customerQueueStatus?.status === 'logged_out') && (
+              <div
+                role="alert"
+                data-testid="global-reconnect-stopped-banner"
+                className="mb-4 rounded-xl bg-amber-500/10 border border-amber-500/35 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-100 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+                  <span>
+                    {customerQueueStatus.status === 'logged_out'
+                      ? 'WhatsApp unlinked this device from your phone. Open Pair to link a new code.'
+                      : customerQueueStatus.lastError
+                        ? `We couldn't reconnect your bot automatically: ${customerQueueStatus.lastError}`
+                        : "We couldn't reconnect your bot automatically. Try again or pair a new code."}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {customerQueueStatus.status === 'needs_attention' && (
+                    <button
+                      type="button"
+                      disabled={whatsappBusy}
+                      onClick={() => void handleReconnectWhatsApp()}
+                      className="min-h-[34px] px-3 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 text-xs font-semibold text-amber-100 transition-colors cursor-pointer"
+                    >
+                      Try Reconnect
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleNavigateTab('pair')}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors cursor-pointer"
+                  >
+                    Pair New Code
+                  </button>
+                </div>
               </div>
             )}
 

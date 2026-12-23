@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyUserForConnectingQueue,
+  getAttemptTimeoutMsForPass,
   type ConnectingCandidateInput,
 } from './connectingQueue';
+import { classifyRecoveryCandidate } from './companyRecovery';
 import {
   CONNECTING_QUEUE_DOC_ID,
   ConnectingQueueService,
@@ -39,6 +41,12 @@ test('resolveConnectingQueueConcurrency defaults safely to 3 and clamps bounds',
   assert.equal(resolveConnectingQueueConcurrency('99'), 25);
 });
 
+test('getAttemptTimeoutMsForPass uses 75s on Pass 1 and 120s on Passes 2+', () => {
+  assert.equal(getAttemptTimeoutMsForPass(1), 75_000);
+  assert.equal(getAttemptTimeoutMsForPass(2), 120_000);
+  assert.equal(getAttemptTimeoutMsForPass(3), 120_000);
+});
+
 test('classifyUserForConnectingQueue eliminates suspended, unlicensed, and never-linked users first', () => {
   const now = Date.parse('2026-12-23T12:00:00.000Z');
   const future = '2027-01-23T12:00:00.000Z';
@@ -64,6 +72,38 @@ test('classifyUserForConnectingQueue eliminates suspended, unlicensed, and never
   assert.equal(classifyUserForConnectingQueue(make({}), now), 'waiting');
 });
 
+test('Company Recovery Hub excludes solved and actively-connecting users and includes needs_attention/logged_out', () => {
+  const future = '2027-01-23T12:00:00.000Z';
+  const base = {
+    uid: 'cust-1',
+    accountStatus: 'active',
+    subscriptionStatus: 'active',
+    expiresAt: future,
+    hasSavedSession: true,
+    socketLive: false,
+    workerStatus: 'disconnected',
+  };
+
+  assert.equal(classifyRecoveryCandidate({ ...base, queueState: 'connected' }), null);
+  assert.equal(classifyRecoveryCandidate({ ...base, queueState: 'active' }), null);
+
+  const failed = classifyRecoveryCandidate({
+    ...base,
+    queueState: 'needs_attention',
+    queueReason: 'Timed out after 120s',
+  });
+  assert.equal(failed?.groupId, 'reconnect_failed');
+  assert.equal(failed?.reasonDetail, 'Timed out after 120s');
+
+  const unlinked = classifyRecoveryCandidate({
+    ...base,
+    queueState: 'logged_out',
+    queueReason: 'Unlinked from phone',
+  });
+  assert.equal(unlinked?.groupId, 'whatsapp_unlinked');
+  assert.equal(unlinked?.reasonDetail, 'Unlinked from phone');
+});
+
 test('ConnectingQueueService respects concurrency=1, pauses after 5 attempts, retries on Pass 2, notifies logged-out once, and persists to MongoDB', async () => {
   const mongoStore = setupMemoryMongo();
 
@@ -78,6 +118,7 @@ test('ConnectingQueueService respects concurrency=1, pauses after 5 attempts, re
     const svc = new ConnectingQueueService({
       concurrency: 1,
       staggerMs: 0,
+      maxPasses: 3,
       maxAttemptsPerPass: 5,
       betweenUsersMs: 0,
       betweenRetriesMs: 0,
@@ -126,6 +167,7 @@ test('ConnectingQueueService respects concurrency=1, pauses after 5 attempts, re
       waiting: 0,
       connecting: 0,
       paused: 0,
+      needsAttention: 0,
       loggedOut: 1,
       eliminatedNoLicense: 1,
       eliminatedSuspended: 1,
@@ -153,7 +195,69 @@ test('ConnectingQueueService respects concurrency=1, pauses after 5 attempts, re
   }
 });
 
-test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website visitors, protects active handshakes, and skips retries on provider mismatch', async () => {
+test('ConnectingQueueService runs 3 passes (75s/120s/120s), stops permanently as needs_attention, notifies once, and cancels on fresh pairing', async () => {
+  setupMemoryMongo();
+
+  try {
+    const future = new Date(Date.now() + 86_400_000).toISOString();
+    const timeoutsSeen: number[] = [];
+    const notifiedAttention: string[] = [];
+
+    const svc = new ConnectingQueueService({
+      concurrency: 3,
+      staggerMs: 0,
+      maxPasses: 3,
+      maxAttemptsPerPass: 1,
+      betweenUsersMs: 0,
+      betweenRetriesMs: 0,
+      passCooldownMs: () => 0,
+      loadCandidates: async () => [
+        { uid: 'stuck', fullName: 'Stuck Bot', subscriptionStatus: 'active', expiresAt: future, hasSavedSession: true },
+        { uid: 'pair-me', fullName: 'Repairing', subscriptionStatus: 'active', expiresAt: future, hasSavedSession: true },
+      ],
+      reconnectOne: async (uid, ctx) => {
+        if (uid === 'stuck') {
+          timeoutsSeen.push(ctx?.timeoutMs ?? 0);
+          return { status: 'retry', reason: `Slow handshake pass ${ctx?.passNumber}` };
+        }
+        // User starts requesting a fresh pairing code mid-Pass-1
+        svc.cancelUserForFreshPairing('pair-me');
+        return { status: 'retry', reason: 'Cancelled' };
+      },
+      notifyNeedsAttention: async (uid) => {
+        notifiedAttention.push(uid);
+      },
+    });
+
+    const snap = await svc.runToCompletion();
+
+    // Pass 1 = 75s, Pass 2 = 120s, Pass 3 = 120s -> STOPPED!
+    assert.deepEqual(timeoutsSeen, [75_000, 120_000, 120_000]);
+    assert.equal(snap.phase, 'completed');
+    assert.equal(snap.passNumber, 3);
+    assert.equal(snap.counts.needsAttention, 1);
+    assert.equal(snap.counts.paused, 0);
+    assert.deepEqual(notifiedAttention, ['stuck']);
+
+    // pair-me was cleanly removed so queue never fights fresh pairing
+    assert.equal(snap.users.some((u) => u.uid === 'pair-me'), false);
+
+    // Company queue context exposes stuck under needsAttentionByUid
+    const companyCtx = svc.getCompanyQueueContext();
+    assert.equal(companyCtx.needsAttentionByUid.has('stuck'), true);
+    assert.equal(companyCtx.activeUids.size, 0);
+
+    // Once user reconnects manually, markUserConnected flips them to solved for Company too
+    svc.markUserConnected('stuck');
+    const solvedCtx = svc.getCompanyQueueContext();
+    assert.equal(solvedCtx.connectedUids.has('stuck'), true);
+    assert.equal(solvedCtx.needsAttentionByUid.has('stuck'), false);
+  } finally {
+    setMongoAppStateAdapterForTests(null);
+  }
+});
+
+test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website visitors, protects active handshakes, and marks provider mismatch needs_attention immediately', async () => {
   setupMemoryMongo();
 
   try {
@@ -171,7 +275,8 @@ test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website 
     const svc = new ConnectingQueueService({
       concurrency: 3,
       staggerMs: 0,
-      maxAttemptsPerPass: 3,
+      maxPasses: 3,
+      maxAttemptsPerPass: 2,
       betweenUsersMs: 0,
       betweenRetriesMs: 0,
       passCooldownMs: () => 0,
@@ -209,14 +314,11 @@ test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website 
     const completion = svc.runToCompletion();
     await firstThreeStarted;
 
-    // 3 slots actively running in parallel (never more than 3)
     assert.equal(maxConcurrent, 3);
     assert.deepEqual(startedOrder.slice(0, 3), ['u1', 'u2', 'u3']);
 
-    // Trying to bump an already-connecting user must NEVER tear down their handshake
     assert.deepEqual(svc.prioritizeUser('u1'), { action: 'already_connecting' });
 
-    // Waiting user status reports exact position, then tapping Reconnect jumps them straight to #1
     assert.equal(svc.getUserStatus('vip').position, 2);
     const bump = svc.prioritizeUser('vip');
     assert.equal(bump.action, 'prioritized');
@@ -225,7 +327,6 @@ test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website 
       assert.equal(bump.queueStatus.priority, true);
     }
 
-    // Release the first three slots so the prioritized VIP runs ahead of u4
     for (const r of resolvers.values()) r();
     const snap = await completion;
 
@@ -234,7 +335,7 @@ test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website 
     assert.equal(providerAttempts, 1);
     assert.equal(snap.phase, 'completed');
     assert.equal(snap.counts.connected, 5);
-    assert.equal(snap.counts.paused, 1);
+    assert.equal(snap.counts.needsAttention, 1);
     const mismatchRow = snap.users.find((u) => u.uid === 'mismatch');
     assert.match(mismatchRow?.lastError ?? '', /R2/);
   } finally {
