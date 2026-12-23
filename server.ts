@@ -1941,6 +1941,9 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/reconnect', async (req, res) => {
     try {
+      if (req.body && req.body.manual === true) {
+        sessionManager.markManualReconnectRequested(req.authUser!.uid);
+      }
       const state = await sessionManager.reconnectWithR2Restore(req.authUser!.uid);
       res.json(state);
     } catch (err) {

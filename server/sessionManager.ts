@@ -135,6 +135,11 @@ export class MultiCustomerSessionManager {
   private static readonly METADATA_TIMEOUT_MS = 6_000;
   private static readonly RESTORE_TIMEOUT_MS = 15_000;
   private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 2 * 60_000;
+  private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
+  // Notify at most once per server boot/update per user (or when user explicitly taps Reconnect)
+  private readonly announcedConnectUids = new Set<string>();
+  private readonly pendingManualConnectNotify = new Set<string>();
+  private readonly lastRevokedNotifyAtMs = new Map<string, number>();
 
   private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -597,26 +602,32 @@ export class MultiCustomerSessionManager {
                 });
               });
             }
-            // Important disconnect event: persist in notification centre AND push to user devices
-            const detail =
-              typeof reason === 'string' && reason.trim()
-                ? reason.trim().slice(0, 220)
-                : 'Your WhatsApp session was unlinked from Linked Devices. Open Pair to reconnect.';
-            void createNotification({
-              recipientUid: safeUid,
-              recipientRole: 'customer',
-              type: 'whatsapp_disconnected',
-              title: 'WhatsApp Disconnected',
-              message: detail,
-              severity: 'important',
-              linkTab: 'pair',
-              persistInApp: true,
-            }).catch(() => undefined);
+            // Important disconnect event: persist in notification centre AND push to user devices (deduped 30m)
+            const lastRevokedAt = this.lastRevokedNotifyAtMs.get(safeUid) ?? 0;
+            const nowRevokeMs = Date.now();
+            if (nowRevokeMs - lastRevokedAt >= MultiCustomerSessionManager.REVOKED_NOTIFY_COOLDOWN_MS) {
+              this.lastRevokedNotifyAtMs.set(safeUid, nowRevokeMs);
+              const detail =
+                typeof reason === 'string' && reason.trim()
+                  ? reason.trim().slice(0, 220)
+                  : 'Your WhatsApp session was unlinked from Linked Devices. Open Pair to reconnect.';
+              void createNotification({
+                recipientUid: safeUid,
+                recipientRole: 'customer',
+                type: 'whatsapp_disconnected',
+                title: 'WhatsApp Disconnected',
+                message: detail,
+                severity: 'important',
+                linkTab: 'pair',
+                persistInApp: true,
+              }).catch(() => undefined);
+            }
           },
           onConnected: () => {
             this.reconnectionQueue.markSuccess(safeUid);
             this.cachedRevokedUids.delete(safeUid);
             this.cachedDiscoveredUids.add(safeUid);
+            this.lastRevokedNotifyAtMs.delete(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
               if (
@@ -637,15 +648,21 @@ export class MultiCustomerSessionManager {
                   });
               }
             }
-            // Background connection event: push alert only, do not clutter notification centre
-            void sendPushOnlyToUser({
-              uid: safeUid,
-              type: 'whatsapp_connected',
-              title: 'WhatsApp Connected',
-              message: 'Your PHANTOM WhatsApp session is online.',
-              severity: 'info',
-              linkTab: 'pair',
-            }).catch(() => undefined);
+            // Only send a push alert ONCE per server update/restart OR when user manually tapped Reconnect.
+            // Routine background reconnects & socket blips stay completely silent (zero spam!).
+            const isManual = this.pendingManualConnectNotify.delete(safeUid);
+            const isFirstAfterBoot = !this.announcedConnectUids.has(safeUid);
+            if (isManual || isFirstAfterBoot) {
+              this.announcedConnectUids.add(safeUid);
+              void sendPushOnlyToUser({
+                uid: safeUid,
+                type: 'whatsapp_connected',
+                title: 'WhatsApp Connected',
+                message: 'Your PHANTOM WhatsApp session is online.',
+                severity: 'info',
+                linkTab: 'pair',
+              }).catch(() => undefined);
+            }
           },
           onExpiredPause: () => {
             this.reconnectionQueue.remove(safeUid);
@@ -1019,6 +1036,14 @@ export class MultiCustomerSessionManager {
    * (e.g., after a Railway redeploy or restart). Never restores revoked sessions
    * and never deletes valid R2 backups on temporary disconnect.
    */
+  public markManualReconnectRequested(uid: string): void {
+    try {
+      this.pendingManualConnectNotify.add(assertValidUid(uid));
+    } catch {
+      // Ignore invalid uid
+    }
+  }
+
   public async reconnectWithR2Restore(uid: string): Promise<WhatsAppStateSnapshot> {
     const safeUid = assertValidUid(uid);
 

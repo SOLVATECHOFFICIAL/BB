@@ -829,7 +829,9 @@ export default function App() {
     let unsubscribe: (() => void) | null = null;
     void subscribeForegroundPush((payload) => {
       if (disposed) return;
-      void fetchNotifications();
+      if (payload.data?.type !== 'whatsapp_connected') {
+        void fetchNotifications();
+      }
       const title = payload.notification?.title || payload.data?.title;
       const body =
         payload.notification?.body || payload.data?.body || payload.data?.message;
@@ -1612,7 +1614,15 @@ export default function App() {
         }
       }
 
-      const res = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' }, 20_000);
+      const res = await fetchWithTimeout(
+        '/api/whatsapp/reconnect',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ manual: true }),
+        },
+        20_000
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         // One fallback attempt via browser vault if reconnect reported missing session
