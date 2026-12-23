@@ -116,6 +116,7 @@ import {
 } from './server/paymentOrdersService.ts';
 import {
   createGlobalNotification,
+  createNotification,
   dismissNotification,
   getNotificationPreferences,
   getPushDeliveryStats,
@@ -135,6 +136,7 @@ import {
   MultiCustomerSessionManager,
   WorkerManagerError,
 } from './server/sessionManager.ts';
+import { ConnectingQueueService } from './server/connectingQueueService.ts';
 import {
   SessionStorageHttpError,
   getSessionBackupService,
@@ -2095,12 +2097,38 @@ async function bootstrap() {
     res.json(getAdminSyncVersion());
   });
 
+  app.get('/api/admin/connecting-status', async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const snapshot = await connectingQueue.getSnapshot();
+      res.json({ ...snapshot, running: connectingQueue.isRunning() });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load connecting queue status.', 'CONNECTING_STATUS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/connecting-queue/restart', async (_req, res) => {
+    try {
+      connectingQueue.start({ force: true });
+      const snapshot = await connectingQueue.getSnapshot();
+      res.json({ started: true, ...snapshot, running: connectingQueue.isRunning() });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to restart connecting queue.', 'CONNECTING_RESTART_ERROR');
+    }
+  });
+
   app.post('/api/admin/sessions/reconnect-now', async (_req, res) => {
     try {
-      const result = await sessionManager.forceReconnectAllSavedSessions(canAutoReconnectUidRef, {
-        getExtraCandidateUids: getKnownActiveSubscriptionUids,
+      connectingQueue.start({ force: true });
+      const snapshot = await connectingQueue.getSnapshot();
+      res.json({
+        checked: snapshot.totalUsers,
+        reconnected: snapshot.counts.connected,
+        skipped: 0,
+        dropped: 0,
+        discovered: snapshot.totalUsers,
+        queuedSequentially: true,
       });
-      res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reconnect saved sessions.', 'RECONNECT_ALL_ERROR');
     }
@@ -3783,9 +3811,97 @@ async function bootstrap() {
   };
   canAutoReconnectUidRef = canAutoReconnectUid;
 
-  const reconnectOptions = {
-    getExtraCandidateUids: getKnownActiveSubscriptionUids,
-  };
+  const connectingQueue = new ConnectingQueueService({
+    loadCandidates: async () => {
+      const [customers, metaList] = await Promise.all([
+        getCompanyCustomers(false).catch(() => [] as CompanyCustomerRecord[]),
+        sessionBackups.listAllSessionMetadata().catch(() => []),
+      ]);
+      const workersOverview = sessionManager.getAdminWorkersOverview();
+      const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
+      const metaByUid = new Map(metaList.map((m) => [m.uid, m]));
+      return customers.map((c) => {
+        const w = workerByUid.get(c.uid);
+        const meta = metaByUid.get(c.uid);
+        const metaRevoked = meta ? isSessionEffectivelyRevoked(meta) : false;
+        const metaHasBackup = Boolean(
+          meta && ((meta.backupVersion ?? 0) > 0 || meta.latestObjectKey || meta.objectKey)
+        );
+        return {
+          uid: c.uid,
+          fullName: c.fullName,
+          email: c.email,
+          phoneNumberNormalized: c.phoneNumberNormalized,
+          role: c.role,
+          accountStatus: c.accountStatus,
+          subscriptionStatus: c.subscriptionStatus,
+          isLifetime: c.isLifetime,
+          expiresAt: c.expiresAt,
+          trialExpiresAt: c.trialExpiresAt,
+          hasSavedSession: Boolean(c.hasSavedSession || w?.hasSavedSession || metaHasBackup),
+          sessionRevoked: Boolean(c.sessionRevoked || metaRevoked),
+          isAlreadyConnected: Boolean(w?.socketLive || w?.status === 'connected'),
+        };
+      });
+    },
+    reconnectOne: async (uid: string) => {
+      const existingBefore = sessionManager.getExistingWorker(uid);
+      if (existingBefore) {
+        const snapBefore = existingBefore.getSnapshot();
+        if (snapBefore.socketLive || snapBefore.status === 'connected') {
+          return { status: 'connected' };
+        }
+        if (snapBefore.removedFromPhone && snapBefore.failureCategory === 'auth_revoked') {
+          return {
+            status: 'logged_out',
+            reason: snapBefore.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
+          };
+        }
+      }
+      try {
+        await sessionManager.reconnectWithR2Restore(uid);
+      } catch (err) {
+        if (err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED') {
+          return { status: 'logged_out', reason: err.message };
+        }
+        return {
+          status: 'retry',
+          reason: err instanceof Error ? err.message : 'Reconnect failed',
+        };
+      }
+      // Wait up to 18s (polling every 1.5s) to confirm real socket connection before advancing to next user
+      for (let i = 0; i < 12; i += 1) {
+        if (shuttingDown) return { status: 'retry', reason: 'Server restarting' };
+        const worker = sessionManager.getExistingWorker(uid);
+        if (worker) {
+          const snap = worker.getSnapshot();
+          if (snap.socketLive || snap.status === 'connected') {
+            return { status: 'connected' };
+          }
+          if (snap.removedFromPhone && snap.failureCategory === 'auth_revoked') {
+            return {
+              status: 'logged_out',
+              reason: snap.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
+            };
+          }
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      return { status: 'retry', reason: 'Timed out waiting for WhatsApp connection' };
+    },
+    notifyLoggedOut: async (uid: string, reason: string) => {
+      await createNotification({
+        recipientUid: uid,
+        recipientRole: 'customer',
+        type: 'whatsapp_disconnected',
+        title: 'WhatsApp Disconnected',
+        message: reason,
+        severity: 'important',
+        linkTab: 'pair',
+        persistInApp: true,
+      });
+    },
+  });
 
   // Background server-side sweeps (Firestore sweep every 15m; zero-cost cached & live worker expiry check every 30s)
   const sweepTimer = setInterval(() => {
@@ -3802,23 +3918,9 @@ async function bootstrap() {
   if (typeof cachedExpiryTimer.unref === 'function') {
     cachedExpiryTimer.unref();
   }
-  let lastForcedDiscoveryMs = 0;
   const reconnectTimer = setInterval(() => {
-    const overviewNow = sessionManager.getAdminWorkersOverview();
-    const discoveredNow = sessionManager.getDiscoveredCount();
-    const nowMs = Date.now();
-    const needsForceDiscovery =
-      (discoveredNow > 0 && overviewNow.connectedWorkers < discoveredNow) &&
-      nowMs - lastForcedDiscoveryMs >= 2 * 60_000;
-    if (needsForceDiscovery) {
-      lastForcedDiscoveryMs = nowMs;
-    }
-    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
-      ...reconnectOptions,
-      forceDiscovery: needsForceDiscovery,
-    });
-    // Zero-Firestore-read background check for Company auto-send recovery rules (only runs when admin enabled autoSend!)
-    // Wait 3 minutes after server boot so bots finish reconnecting after a Railway redeploy before firing any messages!
+    // Only auto-send recovery ticks run here — NEVER bulk reconnect users!
+    // Wait 3 minutes after server boot so bots finish connecting sequentially before firing any messages.
     if (process.uptime() < 180) return;
     void (async () => {
       try {
@@ -3866,6 +3968,7 @@ async function bootstrap() {
     clearInterval(sweepTimer);
     clearInterval(cachedExpiryTimer);
     clearInterval(reconnectTimer);
+    connectingQueue.stop();
     stopMongoCleanup();
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
@@ -3942,51 +4045,16 @@ async function bootstrap() {
         '[PHANTOM] WARNING (Encryption): SESSION_ENCRYPTION_KEY is missing or invalid; encrypted session backups are paused.'
       );
     }
-    // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy/switch)
-    // without requiring anyone to open the website.
+    // Start the single strictly-sequential (1-by-1) Connecting Queue after restart/deploy.
+    // Fast-eliminates no-license, suspended, and never-linked users first, then connects
+    // eligible users one after another in the background (even if the website is closed).
     startupReconnectTimer = setTimeout(() => {
       if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
+        connectingQueue.start({ force: false });
       }
-    }, 1500);
+    }, 3000);
     if (typeof startupReconnectTimer.unref === 'function') {
       startupReconnectTimer.unref();
-    }
-    // Second safety sweep shortly after boot to catch any transient storage/network warm-up failures
-    startupRetryTimer = setTimeout(() => {
-      if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
-          ...reconnectOptions,
-          forceDiscovery: true,
-        });
-      }
-    }, 15_000);
-    if (typeof startupRetryTimer.unref === 'function') {
-      startupRetryTimer.unref();
-    }
-    // Third warm-up sweep at 45s in case MongoDB Atlas / Firestore took longer on a fresh Railway switch
-    startupFinalRetryTimer = setTimeout(() => {
-      if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
-          ...reconnectOptions,
-          forceDiscovery: true,
-        });
-      }
-    }, 45_000);
-    if (typeof startupFinalRetryTimer.unref === 'function') {
-      startupFinalRetryTimer.unref();
-    }
-    // Fourth safety sweep at 90s for any late-waking Atlas M0 or slow customer phone networks
-    startupNinetySecTimer = setTimeout(() => {
-      if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
-          ...reconnectOptions,
-          forceDiscovery: true,
-        });
-      }
-    }, 90_000);
-    if (typeof startupNinetySecTimer.unref === 'function') {
-      startupNinetySecTimer.unref();
     }
   });
 }

@@ -16,7 +16,8 @@ export interface MongoAppStateDoc {
     | 'autoreply_hud'
     | 'autoreply_hud_code'
     | 'offline_review'
-    | 'offline_review_done';
+    | 'offline_review_done'
+    | 'connecting_queue';
   data: Record<string, unknown>;
   updatedAt: string;
 }

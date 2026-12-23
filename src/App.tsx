@@ -3559,6 +3559,7 @@ export default function App() {
                 handleNavigateTab('admin');
               }}
               onSignOut={() => void signOutUser()}
+              authFetch={apiFetch}
             />
             ))}
 

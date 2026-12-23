@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   Bell,
   Bot,
   CheckCircle2,
@@ -21,6 +22,7 @@ import type { AppTabId } from '../types/whatsapp';
 import { useNotificationSupport, usePWAInstall } from '../utils/pwa';
 import type { CustomerSubscription } from '../utils/subscription';
 import { PageRefChip } from './PageRefChip';
+import { ConnectingTabView } from './ConnectingTabView';
 
 interface SettingsHubViewProps {
   userName?: string | null;
@@ -34,6 +36,7 @@ interface SettingsHubViewProps {
   onOpenInstallPrompt: () => void;
   onOpenAdminLicenses?: () => void;
   onSignOut: () => void;
+  authFetch?: (input: string, init?: RequestInit) => Promise<Response>;
 }
 
 export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
@@ -48,11 +51,13 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
   onOpenInstallPrompt,
   onOpenAdminLicenses,
   onSignOut,
+  authFetch,
 }) => {
   const { isInstalled, installAcceptedPending, canInstallPrompt, isIOS, isAndroid, install } =
     usePWAInstall();
   const { permission, needsIOSInstallFirst } = useNotificationSupport();
   const [installNotice, setInstallNotice] = useState<string | null>(null);
+  const [settingsSubTab, setSettingsSubTab] = useState<'settings' | 'connecting'>('settings');
 
   const planSummary = isAdmin
     ? '∞ Admin Unlimited'
@@ -165,11 +170,47 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
             <PageRefChip tab="settings" refTag="settings_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
           </div>
           <p className="text-[12.5px] sm:text-[13px] text-zinc-400 mt-0.5">
-            Open your 4 main bot tools quickly, then manage your account, install, and alerts below.
+            {isAdmin && settingsSubTab === 'connecting'
+              ? 'Live sequential reconnection progress for all registered users.'
+              : 'Open your 4 main bot tools quickly, then manage your account, install, and alerts below.'}
           </p>
         </div>
       </div>
 
+      {/* Admin-only top switcher: Connecting tab right at the top of Settings */}
+      {isAdmin && authFetch && (
+        <div className="inline-flex items-center gap-1 rounded-xl border border-zinc-800 bg-[#11111A] p-1">
+          <button
+            type="button"
+            onClick={() => setSettingsSubTab('settings')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium transition cursor-pointer ${
+              settingsSubTab === 'settings'
+                ? 'bg-[#8B5CF6]/20 text-white border border-[#8B5CF6]/40'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+            }`}
+          >
+            <Sliders className="w-3.5 h-3.5" />
+            Settings
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSubTab('connecting')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-medium transition cursor-pointer ${
+              settingsSubTab === 'connecting'
+                ? 'bg-[#8B5CF6]/20 text-white border border-[#8B5CF6]/40'
+                : 'text-zinc-400 hover:text-zinc-200 border border-transparent'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            Connecting
+          </button>
+        </div>
+      )}
+
+      {isAdmin && authFetch && settingsSubTab === 'connecting' ? (
+        <ConnectingTabView authFetch={authFetch} />
+      ) : (
+      <>
       {/* Primary Quick-Access 4 Core Tools */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
@@ -373,6 +414,8 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
           Sign out
         </button>
       </section>
+      </>
+      )}
     </div>
   );
 };

@@ -1,0 +1,176 @@
+export type ConnectingEntryStatus =
+  | 'waiting'
+  | 'connecting'
+  | 'connected'
+  | 'paused'
+  | 'logged_out'
+  | 'eliminated_no_license'
+  | 'eliminated_suspended'
+  | 'eliminated_never_linked';
+
+export type ConnectingQueuePhase =
+  | 'idle'
+  | 'eliminating'
+  | 'connecting'
+  | 'cooling_down'
+  | 'completed';
+
+export interface ConnectingQueueUser {
+  uid: string;
+  name: string;
+  email: string;
+  phone: string;
+  status: ConnectingEntryStatus;
+  attemptsInPass: number;
+  totalAttempts: number;
+  lastError: string | null;
+  updatedAt: string;
+  connectedAt: string | null;
+  notifiedLoggedOut: boolean;
+}
+
+export interface ConnectingQueueCounts {
+  connected: number;
+  waiting: number;
+  connecting: number;
+  paused: number;
+  loggedOut: number;
+  eliminatedNoLicense: number;
+  eliminatedSuspended: number;
+  eliminatedNeverLinked: number;
+}
+
+export interface ConnectingQueueSnapshot {
+  runId: string;
+  phase: ConnectingQueuePhase;
+  passNumber: number;
+  maxAttemptsPerPass: number;
+  startedAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+  nextPassAt: string | null;
+  totalUsers: number;
+  processedCount: number;
+  currentUid: string | null;
+  counts: ConnectingQueueCounts;
+  users: ConnectingQueueUser[];
+}
+
+export interface ConnectingCandidateInput {
+  uid: string;
+  fullName?: string | null;
+  email?: string | null;
+  phoneNumberNormalized?: string | null;
+  role?: string | null;
+  accountStatus?: string | null;
+  subscriptionStatus?: string | null;
+  isLifetime?: boolean;
+  expiresAt?: string | null;
+  trialExpiresAt?: string | null;
+  hasSavedSession?: boolean;
+  sessionRevoked?: boolean;
+  isAlreadyConnected?: boolean;
+}
+
+export function isCandidateLicenseActive(
+  c: ConnectingCandidateInput,
+  nowMs = Date.now()
+): boolean {
+  if (c.role === 'admin' || c.role === 'super_admin') return true;
+  if (c.isLifetime) return true;
+  const status = String(c.subscriptionStatus || '').toLowerCase();
+  if (status === 'active') {
+    if (!c.expiresAt) return true;
+    const exp = Date.parse(c.expiresAt);
+    return Number.isFinite(exp) && exp > nowMs;
+  }
+  if (status === 'trial_active') {
+    if (!c.trialExpiresAt) return true;
+    const exp = Date.parse(c.trialExpiresAt);
+    return Number.isFinite(exp) && exp > nowMs;
+  }
+  return false;
+}
+
+/**
+ * Deterministic fast elimination order:
+ * 1. Suspended -> eliminated_suspended
+ * 2. Already connected -> connected
+ * 3. No active license -> eliminated_no_license
+ * 4. Never linked WhatsApp before -> eliminated_never_linked
+ * 5. Logged out / revoked on WhatsApp -> logged_out
+ * 6. Eligible linked user -> waiting
+ */
+export function classifyUserForConnectingQueue(
+  c: ConnectingCandidateInput,
+  nowMs = Date.now()
+): ConnectingEntryStatus {
+  if (String(c.accountStatus || '').toLowerCase() === 'suspended') {
+    return 'eliminated_suspended';
+  }
+  if (c.isAlreadyConnected) {
+    return 'connected';
+  }
+  if (!isCandidateLicenseActive(c, nowMs)) {
+    return 'eliminated_no_license';
+  }
+  if (c.sessionRevoked) {
+    return 'logged_out';
+  }
+  if (!c.hasSavedSession) {
+    return 'eliminated_never_linked';
+  }
+  return 'waiting';
+}
+
+export function computeConnectingCounts(users: ConnectingQueueUser[]): ConnectingQueueCounts {
+  const counts: ConnectingQueueCounts = {
+    connected: 0,
+    waiting: 0,
+    connecting: 0,
+    paused: 0,
+    loggedOut: 0,
+    eliminatedNoLicense: 0,
+    eliminatedSuspended: 0,
+    eliminatedNeverLinked: 0,
+  };
+  for (const u of users) {
+    switch (u.status) {
+      case 'connected':
+        counts.connected += 1;
+        break;
+      case 'waiting':
+        counts.waiting += 1;
+        break;
+      case 'connecting':
+        counts.connecting += 1;
+        break;
+      case 'paused':
+        counts.paused += 1;
+        break;
+      case 'logged_out':
+        counts.loggedOut += 1;
+        break;
+      case 'eliminated_no_license':
+        counts.eliminatedNoLicense += 1;
+        break;
+      case 'eliminated_suspended':
+        counts.eliminatedSuspended += 1;
+        break;
+      case 'eliminated_never_linked':
+        counts.eliminatedNeverLinked += 1;
+        break;
+    }
+  }
+  return counts;
+}
+
+export function computeProcessedCount(counts: ConnectingQueueCounts): number {
+  return (
+    counts.connected +
+    counts.loggedOut +
+    counts.eliminatedNoLicense +
+    counts.eliminatedSuspended +
+    counts.eliminatedNeverLinked
+  );
+}

@@ -1,0 +1,462 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Loader2,
+  PauseCircle,
+  Play,
+  RefreshCw,
+  ShieldOff,
+  Unlink,
+  UserX,
+  Wifi,
+  Clock,
+} from 'lucide-react';
+import type {
+  ConnectingEntryStatus,
+  ConnectingQueueSnapshot,
+} from '../utils/connectingQueue';
+
+interface ConnectingApiResponse extends ConnectingQueueSnapshot {
+  running?: boolean;
+}
+
+interface ConnectingTabViewProps {
+  authFetch: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+type FilterKey =
+  | 'all'
+  | 'active_queue'
+  | 'connected'
+  | 'paused'
+  | 'logged_out'
+  | 'eliminated_no_license'
+  | 'eliminated_suspended'
+  | 'eliminated_never_linked';
+
+const CACHE_KEY = 'phantom_admin_connecting_queue_v1';
+
+function readCached(): ConnectingApiResponse | null {
+  try {
+    const raw = sessionStorage.getItem(CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ConnectingApiResponse;
+    return parsed && Array.isArray(parsed.users) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCached(data: ConnectingApiResponse): void {
+  try {
+    sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function statusMeta(status: ConnectingEntryStatus): {
+  label: string;
+  color: string;
+  dot: string;
+} {
+  switch (status) {
+    case 'connected':
+      return {
+        label: 'Connected',
+        color: 'text-emerald-300 bg-emerald-500/12 border-emerald-500/25',
+        dot: 'bg-emerald-400',
+      };
+    case 'connecting':
+      return {
+        label: 'Connecting…',
+        color: 'text-[#C4B5FD] bg-[#8B5CF6]/15 border-[#8B5CF6]/35',
+        dot: 'bg-[#A78BFA] animate-pulse',
+      };
+    case 'waiting':
+      return {
+        label: 'Waiting',
+        color: 'text-sky-300 bg-sky-500/12 border-sky-500/25',
+        dot: 'bg-sky-400',
+      };
+    case 'paused':
+      return {
+        label: 'Paused · Will retry',
+        color: 'text-amber-300 bg-amber-500/12 border-amber-500/25',
+        dot: 'bg-amber-400',
+      };
+    case 'logged_out':
+      return {
+        label: 'Logged out on WhatsApp',
+        color: 'text-rose-300 bg-rose-500/12 border-rose-500/25',
+        dot: 'bg-rose-400',
+      };
+    case 'eliminated_no_license':
+      return {
+        label: 'No license',
+        color: 'text-zinc-400 bg-zinc-800/70 border-zinc-700',
+        dot: 'bg-zinc-500',
+      };
+    case 'eliminated_suspended':
+      return {
+        label: 'Suspended',
+        color: 'text-orange-300/90 bg-orange-500/10 border-orange-500/25',
+        dot: 'bg-orange-400',
+      };
+    case 'eliminated_never_linked':
+      return {
+        label: 'Never linked',
+        color: 'text-zinc-400 bg-zinc-800/70 border-zinc-700',
+        dot: 'bg-zinc-500',
+      };
+  }
+}
+
+export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch }) => {
+  const [data, setData] = useState<ConnectingApiResponse | null>(() => readCached());
+  const [loading, setLoading] = useState(!readCached());
+  const [restarting, setRestarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<FilterKey>('all');
+
+  const fetchStatus = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading((prev) => (data ? prev : true));
+      try {
+        const res = await authFetch('/api/admin/connecting-status');
+        if (!res.ok) throw new Error('Could not load connecting queue.');
+        const json = (await res.json()) as ConnectingApiResponse;
+        setData(json);
+        writeCached(json);
+        setError(null);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Failed to load queue status.');
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [authFetch, data]
+  );
+
+  useEffect(() => {
+    void fetchStatus(Boolean(data));
+    const timer = setInterval(() => {
+      void fetchStatus(true);
+    }, 3000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleRestartQueue = async () => {
+    setRestarting(true);
+    setError(null);
+    try {
+      const res = await authFetch('/api/admin/connecting-queue/restart', {
+        method: 'POST',
+      });
+      if (!res.ok) throw new Error('Could not restart queue.');
+      const json = (await res.json()) as ConnectingApiResponse;
+      setData(json);
+      writeCached(json);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to restart queue.');
+    } finally {
+      setRestarting(false);
+    }
+  };
+
+  const currentUser = useMemo(() => {
+    if (!data?.currentUid) return null;
+    return data.users.find((u) => u.uid === data.currentUid) ?? null;
+  }, [data]);
+
+  const filteredUsers = useMemo(() => {
+    if (!data) return [];
+    const list = data.users.filter((u) => {
+      if (filter === 'all') return true;
+      if (filter === 'active_queue') return u.status === 'connecting' || u.status === 'waiting';
+      return u.status === filter;
+    });
+    const priority: Record<ConnectingEntryStatus, number> = {
+      connecting: 0,
+      waiting: 1,
+      paused: 2,
+      logged_out: 3,
+      connected: 4,
+      eliminated_suspended: 5,
+      eliminated_no_license: 6,
+      eliminated_never_linked: 7,
+    };
+    return [...list].sort((a, b) => priority[a.status] - priority[b.status]);
+  }, [data, filter]);
+
+  const total = data?.totalUsers ?? 0;
+  const processed = data?.processedCount ?? 0;
+  const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
+
+  const phaseLabel =
+    data?.phase === 'eliminating'
+      ? 'Checking licenses & eliminating inactive accounts…'
+      : data?.phase === 'connecting'
+      ? `Connecting one by one · Pass ${data.passNumber}`
+      : data?.phase === 'cooling_down'
+      ? `Waiting briefly before retry Pass ${data.passNumber + 1}`
+      : data?.phase === 'completed'
+      ? 'All eligible users processed'
+      : 'Waiting to start';
+
+  const counts = data?.counts ?? {
+    connected: 0,
+    waiting: 0,
+    connecting: 0,
+    paused: 0,
+    loggedOut: 0,
+    eliminatedNoLicense: 0,
+    eliminatedSuspended: 0,
+    eliminatedNeverLinked: 0,
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Main Progress Card */}
+      <section className="rounded-2xl border border-zinc-800 bg-[#11111A] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              {data?.phase === 'connecting' || data?.phase === 'eliminating' ? (
+                <Loader2 className="w-4 h-4 text-[#A78BFA] animate-spin shrink-0" />
+              ) : data?.phase === 'completed' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : (
+                <Clock className="w-4 h-4 text-zinc-400 shrink-0" />
+              )}
+              <h3 className="text-[16px] font-semibold text-zinc-100">
+                Sequential Reconnect Queue
+              </h3>
+            </div>
+            <p className="text-[12.5px] text-zinc-400 mt-1">{phaseLabel}</p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void fetchStatus(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 text-[12.5px] font-medium px-3 py-2 transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRestartQueue()}
+              disabled={restarting}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-60 text-white text-[12.5px] font-medium px-3.5 py-2 transition cursor-pointer"
+            >
+              {restarting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Play className="w-3.5 h-3.5" />
+              )}
+              Run Queue
+            </button>
+          </div>
+        </div>
+
+        {/* Progress bar */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-[12px]">
+            <span className="text-zinc-300 font-medium">
+              {processed} of {total} users processed
+            </span>
+            <span className="font-mono text-[#C4B5FD] font-semibold">{pct}%</span>
+          </div>
+          <div className="h-2.5 w-full rounded-full bg-zinc-800/90 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-gradient-to-r from-[#8B5CF6] to-emerald-400 transition-all duration-500"
+              style={{ width: `${pct}%` }}
+            />
+          </div>
+          <p className="text-[11.5px] text-zinc-500">
+            Runs strictly one user at a time in the background — even if this page is closed or your phone is off. Progress is saved in MongoDB.
+          </p>
+        </div>
+
+        {currentUser && (
+          <div className="rounded-xl border border-[#8B5CF6]/35 bg-[#8B5CF6]/10 px-4 py-3 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] uppercase tracking-[0.08em] text-[#C4B5FD] font-semibold">
+                Connecting Now
+              </p>
+              <p className="text-[14px] font-semibold text-white truncate mt-0.5">
+                {currentUser.name}
+                {currentUser.phone ? (
+                  <span className="text-zinc-300 font-mono font-normal text-[12px] ml-2">
+                    {currentUser.phone}
+                  </span>
+                ) : null}
+              </p>
+            </div>
+            <span className="text-[12px] font-mono text-[#C4B5FD] shrink-0">
+              Try {currentUser.attemptsInPass}/{data?.maxAttemptsPerPass ?? 5}
+            </span>
+          </div>
+        )}
+
+        {error && (
+          <p className="text-[12px] text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3 py-2">
+            {error}
+          </p>
+        )}
+      </section>
+
+      {/* Breakdown Stat Cards (tap to filter) */}
+      <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+        {[
+          {
+            key: 'connected' as FilterKey,
+            label: 'Connected',
+            count: counts.connected,
+            icon: <Wifi className="w-4 h-4 text-emerald-400" />,
+            activeClass: 'border-emerald-500/60 bg-emerald-500/10',
+          },
+          {
+            key: 'active_queue' as FilterKey,
+            label: 'Waiting / Connecting',
+            count: counts.waiting + counts.connecting,
+            icon: <Clock className="w-4 h-4 text-[#A78BFA]" />,
+            activeClass: 'border-[#8B5CF6]/60 bg-[#8B5CF6]/12',
+          },
+          {
+            key: 'paused' as FilterKey,
+            label: 'Paused (Will Retry)',
+            count: counts.paused,
+            icon: <PauseCircle className="w-4 h-4 text-amber-400" />,
+            activeClass: 'border-amber-500/60 bg-amber-500/10',
+          },
+          {
+            key: 'logged_out' as FilterKey,
+            label: 'Logged Out (WhatsApp)',
+            count: counts.loggedOut,
+            icon: <Unlink className="w-4 h-4 text-rose-400" />,
+            activeClass: 'border-rose-500/60 bg-rose-500/10',
+          },
+          {
+            key: 'eliminated_no_license' as FilterKey,
+            label: 'No License',
+            count: counts.eliminatedNoLicense,
+            icon: <ShieldOff className="w-4 h-4 text-zinc-400" />,
+            activeClass: 'border-zinc-500 bg-zinc-800/80',
+          },
+          {
+            key: 'eliminated_suspended' as FilterKey,
+            label: 'Suspended',
+            count: counts.eliminatedSuspended,
+            icon: <UserX className="w-4 h-4 text-orange-400" />,
+            activeClass: 'border-orange-500/60 bg-orange-500/10',
+          },
+          {
+            key: 'eliminated_never_linked' as FilterKey,
+            label: 'Never Linked',
+            count: counts.eliminatedNeverLinked,
+            icon: <UserX className="w-4 h-4 text-zinc-500" />,
+            activeClass: 'border-zinc-500 bg-zinc-800/80',
+          },
+          {
+            key: 'all' as FilterKey,
+            label: 'All Users',
+            count: total,
+            icon: <CheckCircle2 className="w-4 h-4 text-[#C4B5FD]" />,
+            activeClass: 'border-[#8B5CF6]/60 bg-[#8B5CF6]/10',
+          },
+        ].map((card) => {
+          const isActive = filter === card.key;
+          return (
+            <button
+              key={card.key}
+              type="button"
+              onClick={() => setFilter(card.key)}
+              className={`text-left rounded-xl border p-3 transition cursor-pointer ${
+                isActive
+                  ? card.activeClass
+                  : 'border-zinc-800 bg-[#11111A] hover:border-zinc-700'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                {card.icon}
+                <span className="text-[18px] font-semibold font-mono text-zinc-100">
+                  {card.count}
+                </span>
+              </div>
+              <p className="text-[11.5px] text-zinc-400 mt-1.5 truncate">{card.label}</p>
+            </button>
+          );
+        })}
+      </section>
+
+      {/* Filtered User List */}
+      <section className="rounded-2xl border border-zinc-800 bg-[#11111A] overflow-hidden">
+        <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between gap-2">
+          <h4 className="text-[13px] font-semibold text-zinc-200">
+            Users ({filteredUsers.length})
+          </h4>
+          {data?.updatedAt && (
+            <span className="text-[11px] text-zinc-500 font-mono">
+              Updated {new Date(data.updatedAt).toLocaleTimeString()}
+            </span>
+          )}
+        </div>
+        {loading && !data ? (
+          <div className="p-8 text-center text-[13px] text-zinc-400 flex items-center justify-center gap-2">
+            <Loader2 className="w-4 h-4 animate-spin text-[#A78BFA]" />
+            Loading queue status…
+          </div>
+        ) : filteredUsers.length === 0 ? (
+          <div className="p-8 text-center text-[13px] text-zinc-500">
+            No users in this category yet.
+          </div>
+        ) : (
+          <div className="divide-y divide-zinc-800/80 max-h-[420px] overflow-y-auto">
+            {filteredUsers.map((user) => {
+              const meta = statusMeta(user.status);
+              return (
+                <div
+                  key={user.uid}
+                  className="px-4 py-3 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <p className="text-[13.5px] font-medium text-zinc-100 truncate">
+                      {user.name}
+                    </p>
+                    <p className="text-[11.5px] text-zinc-400 truncate font-mono">
+                      {user.phone || user.email || user.uid}
+                    </p>
+                    {user.lastError &&
+                      (user.status === 'paused' || user.status === 'logged_out') && (
+                        <p className="text-[11px] text-amber-300/85 mt-0.5 truncate">
+                          {user.lastError}
+                        </p>
+                      )}
+                  </div>
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${meta.color}`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
+                      {meta.label}
+                    </span>
+                    {user.totalAttempts > 0 && (
+                      <span className="text-[10.5px] text-zinc-500 font-mono">
+                        {user.totalAttempts} {user.totalAttempts === 1 ? 'try' : 'tries'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
