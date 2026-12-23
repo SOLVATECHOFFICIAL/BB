@@ -75,6 +75,8 @@ import {
   saveUserBotConfigPatch,
   subscribeSharedGroupUpdates,
 } from './groupSharedStateService.ts';
+import { getUserAutoReplyHud } from './autoReplyHudService.ts';
+import { areAutoReplyConfigsEqual, getActiveHudVersion } from '../src/utils/autoReplyHud.ts';
 import {
   type ConnectionFailureCategory,
   classifyDisconnectReason,
@@ -8843,6 +8845,36 @@ export class BaileysManager {
       if (remoteUserConfig.autoReplyConfig) {
         this.autoReplyConfig = remoteUserConfig.autoReplyConfig;
       }
+    }
+
+    // Reconcile Auto-Reply from the zero-Firestore HUD store (MongoDB + local JSON fallback)
+    // so the user's active saved version (current or reverted previous slot) always survives restarts.
+    try {
+      const savedHud = await getUserAutoReplyHud(this.ownerUid);
+      const activeHud = getActiveHudVersion(savedHud);
+      if (activeHud) {
+        const remoteCfg = remoteUserConfig?.autoReplyConfig;
+        const remoteUpdatedMs = Date.parse(remoteUserConfig?.updatedAt || '');
+        const hudUpdatedMs = Date.parse(savedHud.updatedAt || activeHud.savedAt || '');
+        const hudIsNewer =
+          Number.isFinite(hudUpdatedMs) &&
+          (!Number.isFinite(remoteUpdatedMs) || hudUpdatedMs > remoteUpdatedMs);
+        const workerLooksEmpty =
+          this.autoReplyConfig.rules.length === 0 &&
+          !this.autoReplyConfig.enabled &&
+          (activeHud.rules.length > 0 || activeHud.enabled);
+        if (!remoteCfg || hudIsNewer || workerLooksEmpty) {
+          this.autoReplyConfig = sanitizeAutoReplyConfig({
+            enabled: activeHud.enabled,
+            rules: activeHud.rules,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal if HUD store is unavailable during cold boot
+    }
+
+    if (remoteUserConfig) {
       if (typeof remoteUserConfig.greetingsMasterEnabled === 'boolean') {
         this.groupGreetingsConfig = {
           ...this.groupGreetingsConfig,
@@ -9900,7 +9932,7 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
-  private async persistAutoReplyConfig(): Promise<void> {
+  private async persistAutoReplyConfig(opts?: { awaitRemote?: boolean }): Promise<void> {
     try {
       await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
       await fs.writeFile(
@@ -9908,7 +9940,14 @@ export class BaileysManager {
         JSON.stringify(this.autoReplyConfig, null, 2),
         'utf8'
       );
-      void saveUserBotConfigPatch(this.ownerUid, { autoReplyConfig: this.autoReplyConfig });
+      const remoteWrite = saveUserBotConfigPatch(this.ownerUid, {
+        autoReplyConfig: this.autoReplyConfig,
+      });
+      if (opts?.awaitRemote) {
+        await remoteWrite;
+      } else {
+        void remoteWrite;
+      }
     } catch {
       // Ignore disk write issues
     }
@@ -9946,12 +9985,17 @@ export class BaileysManager {
       const sanitized = sanitizeAutoReplyRule(raw);
       if (sanitized) cleanRules.push(sanitized);
     }
-    this.autoReplyConfig = {
+    const nextConfig: AutoReplyConfig = {
       enabled: Boolean(enabled),
       rules: cleanRules,
     };
-    this.autoReplyCooldowns.clear();
-    await this.persistAutoReplyConfig();
+    if (!areAutoReplyConfigsEqual(this.autoReplyConfig, nextConfig)) {
+      this.autoReplyConfig = nextConfig;
+      this.autoReplyCooldowns.clear();
+    } else {
+      this.autoReplyConfig = nextConfig;
+    }
+    await this.persistAutoReplyConfig({ awaitRemote: true });
     this.emitState();
     return this.getSnapshot();
   }

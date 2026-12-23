@@ -93,7 +93,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'pair',
     label: 'Pair / Connect Bot',
     shortLabel: 'Pair Bot',
-    path: '/?tab=pair',
+    path: '/p',
     description: 'Link WhatsApp with pairing code or QR, or reconnect saved session.',
     ctaText: 'Connect your bot here',
   },
@@ -101,7 +101,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'subscription',
     label: 'Subscription & Payments',
     shortLabel: 'Subscription',
-    path: '/?tab=subscription',
+    path: '/s',
     description: 'View plans, renew licence, pay via transfer, or redeem a licence code.',
     ctaText: 'Open Subscription here',
   },
@@ -109,7 +109,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'groups',
     label: 'Groups & TagAll',
     shortLabel: 'Groups',
-    path: '/?tab=groups',
+    path: '/g',
     description: 'Manage WhatsApp groups, auto-react, greetings, and TagAll.',
     ctaText: 'Open Groups here',
   },
@@ -117,7 +117,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'automation',
     label: 'Status & Automation',
     shortLabel: 'Automation',
-    path: '/?tab=automation',
+    path: '/u',
     description: 'Auto-view/like status, scheduled statuses, anti-delete, anti-edit, channels.',
     ctaText: 'Open Automation here',
   },
@@ -125,7 +125,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'autoreply',
     label: 'Auto-Reply Rules',
     shortLabel: 'Auto-Reply',
-    path: '/?tab=autoreply',
+    path: '/a',
     description: 'Create smart automatic replies for incoming messages.',
     ctaText: 'Open Auto-Reply here',
   },
@@ -133,7 +133,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'security',
     label: 'Group Security',
     shortLabel: 'Security',
-    path: '/?tab=security',
+    path: '/sec',
     description: 'Anti-link, anti-spam, warnings, and group moderation settings.',
     ctaText: 'Open Group Security here',
   },
@@ -141,7 +141,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'vault',
     label: 'View-Once Vault',
     shortLabel: 'Vault',
-    path: '/?tab=vault',
+    path: '/v',
     description: 'View saved/decrypted View-Once photos, videos, and voice notes.',
     ctaText: 'Open your Vault here',
   },
@@ -149,7 +149,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'channel_check',
     label: 'Channel Check',
     shortLabel: 'Channels',
-    path: '/?tab=channel_check',
+    path: '/c',
     description: 'Inspect and verify WhatsApp channel links.',
     ctaText: 'Open Channel Check here',
   },
@@ -157,7 +157,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'settings',
     label: 'Settings & Backups',
     shortLabel: 'Settings',
-    path: '/?tab=settings',
+    path: '/set',
     description: 'Session backups, device profile, push alerts, and account settings.',
     ctaText: 'Open Settings here',
   },
@@ -165,7 +165,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'notifications',
     label: 'Notifications & Updates',
     shortLabel: 'Updates',
-    path: '/?tab=notifications',
+    path: '/n',
     description: 'Announcements, new updates, promo alerts, and account notices.',
     ctaText: 'Check updates here',
   },
@@ -173,7 +173,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'admin',
     label: 'Admin Console',
     shortLabel: 'Admin',
-    path: '/?tab=admin',
+    path: '/adm',
     description: 'Manage users, orders, licences, pricing plans, and system usage.',
     ctaText: 'Open Admin Console here',
   },
@@ -181,7 +181,7 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     key: 'company',
     label: 'Company Hub',
     shortLabel: 'Company',
-    path: '/?tab=company',
+    path: '/co',
     description: 'Customer recovery, reminders, messaging, broadcasts, and templates.',
     ctaText: 'Open Company Hub here',
   },
@@ -294,7 +294,10 @@ export function stripTrailingAutoLink(text: string): string {
     const matchesCta = allCtas.some(
       (cta) => trimmed.startsWith(`${cta}: http://`) || trimmed.startsWith(`${cta}: https://`)
     );
-    const isBareAutoLink = /^https?:\/\/[^\s]+(?:\/\?tab=[a-z_]+|\/)?$/i.test(trimmed);
+    const isBareAutoLink =
+      /^https?:\/\/[^\s]+(?:\/\?tab=[a-z_]+|\/(?:d|p|g|u|a|sec|v|c|s|set|n|adm|co)|\/h\/[a-z0-9]{6,12}|\/)?$/i.test(
+        trimmed
+      );
     const isLinkPlaceholderLine = allCtas.some((cta) => trimmed === `${cta}: {link}`);
     if (matchesCta || isLinkPlaceholderLine || (end === lines.length && isBareAutoLink)) {
       end -= 1;

@@ -37,9 +37,10 @@ import {
 
 const HUB_DOC_ID = 'system:admin_recovery_hub';
 const HUB_FILE_PATH = path.resolve(process.cwd(), 'data', 'admin-recovery-hub.json');
-const MAX_PENDING_QUEUE = 300;
-const RESOLVED_RETENTION_MS = 30 * 24 * 60 * 60_000;
-const MAX_TRACKING_ENTRIES = 1200;
+const MAX_PENDING_QUEUE = 150;
+const RESOLVED_RETENTION_MS = 14 * 24 * 60 * 60_000;
+const LAST_SENT_GROUP_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const MAX_TRACKING_ENTRIES = 800;
 
 interface StoredHubState {
   rules: Record<RecoveryGroupId, RecoveryGroupRule>;
@@ -149,13 +150,27 @@ function sanitizeStoredState(raw: unknown): StoredHubState {
       const t = val as Record<string, unknown>;
       const gId = t.groupId as RecoveryGroupId;
       if (!VALID_RECOVERY_GROUP_IDS.has(gId)) continue;
+      const rawByGroup =
+        t.lastSentByGroup && typeof t.lastSentByGroup === 'object'
+          ? (t.lastSentByGroup as Record<string, unknown>)
+          : {};
+      const lastSentByGroup: Partial<Record<RecoveryGroupId, string>> = {};
+      for (const [key, ts] of Object.entries(rawByGroup)) {
+        if (VALID_RECOVERY_GROUP_IDS.has(key as RecoveryGroupId) && typeof ts === 'string' && ts) {
+          lastSentByGroup[key as RecoveryGroupId] = ts;
+        }
+      }
+      if (typeof t.lastSentAt === 'string' && t.lastSentAt && !lastSentByGroup[gId]) {
+        lastSentByGroup[gId] = t.lastSentAt;
+      }
       base.tracking[uid] = {
         uid,
         groupId: gId,
-        incidentKey: typeof t.incidentKey === 'string' ? t.incidentKey : `${gId}:legacy`,
+        incidentKey: typeof t.incidentKey === 'string' ? t.incidentKey : `${gId}:active`,
         incidentStartedAt:
           typeof t.incidentStartedAt === 'string' ? t.incidentStartedAt : new Date().toISOString(),
         lastSentAt: typeof t.lastSentAt === 'string' ? t.lastSentAt : null,
+        lastSentByGroup,
         reminderCount: Number.isFinite(Number(t.reminderCount)) ? Math.max(0, Number(t.reminderCount)) : 0,
         snoozedUntil: typeof t.snoozedUntil === 'string' ? t.snoozedUntil : null,
         doNotRemind: Boolean(t.doNotRemind),
@@ -190,13 +205,24 @@ let loadedOnce = false;
 let storageMode: 'mongodb' | 'local' = 'local';
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
-function pruneState(state: StoredHubState, nowMs = Date.now()): void {
+function pruneState(state: StoredHubState, nowMs = Date.now()): boolean {
+  let pruned = false;
   const entries = Object.entries(state.tracking);
   for (const [uid, entry] of entries) {
+    if (entry.lastSentByGroup) {
+      for (const [gk, ts] of Object.entries(entry.lastSentByGroup)) {
+        const ms = typeof ts === 'string' ? Date.parse(ts) : NaN;
+        if (!Number.isFinite(ms) || nowMs - ms > LAST_SENT_GROUP_RETENTION_MS) {
+          delete entry.lastSentByGroup[gk as RecoveryGroupId];
+          pruned = true;
+        }
+      }
+    }
     if (entry.resolvedAt) {
       const resolvedMs = Date.parse(entry.resolvedAt);
       if (Number.isFinite(resolvedMs) && nowMs - resolvedMs > RESOLVED_RETENTION_MS) {
         delete state.tracking[uid];
+        pruned = true;
       }
     }
   }
@@ -207,11 +233,28 @@ function pruneState(state: StoredHubState, nowMs = Date.now()): void {
       .slice(0, remaining.length - MAX_TRACKING_ENTRIES)
       .forEach(([uid]) => {
         delete state.tracking[uid];
+        pruned = true;
       });
   }
   if (state.pendingQueue.length > MAX_PENDING_QUEUE) {
     state.pendingQueue = state.pendingQueue.slice(state.pendingQueue.length - MAX_PENDING_QUEUE);
+    pruned = true;
   }
+  return pruned;
+}
+
+export async function pruneCompanyHubMongoState(): Promise<boolean> {
+  const state = await ensureLoaded();
+  const pruned = pruneState(state);
+  if (pruned) {
+    await persistStateNow(state);
+  }
+  return pruned;
+}
+
+export async function hasAnyCompanyAutoSendEnabled(): Promise<boolean> {
+  const state = await ensureLoaded();
+  return RECOVERY_GROUPS.some((m) => Boolean(state.rules[m.id]?.autoSend));
 }
 
 async function readLocalHub(): Promise<StoredHubState | null> {
@@ -255,31 +298,34 @@ async function ensureLoaded(): Promise<StoredHubState> {
   return cachedState;
 }
 
+async function persistStateNow(state: StoredHubState): Promise<void> {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  state.updatedAt = new Date().toISOString();
+  pruneState(state);
+  await writeLocalHub(state);
+  if (isMongoAppStateConfigured()) {
+    const ok = await mongoUpsertBotConfigDoc(
+      HUB_DOC_ID,
+      state as unknown as Record<string, unknown>
+    );
+    if (ok) storageMode = 'mongodb';
+  }
+}
+
 function schedulePersist(state: StoredHubState, immediate = false): void {
   state.updatedAt = new Date().toISOString();
   pruneState(state);
-  const flush = async () => {
-    await writeLocalHub(state);
-    if (isMongoAppStateConfigured()) {
-      const ok = await mongoUpsertBotConfigDoc(
-        HUB_DOC_ID,
-        state as unknown as Record<string, unknown>
-      );
-      if (ok) storageMode = 'mongodb';
-    }
-  };
   if (immediate) {
-    if (persistTimer) {
-      clearTimeout(persistTimer);
-      persistTimer = null;
-    }
-    void flush();
+    void persistStateNow(state);
     return;
   }
   if (persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    void flush();
+    void persistStateNow(state);
   }, 1500);
   if (typeof persistTimer.unref === 'function') persistTimer.unref();
 }
@@ -360,26 +406,41 @@ function reconcileState(
 
     classifiedByUid.set(customer.uid, { customer, result });
 
-    if (
-      existing &&
-      (existing.groupId !== result.groupId ||
-        existing.incidentKey !== result.incidentKey ||
-        Boolean(existing.resolvedAt))
-    ) {
-      // Priority shift (e.g. disconnected -> license expired) or fresh incident later!
-      state.tracking[customer.uid] = {
-        uid: customer.uid,
-        groupId: result.groupId,
-        incidentKey: result.incidentKey,
-        incidentStartedAt: result.incidentStartedAt,
-        lastSentAt: null,
-        reminderCount: 0,
-        snoozedUntil: existing.doNotRemind ? existing.snoozedUntil : null,
-        doNotRemind: existing.doNotRemind,
-        resolvedAt: null,
-        updatedAt: nowIso,
+    if (existing) {
+      const groupChanged = existing.groupId !== result.groupId;
+      const wasResolved = Boolean(existing.resolvedAt);
+      const lastSentByGroup: Partial<Record<RecoveryGroupId, string>> = {
+        ...(existing.lastSentByGroup ?? {}),
       };
-      changed = true;
+      if (existing.lastSentAt && !lastSentByGroup[existing.groupId]) {
+        lastSentByGroup[existing.groupId] = existing.lastSentAt;
+      }
+
+      if (groupChanged || wasResolved) {
+        // Priority shift (e.g. active_not_connected -> license_expired) OR returning after being resolved.
+        // Preserve lastSentByGroup so flapping back to the same group NEVER bypasses cooldownHours!
+        const priorGroupLastSent = lastSentByGroup[result.groupId] ?? null;
+        state.tracking[customer.uid] = {
+          uid: customer.uid,
+          groupId: result.groupId,
+          incidentKey: result.incidentKey,
+          incidentStartedAt: result.incidentStartedAt,
+          lastSentAt: groupChanged ? priorGroupLastSent : existing.lastSentAt ?? priorGroupLastSent,
+          lastSentByGroup,
+          reminderCount: 0,
+          snoozedUntil: existing.doNotRemind ? existing.snoozedUntil : null,
+          doNotRemind: existing.doNotRemind,
+          resolvedAt: null,
+          updatedAt: nowIso,
+        };
+        changed = true;
+      } else if (existing.incidentKey !== result.incidentKey) {
+        // STILL in the EXACT SAME unresolved group! Update key without EVER wiping lastSentAt or reminderCount!
+        existing.incidentKey = result.incidentKey;
+        existing.lastSentByGroup = lastSentByGroup;
+        existing.updatedAt = nowIso;
+        changed = true;
+      }
     }
   }
 
@@ -431,14 +492,12 @@ export async function getCompanyHubSnapshot(params: {
   for (const { customer, result } of classifiedByUid.values()) {
     const rule = state.rules[result.groupId];
     const track = state.tracking[customer.uid];
-    const reminderCount =
-      track && track.incidentKey === result.incidentKey && !track.resolvedAt
-        ? track.reminderCount
-        : 0;
+    const sameGroupActive =
+      track && track.groupId === result.groupId && !track.resolvedAt;
+    const reminderCount = sameGroupActive ? track.reminderCount : 0;
+    const durableGroupLastSent = track?.lastSentByGroup?.[result.groupId] ?? null;
     const lastSentAt =
-      track && track.incidentKey === result.incidentKey && !track.resolvedAt
-        ? track.lastSentAt
-        : null;
+      (sameGroupActive ? track.lastSentAt : null) ?? durableGroupLastSent;
     const snoozedUntil = track?.snoozedUntil ?? null;
     const snoozedActive = Boolean(snoozedUntil && Date.parse(snoozedUntil) > nowMs);
     const doNotRemind = Boolean(track?.doNotRemind);
@@ -597,7 +656,7 @@ export async function clearCompanyPendingQueue(itemId?: string): Promise<number>
 
 function enqueuePendingItem(state: StoredHubState, item: Omit<PendingQueueItem, 'id' | 'queuedAt'>): boolean {
   const exists = state.pendingQueue.some(
-    (p) => p.uid === item.uid && p.incidentKey === item.incidentKey && p.groupId === item.groupId
+    (p) => p.uid === item.uid && p.groupId === item.groupId
   );
   if (exists) return false;
   state.pendingQueue.push({
@@ -620,20 +679,43 @@ function recordMessageSent(
 ): void {
   const nowIso = new Date().toISOString();
   const prev = state.tracking[uid];
-  const sameIncident = prev && prev.incidentKey === incidentKey && !prev.resolvedAt;
+  const sameGroup = prev && prev.groupId === groupId && !prev.resolvedAt;
+  const lastSentByGroup: Partial<Record<RecoveryGroupId, string>> = {
+    ...(prev?.lastSentByGroup ?? {}),
+    [groupId]: nowIso,
+  };
   state.tracking[uid] = {
     uid,
     groupId,
     incidentKey,
     incidentStartedAt,
     lastSentAt: nowIso,
-    reminderCount: sameIncident ? prev.reminderCount + 1 : 1,
+    lastSentByGroup,
+    reminderCount: sameGroup ? prev.reminderCount + 1 : 1,
     snoozedUntil: null,
     doNotRemind: Boolean(prev?.doNotRemind),
     resolvedAt: null,
     updatedAt: nowIso,
   };
   state.pendingQueue = state.pendingQueue.filter((q) => q.uid !== uid);
+}
+
+function getEffectiveLastSentMsForGroup(
+  track: RecoveryTrackingEntry | undefined,
+  groupId: RecoveryGroupId
+): number {
+  if (!track) return NaN;
+  const candidates: number[] = [];
+  const durableTs = track.lastSentByGroup?.[groupId];
+  if (durableTs) {
+    const ms = Date.parse(durableTs);
+    if (Number.isFinite(ms)) candidates.push(ms);
+  }
+  if (track.groupId === groupId && track.lastSentAt) {
+    const ms = Date.parse(track.lastSentAt);
+    if (Number.isFinite(ms)) candidates.push(ms);
+  }
+  return candidates.length > 0 ? Math.max(...candidates) : NaN;
 }
 
 /**
@@ -782,7 +864,7 @@ export async function dispatchCompanyRecoveryMessages(params: {
     }
   }
 
-  schedulePersist(state, true);
+  await persistStateNow(state);
   bumpAdminSyncVersion();
   return { sent, queued, skipped, failed, errors };
 }
@@ -800,6 +882,7 @@ export async function runCompanyAutoSendTick(params: {
   workers: CompanyWorkerSummary[];
   siteUrl?: string | null;
   sendTextMessage: ((phoneDigits: string, text: string) => Promise<void>) | null;
+  delayMs?: number;
 }): Promise<{ sent: number; queued: number }> {
   if (autoTickInFlight || params.customers.length === 0) {
     return { sent: 0, queued: 0 };
@@ -823,7 +906,16 @@ export async function runCompanyAutoSendTick(params: {
     const MAX_PER_TICK = 8;
     let processed = 0;
 
-    for (const { customer, result } of classifiedByUid.values()) {
+    // Sort fairly: never-reminded customers FIRST, then oldest last-sent timestamp!
+    const candidates = Array.from(classifiedByUid.values()).sort((a, b) => {
+      const aLast = getEffectiveLastSentMsForGroup(state.tracking[a.customer.uid], a.result.groupId);
+      const bLast = getEffectiveLastSentMsForGroup(state.tracking[b.customer.uid], b.result.groupId);
+      const aVal = Number.isFinite(aLast) ? aLast : 0;
+      const bVal = Number.isFinite(bLast) ? bLast : 0;
+      return aVal - bVal;
+    });
+
+    for (const { customer, result } of candidates) {
       if (processed >= MAX_PER_TICK) break;
       const rule = state.rules[result.groupId];
       if (!rule.autoSend) continue;
@@ -832,12 +924,13 @@ export async function runCompanyAutoSendTick(params: {
       if (track?.doNotRemind) continue;
       if (track?.snoozedUntil && Date.parse(track.snoozedUntil) > nowMs) continue;
 
-      const sameIncident = track && track.incidentKey === result.incidentKey && !track.resolvedAt;
-      const reminderCount = sameIncident ? track.reminderCount : 0;
+      const sameGroupActive = track && track.groupId === result.groupId && !track.resolvedAt;
+      const reminderCount = sameGroupActive ? track.reminderCount : 0;
       if (reminderCount >= rule.maxReminders) continue;
 
-      const lastSentMs = sameIncident && track.lastSentAt ? Date.parse(track.lastSentAt) : NaN;
-      const cooldownMs = rule.cooldownHours * 60 * 60_000;
+      // STRICT cooldown check using BOTH active tracking AND durable per-group history!
+      const lastSentMs = getEffectiveLastSentMsForGroup(track, result.groupId);
+      const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
       if (Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) continue;
 
       const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
@@ -880,11 +973,14 @@ export async function runCompanyAutoSendTick(params: {
       try {
         await params.sendTextMessage(phoneDigits, finalText);
         recordMessageSent(state, customer.uid, result.groupId, result.incidentKey, result.incidentStartedAt);
+        // Persist immediately after EVERY sent message so restarts can NEVER re-spam!
+        await persistStateNow(state);
         sent += 1;
         processed += 1;
-        if (processed < MAX_PER_TICK) {
+        const paceMs = typeof params.delayMs === 'number' ? Math.max(0, params.delayMs) : 2000;
+        if (processed < MAX_PER_TICK && paceMs > 0) {
           await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 2000);
+            const t = setTimeout(resolve, paceMs);
             if (typeof t.unref === 'function') t.unref();
           });
         }
@@ -911,7 +1007,7 @@ export async function runCompanyAutoSendTick(params: {
     }
 
     if (changed || sent > 0 || queued > 0) {
-      schedulePersist(state, sent > 0 || queued > 0);
+      await persistStateNow(state);
       bumpAdminSyncVersion();
     }
   } finally {

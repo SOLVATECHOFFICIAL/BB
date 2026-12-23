@@ -60,6 +60,7 @@ import {
 } from './server/subscriptionService.ts';
 import {
   HudHttpError,
+  getPublicHudMetaSummary,
   getUserAutoReplyHud,
   previewAutoReplyHudByCode,
   redeemAutoReplyHudCode,
@@ -67,6 +68,12 @@ import {
   saveUserAutoReplyHud,
   setUserAutoReplyHudVisibility,
 } from './server/autoReplyHudService.ts';
+import {
+  parsePageFromLocation,
+  resolvePageMetaForRoute,
+  type PageMetaEntry,
+} from './src/utils/pageMeta.ts';
+import { startMongoCleanupScheduler } from './server/mongoCleanupService.ts';
 import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
 import {
   getSeasonUpdateState,
@@ -82,6 +89,7 @@ import {
   clearCompanyPendingQueue,
   dispatchCompanyRecoveryMessages,
   getCompanyHubSnapshot,
+  hasAnyCompanyAutoSendEnabled,
   runCompanyAutoSendTick,
   updateCompanyGroupRule,
   type CompanyCustomerRecord,
@@ -158,12 +166,25 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
-function resolvePublicSiteUrl(_req?: express.Request): string {
+function resolvePublicSiteUrl(req?: express.Request): string {
   const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
     .trim()
     .replace(/\/+$/, '');
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured;
+  }
+  if (req) {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim();
+    if (rawHost && /^[a-z0-9.-]+(?::\d{1,5})?$/i.test(rawHost)) {
+      const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+      return `${proto}://${rawHost}`;
+    }
   }
   return DEFAULT_PUBLIC_SITE_URL;
 }
@@ -172,18 +193,73 @@ function escapeHtmlAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-function injectPublicSeoOrigin(html: string, origin: string): string {
-  const safeOrigin = escapeHtmlAttr(origin.replace(/\/+$/, ''));
-  const ogImageUrl = `${safeOrigin}/og-image.png`;
+function escapeJsonStringValue(value: string): string {
+  return JSON.stringify(value).slice(1, -1).replace(/</g, '\\u003c');
+}
+
+async function resolveRouteSeoForRequest(req: express.Request): Promise<{
+  origin: string;
+  canonicalUrl: string;
+  meta: PageMetaEntry;
+}> {
+  const origin = resolvePublicSiteUrl(req).replace(/\/+$/, '');
+  const rawUrl = req.originalUrl || req.url || '/';
+  const qIndex = rawUrl.indexOf('?');
+  const pathname = qIndex >= 0 ? rawUrl.slice(0, qIndex) : rawUrl;
+  const search = qIndex >= 0 ? rawUrl.slice(qIndex) : '';
+  const parsed = parsePageFromLocation(pathname, search);
+
+  let hudPreview: { code: string; ruleCount: number } | null = null;
+  if (parsed.key === 'hud' && parsed.hudCode) {
+    hudPreview = await getPublicHudMetaSummary(parsed.hudCode).catch(() => null);
+  }
+  const meta = resolvePageMetaForRoute(parsed, hudPreview);
+  const canonicalPath =
+    parsed.key === 'hud' && parsed.hudCode
+      ? `/h/${encodeURIComponent(parsed.hudCode)}`
+      : meta.shortPath;
+  return {
+    origin,
+    canonicalUrl: `${origin}${canonicalPath}`,
+    meta,
+  };
+}
+
+function injectRouteSeoMeta(
+  html: string,
+  origin: string,
+  meta: PageMetaEntry,
+  canonicalUrl: string
+): string {
+  const safeOrigin = origin.replace(/\/+$/, '');
+  const safeUrl = escapeHtmlAttr(canonicalUrl);
+  const safeTitle = escapeHtmlAttr(meta.title);
+  const safeDesc = escapeHtmlAttr(meta.description);
+  const ogImageUrl = escapeHtmlAttr(`${safeOrigin}${meta.ogImage}`);
+  const jsonTitle = escapeJsonStringValue(meta.title);
+  const jsonDesc = escapeJsonStringValue(meta.description);
+  const jsonUrl = escapeJsonStringValue(canonicalUrl);
+  const jsonImage = escapeJsonStringValue(`${safeOrigin}${meta.ogImage}`);
+
   return html
-    .replace(/<!--\s*PHANTOM_CANONICAL_LINK\s*-->/i, `<link rel="canonical" href="${safeOrigin}/" />`)
-    .replace(/<link rel="canonical" href="[^"]*"\s*\/?>/i, `<link rel="canonical" href="${safeOrigin}/" />`)
-    .replace(/<meta property="og:url" content="[^"]*"\s*\/?>/i, `<meta property="og:url" content="${safeOrigin}/" />`)
+    .replace(/<title>[^<]*<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(/<meta name="description" content="[^"]*"\s*\/?>/i, `<meta name="description" content="${safeDesc}" />`)
+    .replace(/<!--\s*PHANTOM_CANONICAL_LINK\s*-->/i, `<link rel="canonical" href="${safeUrl}" />`)
+    .replace(/<link rel="canonical" href="[^"]*"\s*\/?>/i, `<link rel="canonical" href="${safeUrl}" />`)
+    .replace(/<meta property="og:title" content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${safeTitle}" />`)
+    .replace(/<meta property="og:description" content="[^"]*"\s*\/?>/i, `<meta property="og:description" content="${safeDesc}" />`)
+    .replace(/<meta property="og:url" content="[^"]*"\s*\/?>/i, `<meta property="og:url" content="${safeUrl}" />`)
     .replace(/<meta property="og:image" content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${ogImageUrl}" />`)
     .replace(/<meta property="og:image:secure_url" content="[^"]*"\s*\/?>/i, `<meta property="og:image:secure_url" content="${ogImageUrl}" />`)
+    .replace(/<meta property="og:image:alt" content="[^"]*"\s*\/?>/i, `<meta property="og:image:alt" content="${safeTitle}" />`)
+    .replace(/<meta name="twitter:title" content="[^"]*"\s*\/?>/i, `<meta name="twitter:title" content="${safeTitle}" />`)
+    .replace(/<meta name="twitter:description" content="[^"]*"\s*\/?>/i, `<meta name="twitter:description" content="${safeDesc}" />`)
     .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${ogImageUrl}" />`)
-    .replace(/"url":\s*"(?:\/|https?:\/\/[^"]+)"/, `"url": "${safeOrigin}/"`)
-    .replace(/"image":\s*"(?:\/og-image\.png|https?:\/\/[^"]+\/og-image\.png)"/, `"image": "${ogImageUrl}"`);
+    .replace(/<meta name="twitter:image:alt" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image:alt" content="${safeTitle}" />`)
+    .replace(/"alternateName":\s*"[^"]*"/, `"alternateName": "${jsonTitle}"`)
+    .replace(/"description":\s*"[^"]*"/, `"description": "${jsonDesc}"`)
+    .replace(/"url":\s*"(?:\/|https?:\/\/[^"]+)"/, `"url": "${jsonUrl}"`)
+    .replace(/"image":\s*"(?:\/[^"]+\.png|https?:\/\/[^"]+\.png)"/, `"image": "${jsonImage}"`);
 }
 
 // Lightweight in-memory sliding-window rate limiter factory
@@ -1591,7 +1667,7 @@ async function bootstrap() {
 
   // --- Admin Company Recovery & Follow-Up Hub (MongoDB single doc / Zero Firestore!) ---
   const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
-  const EMAIL_VERIFIED_CACHE_TTL_MS = 2 * 60_000;
+  const EMAIL_VERIFIED_CACHE_TTL_MS = 5 * 60_000;
   const getCompanyCustomers = async (forceRefresh = false): Promise<CompanyCustomerRecord[]> => {
     const cached = !forceRefresh ? getCachedAdminCustomers() : [];
     const baseCustomers =
@@ -3033,8 +3109,26 @@ async function bootstrap() {
   // --- Zero-Firestore Auto-Reply HUD (2-key history, Revert, Public/Private, Unique-on-Redeem) ---
   app.get('/api/whatsapp/auto-reply/hud', async (req, res) => {
     try {
-      const hud = await getUserAutoReplyHud(req.authUser!.uid);
-      res.json({ hud });
+      const [hud, baileys] = await Promise.all([
+        getUserAutoReplyHud(req.authUser!.uid),
+        getCustomerWorker(req),
+      ]);
+      const activeHud =
+        hud.activeSlot === 'previous' && hud.previous
+          ? hud.previous
+          : hud.current ?? hud.previous ?? null;
+      let state = baileys.getSnapshot();
+      const workerCfg = state.autoReplyConfig;
+      if (activeHud) {
+        const workerEmptyWhileHudHasRules =
+          workerCfg.rules.length === 0 &&
+          !workerCfg.enabled &&
+          (activeHud.rules.length > 0 || activeHud.enabled);
+        if (workerEmptyWhileHudHasRules) {
+          state = await baileys.replaceAutoReplyConfig(activeHud.enabled, activeHud.rules);
+        }
+      }
+      res.json({ hud, autoReplyConfig: state.autoReplyConfig });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load Auto-Reply HUD.',
@@ -3043,9 +3137,15 @@ async function bootstrap() {
   });
 
   app.post('/api/whatsapp/auto-reply/hud/save', async (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean' || !Array.isArray(req.body?.rules)) {
+      res.status(400).json({
+        error: 'Provide a boolean enabled flag and a rules array.',
+      });
+      return;
+    }
     try {
-      const enabled = Boolean(req.body?.enabled);
-      const rules = Array.isArray(req.body?.rules) ? req.body.rules : [];
+      const enabled = req.body.enabled;
+      const rules = req.body.rules;
       const visibility =
         req.body?.visibility === 'private' || req.body?.visibility === 'public'
           ? req.body.visibility
@@ -3122,7 +3222,17 @@ async function bootstrap() {
     const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
     try {
       const baileys = await getCustomerWorker(req);
-      const currentCfg = baileys.getSnapshot().autoReplyConfig;
+      let currentCfg = baileys.getSnapshot().autoReplyConfig;
+      if (currentCfg.rules.length === 0 && !currentCfg.enabled) {
+        const existingHud = await getUserAutoReplyHud(req.authUser!.uid);
+        const activeHud =
+          existingHud.activeSlot === 'previous' && existingHud.previous
+            ? existingHud.previous
+            : existingHud.current ?? existingHud.previous ?? null;
+        if (activeHud && (activeHud.rules.length > 0 || activeHud.enabled)) {
+          currentCfg = { enabled: activeHud.enabled, rules: activeHud.rules };
+        }
+      }
       const result = await redeemAutoReplyHudCode({
         uid: req.authUser!.uid,
         code,
@@ -3408,7 +3518,7 @@ async function bootstrap() {
       ? fs.readFileSync(indexHtmlPath, 'utf8')
       : '';
     app.use(express.static(distDir, { index: false }));
-    app.get('*', (req, res) => {
+    app.get('*', async (req, res) => {
       const rawHtml =
         cachedIndexHtml ||
         (fs.existsSync(indexHtmlPath) ? fs.readFileSync(indexHtmlPath, 'utf8') : '');
@@ -3416,15 +3526,52 @@ async function bootstrap() {
         res.status(503).send('PHANTOM production build not found. Run npm run build.');
         return;
       }
-      const origin = resolvePublicSiteUrl(req);
+      const { origin, canonicalUrl, meta } = await resolveRouteSeoForRequest(req);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(injectPublicSeoOrigin(rawHtml, origin));
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(injectRouteSeoMeta(rawHtml, origin, meta, canonicalUrl));
     });
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
+    });
+    const devIndexHtmlPath = path.resolve(process.cwd(), 'index.html');
+    app.use(async (req, res, next) => {
+      if (req.method !== 'GET') {
+        next();
+        return;
+      }
+      const pathname = req.path || '/';
+      if (
+        pathname.startsWith('/api/') ||
+        pathname.startsWith('/ws/') ||
+        pathname.startsWith('/@') ||
+        pathname.startsWith('/src/') ||
+        pathname.startsWith('/node_modules/') ||
+        pathname.startsWith('/og/') ||
+        pathname.startsWith('/icons/') ||
+        pathname.startsWith('/assets/') ||
+        /\.[a-z0-9]{1,8}$/i.test(pathname)
+      ) {
+        next();
+        return;
+      }
+      const accept = String(req.headers.accept || '');
+      if (accept && !accept.includes('text/html') && !accept.includes('*/*')) {
+        next();
+        return;
+      }
+      try {
+        const raw = fs.readFileSync(devIndexHtmlPath, 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, raw);
+        const { origin, canonicalUrl, meta } = await resolveRouteSeoForRequest(req);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.end(injectRouteSeoMeta(transformed, origin, meta, canonicalUrl));
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   }
@@ -3637,31 +3784,39 @@ async function bootstrap() {
   }
   const reconnectTimer = setInterval(() => {
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
-    // Zero-Firestore-read background check for Company auto-send recovery rules (only acts if admin enabled autoSend!)
-    const cachedCustomers = getCachedAdminCustomers();
-    if (cachedCustomers.length > 0) {
-      const workersOverview = sessionManager.getAdminWorkersOverview();
-      const onlineAdmin = workersOverview.workers.find((w) => {
-        if (!w.socketLive || w.status !== 'connected') return false;
-        const c = cachedCustomers.find((u) => u.uid === w.uid);
-        return Boolean(c && (c.role === 'admin' || c.role === 'super_admin'));
-      });
-      const adminWorker = onlineAdmin ? sessionManager.getExistingWorker(onlineAdmin.uid) : null;
-      const sendFn =
-        adminWorker && typeof adminWorker.sendDirectTextMessage === 'function'
-          ? (phoneDigits: string, text: string) => adminWorker.sendDirectTextMessage!(phoneDigits, text)
-          : null;
-      void runCompanyAutoSendTick({
-        customers: cachedCustomers,
-        workers: workersOverview.workers,
-        siteUrl: resolvePublicSiteUrl(),
-        sendTextMessage: sendFn,
-      }).catch(() => undefined);
-    }
+    // Zero-Firestore-read background check for Company auto-send recovery rules (only runs when admin enabled autoSend!)
+    void (async () => {
+      try {
+        const anyAuto = await hasAnyCompanyAutoSendEnabled();
+        if (!anyAuto) return;
+        const companyCustomers = await getCompanyCustomers(false);
+        if (companyCustomers.length === 0) return;
+        const workersOverview = sessionManager.getAdminWorkersOverview();
+        const onlineAdmin = workersOverview.workers.find((w) => {
+          if (!w.socketLive || w.status !== 'connected') return false;
+          const c = companyCustomers.find((u) => u.uid === w.uid);
+          return Boolean(c && (c.role === 'admin' || c.role === 'super_admin'));
+        });
+        const adminWorker = onlineAdmin ? sessionManager.getExistingWorker(onlineAdmin.uid) : null;
+        const sendFn =
+          adminWorker && typeof adminWorker.sendDirectTextMessage === 'function'
+            ? (phoneDigits: string, text: string) => adminWorker.sendDirectTextMessage!(phoneDigits, text)
+            : null;
+        await runCompanyAutoSendTick({
+          customers: companyCustomers,
+          workers: workersOverview.workers,
+          siteUrl: resolvePublicSiteUrl(),
+          sendTextMessage: sendFn,
+        });
+      } catch {
+        // Non-fatal background check
+      }
+    })();
   }, 60_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
   }
+  const stopMongoCleanup = startMongoCleanupScheduler();
 
   // Graceful controlled shutdown preserving customer credentials & R2 backup state
   let shuttingDown = false;
@@ -3675,6 +3830,7 @@ async function bootstrap() {
     clearInterval(sweepTimer);
     clearInterval(cachedExpiryTimer);
     clearInterval(reconnectTimer);
+    stopMongoCleanup();
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
     if (startupFinalRetryTimer) clearTimeout(startupFinalRetryTimer);

@@ -739,7 +739,7 @@ export function useNotificationSupport() {
     return showDeviceNotification(
       'PHANTOM Alerts Active',
       'You will receive important licence, payment, and admin announcements here.',
-      { tag: 'phantom-test-alert', url: '/?tab=notifications' }
+      { tag: 'phantom-test-alert', url: '/n' }
     );
   }, []);
 

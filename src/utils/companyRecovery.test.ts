@@ -9,6 +9,8 @@ import {
   clearCompanyPendingQueue,
   dispatchCompanyRecoveryMessages,
   getCompanyHubSnapshot,
+  runCompanyAutoSendTick,
+  updateCompanyGroupRule,
 } from '../../server/companyRecoveryService.ts';
 
 test('license_expired strictly overrides whatsapp_unlinked, reconnect_failed, and phone_offline', () => {
@@ -94,7 +96,7 @@ test('formatRelativeDuration and renderRecoveryMessage include timeAgo and deep 
     nowMs,
   });
   assert.ok(rendered.includes('Hi Sam, your license ended 3 hours ago.'));
-  assert.ok(rendered.includes('https://phantom.example/?tab=subscription'));
+  assert.ok(rendered.includes('https://phantom.example/s'));
 });
 
 test('offline queue cancels stale reconnect message when user license expires', async () => {
@@ -205,4 +207,113 @@ test('expectedGroupId prevents sending or moving a user classified in another gr
   assert.equal(res.sent, 0);
   assert.equal(res.skipped, 1);
 });
+
+test('all 5 active unlinked users are fetched regardless of workerStatus', async () => {
+  const nowMs = Date.parse('2026-12-23T12:00:00.000Z');
+  const statuses: Array<string | null> = [null, 'disconnected', 'pairing', 'qr', 'connecting'];
+  const prefix = `five-unlinked-${Date.now()}`;
+  const customers = statuses.map((_, idx) => ({
+    uid: `${prefix}-${idx}`,
+    fullName: `User ${idx + 1}`,
+    email: `user${idx + 1}@example.com`,
+    phoneNumberNormalized: `234801000000${idx}`,
+    role: 'user',
+    accountStatus: 'active',
+    emailVerified: true,
+    subscriptionStatus: 'active',
+    planName: '7 Days',
+    isLifetime: false,
+    expiresAt: '2026-12-30T00:00:00.000Z',
+    trialExpiresAt: null,
+    hasSavedSession: false,
+    sessionRevoked: false,
+    createdAt: '2026-12-20T00:00:00.000Z',
+  }));
+  const workers = statuses.map((st, idx) => ({
+    uid: `${prefix}-${idx}`,
+    status: st ?? 'disconnected',
+    socketLive: false,
+    hasSavedSession: false,
+  })).filter((_, idx) => statuses[idx] !== null);
+
+  const snap = await getCompanyHubSnapshot({
+    customers,
+    workers,
+    adminBotConnected: true,
+    nowMs,
+  });
+  const group = snap.groups.find((g) => g.meta.id === 'active_not_connected');
+  assert.ok(group);
+  for (const c of customers) {
+    assert.ok(
+      group.newItems.some((item) => item.uid === c.uid) ||
+        group.pastItems.some((item) => item.uid === c.uid),
+      `Expected ${c.uid} to appear in active_not_connected`
+    );
+  }
+});
+
+test('auto-send strictly enforces 24h cooldown across changing timestamps and sends to all 5 users once each', async () => {
+  await updateCompanyGroupRule('active_not_connected', {
+    autoSend: true,
+    cooldownHours: 24,
+    maxReminders: 2,
+  });
+  await updateCompanyGroupRule('reconnect_failed', {
+    autoSend: true,
+    cooldownHours: 24,
+    maxReminders: 2,
+  });
+
+  const prefix = `antispam-${Date.now()}`;
+  const customers = [0, 1, 2, 3, 4].map((idx) => ({
+    uid: `${prefix}-${idx}`,
+    fullName: `Buyer ${idx + 1}`,
+    email: `buyer${idx + 1}@example.com`,
+    phoneNumberNormalized: `234802000000${idx}`,
+    role: 'user',
+    accountStatus: 'active',
+    emailVerified: true,
+    subscriptionStatus: 'active',
+    planName: '30 Days',
+    isLifetime: false,
+    expiresAt: '2027-01-15T00:00:00.000Z',
+    trialExpiresAt: null,
+    hasSavedSession: false,
+    sessionRevoked: false,
+    createdAt: '2026-12-20T00:00:00.000Z',
+  }));
+
+  const sentTo: string[] = [];
+  const firstTick = await runCompanyAutoSendTick({
+    customers,
+    workers: [],
+    delayMs: 0,
+    sendTextMessage: async (phone) => {
+      sentTo.push(phone);
+    },
+  });
+  assert.equal(firstTick.sent, 5);
+  assert.equal(new Set(sentTo).size, 5, 'Every one of the 5 users must receive 1 message');
+
+  // Second tick immediately afterwards (even with mutated createdAt crossing midnight) MUST send 0!
+  const mutatedCustomers = customers.map((c) => ({
+    ...c,
+    createdAt: '2026-12-23T01:00:00.000Z',
+  }));
+  const secondTick = await runCompanyAutoSendTick({
+    customers: mutatedCustomers,
+    workers: [],
+    delayMs: 0,
+    sendTextMessage: async (phone) => {
+      sentTo.push(phone);
+    },
+  });
+  assert.equal(secondTick.sent, 0, 'Must NOT spam any of the 5 users again within 24h');
+
+  // Restore safe default autoSend = false
+  await updateCompanyGroupRule('active_not_connected', { autoSend: false });
+  await updateCompanyGroupRule('reconnect_failed', { autoSend: false });
+});
+
 

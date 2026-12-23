@@ -474,3 +474,55 @@ export async function mongoDeleteAppStateDoc(id: string): Promise<boolean> {
     return false;
   }
 }
+
+export async function mongoEnsureAppStateIndexes(): Promise<void> {
+  if (injectedAdapter || !isMongoAppStateConfigured()) return;
+  if (Date.now() < networkCooldownUntilMs) return;
+  try {
+    const { col } = await getMongoCollection();
+    await col.createIndex({ kind: 1, updatedAt: 1 }, { background: true, name: 'kind_updatedAt_idx' });
+    handleMongoStateSuccess();
+  } catch (err) {
+    handleMongoStateError(err);
+  }
+}
+
+export async function mongoFindAppStateDocsByKind(
+  kind: MongoAppStateDoc['kind'],
+  limit = 2000
+): Promise<MongoAppStateDoc[]> {
+  if (injectedAdapter || !isMongoAppStateConfigured()) return [];
+  if (Date.now() < networkCooldownUntilMs) return [];
+  try {
+    const { col } = await getMongoCollection();
+    const docs = await col.find({ kind }).limit(limit).toArray();
+    handleMongoStateSuccess();
+    return docs;
+  } catch (err) {
+    handleMongoStateError(err);
+    return [];
+  }
+}
+
+export async function mongoDeleteAppStateDocsByIds(ids: string[]): Promise<number> {
+  if (ids.length === 0) return 0;
+  if (injectedAdapter) {
+    let deleted = 0;
+    for (const id of ids) {
+      await injectedAdapter.deleteOne({ _id: id });
+      deleted += 1;
+    }
+    return deleted;
+  }
+  if (!isMongoAppStateConfigured() || Date.now() < networkCooldownUntilMs) return 0;
+  try {
+    const { col } = await getMongoCollection();
+    const res = await col.deleteMany({ _id: { $in: ids } });
+    handleMongoStateSuccess();
+    return Number(res.deletedCount ?? 0);
+  } catch (err) {
+    handleMongoStateError(err);
+    return 0;
+  }
+}
+

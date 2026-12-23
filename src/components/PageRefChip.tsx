@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Link2 } from 'lucide-react';
 import type { AppTabId } from '../types/whatsapp';
+import { buildShortPageUrl, getPageMetaForTab } from '../utils/pageMeta';
 
 interface PageRefChipProps {
   tab: AppTabId;
@@ -10,21 +11,21 @@ interface PageRefChipProps {
 }
 
 /**
- * Compact shareable page deep-link button (`/?tab=<tab>&ref=<refTag>`).
- * Tapping copies the direct link so users or admins can jump straight to this screen.
+ * Compact shareable short page deep-link button (e.g. `/g`, `/a`, `/p`, `/s`).
+ * Each link serves its own title, description, and preview image on WhatsApp & social apps.
  */
 export function PageRefChip({
   tab,
-  refTag = 'page_link',
   label = 'Copy Link',
   className = '',
 }: PageRefChipProps) {
   const [copied, setCopied] = useState(false);
+  const meta = getPageMetaForTab(tab);
 
   const handleCopy = async () => {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      const url = `${origin}/?tab=${encodeURIComponent(tab)}&ref=${encodeURIComponent(refTag)}`;
+      const url = buildShortPageUrl(tab, origin);
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(url);
       } else {
@@ -46,7 +47,7 @@ export function PageRefChip({
     <button
       type="button"
       onClick={() => void handleCopy()}
-      title={`Copy direct link to ${tab}`}
+      title={`Copy short link (${meta.shortPath}) to ${meta.headline}`}
       className={`inline-flex items-center gap-1.5 min-h-[30px] px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors shrink-0 ${
         copied
           ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'

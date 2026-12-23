@@ -107,7 +107,14 @@ import { ModalPortal } from './ModalPortal';
 import { ToggleSwitch } from './ToggleSwitch';
 import { PageRefChip } from './PageRefChip';
 import { AutoReplyHudPanel } from './AutoReplyHudPanel';
-import type { AutoReplyHudSnapshot, HudImportMode } from '../utils/autoReplyHud';
+import {
+  areAutoReplyConfigsEqual,
+  getAutoReplyDraftStorageKey,
+  getAutoReplyLiveCacheKey,
+  LEGACY_AUTOREPLY_DRAFT_KEY,
+  type AutoReplyHudSnapshot,
+  type HudImportMode,
+} from '../utils/autoReplyHud';
 
 export type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
 
@@ -227,6 +234,7 @@ interface AutomationTabViewProps {
   pendingHudCode?: string | null;
   onClearPendingHudCode?: () => void;
   onAutoReplyDirtyChange?: (isDirty: boolean, saveNow: () => Promise<boolean>) => void;
+  uid?: string;
   onApplyAutoReplySnapshot?: (state: unknown) => void;
 }
 
@@ -347,6 +355,7 @@ export function AutomationTabView({
   pendingHudCode,
   onClearPendingHudCode,
   onAutoReplyDirtyChange,
+  uid,
   onApplyAutoReplySnapshot,
 }: AutomationTabViewProps) {
   const [internalSubTab, setInternalSubTab] = useState<AutomationSubTab>(
@@ -457,28 +466,63 @@ export function AutomationTabView({
     return () => window.clearInterval(timer);
   }, [scheduledStatuses]);
 
-  // --- Auto-Reply Local Draft + 2-Key HUD Save / Revert / Safety Net ---
-  const DRAFT_STORAGE_KEY = 'phantom_autoreply_draft_v1';
+  // --- Auto-Reply Per-Account Live Cache + Local Draft + 2-Key HUD Save / Revert / Safety Net ---
+  const liveCacheKey = uid ? getAutoReplyLiveCacheKey(uid) : null;
+  const draftStorageKey = uid ? getAutoReplyDraftStorageKey(uid) : null;
   const [draftEnabled, setDraftEnabled] = useState<boolean>(autoReplyConfig.enabled);
   const [draftRules, setDraftRules] = useState<AutoReplyRule[]>(autoReplyConfig.rules);
   const [hudSnapshot, setHudSnapshot] = useState<AutoReplyHudSnapshot | null>(null);
   const [hudLoading, setHudLoading] = useState(false);
+  const [hudHydrated, setHudHydrated] = useState(false);
   const [hudSaving, setHudSaving] = useState(false);
   const [hudReverting, setHudReverting] = useState(false);
   const [hudNotice, setHudNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [undoBackup, setUndoBackup] = useState<{ enabled: boolean; rules: AutoReplyRule[] } | null>(null);
   const draftDirtyRef = useRef(false);
+  const userTouchedDraftRef = useRef(false);
+  const hudHydratedRef = useRef(false);
+  const liveBaselineRef = useRef<{ enabled: boolean; rules: AutoReplyRule[] }>({
+    enabled: autoReplyConfig.enabled,
+    rules: autoReplyConfig.rules,
+  });
   const idleSaveTimerRef = useRef<number | null>(null);
 
   const isDraftMode = Boolean(apiFetch);
 
+  const writePerAccountLiveCache = useCallback(
+    (enabled: boolean, rules: AutoReplyRule[]) => {
+      if (!liveCacheKey) return;
+      try {
+        localStorage.setItem(
+          liveCacheKey,
+          JSON.stringify({ enabled: Boolean(enabled), rules, updatedAt: Date.now() })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    [liveCacheKey]
+  );
+
+  const clearPerAccountDraft = useCallback(() => {
+    if (!draftStorageKey) return;
+    try {
+      localStorage.removeItem(draftStorageKey);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [draftStorageKey]);
+
   const computeIsDirty = useCallback(
     (enabledVal: boolean, rulesVal: AutoReplyRule[]) => {
       if (!isDraftMode) return false;
-      if (enabledVal !== autoReplyConfig.enabled) return true;
-      return JSON.stringify(rulesVal) !== JSON.stringify(autoReplyConfig.rules);
+      if (!userTouchedDraftRef.current) return false;
+      return !areAutoReplyConfigsEqual(
+        { enabled: enabledVal, rules: rulesVal },
+        liveBaselineRef.current
+      );
     },
-    [isDraftMode, autoReplyConfig.enabled, autoReplyConfig.rules]
+    [isDraftMode]
   );
 
   const hasUnsavedAutoReplyChanges = useMemo(
@@ -486,93 +530,199 @@ export function AutomationTabView({
     [computeIsDirty, draftEnabled, draftRules]
   );
   draftDirtyRef.current = hasUnsavedAutoReplyChanges;
+  hudHydratedRef.current = hudHydrated;
 
   const effectiveAutoReplyEnabled = isDraftMode ? draftEnabled : autoReplyConfig.enabled;
   const effectiveAutoReplyRules = isDraftMode ? draftRules : autoReplyConfig.rules;
 
-  // Restore local unsaved draft once on mount (protects offline/browser-close edits)
-  const didRestoreDraftRef = useRef(false);
+  // Always remove the old broken global key once so accounts can never leak into each other
   useEffect(() => {
-    if (!isDraftMode || didRestoreDraftRef.current) return;
-    didRestoreDraftRef.current = true;
     try {
-      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as {
-        enabled?: unknown;
-        rules?: unknown;
-        updatedAt?: unknown;
-      };
-      if (typeof parsed.enabled !== 'boolean' || !Array.isArray(parsed.rules)) {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
-        return;
-      }
-      const restoredRules = parsed.rules
-        .map((r) => sanitizeAutoReplyRule(r))
-        .filter((r): r is AutoReplyRule => Boolean(r));
-      const differsFromLive =
-        parsed.enabled !== autoReplyConfig.enabled ||
-        JSON.stringify(restoredRules) !== JSON.stringify(autoReplyConfig.rules);
-      if (differsFromLive) {
-        setDraftEnabled(parsed.enabled);
-        setDraftRules(restoredRules);
-        setHudNotice({
-          tone: 'ok',
-          text: 'Restored your unsaved Auto-Reply draft from this device. Tap Save to apply.',
-        });
-      } else {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
-      }
+      localStorage.removeItem(LEGACY_AUTOREPLY_DRAFT_KEY);
     } catch {
-      // Ignore corrupt draft payload
+      // Ignore
     }
-  }, [isDraftMode, autoReplyConfig.enabled, autoReplyConfig.rules]);
+  }, []);
 
-  // Keep draft aligned with server snapshot when there are no unsaved local edits
-  useEffect(() => {
-    if (!draftDirtyRef.current) {
-      setDraftEnabled(autoReplyConfig.enabled);
-      setDraftRules(autoReplyConfig.rules);
-    }
-  }, [autoReplyConfig.enabled, autoReplyConfig.rules]);
-
-  // Load HUD snapshot once when entering Auto-Reply (zero Firestore — MongoDB/local only)
+  // Load authoritative Auto-Reply + HUD snapshot from MongoDB/server on entering Auto-Reply.
+  // Reconciles live server state BEFORE ever checking any per-account unsaved local draft,
+  // so stale/empty state on mount can NEVER overwrite real saved rules.
   useEffect(() => {
     if (!apiFetch || subTab !== 'autoreply') return;
     let cancelled = false;
     setHudLoading(true);
-    void apiFetch('/api/whatsapp/auto-reply/hud')
+
+    // Helper: decide whether to apply a saved per-account user draft on top of server baseline
+    const applyBaselineAndOptionalDraft = (
+      serverCfg: { enabled: boolean; rules: AutoReplyRule[] },
+      serverUpdatedAtIso?: string
+    ) => {
+      liveBaselineRef.current = {
+        enabled: Boolean(serverCfg.enabled),
+        rules: Array.isArray(serverCfg.rules) ? serverCfg.rules : [],
+      };
+      writePerAccountLiveCache(liveBaselineRef.current.enabled, liveBaselineRef.current.rules);
+      onApplyAutoReplySnapshot?.({
+        autoReplyConfig: {
+          enabled: liveBaselineRef.current.enabled,
+          rules: liveBaselineRef.current.rules,
+        },
+      });
+
+      // Check per-account local draft ONLY if it was explicitly edited by the user
+      if (draftStorageKey) {
+        try {
+          const raw = localStorage.getItem(draftStorageKey);
+          if (raw) {
+            const parsed = JSON.parse(raw) as {
+              enabled?: unknown;
+              rules?: unknown;
+              updatedAt?: unknown;
+              userEdited?: unknown;
+            };
+            const draftUpdatedMs = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+            const serverUpdatedMs = serverUpdatedAtIso ? Date.parse(serverUpdatedAtIso) : 0;
+            const isValidUserDraft =
+              parsed.userEdited === true &&
+              typeof parsed.enabled === 'boolean' &&
+              Array.isArray(parsed.rules) &&
+              (!Number.isFinite(serverUpdatedMs) || serverUpdatedMs === 0 || draftUpdatedMs > serverUpdatedMs);
+
+            if (isValidUserDraft && Array.isArray(parsed.rules)) {
+              const restoredRules = parsed.rules
+                .map((r) => sanitizeAutoReplyRule(r))
+                .filter((r): r is AutoReplyRule => Boolean(r));
+              const differsFromServer = !areAutoReplyConfigsEqual(
+                { enabled: parsed.enabled as boolean, rules: restoredRules },
+                liveBaselineRef.current
+              );
+              const wouldSilentlyWipeRealRules =
+                restoredRules.length === 0 &&
+                parsed.enabled === false &&
+                (liveBaselineRef.current.rules.length > 0 || liveBaselineRef.current.enabled);
+              if (differsFromServer && !wouldSilentlyWipeRealRules) {
+                userTouchedDraftRef.current = true;
+                setDraftEnabled(parsed.enabled as boolean);
+                setDraftRules(restoredRules);
+                setHudNotice({
+                  tone: 'ok',
+                  text: 'Restored your unsaved Auto-Reply draft for this account. Tap Save to apply or Discard to keep live rules.',
+                });
+                return;
+              }
+            }
+            // Stale, duplicate, or unsafe empty draft — clear it cleanly
+            localStorage.removeItem(draftStorageKey);
+          }
+        } catch {
+          clearPerAccountDraft();
+        }
+      }
+
+      userTouchedDraftRef.current = false;
+      setDraftEnabled(liveBaselineRef.current.enabled);
+      setDraftRules(liveBaselineRef.current.rules);
+    };
+
+    void apiFetch('/api/whatsapp/auto-reply/hud', { cache: 'no-store' })
       .then((res) => res.json().catch(() => ({})))
       .then((data) => {
-        if (!cancelled && data.hud) {
-          setHudSnapshot(data.hud as AutoReplyHudSnapshot);
+        if (cancelled) return;
+        const hud = data.hud as AutoReplyHudSnapshot | undefined;
+        if (hud) {
+          setHudSnapshot(hud);
+        }
+        const rawCfg = data.autoReplyConfig as
+          | { enabled?: unknown; rules?: unknown }
+          | undefined;
+        if (rawCfg && typeof rawCfg.enabled === 'boolean' && Array.isArray(rawCfg.rules)) {
+          const cleanRules = rawCfg.rules
+            .map((r) => sanitizeAutoReplyRule(r))
+            .filter((r): r is AutoReplyRule => Boolean(r));
+          applyBaselineAndOptionalDraft(
+            { enabled: rawCfg.enabled, rules: cleanRules },
+            hud?.updatedAt
+          );
+        } else {
+          // Fallback to active HUD slot if server response omitted autoReplyConfig
+          const activeVersion =
+            hud?.activeSlot === 'previous' && hud.previous
+              ? hud.previous
+              : hud?.current ?? hud?.previous ?? null;
+          if (activeVersion) {
+            applyBaselineAndOptionalDraft(
+              { enabled: activeVersion.enabled, rules: activeVersion.rules },
+              hud?.updatedAt || activeVersion.savedAt
+            );
+          }
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        // Offline fallback: stay on this account's own live cache / current prop without marking dirty
+        if (!cancelled) {
+          liveBaselineRef.current = {
+            enabled: autoReplyConfig.enabled,
+            rules: autoReplyConfig.rules,
+          };
+          userTouchedDraftRef.current = false;
+          setDraftEnabled(autoReplyConfig.enabled);
+          setDraftRules(autoReplyConfig.rules);
+        }
+      })
       .finally(() => {
-        if (!cancelled) setHudLoading(false);
+        if (!cancelled) {
+          setHudLoading(false);
+          setHudHydrated(true);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [apiFetch, subTab]);
+    // Intentionally run on tab/account mount rather than on every autoReplyConfig prop tick
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [apiFetch, subTab, uid]);
 
-  // Persist local draft immediately so browser crashes/offline never lose unsaved rules
+  // Keep draft aligned with live server updates whenever the user has NOT touched the draft
   useEffect(() => {
-    if (!isDraftMode) return;
+    if (userTouchedDraftRef.current) return;
+    liveBaselineRef.current = {
+      enabled: autoReplyConfig.enabled,
+      rules: autoReplyConfig.rules,
+    };
+    setDraftEnabled(autoReplyConfig.enabled);
+    setDraftRules(autoReplyConfig.rules);
+  }, [autoReplyConfig.enabled, autoReplyConfig.rules]);
+
+  // Persist local draft immediately ONLY when the user genuinely made unsaved edits
+  useEffect(() => {
+    if (!isDraftMode || !draftStorageKey || !hudHydrated) return;
     try {
-      if (hasUnsavedAutoReplyChanges) {
+      if (userTouchedDraftRef.current && hasUnsavedAutoReplyChanges) {
         localStorage.setItem(
-          DRAFT_STORAGE_KEY,
-          JSON.stringify({ enabled: draftEnabled, rules: draftRules, updatedAt: Date.now() })
+          draftStorageKey,
+          JSON.stringify({
+            enabled: draftEnabled,
+            rules: draftRules,
+            updatedAt: Date.now(),
+            userEdited: true,
+          })
         );
-      } else {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } else if (!hasUnsavedAutoReplyChanges) {
+        localStorage.removeItem(draftStorageKey);
       }
     } catch {
       // Ignore storage quota errors
     }
-  }, [isDraftMode, hasUnsavedAutoReplyChanges, draftEnabled, draftRules]);
+  }, [isDraftMode, draftStorageKey, hudHydrated, hasUnsavedAutoReplyChanges, draftEnabled, draftRules]);
+
+  const handleDiscardAutoReplyDraft = useCallback(() => {
+    userTouchedDraftRef.current = false;
+    clearPerAccountDraft();
+    setDraftEnabled(liveBaselineRef.current.enabled);
+    setDraftRules(liveBaselineRef.current.rules);
+    setHudNotice({ tone: 'ok', text: 'Discarded unsaved edits — showing your live saved Auto-Reply.' });
+    window.setTimeout(() => setHudNotice((curr) => (curr?.tone === 'ok' ? null : curr)), 3500);
+  }, [clearPerAccountDraft]);
 
   const handleSaveAutoReplyHud = useCallback(async (): Promise<boolean> => {
     if (!apiFetch || hudSaving) return false;
@@ -595,13 +745,21 @@ export function AutomationTabView({
       if (data.hud) {
         setHudSnapshot(data.hud as AutoReplyHudSnapshot);
       }
+      const savedCfg = data.state?.autoReplyConfig ?? {
+        enabled: draftEnabled,
+        rules: draftRules,
+      };
+      liveBaselineRef.current = {
+        enabled: Boolean(savedCfg.enabled),
+        rules: Array.isArray(savedCfg.rules) ? savedCfg.rules : [],
+      };
+      userTouchedDraftRef.current = false;
+      setDraftEnabled(liveBaselineRef.current.enabled);
+      setDraftRules(liveBaselineRef.current.rules);
+      writePerAccountLiveCache(liveBaselineRef.current.enabled, liveBaselineRef.current.rules);
+      clearPerAccountDraft();
       if (data.state) {
         onApplyAutoReplySnapshot?.(data.state);
-      }
-      try {
-        localStorage.removeItem(DRAFT_STORAGE_KEY);
-      } catch {
-        // Ignore
       }
       const newCode = data.hud?.current?.code ? ` · New HUD: ${data.hud.current.code}` : '';
       setHudNotice({ tone: 'ok', text: `Saved all Auto-Reply changes${newCode}` });
@@ -613,7 +771,7 @@ export function AutomationTabView({
     } finally {
       setHudSaving(false);
     }
-  }, [apiFetch, hudSaving, draftEnabled, draftRules, onApplyAutoReplySnapshot]);
+  }, [apiFetch, hudSaving, draftEnabled, draftRules, onApplyAutoReplySnapshot, writePerAccountLiveCache, clearPerAccountDraft]);
 
   const handleRevertAutoReplyHud = useCallback(async () => {
     if (!apiFetch || hudReverting || !hudSnapshot?.previous) return;
@@ -628,8 +786,14 @@ export function AutomationTabView({
       }
       if (data.hud) setHudSnapshot(data.hud as AutoReplyHudSnapshot);
       if (data.state?.autoReplyConfig) {
-        setDraftEnabled(Boolean(data.state.autoReplyConfig.enabled));
-        setDraftRules(data.state.autoReplyConfig.rules as AutoReplyRule[]);
+        const nextEnabled = Boolean(data.state.autoReplyConfig.enabled);
+        const nextRules = data.state.autoReplyConfig.rules as AutoReplyRule[];
+        liveBaselineRef.current = { enabled: nextEnabled, rules: nextRules };
+        userTouchedDraftRef.current = false;
+        setDraftEnabled(nextEnabled);
+        setDraftRules(nextRules);
+        writePerAccountLiveCache(nextEnabled, nextRules);
+        clearPerAccountDraft();
         onApplyAutoReplySnapshot?.(data.state);
       }
       setHudNotice({
@@ -643,16 +807,18 @@ export function AutomationTabView({
     } finally {
       setHudReverting(false);
     }
-  }, [apiFetch, hudReverting, hudSnapshot, onApplyAutoReplySnapshot]);
+  }, [apiFetch, hudReverting, hudSnapshot, onApplyAutoReplySnapshot, writePerAccountLiveCache, clearPerAccountDraft]);
 
-  // Notify App.tsx so switching away from Auto-Reply warns the user
+  // Notify App.tsx so switching away from Auto-Reply warns the user ONLY on real user edits
   useEffect(() => {
     onAutoReplyDirtyChange?.(hasUnsavedAutoReplyChanges, handleSaveAutoReplyHud);
   }, [hasUnsavedAutoReplyChanges, handleSaveAutoReplyHud, onAutoReplyDirtyChange]);
 
-  // 5-minute idle auto-save + browser close/leave warning + background save on close
+  // 5-minute idle auto-save + browser leave warning.
+  // Strictly gated behind userTouchedDraftRef + hudHydratedRef, and NEVER auto-saves an empty wipe
+  // when the account currently has live saved rules/enabled state.
   useEffect(() => {
-    if (!isDraftMode || !hasUnsavedAutoReplyChanges) {
+    if (!isDraftMode || !hudHydrated || !hasUnsavedAutoReplyChanges || !userTouchedDraftRef.current) {
       if (idleSaveTimerRef.current !== null) {
         window.clearTimeout(idleSaveTimerRef.current);
         idleSaveTimerRef.current = null;
@@ -660,17 +826,34 @@ export function AutomationTabView({
       return;
     }
 
-    idleSaveTimerRef.current = window.setTimeout(() => {
-      void handleSaveAutoReplyHud();
-    }, 5 * 60_000);
+    const wouldWipeLiveRules =
+      draftRules.length === 0 &&
+      !draftEnabled &&
+      (liveBaselineRef.current.rules.length > 0 || liveBaselineRef.current.enabled);
+
+    if (!wouldWipeLiveRules) {
+      idleSaveTimerRef.current = window.setTimeout(() => {
+        if (userTouchedDraftRef.current && draftDirtyRef.current && hudHydratedRef.current) {
+          void handleSaveAutoReplyHud();
+        }
+      }, 5 * 60_000);
+    }
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
-      e.returnValue = 'You have unsaved Auto-Reply changes. Save first or they will be auto-saved.';
+      e.returnValue = 'You have unsaved Auto-Reply changes. Save first or they will stay in your draft.';
     };
 
     const onPageHide = () => {
-      if (!draftDirtyRef.current || !apiFetch) return;
+      if (
+        !userTouchedDraftRef.current ||
+        !draftDirtyRef.current ||
+        !hudHydratedRef.current ||
+        wouldWipeLiveRules ||
+        !apiFetch
+      ) {
+        return;
+      }
       void apiFetch('/api/whatsapp/auto-reply/hud/save', {
         method: 'POST',
         keepalive: true,
@@ -689,7 +872,7 @@ export function AutomationTabView({
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [isDraftMode, hasUnsavedAutoReplyChanges, draftEnabled, draftRules, handleSaveAutoReplyHud, apiFetch]);
+  }, [isDraftMode, hudHydrated, hasUnsavedAutoReplyChanges, draftEnabled, draftRules, handleSaveAutoReplyHud, apiFetch]);
 
   const activeRuleCount = effectiveAutoReplyRules.filter((r) => r.enabled).length;
   const pendingSchedulesCount = scheduledStatuses.filter(
@@ -828,6 +1011,7 @@ export function AutomationTabView({
             : true,
         });
         if (nextCandidate) {
+          userTouchedDraftRef.current = true;
           setDraftRules((prev) =>
             editingRuleId
               ? prev.map((r) => (r.id === editingRuleId ? nextCandidate : r))
@@ -2441,6 +2625,16 @@ export function AutomationTabView({
                         ? 'Latest'
                         : 'Revert'}
                     </button>
+                    {isDraftMode && hasUnsavedAutoReplyChanges && (
+                      <button
+                        type="button"
+                        data-testid="autoreply-discard-draft-button"
+                        onClick={handleDiscardAutoReplyDraft}
+                        className="min-h-[34px] inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-amber-200 border border-amber-500/30 whitespace-nowrap"
+                      >
+                        Discard
+                      </button>
+                    )}
                     <button
                       type="button"
                       data-testid="autoreply-save-hud-button"
@@ -2465,6 +2659,7 @@ export function AutomationTabView({
                   debounceMs={isDraftMode ? 0 : 420}
                   onChange={(next) => {
                     if (isDraftMode) {
+                      userTouchedDraftRef.current = true;
                       setDraftEnabled(next);
                     } else {
                       onUpdateAutoReplyEnabled(next);
@@ -2499,6 +2694,7 @@ export function AutomationTabView({
               canUndoImport={Boolean(undoBackup)}
               onUndoLastImport={() => {
                 if (!undoBackup) return;
+                userTouchedDraftRef.current = true;
                 setDraftEnabled(undoBackup.enabled);
                 setDraftRules(undoBackup.rules);
                 setUndoBackup(null);
@@ -2513,8 +2709,12 @@ export function AutomationTabView({
               }) => {
                 setUndoBackup({ enabled: draftEnabled, rules: draftRules });
                 setHudSnapshot(hud);
+                liveBaselineRef.current = { enabled, rules };
+                userTouchedDraftRef.current = false;
                 setDraftEnabled(enabled);
                 setDraftRules(rules);
+                writePerAccountLiveCache(enabled, rules);
+                clearPerAccountDraft();
                 onApplyAutoReplySnapshot?.({
                   autoReplyConfig: {
                     enabled,
@@ -2522,11 +2722,6 @@ export function AutomationTabView({
                     updatedAt: new Date().toISOString(),
                   },
                 });
-                try {
-                  localStorage.removeItem(DRAFT_STORAGE_KEY);
-                } catch {
-                  // Ignore
-                }
                 setHudNotice({
                   tone: 'ok',
                   text: `Imported ${importedCount} rule${importedCount === 1 ? '' : 's'} (${mode}) · Your new unique HUD code: ${hud.current?.code || ''}`,
@@ -2859,6 +3054,7 @@ export function AutomationTabView({
                       type="button"
                       onClick={() => {
                         if (isDraftMode) {
+                          userTouchedDraftRef.current = true;
                           setDraftRules((prev) =>
                             prev.filter((r) => r.id !== liveConflict.existingRule.id)
                           );
@@ -2999,6 +3195,7 @@ export function AutomationTabView({
                         debounceMs={isDraftMode ? 0 : 420}
                         onChange={(next) => {
                           if (isDraftMode) {
+                            userTouchedDraftRef.current = true;
                             setDraftRules((prev) =>
                               prev.map((r) => (r.id === rule.id ? { ...r, enabled: next } : r))
                             );
@@ -3012,6 +3209,7 @@ export function AutomationTabView({
                         aria-label={`Delete rule ${rule.trigger}`}
                         onClick={() => {
                           if (isDraftMode) {
+                            userTouchedDraftRef.current = true;
                             setDraftRules((prev) => prev.filter((r) => r.id !== rule.id));
                           } else {
                             onDeleteAutoReplyRule(rule.id);

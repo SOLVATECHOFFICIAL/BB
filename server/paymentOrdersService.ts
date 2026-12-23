@@ -1076,9 +1076,9 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
       .limit(100)
       .get()
       .catch(async () => db.collection('suspensionHistory').limit(100).get()),
-    db.collection('users').limit(300).get(),
-    db.collection('subscriptions').limit(300).get(),
-    db.collection('whatsappSessions').limit(300).get().catch(() => null),
+    db.collection('users').limit(500).get(),
+    db.collection('subscriptions').limit(500).get(),
+    db.collection('whatsappSessions').limit(500).get().catch(() => null),
   ]);
   recordFirestoreRead(
     Math.max(1, ordersSnap.size) +

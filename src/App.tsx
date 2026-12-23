@@ -32,6 +32,11 @@ import {
 } from './utils/pwa';
 import { readLocalCache, writeLocalCache } from './utils/localSyncCache';
 import {
+  getPageMetaForTab,
+  parsePageFromLocation,
+  syncDocumentMeta,
+} from './utils/pageMeta';
+import {
   formatCountdownMMSS,
   type CustomerNotification,
   type CustomerSubscription,
@@ -50,8 +55,13 @@ import {
 } from './utils/statusAutomation';
 import {
   DEFAULT_AUTO_REPLY_CONFIG,
+  sanitizeAutoReplyRule,
   type AutoReplyRule,
 } from './utils/autoReply';
+import {
+  getAutoReplyLiveCacheKey,
+  LEGACY_AUTOREPLY_DRAFT_KEY,
+} from './utils/autoReplyHud';
 import {
   DEFAULT_GROUP_GREETINGS_CONFIG,
   type GroupGreetingSettings,
@@ -189,9 +199,8 @@ function isValidTabId(value: string | null): value is AppTabId {
 
 function loadInitialHudCode(): string | null {
   try {
-    const raw = new URLSearchParams(window.location.search).get('hud');
-    const clean = (raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    return clean.length >= 6 && clean.length <= 12 ? clean : null;
+    const parsed = parsePageFromLocation(window.location.pathname, window.location.search);
+    return parsed.hudCode;
   } catch {
     return null;
   }
@@ -199,13 +208,12 @@ function loadInitialHudCode(): string | null {
 
 function loadSavedTab(): AppTabId {
   try {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('hud')) {
+    const parsed = parsePageFromLocation(window.location.pathname, window.location.search);
+    if (parsed.hudCode) {
       return 'autoreply';
     }
-    const urlTab = params.get('tab');
-    if (isValidTabId(urlTab)) {
-      return urlTab;
+    if (parsed.tab && isValidTabId(parsed.tab)) {
+      return parsed.tab;
     }
     const saved = localStorage.getItem(STORAGE_TAB_KEY);
     if (isValidTabId(saved)) {
@@ -320,7 +328,9 @@ export default function App() {
     setPendingHudCode(null);
     try {
       const url = new URL(window.location.href);
-      if (url.searchParams.has('hud')) {
+      if (/^\/(?:h|hud)\/[a-z0-9]+/i.test(url.pathname)) {
+        window.history.replaceState({}, '', `/a${url.hash}`);
+      } else if (url.searchParams.has('hud')) {
         url.searchParams.delete('hud');
         window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
       }
@@ -523,25 +533,57 @@ export default function App() {
     showErrorPopup(licenseNotice, 'Licence Required');
   }, [licenseNotice]);
 
-  // Clear in-memory WhatsApp state whenever the user logs out
+  const prevUidRef = useRef<string | null>(null);
+
+  // Clear in-memory WhatsApp state on logout AND on direct Account A -> Account B switch,
+  // and immediately hydrate the newly signed-in account's own cached Auto-Reply settings.
   useEffect(() => {
-    if (!user) {
-      setWhatsappState(INITIAL_WHATSAPP_STATE);
-      setWhatsappActionError(null);
-      setUpdateNotice(null);
-      setServerIsAdmin(false);
-      setSubscription(null);
-      setSubscriptionStatus('none');
-      setServerOffsetMs(0);
-      setLicenseNotice(null);
-      setAdminStatusChecked(false);
-      setAccountSuspended(false);
-      setSuspensionReason(null);
-      setNotifications([]);
-      setUnreadNotificationCount(0);
-      setDismissedBannerNotifIds([]);
+    try {
+      localStorage.removeItem(LEGACY_AUTOREPLY_DRAFT_KEY);
+    } catch {
+      // Ignore storage errors
     }
-  }, [user]);
+
+    const nextUid = user?.uid ?? null;
+    if (prevUidRef.current === nextUid) return;
+    prevUidRef.current = nextUid;
+
+    setWhatsappState(() => {
+      if (!nextUid) return INITIAL_WHATSAPP_STATE;
+      try {
+        const raw = localStorage.getItem(getAutoReplyLiveCacheKey(nextUid));
+        if (raw) {
+          const parsed = JSON.parse(raw) as { enabled?: unknown; rules?: unknown };
+          if (typeof parsed.enabled === 'boolean' && Array.isArray(parsed.rules)) {
+            const cleanRules = parsed.rules
+              .map((r) => sanitizeAutoReplyRule(r))
+              .filter((r): r is AutoReplyRule => Boolean(r));
+            return {
+              ...INITIAL_WHATSAPP_STATE,
+              autoReplyConfig: { enabled: parsed.enabled, rules: cleanRules },
+            };
+          }
+        }
+      } catch {
+        // Ignore corrupt cache
+      }
+      return INITIAL_WHATSAPP_STATE;
+    });
+    setWhatsappActionError(null);
+    setUpdateNotice(null);
+    setServerIsAdmin(false);
+    setSubscription(null);
+    setSubscriptionStatus('none');
+    setServerOffsetMs(0);
+    setLicenseNotice(null);
+    setAdminStatusChecked(false);
+    setAccountSuspended(false);
+    setSuspensionReason(null);
+    setNotifications([]);
+    setUnreadNotificationCount(0);
+    setDismissedBannerNotifIds([]);
+    autoReplyDirtyRef.current = false;
+  }, [user?.uid]);
 
   const lastSyncVersionsRef = useRef<{ configVersion: number; userVersion: number }>({
     configVersion: 0,
@@ -893,7 +935,7 @@ export default function App() {
       const title = payload.notification?.title || payload.data?.title;
       const body =
         payload.notification?.body || payload.data?.body || payload.data?.message;
-      const url = payload.data?.url || '/?tab=notifications';
+      const url = payload.data?.url || '/n';
       if (title && body) {
         void showDeviceNotification(title, body, {
           tag: payload.data?.type || 'phantom-push',
@@ -966,6 +1008,7 @@ export default function App() {
     } catch {
       // Ignore storage quota issues
     }
+    syncDocumentMeta(getPageMetaForTab(activeTab));
   }, [activeTab]);
 
   // Hydrate lightweight per-customer local caches from browser IndexedDB on login
@@ -1053,6 +1096,20 @@ export default function App() {
         if (active && data) {
           setServerOnline(true);
           setWhatsappState(data);
+          if (user?.uid && data.autoReplyConfig) {
+            try {
+              localStorage.setItem(
+                getAutoReplyLiveCacheKey(user.uid),
+                JSON.stringify({
+                  enabled: Boolean(data.autoReplyConfig.enabled),
+                  rules: Array.isArray(data.autoReplyConfig.rules) ? data.autoReplyConfig.rules : [],
+                  updatedAt: Date.now(),
+                })
+              );
+            } catch {
+              // Ignore quota errors
+            }
+          }
         }
       } catch {
         // Keep waiting calmly while Railway is unavailable
@@ -1330,6 +1387,20 @@ export default function App() {
         if (!closed && data) {
           setServerOnline(true);
           setWhatsappState(data);
+          if (user?.uid && data.autoReplyConfig) {
+            try {
+              localStorage.setItem(
+                getAutoReplyLiveCacheKey(user.uid),
+                JSON.stringify({
+                  enabled: Boolean(data.autoReplyConfig.enabled),
+                  rules: Array.isArray(data.autoReplyConfig.rules) ? data.autoReplyConfig.rules : [],
+                  updatedAt: Date.now(),
+                })
+              );
+            } catch {
+              // Ignore quota errors
+            }
+          }
         }
       } catch {
         if (!closed) setServerOnline(false);
@@ -3321,7 +3392,8 @@ export default function App() {
               />
             ) : (
             <AutomationTabView
-              key={activeTab}
+              key={`${activeTab}:${user.uid}`}
+              uid={user.uid}
               section={
                 activeTab === 'security'
                   ? 'security'
@@ -3416,10 +3488,27 @@ export default function App() {
               onAutoReplyDirtyChange={handleAutoReplyDirtyChange}
               onApplyAutoReplySnapshot={(nextState) => {
                 if (nextState && typeof nextState === 'object') {
+                  const partial = nextState as Partial<WhatsAppStateSnapshot>;
                   setWhatsappState((prev) => ({
                     ...prev,
-                    ...(nextState as Partial<WhatsAppStateSnapshot>),
+                    ...partial,
                   }));
+                  if (user?.uid && partial.autoReplyConfig) {
+                    try {
+                      localStorage.setItem(
+                        getAutoReplyLiveCacheKey(user.uid),
+                        JSON.stringify({
+                          enabled: Boolean(partial.autoReplyConfig.enabled),
+                          rules: Array.isArray(partial.autoReplyConfig.rules)
+                            ? partial.autoReplyConfig.rules
+                            : [],
+                          updatedAt: Date.now(),
+                        })
+                      );
+                    } catch {
+                      // Ignore quota errors
+                    }
+                  }
                 }
               }}
             />

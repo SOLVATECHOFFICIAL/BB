@@ -13,6 +13,7 @@ import {
 } from './adminSyncVersion.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
+import { resolveShortPagePath } from '../src/utils/pageMeta.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
 
 export type PushPlatform = 'android' | 'ios' | 'desktop' | 'unknown';
@@ -160,8 +161,7 @@ function resolveSiteBaseUrl(): string {
 
 export function buildPushClickUrl(linkTab?: AppTabId | null): string {
   const base = resolveSiteBaseUrl();
-  if (!linkTab) return `${base}/`;
-  return `${base}/?tab=${encodeURIComponent(linkTab)}`;
+  return `${base}${resolveShortPagePath(linkTab)}`;
 }
 
 export function hashPushSubscriptionId(uid: string, token: string): string {

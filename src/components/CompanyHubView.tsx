@@ -420,22 +420,35 @@ export function CompanyHubView({
     }
   };
 
+  const classifyRowAccess = (u: CompanyUserRow) => {
+    const nowMs = Date.now();
+    const expMs = u.expiresAt ? Date.parse(u.expiresAt) : NaN;
+    const isExpiredByClock =
+      (u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active') &&
+      !u.isLifetime &&
+      Number.isFinite(expMs) &&
+      expMs <= nowMs;
+    const isExpired =
+      u.subscriptionStatus === 'expired' ||
+      u.subscriptionStatus === 'trial_expired' ||
+      isExpiredByClock;
+    const isActive =
+      !isExpired &&
+      (u.subscriptionStatus === 'active' ||
+        u.subscriptionStatus === 'trial_active' ||
+        u.isLifetime);
+    return { isActive, isExpired };
+  };
+
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     return users.filter((u) => {
       if (u.role === 'admin' || u.role === 'super_admin') return false;
-      const isActive =
-        u.subscriptionStatus === 'active' ||
-        u.subscriptionStatus === 'trial_active' ||
-        u.isLifetime;
+      const { isActive, isExpired } = classifyRowAccess(u);
       if (userFilter === 'active_not_connected' && !(isActive && u.botStatus !== 'connected')) {
         return false;
       }
-      if (
-        userFilter === 'expired' &&
-        u.subscriptionStatus !== 'expired' &&
-        u.subscriptionStatus !== 'trial_expired'
-      ) {
+      if (userFilter === 'expired' && !isExpired) {
         return false;
       }
       if (userFilter === 'revoked' && u.botStatus !== 'revoked' && !u.sessionRevoked) {
@@ -460,15 +473,10 @@ export function CompanyHubView({
     return users.filter((u) => {
       if (u.role === 'admin' || u.role === 'super_admin') return false;
       if (!u.phoneNumberNormalized) return false;
-      const isActive =
-        u.subscriptionStatus === 'active' ||
-        u.subscriptionStatus === 'trial_active' ||
-        u.isLifetime;
+      const { isActive, isExpired } = classifyRowAccess(u);
       if (broadcastSegment === 'active') return isActive;
       if (broadcastSegment === 'active_not_connected') return isActive && u.botStatus !== 'connected';
-      if (broadcastSegment === 'expired') {
-        return u.subscriptionStatus === 'expired' || u.subscriptionStatus === 'trial_expired';
-      }
+      if (broadcastSegment === 'expired') return isExpired;
       if (broadcastSegment === 'revoked') return u.botStatus === 'revoked' || u.sessionRevoked;
       if (broadcastSegment === 'unverified') return !u.emailVerified;
       return true;
@@ -1072,7 +1080,7 @@ export function CompanyHubView({
                           {activeGroup.meta.label}
                         </h2>
                         <span className="text-[11px] font-mono text-zinc-400">
-                          Priority #{activeGroup.meta.priority}
+                          Priority #{activeGroup.meta.priority} · {activeGroup.rule.cooldownHours}h gap · Max {activeGroup.rule.maxReminders}x
                         </span>
                       </div>
                       <p className="text-xs text-zinc-400 mt-0.5">

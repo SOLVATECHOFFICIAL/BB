@@ -40,12 +40,12 @@ test('normalizeHudCode, isValidHudCode, and share link builders work as expected
   assert.equal(isValidHudCode('short'), false);
   assert.equal(
     buildHudShareUrl('ab12cd34', 'https://phantom.example/'),
-    'https://phantom.example/?tab=autoreply&hud=AB12CD34&ref=hud_share'
+    'https://phantom.example/h/AB12CD34'
   );
   const msg = buildHudShareMessage({ code: 'ab12cd34', ruleCount: 2, baseOrigin: 'https://phantom.example' });
   assert.ok(msg.includes('*AB12CD34*'));
   assert.ok(msg.includes('2 rules'));
-  assert.ok(msg.includes('hud=AB12CD34'));
+  assert.ok(msg.includes('/h/AB12CD34'));
 });
 
 test('mergeAutoReplyRules deduplicates in merge mode and replaces in replace mode', () => {
@@ -144,3 +144,73 @@ test('autoReplyHudService keeps max 2 keys, deletes 3rd oldest, enforces privacy
     }
   }
 });
+
+test('per-account keys, canonical equality, and no-op save prevent empty overwrite & history clobbering', async () => {
+  const {
+    areAutoReplyConfigsEqual,
+    getActiveHudVersion,
+    getAutoReplyDraftStorageKey,
+    getAutoReplyLiveCacheKey,
+  } = await import('./autoReplyHud.ts');
+
+  assert.notEqual(getAutoReplyLiveCacheKey('acct_a'), getAutoReplyLiveCacheKey('acct_b'));
+  assert.notEqual(getAutoReplyDraftStorageKey('acct_a'), getAutoReplyDraftStorageKey('acct_b'));
+
+  // Key order difference must still be considered equal
+  const ruleA = { id: 'r1', trigger: 'hi', reply: 'hello', matchMode: 'contains' as const, similarityPercent: 50, scope: 'all' as const, cooldownSeconds: 10, caseSensitive: false, enabled: true };
+  const ruleB = { enabled: true, caseSensitive: false, cooldownSeconds: 10, scope: 'all' as const, similarityPercent: 50, matchMode: 'contains' as const, reply: 'hello', trigger: 'hi', id: 'r1' };
+  assert.equal(
+    areAutoReplyConfigsEqual({ enabled: true, rules: [ruleA] }, { enabled: true, rules: [ruleB] }),
+    true
+  );
+  assert.equal(
+    areAutoReplyConfigsEqual({ enabled: false, rules: [ruleA] }, { enabled: true, rules: [ruleB] }),
+    false
+  );
+
+  const hudFile = path.resolve(process.cwd(), 'data', 'autoreply-huds.json');
+  let existed = false;
+  let originalContent: string | null = null;
+  try {
+    originalContent = await fs.readFile(hudFile, 'utf8');
+    existed = true;
+  } catch {
+    existed = false;
+  }
+  try {
+    resetHudLocalCacheForTests();
+    const first = await saveUserAutoReplyHud({
+      uid: 'user_keep',
+      enabled: true,
+      rules: [ruleA],
+    });
+    // Saving identical state must NOT generate a new key or push rules into previous
+    const second = await saveUserAutoReplyHud({
+      uid: 'user_keep',
+      enabled: true,
+      rules: [ruleB],
+    });
+    assert.equal(second.current?.code, first.current?.code);
+    assert.equal(second.previous, null);
+
+    // Reverting after a real second save makes getActiveHudVersion return previous slot
+    const third = await saveUserAutoReplyHud({
+      uid: 'user_keep',
+      enabled: false,
+      rules: [],
+    });
+    assert.equal(third.previous?.code, first.current?.code);
+    const reverted = await revertUserAutoReplyHud('user_keep');
+    assert.equal(getActiveHudVersion(reverted.snapshot)?.code, first.current?.code);
+    assert.equal(getActiveHudVersion(reverted.snapshot)?.enabled, true);
+    assert.equal(getActiveHudVersion(reverted.snapshot)?.rules.length, 1);
+  } finally {
+    resetHudLocalCacheForTests();
+    if (existed && originalContent !== null) {
+      await fs.writeFile(hudFile, originalContent, 'utf8');
+    } else {
+      await fs.rm(hudFile, { force: true });
+    }
+  }
+});
+

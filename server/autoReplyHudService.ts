@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AutoReplyRule } from '../src/utils/autoReply.ts';
 import {
+  areAutoReplyConfigsEqual,
+  getActiveHudVersion,
   HUD_CODE_ALPHABET,
   HUD_CODE_LENGTH,
   isValidHudCode,
@@ -118,7 +120,7 @@ async function writeUserSnapshot(snapshot: AutoReplyHudSnapshot): Promise<void> 
   if (!wroteMongo) {
     await persistLocalStore(local);
   } else {
-    void persistLocalStore(local);
+    await persistLocalStore(local);
   }
 }
 
@@ -211,20 +213,40 @@ export async function saveUserAutoReplyHud(params: {
   visibility?: HudVisibility;
 }): Promise<AutoReplyHudSnapshot> {
   const existing = await getUserAutoReplyHud(params.uid);
-  const activeVersion =
-    existing.activeSlot === 'previous' && existing.previous
-      ? existing.previous
-      : existing.current;
+  const activeVersion = getActiveHudVersion(existing);
   const droppedVersion =
     existing.activeSlot === 'previous' ? existing.current : existing.previous;
 
+  const cleanRules = sanitizeRules(params.rules);
+  const nextEnabled = Boolean(params.enabled);
+  const nextVisibility = params.visibility ?? existing.visibility ?? 'public';
+
+  // Skip rotating 2-key history when the active HUD already matches exactly
+  if (
+    activeVersion &&
+    areAutoReplyConfigsEqual(
+      { enabled: activeVersion.enabled, rules: activeVersion.rules },
+      { enabled: nextEnabled, rules: cleanRules }
+    )
+  ) {
+    if (nextVisibility !== existing.visibility) {
+      const updatedVis: AutoReplyHudSnapshot = {
+        ...existing,
+        visibility: nextVisibility,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeUserSnapshot(updatedVis);
+      return updatedVis;
+    }
+    return existing;
+  }
+
   const newCode = await generateUniqueHudCode();
   const nowIso = new Date().toISOString();
-  const cleanRules = sanitizeRules(params.rules);
 
   const newCurrent: AutoReplyHudVersion = {
     code: newCode,
-    enabled: Boolean(params.enabled),
+    enabled: nextEnabled,
     rules: cleanRules,
     savedAt: nowIso,
   };
@@ -251,7 +273,7 @@ export async function saveUserAutoReplyHud(params: {
 
   const snapshot: AutoReplyHudSnapshot = {
     uid: params.uid,
-    visibility: params.visibility ?? existing.visibility ?? 'public',
+    visibility: nextVisibility,
     current: newCurrent,
     previous: activeVersion ?? null,
     activeSlot: 'current',
@@ -402,3 +424,59 @@ export async function redeemAutoReplyHudCode(params: {
     importedCount: preview.ruleCount,
   };
 }
+
+/**
+ * Lightweight read-only metadata summary used for server-side OpenGraph/WhatsApp previews.
+ * Never exposes private HUDs or individual rule texts.
+ */
+export async function getPublicHudMetaSummary(
+  rawCode: string
+): Promise<{ code: string; ruleCount: number } | null> {
+  try {
+    const cleanCode = normalizeHudCode(rawCode);
+    if (!isValidHudCode(cleanCode)) return null;
+    const idx = await readCodeIndex(cleanCode);
+    if (!idx?.ownerUid) return null;
+    const ownerHud = await readUserSnapshot(idx.ownerUid);
+    if (!ownerHud || ownerHud.visibility === 'private') return null;
+    const version =
+      ownerHud.current?.code === cleanCode
+        ? ownerHud.current
+        : ownerHud.previous?.code === cleanCode
+          ? ownerHud.previous
+          : null;
+    if (!version) return null;
+    return {
+      code: version.code,
+      ruleCount: Array.isArray(version.rules) ? version.rules.length : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes orphaned code entries in the local JSON fallback HUD store
+ * whose code is no longer referenced by any user's current/previous slot.
+ * Never deletes active user rules or active 2-key history codes.
+ */
+export async function pruneLocalOrphanedHudCodes(): Promise<number> {
+  const local = await loadLocalStore();
+  const activeCodes = new Set<string>();
+  for (const hud of Object.values(local.users)) {
+    if (hud?.current?.code) activeCodes.add(normalizeHudCode(hud.current.code));
+    if (hud?.previous?.code) activeCodes.add(normalizeHudCode(hud.previous.code));
+  }
+  let removed = 0;
+  for (const code of Object.keys(local.codes)) {
+    if (!activeCodes.has(normalizeHudCode(code))) {
+      delete local.codes[code];
+      removed += 1;
+    }
+  }
+  if (removed > 0) {
+    await persistLocalStore(local);
+  }
+  return removed;
+}
+

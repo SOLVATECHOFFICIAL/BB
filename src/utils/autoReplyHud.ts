@@ -52,7 +52,7 @@ export function buildHudShareUrl(code: string, baseOrigin?: string): string {
   const origin =
     (baseOrigin && baseOrigin.trim()) ||
     (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '');
-  const path = `/?tab=autoreply&hud=${encodeURIComponent(cleanCode)}&ref=hud_share`;
+  const path = cleanCode ? `/h/${encodeURIComponent(cleanCode)}` : '/a';
   return origin ? `${origin.replace(/\/+$/, '')}${path}` : path;
 }
 
@@ -98,3 +98,78 @@ export function mergeAutoReplyRules(
   });
   return merged;
 }
+
+export const LEGACY_AUTOREPLY_DRAFT_KEY = 'phantom_autoreply_draft_v1';
+
+export function getAutoReplyLiveCacheKey(uid: string): string {
+  return `phantom_autoreply_live_v2:${uid}`;
+}
+
+export function getAutoReplyDraftStorageKey(uid: string): string {
+  return `phantom_autoreply_draft_v2:${uid}`;
+}
+
+export function getActiveHudVersion(
+  hud: AutoReplyHudSnapshot | null | undefined
+): AutoReplyHudVersion | null {
+  if (!hud) return null;
+  if (hud.activeSlot === 'previous' && hud.previous) {
+    return hud.previous;
+  }
+  return hud.current ?? hud.previous ?? null;
+}
+
+export function canonicalizeAutoReplyRuleForCompare(rule: Partial<AutoReplyRule>) {
+  return {
+    id: typeof rule.id === 'string' ? rule.id.trim() : '',
+    enabled: rule.enabled !== false,
+    trigger: typeof rule.trigger === 'string' ? rule.trigger : '',
+    matchMode: rule.matchMode ?? 'contains',
+    similarityPercent:
+      typeof rule.similarityPercent === 'number' && Number.isFinite(rule.similarityPercent)
+        ? Math.round(rule.similarityPercent)
+        : 50,
+    reply: typeof rule.reply === 'string' ? rule.reply : '',
+    scope: rule.scope ?? 'all',
+    groupReplyMode: rule.groupReplyMode ?? '',
+    groupOnlyWhenTagged: Boolean(rule.groupOnlyWhenTagged),
+    groupOnlyWhenReplied: Boolean(rule.groupOnlyWhenReplied),
+    cooldownSeconds:
+      typeof rule.cooldownSeconds === 'number' && Number.isFinite(rule.cooldownSeconds)
+        ? Math.round(rule.cooldownSeconds)
+        : 10,
+    caseSensitive: Boolean(rule.caseSensitive),
+  };
+}
+
+export function areAutoReplyConfigsEqual(
+  a: { enabled: boolean; rules: Partial<AutoReplyRule>[] },
+  b: { enabled: boolean; rules: Partial<AutoReplyRule>[] }
+): boolean {
+  if (Boolean(a.enabled) !== Boolean(b.enabled)) return false;
+  const rulesA = Array.isArray(a.rules) ? a.rules : [];
+  const rulesB = Array.isArray(b.rules) ? b.rules : [];
+  if (rulesA.length !== rulesB.length) return false;
+  for (let i = 0; i < rulesA.length; i += 1) {
+    const ca = canonicalizeAutoReplyRuleForCompare(rulesA[i]);
+    const cb = canonicalizeAutoReplyRuleForCompare(rulesB[i]);
+    if (
+      ca.id !== cb.id ||
+      ca.enabled !== cb.enabled ||
+      ca.trigger !== cb.trigger ||
+      ca.matchMode !== cb.matchMode ||
+      ca.similarityPercent !== cb.similarityPercent ||
+      ca.reply !== cb.reply ||
+      ca.scope !== cb.scope ||
+      ca.groupReplyMode !== cb.groupReplyMode ||
+      ca.groupOnlyWhenTagged !== cb.groupOnlyWhenTagged ||
+      ca.groupOnlyWhenReplied !== cb.groupOnlyWhenReplied ||
+      ca.cooldownSeconds !== cb.cooldownSeconds ||
+      ca.caseSensitive !== cb.caseSensitive
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
