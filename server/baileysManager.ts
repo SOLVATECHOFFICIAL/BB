@@ -71,15 +71,30 @@ import {
 } from '../src/utils/subscription.ts';
 import {
   appendSharedWarningHistory,
+  claimOfflineDmReviewDecision,
+  claimOfflineReviewDecision,
   claimRandomGroupAction,
   clearSharedGroupWarnings,
+  finishOfflineDmReviewDecision,
+  finishOfflineReviewDecision,
+  getConnectedPhantomAdminJidsForGroup,
+  getPendingOfflineDmReview,
+  getPendingOfflineReview,
   getSharedGroupStatesBatch,
+  hydrateOfflineDmReviewFromMongo,
+  hydrateOfflineGroupReviewFromMongo,
   incrementSharedGroupWarning,
   loadUserBotConfig,
+  markOfflineDmReviewPromptPosted,
+  markOfflineReviewPromptPosted,
+  recordOfflineDmEvent,
+  recordOfflineGroupViolation,
+  registerConnectedPhantomBot,
   saveSharedGroupPatch,
   saveSharedGroupPatchDetailed,
   saveUserBotConfigPatch,
   subscribeSharedGroupUpdates,
+  unregisterConnectedPhantomBot,
 } from './groupSharedStateService.ts';
 import { getUserAutoReplyHud } from './autoReplyHudService.ts';
 import { areAutoReplyConfigsEqual, getActiveHudVersion } from '../src/utils/autoReplyHud.ts';
@@ -332,6 +347,8 @@ import {
   type WarningHistoryEntry,
   type WarningSource,
   buildModerationNotice,
+  buildOfflineDmReviewPromptMessage,
+  buildOfflineReviewPromptMessage,
   createDefaultGroupSecurityConfig,
   detectDisallowedLink,
   WARN_LIMIT_REMOVAL_DELAY_MS,
@@ -345,6 +362,7 @@ import {
   mergeWarningHistory,
   normalizeWarningHistory,
   parseExtendedCommand,
+  parseOfflineReviewCommand,
   sanitizeGroupSecurityConfig,
   sanitizeGroupSecuritySettings,
   sanitizeUnifiedModerationPolicy,
@@ -852,6 +870,15 @@ export class BaileysManager {
       clearInterval(this.expiryGuardTimer);
       this.expiryGuardTimer = null;
     }
+    for (const t of this.offlineReviewTimers.values()) {
+      clearTimeout(t);
+    }
+    this.offlineReviewTimers.clear();
+    if (this.dmOfflineReviewTimer) {
+      clearTimeout(this.dmOfflineReviewTimer);
+      this.dmOfflineReviewTimer = null;
+    }
+    unregisterConnectedPhantomBot(this.ownerUid);
     if (this.sharedGroupUnsubscribe) {
       this.sharedGroupUnsubscribe();
       this.sharedGroupUnsubscribe = null;
@@ -986,6 +1013,9 @@ export class BaileysManager {
     ...DEFAULT_PENDING_STATUS_PROGRESS,
   };
   private spamIncidentTracker = new SpamIncidentTracker();
+  private offlineSpamTracker = new SpamIncidentTracker();
+  private offlineReviewTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private dmOfflineReviewTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingWarnLimitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private groupPictureCache = new Map<string, { url: string | null; fetchedAtMs: number }>();
   private groupDetailsCache = new Map<string, { data: WhatsAppGroupSummary; fetchedAtMs: number }>();
@@ -3744,6 +3774,7 @@ export class BaileysManager {
       }
     }
     await this.teardownSocket();
+    unregisterConnectedPhantomBot(this.ownerUid);
     if (resetAuth) {
       await this.wipeAuthDir();
     }
@@ -4279,11 +4310,18 @@ export class BaileysManager {
         if (key?.id && update?.messageStubType === WAMessageStubType.REVOKE) {
           const chatJid = key.remoteJid;
           if (chatJid) {
+            const updTsMs = this.parseMessageTimestampMs(update.messageTimestamp);
+            const isOfflineRevoke =
+              updTsMs !== null &&
+              this.sessionListeningSinceMs > 0 &&
+              updTsMs < this.sessionListeningSinceMs - 5_000;
             void this.handleMessageRevoke(sock, {
               chatJid,
               targetId: key.id,
               revokeFromMe: Boolean(key.fromMe),
               revokeParticipant: key.participant ?? undefined,
+              isOfflineEvent: isOfflineRevoke,
+              eventTimestampMs: updTsMs ?? undefined,
             });
           }
           continue;
@@ -4303,6 +4341,11 @@ export class BaileysManager {
             const editChatJid = editEvent.remoteJid || key.remoteJid;
             if (editChatJid && !isStatusBroadcastJid(editChatJid)) {
               const keyExtra = key as { participantPn?: string; senderPn?: string };
+              const updTsMs = this.parseMessageTimestampMs(update.messageTimestamp);
+              const isOfflineEdit =
+                updTsMs !== null &&
+                this.sessionListeningSinceMs > 0 &&
+                updTsMs < this.sessionListeningSinceMs - 5_000;
               void this.handleMessageEdit(sock, {
                 chatJid: editChatJid,
                 targetId: editEvent.targetId,
@@ -4313,6 +4356,8 @@ export class BaileysManager {
                   keyExtra.participantPn || keyExtra.senderPn || undefined,
                 newText: editEvent.newText,
                 newMessage: editEvent.newMessage,
+                isOfflineEvent: isOfflineEdit,
+                eventTimestampMs: updTsMs ?? undefined,
               });
             }
             continue;
@@ -4366,13 +4411,25 @@ export class BaileysManager {
       if (event?.id && Array.isArray(event.participants) && event.participants.length > 0) {
         const action = event.action;
         if (action === 'add' || action === 'remove') {
+          const participantList = event.participants.map((p) =>
+            typeof p === 'string'
+              ? p
+              : (p as { id?: string; phoneNumber?: string })?.phoneNumber ||
+                (p as { id?: string })?.id ||
+                ''
+          );
+          if (action === 'remove') {
+            for (const leftJid of participantList) {
+              if (leftJid) {
+                void this.clearGroupWarnings(event.id, leftJid);
+              }
+            }
+          }
           this.handleLiveGroupParticipantEvent(
             sock,
             event.id,
             action === 'add' ? 'join' : 'leave',
-            event.participants.map((p) =>
-              typeof p === 'string' ? p : (p as { id?: string; phoneNumber?: string })?.phoneNumber || (p as { id?: string })?.id || ''
-            )
+            participantList
           );
         }
       }
@@ -4478,6 +4535,20 @@ export class BaileysManager {
         const nowIso = new Date().toISOString();
         this.lastConnectedAt = nowIso;
         this.sessionListeningSinceMs = Date.now();
+        this.spamIncidentTracker.clearAll();
+        this.offlineSpamTracker.clearAll();
+        registerConnectedPhantomBot({
+          ownerUid: this.ownerUid,
+          dmJid: ownerJid,
+          lidJid: normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid) || null,
+          displayName: sock.user?.name || ownerJid.split('@')[0] || 'Admin',
+        });
+        void hydrateOfflineDmReviewFromMongo(this.ownerUid).then(() => {
+          const pendingDm = getPendingOfflineDmReview(this.ownerUid);
+          if (pendingDm && !pendingDm.promptPosted && pendingDm.items.length > 0) {
+            this.scheduleOfflineDmReviewPrompt(sock);
+          }
+        });
         if (wasRecovering) {
           this.lastRecoveryAt = nowIso;
         }
@@ -4560,6 +4631,7 @@ export class BaileysManager {
         const shouldReconnect = !this.manualDisconnect && !permanentlyLoggedOut;
 
         this.connectedUser = null;
+        unregisterConnectedPhantomBot(this.ownerUid);
         this.qrDataUrl = null;
         this.failureCategory = classification.category;
         this.disconnectReason = classification.technicalReason;
@@ -4714,6 +4786,13 @@ export class BaileysManager {
 
         // Intercept "Delete for Everyone" (REVOKE) protocol messages for Anti-Delete
         // Intercept "Delete for Everyone" (REVOKE) protocol messages for Anti-Delete (never status@broadcast)
+        const msgTsMsForProto = this.parseMessageTimestampMs(msg.messageTimestamp);
+        const isOfflineProto =
+          type === 'append' ||
+          (msgTsMsForProto !== null &&
+            this.sessionListeningSinceMs > 0 &&
+            msgTsMsForProto < this.sessionListeningSinceMs - 5_000);
+
         const protoMsg = msg.message.protocolMessage;
         if (protoMsg?.type === proto.Message.ProtocolMessage.Type.REVOKE && protoMsg.key?.id) {
           const targetKey = protoMsg.key;
@@ -4730,6 +4809,8 @@ export class BaileysManager {
               revokeParticipantPn:
                 keyExtra.participantPn || keyExtra.senderPn || undefined,
               revokePushName: msg.pushName ?? undefined,
+              isOfflineEvent: isOfflineProto,
+              eventTimestampMs: msgTsMsForProto ?? undefined,
             });
           }
           continue;
@@ -4752,6 +4833,8 @@ export class BaileysManager {
               editPushName: msg.pushName ?? undefined,
               newText: editEvent.newText,
               newMessage: editEvent.newMessage,
+              isOfflineEvent: isOfflineProto,
+              eventTimestampMs: msgTsMsForProto ?? undefined,
             });
           }
           continue;
@@ -4886,26 +4969,64 @@ export class BaileysManager {
 
         const scheduleCmd = parseScheduleCommand(text);
         const extCmd = parseExtendedCommand(text);
+        const offlineDecision = parseOfflineReviewCommand(text);
+        const normMsgChat = normalizeOwnerDmJid(msgChatJid);
+        const isSelfDmChat =
+          !msgIsGroup &&
+          Boolean(
+            (ownerDmJid && normMsgChat === ownerDmJid) ||
+              (ownerLidJid && normMsgChat === ownerLidJid)
+          );
         const isOwnerExtOrViv =
           fromOwner &&
           type === 'notify' &&
-          (Boolean(scheduleCmd) || Boolean(extCmd) || isVivCommand(text));
+          (Boolean(scheduleCmd) || Boolean(extCmd) || Boolean(offlineDecision) || isVivCommand(text));
 
         // 0e. Keyword Auto-Reply (background lane so owner commands like .open/.close never queue behind it)
-        if (!isOwnerExtOrViv && type === 'notify' && !this.autoReplySentIds.has(msgId) && text) {
-          this.dispatchBackground(msg, () => this.handleAutoReply(sock, msg, text));
+        // Offline DM messages that match an auto-reply rule go to the user's DM review prompt instead of spamming!
+        if (!isOwnerExtOrViv && !this.autoReplySentIds.has(msgId) && text) {
+          if (type === 'notify') {
+            this.dispatchBackground(msg, () => this.handleAutoReply(sock, msg, text, false));
+          } else if (type === 'append' && !msgIsGroup && !msg.key?.fromMe) {
+            const dmTsMs = this.parseMessageTimestampMs(msg.messageTimestamp);
+            if (!dmTsMs || Date.now() - dmTsMs <= 6 * 60 * 60_000) {
+              this.dispatchBackground(msg, () => this.handleAutoReply(sock, msg, text, true));
+            }
+          }
         }
 
-        // 0f. Group Activity tracking + Security enforcement (background lane so owner commands stay instant)
-        if (type === 'notify' && msgIsGroup) {
-          const prevAct = this.groupActivityMap.get(msgChatJid);
-          const nowIso = new Date().toISOString();
-          this.groupActivityMap.set(msgChatJid, {
-            score: (prevAct?.score ?? 0) + 1,
-            lastAt: nowIso,
-          });
-          if (!isOwnerExtOrViv) {
-            this.dispatchBackground(msg, () => this.enforceGroupSecurity(sock, msg, text));
+        // 0f. Group Activity tracking + Security enforcement (offline/append goes to review-only collector!)
+        if (msgIsGroup) {
+          if (type === 'notify') {
+            const prevAct = this.groupActivityMap.get(msgChatJid);
+            const nowIso = new Date().toISOString();
+            this.groupActivityMap.set(msgChatJid, {
+              score: (prevAct?.score ?? 0) + 1,
+              lastAt: nowIso,
+            });
+          }
+          if (!isOwnerExtOrViv && !msg.messageStubType && !msg.key?.fromMe) {
+            this.dispatchBackground(msg, () =>
+              this.enforceGroupSecurity(sock, msg, text, type === 'append')
+            );
+          }
+        }
+
+        // 0f2. .yes / .no — strictly connected PHANTOM bot admins (in groups) or owner Self DM (for DM reviews)!
+        if (fromOwner && type === 'notify' && offlineDecision) {
+          if (msgIsGroup) {
+            this.markHandledCommand(msgId);
+            this.dispatchForUser(msg, () =>
+              this.handleOfflineReviewReply(sock, msg, offlineDecision)
+            );
+            continue;
+          }
+          if (isSelfDmChat) {
+            this.markHandledCommand(msgId);
+            this.dispatchForUser(msg, () =>
+              this.handleOfflineDmReviewReply(sock, offlineDecision)
+            );
+            continue;
           }
         }
 
@@ -8354,10 +8475,22 @@ export class BaileysManager {
       revokeParticipant?: string;
       revokeParticipantPn?: string;
       revokePushName?: string;
+      isOfflineEvent?: boolean;
+      eventTimestampMs?: number;
+      bypassOfflineReview?: boolean;
     }
   ): Promise<void> {
-    const { chatJid, targetId, revokeFromMe, revokeParticipant, revokeParticipantPn, revokePushName } =
-      params;
+    const {
+      chatJid,
+      targetId,
+      revokeFromMe,
+      revokeParticipant,
+      revokeParticipantPn,
+      revokePushName,
+      isOfflineEvent,
+      eventTimestampMs,
+      bypassOfflineReview,
+    } = params;
 
     if (!isAntiDeleteEnabledForChat(this.antiDeleteConfig, chatJid)) return;
     if (this.botDeletedIds.has(targetId) || this.tagAllSentIds.has(targetId) || this.menuSentIds.has(targetId)) {
@@ -8365,6 +8498,51 @@ export class BaileysManager {
     }
     // Skip when the connected account itself deleted the message
     if (revokeFromMe) return;
+
+    if (!bypassOfflineReview && isOfflineEvent) {
+      const evTs = eventTimestampMs ?? Date.now();
+      if (Date.now() - evTs <= 6 * 60 * 60_000) {
+        const isGroupRevoke = chatJid.endsWith('@g.us');
+        const senderLabel = revokePushName || (revokeParticipant || chatJid).split('@')[0] || 'Contact';
+        if (isGroupRevoke) {
+          await hydrateOfflineGroupReviewFromMongo(chatJid);
+          const rawSender = revokeParticipant || chatJid;
+          const queued = recordOfflineGroupViolation(chatJid, {
+            id: `del_${targetId}`,
+            messageKey: null,
+            senderJid: normalizeOwnerDmJid(rawSender) || rawSender,
+            rawSenderJid: rawSender,
+            kind: 'antidelete',
+            timestampMs: evTs,
+            reason: 'Deleted message while offline',
+            meta: {
+              targetId,
+              revokeParticipant,
+              revokeParticipantPn,
+              revokePushName,
+            },
+          });
+          if (queued) this.scheduleOfflineReviewPrompt(sock, chatJid);
+          return;
+        }
+        await hydrateOfflineDmReviewFromMongo(this.ownerUid);
+        const queued = recordOfflineDmEvent(this.ownerUid, {
+          id: `del_${targetId}`,
+          kind: 'antidelete',
+          chatJid,
+          senderLabel,
+          timestampMs: evTs,
+          payload: {
+            targetId,
+            participant: revokeParticipant,
+            participantPn: revokeParticipantPn,
+            pushName: revokePushName,
+          },
+        });
+        if (queued) this.scheduleOfflineDmReviewPrompt(sock);
+        return;
+      }
+    }
 
     if (this.antiDeleteProcessedIds.has(targetId)) return;
     this.antiDeleteProcessedIds.add(targetId);
@@ -10739,7 +10917,8 @@ export class BaileysManager {
   private async handleAutoReply(
     sock: WASocket,
     msg: WAMessage,
-    text: string
+    text: string,
+    isOfflineEvent = false
   ): Promise<void> {
     const chatJid = msg.key?.remoteJid || '';
     const msgId = msg.key?.id || '';
@@ -10809,6 +10988,34 @@ export class BaileysManager {
       cooldownMap: this.autoReplyCooldowns,
     });
     if (!hit) return;
+
+    const msgTsMs = this.parseMessageTimestampMs(msg.messageTimestamp);
+    const isBeforeListen =
+      !isGroupChat &&
+      msgTsMs !== null &&
+      this.sessionListeningSinceMs > 0 &&
+      msgTsMs < this.sessionListeningSinceMs - 5_000;
+    if (!isGroupChat && (isOfflineEvent || isBeforeListen) && (!msgTsMs || Date.now() - msgTsMs <= 6 * 60 * 60_000)) {
+      await hydrateOfflineDmReviewFromMongo(this.ownerUid);
+      const senderName = msg.pushName || chatJid.split('@')[0] || 'Contact';
+      const queued = recordOfflineDmEvent(this.ownerUid, {
+        id: `ar_${msgId || `${chatJid}_${msgTsMs ?? Date.now()}`}`,
+        kind: 'autoreply',
+        chatJid,
+        senderLabel: senderName,
+        preview: hit.matchedKeyword || text.slice(0, 40),
+        timestampMs: msgTsMs ?? Date.now(),
+        payload: {
+          autoReplyText: hit.rule.reply,
+          autoReplyRuleId: hit.rule.id,
+          autoReplyTrigger: hit.rule.trigger,
+          autoReplyMatchedKeyword: hit.matchedKeyword,
+          autoReplyCooldownKey: hit.cooldownKey,
+        },
+      });
+      if (queued) this.scheduleOfflineDmReviewPrompt(sock);
+      return;
+    }
 
     // Prevent duplicate auto-replies in the same message (including across multiple admin bots)
     if (msgId) {
@@ -11343,6 +11550,9 @@ export class BaileysManager {
       editPushName?: string;
       newText: string;
       newMessage: Record<string, unknown>;
+      isOfflineEvent?: boolean;
+      eventTimestampMs?: number;
+      bypassOfflineReview?: boolean;
     }
   ): Promise<void> {
     const {
@@ -11354,6 +11564,9 @@ export class BaileysManager {
       editPushName,
       newText,
       newMessage,
+      isOfflineEvent,
+      eventTimestampMs,
+      bypassOfflineReview,
     } = params;
 
     // Never forward status edits to Self DM — only groups or 1v1 chats
@@ -11369,6 +11582,55 @@ export class BaileysManager {
     }
 
     const dedupeKey = `${targetId}::${newText}`;
+    if (!bypassOfflineReview && isOfflineEvent) {
+      const evTs = eventTimestampMs ?? Date.now();
+      if (Date.now() - evTs <= 6 * 60 * 60_000) {
+        const isGroupEdit = chatJid.endsWith('@g.us');
+        const senderLabel = editPushName || (editParticipant || chatJid).split('@')[0] || 'Contact';
+        if (isGroupEdit) {
+          await hydrateOfflineGroupReviewFromMongo(chatJid);
+          const rawSender = editParticipant || chatJid;
+          const queued = recordOfflineGroupViolation(chatJid, {
+            id: `edt_${dedupeKey}`,
+            messageKey: null,
+            senderJid: normalizeOwnerDmJid(rawSender) || rawSender,
+            rawSenderJid: rawSender,
+            kind: 'antiedit',
+            timestampMs: evTs,
+            reason: 'Edited message while offline',
+            meta: {
+              targetId,
+              editParticipant,
+              editParticipantPn,
+              editPushName,
+              newText,
+              newMessage,
+            },
+          });
+          if (queued) this.scheduleOfflineReviewPrompt(sock, chatJid);
+          return;
+        }
+        await hydrateOfflineDmReviewFromMongo(this.ownerUid);
+        const queued = recordOfflineDmEvent(this.ownerUid, {
+          id: `edt_${dedupeKey}`,
+          kind: 'antiedit',
+          chatJid,
+          senderLabel,
+          timestampMs: evTs,
+          payload: {
+            targetId,
+            participant: editParticipant,
+            participantPn: editParticipantPn,
+            pushName: editPushName,
+            newText,
+            newMessage,
+          },
+        });
+        if (queued) this.scheduleOfflineDmReviewPrompt(sock);
+        return;
+      }
+    }
+
     if (this.antiEditProcessedIds.has(dedupeKey)) return;
     this.antiEditProcessedIds.add(dedupeKey);
     if (this.antiEditProcessedIds.size > 1000) {
@@ -12948,15 +13210,472 @@ export class BaileysManager {
     }
   }
 
+  private parseMessageTimestampMs(raw: unknown): number | null {
+    if (raw === null || raw === undefined) return null;
+    let num = NaN;
+    if (typeof raw === 'number') {
+      num = raw;
+    } else if (typeof raw === 'string' && raw.trim()) {
+      num = Number(raw);
+    } else if (typeof raw === 'object') {
+      const maybeLong = raw as { toNumber?: () => number; low?: number };
+      if (typeof maybeLong.toNumber === 'function') {
+        try {
+          num = maybeLong.toNumber();
+        } catch {
+          num = NaN;
+        }
+      } else if (typeof maybeLong.low === 'number') {
+        num = maybeLong.low;
+      }
+    }
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return num < 10_000_000_000 ? num * 1000 : num;
+  }
+
+  private unwrapModerationMessage(
+    message: WAMessage['message'] | null | undefined
+  ): Record<string, unknown> | null {
+    let curr = message as Record<string, unknown> | null | undefined;
+    for (let depth = 0; depth < 4 && curr && typeof curr === 'object'; depth += 1) {
+      const eph = curr.ephemeralMessage as { message?: Record<string, unknown> } | undefined;
+      if (eph?.message) { curr = eph.message; continue; }
+      const vo = curr.viewOnceMessage as { message?: Record<string, unknown> } | undefined;
+      if (vo?.message) { curr = vo.message; continue; }
+      const vo2 = curr.viewOnceMessageV2 as { message?: Record<string, unknown> } | undefined;
+      if (vo2?.message) { curr = vo2.message; continue; }
+      const vo2e = curr.viewOnceMessageV2Extension as { message?: Record<string, unknown> } | undefined;
+      if (vo2e?.message) { curr = vo2e.message; continue; }
+      const doc = curr.documentWithCaptionMessage as { message?: Record<string, unknown> } | undefined;
+      if (doc?.message) { curr = doc.message; continue; }
+      const ed = curr.editedMessage as { message?: Record<string, unknown> } | undefined;
+      if (ed?.message) { curr = ed.message; continue; }
+      break;
+    }
+    return curr && typeof curr === 'object' ? curr : null;
+  }
+
+  private isIgnorableForModeration(message: WAMessage['message'] | null | undefined): boolean {
+    const inner = this.unwrapModerationMessage(message);
+    if (!inner) return true;
+    const contentKeys = Object.keys(inner).filter((k) => {
+      if (!inner[k]) return false;
+      return (
+        k !== 'messageContextInfo' &&
+        k !== 'senderKeyDistributionMessage' &&
+        k !== 'deviceListMetadata' &&
+        k !== 'fastRatchetKeySenderKeyDistributionMessage'
+      );
+    });
+    if (contentKeys.length === 0) return true;
+    const ignoredTypes = new Set([
+      'reactionMessage',
+      'encReactionMessage',
+      'pollUpdateMessage',
+      'pinInChatMessage',
+      'keepInChatMessage',
+      'protocolMessage',
+      'secretEncryptedMessage',
+      'callLogMesssage',
+      'placeholderMessage',
+      'requestPhoneNumberMessage',
+    ]);
+    return contentKeys.every((k) => ignoredTypes.has(k));
+  }
+
+  private scheduleOfflineReviewPrompt(sock: WASocket, groupJid: string): void {
+    const prevTimer = this.offlineReviewTimers.get(groupJid);
+    if (prevTimer) clearTimeout(prevTimer);
+    const timer = setTimeout(() => {
+      this.offlineReviewTimers.delete(groupJid);
+      void this.postOfflineReviewPrompt(sock, groupJid);
+    }, 10_000);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.offlineReviewTimers.set(groupJid, timer);
+  }
+
+  private scheduleOfflineDmReviewPrompt(sock: WASocket): void {
+    if (this.dmOfflineReviewTimer) clearTimeout(this.dmOfflineReviewTimer);
+    this.dmOfflineReviewTimer = setTimeout(() => {
+      this.dmOfflineReviewTimer = null;
+      void this.postOfflineDmReviewPrompt(sock);
+    }, 8_000);
+    if (typeof this.dmOfflineReviewTimer.unref === 'function') {
+      this.dmOfflineReviewTimer.unref();
+    }
+  }
+
+  private async postOfflineDmReviewPrompt(sock: WASocket): Promise<void> {
+    if (this.disposed || this.status !== 'connected') return;
+    await hydrateOfflineDmReviewFromMongo(this.ownerUid);
+    const review = getPendingOfflineDmReview(this.ownerUid);
+    if (!review || review.status !== 'pending' || review.promptPosted || review.items.length === 0) {
+      return;
+    }
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const targetJid = ownerDm || ownerLid;
+    if (!targetJid) return;
+    const text = buildOfflineDmReviewPromptMessage({
+      items: review.items.map((item) => ({
+        kind: item.kind,
+        senderLabel: item.senderLabel,
+        preview: item.preview,
+      })),
+    });
+    try {
+      const sent = await sock.sendMessage(targetJid, { text });
+      markOfflineDmReviewPromptPosted(this.ownerUid, review.reviewId, sent?.key?.id ?? null);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async handleOfflineDmReviewReply(
+    sock: WASocket,
+    decision: 'yes' | 'no'
+  ): Promise<void> {
+    await hydrateOfflineDmReviewFromMongo(this.ownerUid);
+    if (!getPendingOfflineDmReview(this.ownerUid)) return;
+    const claimed = claimOfflineDmReviewDecision(this.ownerUid, decision);
+    if (!claimed.claimed) return;
+    const { review } = claimed;
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const targetJid = ownerDm || ownerLid;
+
+    try {
+      if (this.dmOfflineReviewTimer) {
+        clearTimeout(this.dmOfflineReviewTimer);
+        this.dmOfflineReviewTimer = null;
+      }
+      if (decision === 'no') {
+        if (targetJid) {
+          await sock.sendMessage(targetJid, {
+            text: `✅ Ignored ${review.items.length} offline DM item(s).`,
+          });
+        }
+        return;
+      }
+
+      let processedCount = 0;
+      for (const item of review.items) {
+        try {
+          if (item.kind === 'antidelete' && item.payload.targetId) {
+            await this.handleMessageRevoke(sock, {
+              chatJid: item.chatJid,
+              targetId: item.payload.targetId,
+              revokeFromMe: false,
+              revokeParticipant: item.payload.participant,
+              revokeParticipantPn: item.payload.participantPn,
+              revokePushName: item.payload.pushName,
+              bypassOfflineReview: true,
+            });
+            processedCount += 1;
+          } else if (item.kind === 'antiedit' && item.payload.targetId && item.payload.newText) {
+            await this.handleMessageEdit(sock, {
+              chatJid: item.chatJid,
+              targetId: item.payload.targetId,
+              editFromMe: false,
+              editParticipant: item.payload.participant,
+              editParticipantPn: item.payload.participantPn,
+              editPushName: item.payload.pushName,
+              newText: item.payload.newText,
+              newMessage: item.payload.newMessage ?? {},
+              bypassOfflineReview: true,
+            });
+            processedCount += 1;
+          } else if (item.kind === 'autoreply' && item.payload.autoReplyText) {
+            const sent = await sock.sendMessage(item.chatJid, {
+              text: item.payload.autoReplyText,
+            });
+            const sentId = sent?.key?.id;
+            if (sentId) {
+              this.autoReplySentIds.add(sentId);
+              if (this.autoReplySentIds.size > 500) {
+                const oldest = this.autoReplySentIds.values().next().value;
+                if (oldest) this.autoReplySentIds.delete(oldest);
+              }
+            }
+            if (item.payload.autoReplyCooldownKey) {
+              this.autoReplyCooldowns.set(item.payload.autoReplyCooldownKey, Date.now());
+            }
+            this.pushAutoReplyLog({
+              ruleId: item.payload.autoReplyRuleId || 'offline',
+              trigger: item.payload.autoReplyTrigger || '',
+              matchedKeyword: item.payload.autoReplyMatchedKeyword || '',
+              chatJid: item.chatJid,
+              chatLabel: item.senderLabel,
+              isGroup: false,
+              senderName: item.senderLabel,
+              incomingPreview: (item.preview || '').slice(0, 80),
+              replyPreview: item.payload.autoReplyText.slice(0, 120),
+              status: 'sent',
+            });
+            processedCount += 1;
+          }
+        } catch {
+          // Continue remaining items
+        }
+      }
+      if (targetJid) {
+        await sock.sendMessage(targetJid, {
+          text: `✅ *Offline DM Check Done* (${processedCount}/${review.items.length} item(s) handled).`,
+        });
+      }
+    } finally {
+      await finishOfflineDmReviewDecision(
+        this.ownerUid,
+        review.reviewId,
+        review.items.map((i) => i.id)
+      );
+    }
+  }
+
+  private async postOfflineReviewPrompt(sock: WASocket, groupJid: string): Promise<void> {
+    if (this.disposed || this.status !== 'connected') return;
+    await hydrateOfflineGroupReviewFromMongo(groupJid);
+    const review = getPendingOfflineReview(groupJid);
+    if (!review || review.status !== 'pending' || review.promptPosted || review.items.length === 0) {
+      return;
+    }
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const roles = await resolveLiveGroupRoles({
+      fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
+      senderJids: [],
+      botJids: [ownerDm, ownerLid],
+    });
+    if (!roles.metadataOk || !roles.botIsAdmin) return;
+
+    const elected = await claimRandomGroupAction({
+      groupJid,
+      kind: 'moderate',
+      eventKey: `offline_review_${review.reviewId}`,
+      ownerUid: this.ownerUid,
+    });
+    if (!elected) return;
+
+    // Re-check after winning election so only ONE connected bot posts the prompt
+    const freshReview = getPendingOfflineReview(groupJid);
+    if (!freshReview || freshReview.status !== 'pending' || freshReview.promptPosted || freshReview.items.length === 0) {
+      return;
+    }
+
+    let participants: Array<{ id?: string; phoneNumber?: string; admin?: string | null }> = [];
+    try {
+      const meta = await this.getCachedGroupMetadata(sock, groupJid);
+      participants = meta.participants || [];
+    } catch {
+      participants = [];
+    }
+    const connectedAdminJids = getConnectedPhantomAdminJidsForGroup(participants, ownerDm);
+    const senderName = sock.user?.name || ownerDm?.split('@')[0] || 'Admin';
+    const prompt = buildOfflineReviewPromptMessage({
+      items: freshReview.items,
+      connectedAdminJids,
+      senderJid: ownerDm || ownerLid,
+      senderName,
+    });
+    try {
+      const sent = await sock.sendMessage(groupJid, {
+        text: prompt.text,
+        mentions: prompt.mentions,
+      });
+      markOfflineReviewPromptPosted(
+        groupJid,
+        freshReview.reviewId,
+        sent?.key?.id ?? null,
+        this.ownerUid
+      );
+    } catch {
+      // Non-fatal if group send fails
+    }
+  }
+
+  private async handleOfflineReviewReply(
+    sock: WASocket,
+    msg: WAMessage,
+    decision: 'yes' | 'no'
+  ): Promise<void> {
+    const groupJid = msg.key?.remoteJid || '';
+    if (!groupJid.endsWith('@g.us')) return;
+    await hydrateOfflineGroupReviewFromMongo(groupJid);
+    // Fast exit if no pending review exists before any metadata lookup
+    if (!getPendingOfflineReview(groupJid)) return;
+
+    const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const roles = await resolveLiveGroupRoles({
+      fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
+      senderJids: [],
+      botJids: [ownerDm, ownerLid],
+    });
+    // Strictly ignore anyone who is NOT a connected PHANTOM admin in this group
+    if (!roles.metadataOk || !roles.botIsAdmin) return;
+
+    // Atomic first-connected-admin-wins lock — ignores all other connected & unconnected admins!
+    const claimed = claimOfflineReviewDecision({
+      groupJid,
+      ownerUid: this.ownerUid,
+      decision,
+    });
+    if (!claimed.claimed) return;
+
+    const { review } = claimed;
+    try {
+      const pendingTimer = this.offlineReviewTimers.get(groupJid);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        this.offlineReviewTimers.delete(groupJid);
+      }
+
+      if (decision === 'no') {
+        await sock.sendMessage(groupJid, {
+          text: `✅ Ignored ${review.items.length} offline item(s). No messages were deleted and no warnings were added.`,
+        });
+        return;
+      }
+
+      const settings = this.groupSecurityConfig.groups[groupJid];
+      const groupName = this.groupNames.get(groupJid) || groupJid;
+      let deletedCount = 0;
+      let reportCount = 0;
+      const warningsByOffender = new Map<
+        string,
+        { rawSenderJid: string; kinds: Set<WarningSource>; reasons: Set<string> }
+      >();
+
+      for (const item of review.items) {
+        if (item.kind === 'antidelete' && item.meta?.targetId) {
+          await this.handleMessageRevoke(sock, {
+            chatJid: groupJid,
+            targetId: item.meta.targetId,
+            revokeFromMe: false,
+            revokeParticipant: item.meta.revokeParticipant,
+            revokeParticipantPn: item.meta.revokeParticipantPn,
+            revokePushName: item.meta.revokePushName,
+            bypassOfflineReview: true,
+          });
+          reportCount += 1;
+          continue;
+        }
+        if (item.kind === 'antiedit' && item.meta?.targetId && item.meta?.newText) {
+          await this.handleMessageEdit(sock, {
+            chatJid: groupJid,
+            targetId: item.meta.targetId,
+            editFromMe: false,
+            editParticipant: item.meta.editParticipant,
+            editParticipantPn: item.meta.editParticipantPn,
+            editPushName: item.meta.editPushName,
+            newText: item.meta.newText,
+            newMessage: item.meta.newMessage ?? {},
+            bypassOfflineReview: true,
+          });
+          reportCount += 1;
+          continue;
+        }
+        if (item.messageKey) {
+          const delRes = await this.safeDeleteMessage(sock, item.messageKey as WAMessage['key']);
+          if (delRes.ok) deletedCount += 1;
+        }
+        if (
+          item.kind === 'antilink' ||
+          item.kind === 'antispam' ||
+          item.kind === 'antibot' ||
+          item.kind === 'antistatus'
+        ) {
+          let bucket = warningsByOffender.get(item.senderJid);
+          if (!bucket) {
+            bucket = { rawSenderJid: item.rawSenderJid, kinds: new Set(), reasons: new Set() };
+            warningsByOffender.set(item.senderJid, bucket);
+          }
+          bucket.kinds.add(item.kind);
+          bucket.reasons.add(item.reason);
+        }
+      }
+
+      const resultLines: string[] = [];
+      const mentions: string[] = [];
+      for (const [, info] of warningsByOffender.entries()) {
+        mentions.push(info.rawSenderJid);
+        const primarySource = Array.from(info.kinds)[0] ?? 'manual';
+        const reasonSummary = Array.from(info.reasons).join('; ');
+        const { count, limit } = await this.incrementMemberWarning(groupJid, info.rawSenderJid, {
+          source: primarySource,
+          reason: `Offline review: ${reasonSummary}`,
+          actorJid: ownerDm || 'system',
+          actorLabel: 'OFFLINE_REVIEW',
+        });
+        const tag = `@${info.rawSenderJid.split('@')[0]}`;
+        if (count >= limit) {
+          try {
+            await sock.groupParticipantsUpdate(groupJid, [info.rawSenderJid], 'remove');
+            await this.clearGroupWarnings(groupJid, info.rawSenderJid);
+            resultLines.push(`• ${tag} — removed (${count}/${limit} warnings)`);
+          } catch {
+            resultLines.push(`• ${tag} — reached ${count}/${limit} warnings (missing permission to remove)`);
+          }
+        } else {
+          resultLines.push(`• ${tag} — warning ${count}/${limit}`);
+        }
+        this.pushGroupSecurityLog({
+          groupJid,
+          groupName,
+          actorJid: info.rawSenderJid,
+          action: primarySource === 'manual' ? 'warn' : primarySource,
+          detail: `Offline review approved (.yes) · ${reasonSummary} · warning ${count}/${settings?.warnLimit ?? limit}`,
+        });
+      }
+
+      const statsParts: string[] = [];
+      if (deletedCount > 0 || warningsByOffender.size > 0) {
+        statsParts.push(`${deletedCount} message(s) removed`);
+      }
+      if (reportCount > 0) {
+        statsParts.push(`${reportCount} report(s) sent to admin DM`);
+      }
+      const summaryText = [
+        `✅ *Offline Security Check Done*${statsParts.length > 0 ? ` (${statsParts.join(', ')})` : ''}`,
+        ...(resultLines.length > 0 ? ['', ...resultLines] : []),
+      ].join('\n');
+      await sock.sendMessage(groupJid, { text: summaryText, mentions });
+    } finally {
+      await finishOfflineReviewDecision(
+        groupJid,
+        review.reviewId,
+        review.items.map((i) => i.id)
+      );
+    }
+  }
+
   private async enforceGroupSecurity(
     sock: WASocket,
     msg: WAMessage,
-    text: string
+    text: string,
+    isAppendEvent = false
   ): Promise<void> {
     const groupJid = msg.key?.remoteJid || '';
     if (!groupJid.endsWith('@g.us')) return;
     const msgId = msg.key?.id || '';
     if (msgId && this.moderatedEventIds.has(msgId)) return;
+    if (msg.messageStubType || this.isIgnorableForModeration(msg.message)) return;
+
+    // Classify whether this message happened while the bot was offline / during reconnect settle
+    const nowWallMs = Date.now();
+    const msgTsMs = this.parseMessageTimestampMs(msg.messageTimestamp);
+    const OFFLINE_REVIEW_MAX_AGE_MS = 6 * 60 * 60_000;
+    const isBeforeListening =
+      msgTsMs !== null && this.sessionListeningSinceMs > 0 && msgTsMs < this.sessionListeningSinceMs - 5_000;
+    const isStaleLive = msgTsMs !== null && nowWallMs - msgTsMs > 45_000;
+    const isOfflineMode = isAppendEvent || isBeforeListening || isStaleLive;
+
+    if (isOfflineMode) {
+      // Ignore ancient history older than 6 hours so we only review recent missed violations
+      if (msgTsMs !== null && nowWallMs - msgTsMs > OFFLINE_REVIEW_MAX_AGE_MS) {
+        return;
+      }
+    }
 
     const settings = this.groupSecurityConfig.groups[groupJid];
     if (
@@ -13038,13 +13757,101 @@ export class BaileysManager {
             : 'Automated bot message removed';
       }
     }
+
+    const eventTsMs =
+      msgTsMs !== null ? Math.min(msgTsMs, nowWallMs + 2_000) : nowWallMs;
+
+    // Collect offline violations cleanly WITHOUT auto-deleting or auto-kicking — ask connected admins first!
+    if (isOfflineMode) {
+      await hydrateOfflineGroupReviewFromMongo(groupJid);
+      if (!violation && settings.antiSpamEnabled) {
+        const evalOfflineSpam = this.offlineSpamTracker.recordAndEvaluate({
+          groupJid,
+          memberJid: normalizedSender,
+          messageId: msgId || `${eventTsMs}`,
+          messageKey: msg.key,
+          text,
+          nowMs: eventTsMs,
+          policy,
+        });
+        if (evalOfflineSpam.isSpam) {
+          violation = 'antispam';
+          reason =
+            evalOfflineSpam.reason === 'repeat'
+              ? 'Repeated spam messages while offline'
+              : 'Rapid message burst while offline';
+          for (const tracked of evalOfflineSpam.messagesToDelete) {
+            recordOfflineGroupViolation(groupJid, {
+              id: tracked.id,
+              messageKey: tracked.key,
+              senderJid: normalizedSender,
+              rawSenderJid: senderJid,
+              kind: 'antispam',
+              timestampMs: tracked.timestampMs,
+              reason,
+            });
+          }
+          this.scheduleOfflineReviewPrompt(sock, groupJid);
+          return;
+        }
+      }
+      if (violation) {
+        recordOfflineGroupViolation(groupJid, {
+          id: msgId || `${eventTsMs}_${normalizedSender}`,
+          messageKey: msg.key,
+          senderJid: normalizedSender,
+          rawSenderJid: senderJid,
+          kind: violation,
+          timestampMs: eventTsMs,
+          reason,
+        });
+        this.scheduleOfflineReviewPrompt(sock, groupJid);
+      }
+      return;
+    }
+
+    // Grace period after reconnect so WhatsApp offline burst flushes route to offline review instead of auto-kicking!
+    const inReconnectSettleWindow =
+      this.sessionListeningSinceMs > 0 &&
+      nowWallMs - this.sessionListeningSinceMs < 20_000;
     if (!violation && settings.antiSpamEnabled) {
+      if (inReconnectSettleWindow) {
+        const evalSettleSpam = this.offlineSpamTracker.recordAndEvaluate({
+          groupJid,
+          memberJid: normalizedSender,
+          messageId: msgId || `${eventTsMs}`,
+          messageKey: msg.key,
+          text,
+          nowMs: eventTsMs,
+          policy,
+        });
+        if (evalSettleSpam.isSpam) {
+          reason =
+            evalSettleSpam.reason === 'repeat'
+              ? 'Repeated spam messages during reconnect'
+              : 'Rapid message burst during reconnect';
+          for (const tracked of evalSettleSpam.messagesToDelete) {
+            recordOfflineGroupViolation(groupJid, {
+              id: tracked.id,
+              messageKey: tracked.key,
+              senderJid: normalizedSender,
+              rawSenderJid: senderJid,
+              kind: 'antispam',
+              timestampMs: tracked.timestampMs,
+              reason,
+            });
+          }
+          this.scheduleOfflineReviewPrompt(sock, groupJid);
+        }
+        return;
+      }
       const evalSpam = this.spamIncidentTracker.recordAndEvaluate({
         groupJid,
         memberJid: normalizedSender,
-        messageId: msgId || `${Date.now()}`,
+        messageId: msgId || `${eventTsMs}`,
         messageKey: msg.key,
         text,
+        nowMs: eventTsMs,
         policy,
       });
       if (evalSpam.isSpam) {

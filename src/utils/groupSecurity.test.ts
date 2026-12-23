@@ -5,6 +5,8 @@ import {
   SpamIncidentTracker,
   WARN_LIMIT_REMOVAL_DELAY_MS,
   buildModerationNotice,
+  buildOfflineDmReviewPromptMessage,
+  buildOfflineReviewPromptMessage,
   buildWarnLimitChangeNotice,
   createDefaultGroupSecurityConfig,
   detectDisallowedLink,
@@ -16,9 +18,26 @@ import {
   mergeWarningHistory,
   normalizeWarningHistory,
   parseExtendedCommand,
+  parseOfflineReviewCommand,
   sanitizeGroupSecurityConfig,
   sanitizeUnifiedModerationPolicy,
 } from './groupSecurity';
+import {
+  claimOfflineDmReviewDecision,
+  claimOfflineReviewDecision,
+  finishOfflineDmReviewDecision,
+  finishOfflineReviewDecision,
+  getConnectedPhantomAdminJidsForGroup,
+  isOfflineEventAlreadyHandled,
+  recordOfflineDmEvent,
+  recordOfflineGroupViolation,
+  registerConnectedPhantomBot,
+  unregisterConnectedPhantomBot,
+} from '../../server/groupSharedStateService';
+import {
+  setMongoAppStateAdapterForTests,
+  type MongoAppStateDoc,
+} from '../../server/mongoAppStateStore';
 
 test('unified moderation policy defaults to 3 warnings and locks Anti-Spam rules', () => {
   const cfg = createDefaultGroupSecurityConfig();
@@ -169,6 +188,51 @@ test('SpamIncidentTracker warns once on first trigger and removes immediately if
   tracker.setCleanupInProgress('g@g.us', 'u@s.whatsapp.net', false);
   assert.equal(midDelete.isSpam, true);
   assert.equal(midDelete.shouldRemoveImmediately, true);
+});
+
+test('SpamIncidentTracker ignores duplicate IDs, allows 5-item media albums, blocks out-of-order kicks, and clears on reconnect', () => {
+  const tracker = new SpamIncidentTracker();
+
+  // Retransmitted message IDs must never double-count toward spam
+  for (let i = 0; i < 6; i++) {
+    const res = tracker.recordAndEvaluate({
+      groupJid: 'g@g.us',
+      memberJid: 'u1@s.whatsapp.net',
+      messageId: 'same-id-1',
+      messageKey: { id: 'same-id-1' },
+      text: 'hello',
+      nowMs: 1000 + i * 100,
+    });
+    assert.equal(res.isSpam, false);
+  }
+
+  // A normal 5-photo/sticker album (captionless) must NOT trigger the 5-message text burst kick
+  for (let i = 0; i < 5; i++) {
+    const res = tracker.recordAndEvaluate({
+      groupJid: 'g@g.us',
+      memberJid: 'u2@s.whatsapp.net',
+      messageId: `album-${i}`,
+      messageKey: { id: `album-${i}` },
+      text: '',
+      nowMs: 5000,
+    });
+    assert.equal(res.isSpam, false);
+  }
+
+  // Out-of-order message sent BEFORE an incident started must NOT trigger immediate removal
+  tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u3@s.whatsapp.net', messageId: 'r1', messageKey: { id: 'r1' }, text: 'spam', nowMs: 10000 });
+  tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u3@s.whatsapp.net', messageId: 'r2', messageKey: { id: 'r2' }, text: 'spam', nowMs: 11000 });
+  const triggered = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u3@s.whatsapp.net', messageId: 'r3', messageKey: { id: 'r3' }, text: 'spam', nowMs: 12000 });
+  assert.equal(triggered.isSpam, true);
+  tracker.setCleanupInProgress('g@g.us', 'u3@s.whatsapp.net', true);
+  const olderMessage = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u3@s.whatsapp.net', messageId: 'old-1', messageKey: { id: 'old-1' }, text: 'normal earlier chat', nowMs: 9500 });
+  assert.equal(olderMessage.isSpam, false);
+  assert.equal(olderMessage.shouldRemoveImmediately, false);
+
+  // clearAll wipes stale history & incidents cleanly on socket open
+  tracker.clearAll();
+  const afterClear = tracker.recordAndEvaluate({ groupJid: 'g@g.us', memberJid: 'u3@s.whatsapp.net', messageId: 'fresh-1', messageKey: { id: 'fresh-1' }, text: 'spam', nowMs: 12500 });
+  assert.equal(afterClear.isSpam, false);
 });
 
 test('parseExtendedCommand supports antispam, antidelete, antiedit, and warnlimit', () => {
@@ -360,4 +424,171 @@ test('Anti-Bot detects bot IDs, dot/bang commands, quoted bot commands, and bot-
   assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN2', text: '...' }), false);
   assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN3', text: '.50 cents' }), false);
   assert.equal(isLikelyRogueBotMessage({ messageId: 'HUMAN4', text: 'see you later', quotedText: 'okay bro' }), false);
+});
+
+test('offline violation review parses .yes/.no, tags only connected admins, and lets first reply win', async () => {
+  assert.equal(parseOfflineReviewCommand('.yes'), 'yes');
+  assert.equal(parseOfflineReviewCommand('  .YES  '), 'yes');
+  assert.equal(parseOfflineReviewCommand('.no'), 'no');
+  assert.equal(parseOfflineReviewCommand('yes'), null);
+  assert.equal(parseOfflineReviewCommand('no'), null);
+  assert.equal(parseOfflineReviewCommand('.yes please'), null);
+
+  registerConnectedPhantomBot({ ownerUid: 'adm-1', dmJid: '2348000000001@s.whatsapp.net' });
+  registerConnectedPhantomBot({ ownerUid: 'adm-2', dmJid: '2348000000002@s.whatsapp.net' });
+
+  const participants = [
+    { id: '2348000000001@s.whatsapp.net', admin: 'admin' }, // connected admin
+    { id: '2348000000002@s.whatsapp.net', admin: 'superadmin' }, // connected superadmin
+    { id: '2348000000099@s.whatsapp.net', admin: 'admin' }, // NOT connected to bot!
+    { id: '2348000000003@s.whatsapp.net', admin: null }, // regular member
+  ];
+  const connectedAdmins = getConnectedPhantomAdminJidsForGroup(participants);
+  assert.deepEqual(connectedAdmins.sort(), [
+    '2348000000001@s.whatsapp.net',
+    '2348000000002@s.whatsapp.net',
+  ]);
+
+  const groupJid = `offline-review-${Date.now()}@g.us`;
+  recordOfflineGroupViolation(groupJid, {
+    id: 'ov-1',
+    messageKey: { id: 'ov-1' },
+    senderJid: '2348011111111@s.whatsapp.net',
+    rawSenderJid: '2348011111111@s.whatsapp.net',
+    kind: 'antilink',
+    timestampMs: Date.now() - 60_000,
+    reason: 'Prohibited link removed',
+  });
+  recordOfflineGroupViolation(groupJid, {
+    id: 'ov-2',
+    messageKey: { id: 'ov-2' },
+    senderJid: '2348011111111@s.whatsapp.net',
+    rawSenderJid: '2348011111111@s.whatsapp.net',
+    kind: 'antispam',
+    timestampMs: Date.now() - 55_000,
+    reason: 'Repeated spam messages while offline',
+  });
+
+  const prompt = buildOfflineReviewPromptMessage({
+    items: [
+      { senderJid: '2348011111111@s.whatsapp.net', rawSenderJid: '2348011111111@s.whatsapp.net', kind: 'antilink' },
+      { senderJid: '2348011111111@s.whatsapp.net', rawSenderJid: '2348011111111@s.whatsapp.net', kind: 'antispam' },
+    ],
+    connectedAdminJids: connectedAdmins,
+    senderJid: '2348000000001@s.whatsapp.net',
+    senderName: 'AlphaBot',
+  });
+  assert.match(prompt.text, /Offline Security Check/);
+  assert.match(prompt.text, /Hey \*AlphaBot\* & @2348000000002/);
+  assert.match(prompt.text, /Actions I want to take:/);
+  assert.match(prompt.text, /\.yes/);
+  assert.match(prompt.text, /\.no/);
+  assert.match(prompt.text, /1 link, 1 spam burst/);
+  // Sender bot MUST NOT tag itself, only the OTHER connected admins
+  assert.equal(prompt.mentions.includes('2348000000001@s.whatsapp.net'), false);
+  assert.ok(prompt.mentions.includes('2348000000002@s.whatsapp.net'));
+  assert.equal(prompt.mentions.includes('2348000000099@s.whatsapp.net'), false);
+
+  // Single connected admin case: uses name only, no admin tags at all
+  const soloPrompt = buildOfflineReviewPromptMessage({
+    items: [
+      { senderJid: '2348011111111@s.whatsapp.net', rawSenderJid: '2348011111111@s.whatsapp.net', kind: 'antidelete' },
+    ],
+    connectedAdminJids: ['2348000000001@s.whatsapp.net'],
+    senderJid: '2348000000001@s.whatsapp.net',
+    senderName: 'SoloAdmin',
+  });
+  assert.match(soloPrompt.text, /Hey \*SoloAdmin\*,/);
+  assert.equal(soloPrompt.text.includes('@2348000000001'), false);
+  assert.match(soloPrompt.text, /1 deleted message/);
+
+  // First connected admin to reply wins; all other 99 connected admins are ignored
+  const first = claimOfflineReviewDecision({ groupJid, ownerUid: 'adm-1', decision: 'yes' });
+  assert.equal(first.claimed, true);
+  const second = claimOfflineReviewDecision({ groupJid, ownerUid: 'adm-2', decision: 'no' });
+  assert.equal(second.claimed, false);
+  if (first.claimed) {
+    await finishOfflineReviewDecision(groupJid, first.review.reviewId, ['ov-1', 'ov-2']);
+  }
+  const third = claimOfflineReviewDecision({ groupJid, ownerUid: 'adm-2', decision: 'yes' });
+  assert.equal(third.claimed, false);
+
+  // Already-handled event IDs must never be re-queued
+  assert.equal(isOfflineEventAlreadyHandled(groupJid, 'ov-1'), true);
+  const requeued = recordOfflineGroupViolation(groupJid, {
+    id: 'ov-1',
+    messageKey: { id: 'ov-1' },
+    senderJid: '2348011111111@s.whatsapp.net',
+    rawSenderJid: '2348011111111@s.whatsapp.net',
+    kind: 'antilink',
+    timestampMs: Date.now() - 30_000,
+    reason: 'Prohibited link removed',
+  });
+  assert.equal(requeued, null);
+
+  unregisterConnectedPhantomBot('adm-1');
+  unregisterConnectedPhantomBot('adm-2');
+});
+
+test('DM offline review builds tag-free prompt, saves to MongoDB, deletes pending doc on resolve, and blocks repeats', async () => {
+  const store = new Map<string, MongoAppStateDoc>();
+  const deletedIds: string[] = [];
+  setMongoAppStateAdapterForTests({
+    findOne: async ({ _id }) => store.get(_id) ?? null,
+    findManyByIds: async (ids) => ids.map((id) => store.get(id)).filter((d): d is MongoAppStateDoc => Boolean(d)),
+    upsert: async (doc) => {
+      store.set(doc._id, doc);
+    },
+    deleteOne: async ({ _id }) => {
+      deletedIds.push(_id);
+      store.delete(_id);
+    },
+    unsetAccessCacheUid: async () => undefined,
+  });
+
+  try {
+    const uid = `dm-test-${Date.now()}`;
+    const dmPrompt = buildOfflineDmReviewPromptMessage({
+      items: [
+        { kind: 'antidelete', senderLabel: 'David' },
+        { kind: 'antiedit', senderLabel: 'Ada' },
+        { kind: 'autoreply', senderLabel: 'Sam', preview: 'hi' },
+      ],
+    });
+    assert.match(dmPrompt, /Offline DM Activity Check/);
+    assert.match(dmPrompt, /1 deleted-message report/);
+    assert.match(dmPrompt, /1 edited-message report/);
+    assert.match(dmPrompt, /1 missed auto-reply/);
+    assert.equal(dmPrompt.includes('@'), false);
+
+    recordOfflineDmEvent(uid, {
+      id: 'dm-ev-1',
+      kind: 'autoreply',
+      chatJid: '2348022222222@s.whatsapp.net',
+      senderLabel: 'Sam',
+      preview: 'hi',
+      timestampMs: Date.now() - 20_000,
+      payload: { autoReplyText: 'Hello!' },
+    });
+    const claimed = claimOfflineDmReviewDecision(uid, 'yes');
+    assert.equal(claimed.claimed, true);
+    if (claimed.claimed) {
+      await finishOfflineDmReviewDecision(uid, claimed.review.reviewId, ['dm-ev-1']);
+    }
+
+    assert.ok(deletedIds.includes(`offline_review:dm:${uid}`));
+    assert.equal(store.has(`offline_review:dm:${uid}`), false);
+    assert.equal(store.has(`offline_review_done:dm:${uid}`), true);
+    assert.equal(recordOfflineDmEvent(uid, {
+      id: 'dm-ev-1',
+      kind: 'autoreply',
+      chatJid: '2348022222222@s.whatsapp.net',
+      senderLabel: 'Sam',
+      preview: 'hi',
+      timestampMs: Date.now() - 10_000,
+      payload: { autoReplyText: 'Hello!' },
+    }), null);
+  } finally {
+    setMongoAppStateAdapterForTests(null);
+  }
 });

@@ -621,6 +621,223 @@ export function buildModerationNotice(params: {
   return `⚠️ ${params.memberTag} warning ${params.count}/${params.maxWarnings}. ${label}`;
 }
 
+export function parseOfflineReviewCommand(text: string | null | undefined): 'yes' | 'no' | null {
+  if (!text || typeof text !== 'string') return null;
+  const trimmed = text.trim().toLowerCase();
+  if (trimmed === '.yes') return 'yes';
+  if (trimmed === '.no') return 'no';
+  return null;
+}
+
+export type OfflineReviewSummaryKind =
+  | 'antilink'
+  | 'antispam'
+  | 'antibot'
+  | 'antistatus'
+  | 'antidelete'
+  | 'antiedit';
+
+export interface OfflineReviewSummaryItem {
+  senderJid: string;
+  rawSenderJid: string;
+  kind: OfflineReviewSummaryKind;
+}
+
+function stripDigitsForCompare(jid: string | null | undefined): string {
+  if (!jid || typeof jid !== 'string') return '';
+  return (jid.split('@')[0]?.split(':')[0] || '').replace(/\D/g, '');
+}
+
+/**
+ * Builds one clean group prompt asking ONLY connected PHANTOM bot admins to reply
+ * `.yes` or `.no` to handle violations collected while the bot was offline.
+ *
+ * - Never tags the sending bot itself — uses its display name (`senderName`).
+ * - If only 1 connected bot admin exists, addresses them directly by name with no tags.
+ * - If multiple connected bot admins exist, uses the sender's name and tags the other connected admins.
+ * - Lists both what happened AND what actions will be taken.
+ * - Privacy rule: NEVER includes deleted URLs or message contents.
+ */
+export function buildOfflineReviewPromptMessage(params: {
+  items: OfflineReviewSummaryItem[];
+  connectedAdminJids: string[];
+  senderJid?: string | null;
+  senderName?: string | null;
+}): { text: string; mentions: string[] } {
+  const bySender = new Map<
+    string,
+    { rawJid: string; counts: Record<OfflineReviewSummaryKind, number> }
+  >();
+  let hasMessageDeletes = false;
+  let hasWarningActions = false;
+  let hasAntiDelete = false;
+  let hasAntiEdit = false;
+
+  for (const item of params.items) {
+    const key = item.senderJid || item.rawSenderJid;
+    if (!key) continue;
+    let entry = bySender.get(key);
+    if (!entry) {
+      entry = {
+        rawJid: item.rawSenderJid || key,
+        counts: {
+          antilink: 0,
+          antispam: 0,
+          antibot: 0,
+          antistatus: 0,
+          antidelete: 0,
+          antiedit: 0,
+        },
+      };
+      bySender.set(key, entry);
+    }
+    entry.counts[item.kind] += 1;
+    if (
+      item.kind === 'antilink' ||
+      item.kind === 'antispam' ||
+      item.kind === 'antibot' ||
+      item.kind === 'antistatus'
+    ) {
+      hasMessageDeletes = true;
+      hasWarningActions = true;
+    } else if (item.kind === 'antidelete') {
+      hasAntiDelete = true;
+    } else if (item.kind === 'antiedit') {
+      hasAntiEdit = true;
+    }
+  }
+
+  const labelKind = (kind: OfflineReviewSummaryKind, count: number): string => {
+    if (kind === 'antilink') return count === 1 ? '1 link' : `${count} links`;
+    if (kind === 'antispam') return count === 1 ? '1 spam burst' : `${count} spam bursts`;
+    if (kind === 'antibot') return count === 1 ? '1 bot message' : `${count} bot messages`;
+    if (kind === 'antistatus') return count === 1 ? '1 status mention' : `${count} status mentions`;
+    if (kind === 'antidelete') return count === 1 ? '1 deleted message' : `${count} deleted messages`;
+    return count === 1 ? '1 edited message' : `${count} edited messages`;
+  };
+
+  const mentionsSet = new Set<string>();
+  const summaryLines: string[] = [];
+  for (const { rawJid, counts } of bySender.values()) {
+    mentionsSet.add(rawJid);
+    const parts: string[] = [];
+    if (counts.antilink > 0) parts.push(labelKind('antilink', counts.antilink));
+    if (counts.antispam > 0) parts.push(labelKind('antispam', counts.antispam));
+    if (counts.antibot > 0) parts.push(labelKind('antibot', counts.antibot));
+    if (counts.antistatus > 0) parts.push(labelKind('antistatus', counts.antistatus));
+    if (counts.antidelete > 0) parts.push(labelKind('antidelete', counts.antidelete));
+    if (counts.antiedit > 0) parts.push(labelKind('antiedit', counts.antiedit));
+    const tag = `@${rawJid.split('@')[0]}`;
+    summaryLines.push(`• ${tag} — ${parts.join(', ')}`);
+  }
+
+  const senderDigits = stripDigitsForCompare(params.senderJid);
+  const cleanSenderName = (params.senderName || '').trim() || (senderDigits ? senderDigits : 'Admin');
+  const otherAdminJids = Array.from(new Set(params.connectedAdminJids.filter(Boolean)))
+    .filter((jid) => {
+      if (!senderDigits) return true;
+      return stripDigitsForCompare(jid) !== senderDigits;
+    })
+    .slice(0, 99);
+
+  for (const jid of otherAdminJids) {
+    mentionsSet.add(jid);
+  }
+  const otherAdminTags = otherAdminJids.map((jid) => `@${jid.split('@')[0]}`).join(' ');
+
+  const plannedActions: string[] = [];
+  if (hasMessageDeletes) plannedActions.push('• Delete the flagged rule-breaking message(s)');
+  if (hasWarningActions) {
+    plannedActions.push('• Apply warning(s) (and remove if a member hits the warn limit)');
+  }
+  if (hasAntiDelete) plannedActions.push('• Log & forward anti-delete summary to admin DM');
+  if (hasAntiEdit) plannedActions.push('• Log & forward anti-edit summary to admin DM');
+  if (plannedActions.length === 0) plannedActions.push('• Review the flagged events above');
+
+  const greetingLine = otherAdminTags
+    ? `Hey *${cleanSenderName}* & ${otherAdminTags},`
+    : `Hey *${cleanSenderName}*,`;
+
+  const lines = [
+    '🛡️ *Offline Security Check*',
+    greetingLine,
+    '',
+    'While the bot was offline, we detected:',
+    ...summaryLines.slice(0, 20),
+    ...(summaryLines.length > 20 ? [`• …and ${summaryLines.length - 20} more member(s)`] : []),
+    '',
+    '*Actions I want to take:*',
+    ...plannedActions,
+    '',
+    'Should I take these actions now?',
+    'Reply *.yes* to proceed, or *.no* to ignore.',
+    otherAdminTags
+      ? `_Only connected bot admins (including ${cleanSenderName}) can reply. First reply wins._`
+      : '_Only you (the connected bot admin) can reply with .yes or .no._',
+  ];
+
+  return {
+    text: lines.join('\n'),
+    mentions: Array.from(mentionsSet),
+  };
+}
+
+export interface OfflineDmSummaryItem {
+  kind: 'antidelete' | 'antiedit' | 'autoreply';
+  senderLabel: string;
+  preview?: string;
+}
+
+/**
+ * Builds one clean private DM prompt sent directly to the user's own Saved Messages.
+ * No admin tagging is used for DM reviews.
+ */
+export function buildOfflineDmReviewPromptMessage(params: {
+  items: OfflineDmSummaryItem[];
+}): string {
+  const counts = { antidelete: 0, antiedit: 0, autoreply: 0 };
+  const sampleLines: string[] = [];
+  for (const item of params.items) {
+    counts[item.kind] += 1;
+    if (sampleLines.length < 12) {
+      const label =
+        item.kind === 'antidelete'
+          ? 'Deleted message'
+          : item.kind === 'antiedit'
+          ? 'Edited message'
+          : 'Auto-reply match';
+      const detail = item.preview ? ` (${item.preview.slice(0, 48)})` : '';
+      sampleLines.push(`• ${label} from *${item.senderLabel || 'Contact'}*${detail}`);
+    }
+  }
+  const planned: string[] = [];
+  if (counts.antidelete > 0) {
+    planned.push(`• Send ${counts.antidelete} deleted-message report(s) here`);
+  }
+  if (counts.antiedit > 0) {
+    planned.push(`• Send ${counts.antiedit} edited-message report(s) here`);
+  }
+  if (counts.autoreply > 0) {
+    planned.push(`• Send ${counts.autoreply} missed auto-reply message(s)`);
+  }
+  const lines = [
+    '📬 *Offline DM Activity Check*',
+    '',
+    'While the bot was offline, I caught:',
+    ...sampleLines,
+    ...(params.items.length > sampleLines.length
+      ? [`• …and ${params.items.length - sampleLines.length} more item(s)`]
+      : []),
+    '',
+    '*Actions I want to take:*',
+    ...planned,
+    '',
+    'Should I handle these now?',
+    'Reply *.yes* to proceed, or *.no* to ignore.',
+  ];
+  return lines.join('\n');
+}
+
 export const WARN_LIMIT_REMOVAL_DELAY_MS = 5000;
 
 export function findOverLimitMembers(
@@ -711,6 +928,11 @@ export class SpamIncidentTracker {
     }
   }
 
+  public clearAll(): void {
+    this.history.clear();
+    this.incidents.clear();
+  }
+
   public recordAndEvaluate(params: {
     groupJid: string;
     memberJid: string;
@@ -729,11 +951,22 @@ export class SpamIncidentTracker {
       .toLowerCase()
       .replace(/\s+/g, ' ')
       .slice(0, 200);
+    const isNonText = !normalizedContent;
     const fingerprint = normalizedContent || '__non_text__';
 
-    const prev = (this.history.get(mapKey) ?? []).filter(
-      (m) => nowMs - m.timestampMs <= windowMs
-    );
+    const prevRaw = this.history.get(mapKey) ?? [];
+    // Deduplicate retransmitted/retried WhatsApp messages with the same messageId
+    if (params.messageId && prevRaw.some((m) => m.id === params.messageId)) {
+      return {
+        isSpam: false,
+        shouldWarn: false,
+        shouldRemoveImmediately: false,
+        reason: null,
+        messagesToDelete: [],
+      };
+    }
+
+    const prev = prevRaw.filter((m) => Math.abs(nowMs - m.timestampMs) <= windowMs && m.timestampMs <= nowMs + 2000);
 
     const currentEntry: TrackedSpamMessage = {
       key: params.messageKey,
@@ -741,12 +974,24 @@ export class SpamIncidentTracker {
       fingerprint,
       timestampMs: nowMs,
     };
-    const next = [...prev, currentEntry].slice(-60);
+    const next = [...prev, currentEntry]
+      .sort((a, b) => a.timestampMs - b.timestampMs)
+      .slice(-60);
     this.history.set(mapKey, next);
 
     // Check active spam incident
     const activeIncident = this.incidents.get(mapKey);
     if (activeIncident && nowMs - activeIncident.lastSeenMs <= windowMs) {
+      // Never treat an out-of-order/older message sent BEFORE the incident started as "continued spamming"!
+      if (nowMs < activeIncident.startedAtMs) {
+        return {
+          isSpam: false,
+          shouldWarn: false,
+          shouldRemoveImmediately: false,
+          reason: null,
+          messagesToDelete: [],
+        };
+      }
       activeIncident.followUpCount += 1;
       const isRepeatedSpam =
         activeIncident.spamFingerprint !== null &&
@@ -757,7 +1002,7 @@ export class SpamIncidentTracker {
         activeIncident.followUpCount >= 2;
 
       if (continuedSpam) {
-        activeIncident.lastSeenMs = nowMs;
+        activeIncident.lastSeenMs = Math.max(activeIncident.lastSeenMs, nowMs);
         const shouldRemoveImmediately = !activeIncident.removed;
         if (shouldRemoveImmediately) {
           activeIncident.removed = true;
@@ -788,11 +1033,16 @@ export class SpamIncidentTracker {
 
     // Repeat identical text detection (skip generic non-text bucket for repeats)
     const identical =
-      fingerprint !== '__non_text__'
+      !isNonText
         ? next.filter((m) => m.fingerprint === fingerprint)
         : [];
     const isRepeat = identical.length >= FIXED_SPAM_REPEAT_THRESHOLD;
-    const isBurst = next.length >= FIXED_SPAM_BURST_THRESHOLD;
+    // Prevent normal photo albums / sticker replies (5 captionless media items at the same timestamp)
+    // from falsely triggering the 5-message text burst kick. Require 10+ pure non-text items in 10s.
+    const textMessages = next.filter((m) => m.fingerprint !== '__non_text__');
+    const isBurst =
+      textMessages.length >= FIXED_SPAM_BURST_THRESHOLD ||
+      next.length >= FIXED_SPAM_BURST_THRESHOLD * 2;
 
     if (!isRepeat && !isBurst) {
       return {

@@ -41,9 +41,12 @@ import {
   capWarningHistoryForMongo,
   isFirestoreQuotaLikeError,
   isMongoAppStateConfigured,
+  mongoDeleteAppStateDoc,
+  mongoGetAppStateDoc,
   mongoGetBotConfigDoc,
   mongoGetGroupSharedDoc,
   mongoGetGroupSharedDocsBatch,
+  mongoUpsertAppStateDoc,
   mongoUpsertBotConfigDoc,
   mongoUpsertGroupSharedDoc,
   sanitizeScheduledStatusesForMongo,
@@ -725,7 +728,7 @@ export async function incrementSharedGroupWarning(params: {
     };
     setBoundedGroupCache(groupJid, updated);
     costMetrics.mongoWrites += 1;
-    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    await mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
     return { count, limit, warnings, warningHistory };
   }
 
@@ -835,7 +838,7 @@ export async function clearSharedGroupWarnings(
 
   if (isMongoAppStateConfigured()) {
     costMetrics.mongoWrites += 1;
-    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    await mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
     return updated.warnings;
   }
 
@@ -881,7 +884,7 @@ export async function appendSharedWarningHistory(
 
   if (isMongoAppStateConfigured()) {
     costMetrics.mongoWrites += 1;
-    void mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
+    await mongoUpsertGroupSharedDoc(groupDocId(groupJid), sharedGroupStateToRecord(updated));
     return warningHistory;
   }
 
@@ -1020,6 +1023,604 @@ export async function claimRandomGroupAction(params: {
     // If Firestore is temporarily unreachable or slow, allow local memory claim immediately
     memoryEventClaims.set(id, { ownerUid, expiresAtMs: nowMs + ttlMs });
     return true;
+  }
+}
+
+// ==================== Connected PHANTOM Bot Registry & Offline Review ====================
+
+interface ConnectedPhantomBotInfo {
+  ownerUid: string;
+  dmJid: string;
+  lidJid: string;
+  phoneDigits: string;
+  lidDigits: string;
+  displayName: string;
+}
+
+const connectedPhantomBots = new Map<string, ConnectedPhantomBotInfo>();
+
+function stripJidToDigits(jid: string | null | undefined): string {
+  if (!jid || typeof jid !== 'string') return '';
+  const base = jid.split('@')[0]?.split(':')[0] || '';
+  return base.replace(/\D/g, '');
+}
+
+export function registerConnectedPhantomBot(params: {
+  ownerUid: string;
+  dmJid?: string | null;
+  lidJid?: string | null;
+  displayName?: string | null;
+}): void {
+  if (!params.ownerUid) return;
+  const dmJid = (params.dmJid || '').trim();
+  const lidJid = (params.lidJid || '').trim();
+  const phoneDigits = stripJidToDigits(dmJid);
+  const displayName = (params.displayName || '').trim() || phoneDigits || 'Admin';
+  connectedPhantomBots.set(params.ownerUid, {
+    ownerUid: params.ownerUid,
+    dmJid,
+    lidJid,
+    phoneDigits,
+    lidDigits: stripJidToDigits(lidJid),
+    displayName,
+  });
+}
+
+export function unregisterConnectedPhantomBot(ownerUid: string): void {
+  if (!ownerUid) return;
+  connectedPhantomBots.delete(ownerUid);
+}
+
+/**
+ * Returns ONLY group admin JIDs belonging to admins who are currently connected to PHANTOM.
+ * Unconnected group admins are intentionally excluded.
+ */
+export function getConnectedPhantomAdminJidsForGroup(
+  participants: Array<{ id?: string; phoneNumber?: string; admin?: string | null }>,
+  fallbackSelfJid?: string | null
+): string[] {
+  const connectedPhones = new Set<string>();
+  const connectedLids = new Set<string>();
+  for (const info of connectedPhantomBots.values()) {
+    if (info.phoneDigits) connectedPhones.add(info.phoneDigits);
+    if (info.lidDigits) connectedLids.add(info.lidDigits);
+  }
+  const selfDigits = stripJidToDigits(fallbackSelfJid);
+  if (selfDigits) connectedPhones.add(selfDigits);
+
+  const matched = new Set<string>();
+  for (const p of participants) {
+    if (p.admin !== 'admin' && p.admin !== 'superadmin') continue;
+    const idDigits = stripJidToDigits(p.id);
+    const pnDigits = stripJidToDigits(p.phoneNumber);
+    const isConnected =
+      (pnDigits && (connectedPhones.has(pnDigits) || connectedLids.has(pnDigits))) ||
+      (idDigits && (connectedPhones.has(idDigits) || connectedLids.has(idDigits)));
+    if (isConnected && p.id) {
+      matched.add(p.phoneNumber || p.id);
+    }
+  }
+  if (matched.size === 0 && fallbackSelfJid) {
+    matched.add(fallbackSelfJid);
+  }
+  return Array.from(matched).slice(0, 100);
+}
+
+export type OfflineViolationKind =
+  | 'antilink'
+  | 'antispam'
+  | 'antibot'
+  | 'antistatus'
+  | 'antidelete'
+  | 'antiedit';
+
+export interface OfflineViolationItem {
+  id: string;
+  messageKey: unknown;
+  senderJid: string;
+  rawSenderJid: string;
+  kind: OfflineViolationKind;
+  timestampMs: number;
+  reason: string;
+  /** Optional safe metadata for anti-delete / anti-edit replay after .yes */
+  meta?: {
+    targetId?: string;
+    revokeParticipant?: string;
+    revokeParticipantPn?: string;
+    revokePushName?: string;
+    editParticipant?: string;
+    editParticipantPn?: string;
+    editPushName?: string;
+    newText?: string;
+    newMessage?: Record<string, unknown>;
+  };
+}
+
+export interface PendingOfflineReview {
+  reviewId: string;
+  groupJid: string;
+  status: 'pending' | 'processing' | 'resolved';
+  items: OfflineViolationItem[];
+  promptPosted: boolean;
+  promptMessageId: string | null;
+  promptSenderUid: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+  resolvedByUid: string | null;
+  decision: 'yes' | 'no' | null;
+}
+
+export type OfflineDmItemKind = 'antidelete' | 'antiedit' | 'autoreply';
+
+export interface OfflineDmReviewItem {
+  id: string;
+  kind: OfflineDmItemKind;
+  chatJid: string;
+  senderLabel: string;
+  preview?: string;
+  timestampMs: number;
+  payload: {
+    targetId?: string;
+    participant?: string;
+    participantPn?: string;
+    pushName?: string;
+    newText?: string;
+    newMessage?: Record<string, unknown>;
+    autoReplyText?: string;
+    autoReplyRuleId?: string;
+    autoReplyTrigger?: string;
+    autoReplyMatchedKeyword?: string;
+    autoReplyCooldownKey?: string;
+  };
+}
+
+export interface PendingOfflineDmReview {
+  reviewId: string;
+  ownerUid: string;
+  status: 'pending' | 'processing' | 'resolved';
+  items: OfflineDmReviewItem[];
+  promptPosted: boolean;
+  promptMessageId: string | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+  decision: 'yes' | 'no' | null;
+}
+
+const OFFLINE_REVIEW_TTL_MS = 6 * 60 * 60_000;
+const OFFLINE_HANDLED_TTL_MS = 24 * 60 * 60_000;
+const MAX_OFFLINE_REVIEW_ITEMS = 120;
+const MAX_OFFLINE_HANDLED_IDS = 400;
+
+const pendingOfflineReviews = new Map<string, PendingOfflineReview>();
+const pendingOfflineDmReviews = new Map<string, PendingOfflineDmReview>();
+// scopeKey -> Map<eventId, handledAtMs>
+const offlineHandledIdsByScope = new Map<string, Map<string, number>>();
+const hydratedOfflineScopes = new Set<string>();
+const persistOfflineTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function offlineReviewDocId(scopeKey: string): string {
+  return `offline_review:${scopeKey}`;
+}
+
+function offlineHandledDocId(scopeKey: string): string {
+  return `offline_review_done:${scopeKey}`;
+}
+
+function pruneHandledMap(scopeKey: string, nowMs = Date.now()): Map<string, number> {
+  let map = offlineHandledIdsByScope.get(scopeKey);
+  if (!map) {
+    map = new Map<string, number>();
+    offlineHandledIdsByScope.set(scopeKey, map);
+  }
+  const cutoff = nowMs - OFFLINE_HANDLED_TTL_MS;
+  for (const [id, ts] of map.entries()) {
+    if (!Number.isFinite(ts) || ts < cutoff) map.delete(id);
+  }
+  while (map.size > MAX_OFFLINE_HANDLED_IDS) {
+    const oldest = map.keys().next().value;
+    if (!oldest) break;
+    map.delete(oldest);
+  }
+  return map;
+}
+
+export function isOfflineEventAlreadyHandled(scopeKey: string, eventId: string): boolean {
+  if (!scopeKey || !eventId) return false;
+  const map = pruneHandledMap(scopeKey);
+  return map.has(eventId);
+}
+
+function markHandledIdsLocal(scopeKey: string, ids: string[], nowMs = Date.now()): void {
+  const map = pruneHandledMap(scopeKey, nowMs);
+  for (const id of ids) {
+    if (id) map.set(id, nowMs);
+  }
+  pruneHandledMap(scopeKey, nowMs);
+}
+
+async function persistHandledIdsToMongo(scopeKey: string): Promise<void> {
+  if (!isMongoAppStateConfigured()) return;
+  const map = pruneHandledMap(scopeKey);
+  const entries: Record<string, number> = {};
+  for (const [id, ts] of map.entries()) entries[id] = ts;
+  await mongoUpsertAppStateDoc(offlineHandledDocId(scopeKey), 'offline_review_done', {
+    scopeKey,
+    handled: entries,
+  });
+}
+
+function schedulePersistPendingGroupReview(groupJid: string): void {
+  if (!isMongoAppStateConfigured()) return;
+  const prev = persistOfflineTimers.get(groupJid);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    persistOfflineTimers.delete(groupJid);
+    const review = pendingOfflineReviews.get(groupJid);
+    if (!review || review.status === 'resolved' || review.items.length === 0) return;
+    void mongoUpsertAppStateDoc(offlineReviewDocId(groupJid), 'offline_review', {
+      ...review,
+    } as unknown as Record<string, unknown>);
+  }, 1200);
+  if (typeof timer.unref === 'function') timer.unref();
+  persistOfflineTimers.set(groupJid, timer);
+}
+
+function schedulePersistPendingDmReview(ownerUid: string): void {
+  if (!isMongoAppStateConfigured()) return;
+  const timerKey = `dm:${ownerUid}`;
+  const prev = persistOfflineTimers.get(timerKey);
+  if (prev) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    persistOfflineTimers.delete(timerKey);
+    const review = pendingOfflineDmReviews.get(ownerUid);
+    if (!review || review.status === 'resolved' || review.items.length === 0) return;
+    void mongoUpsertAppStateDoc(offlineReviewDocId(timerKey), 'offline_review', {
+      ...review,
+    } as unknown as Record<string, unknown>);
+  }, 1200);
+  if (typeof timer.unref === 'function') timer.unref();
+  persistOfflineTimers.set(timerKey, timer);
+}
+
+export async function hydrateOfflineGroupReviewFromMongo(groupJid: string): Promise<void> {
+  if (!groupJid || !isMongoAppStateConfigured() || hydratedOfflineScopes.has(groupJid)) return;
+  hydratedOfflineScopes.add(groupJid);
+  const nowMs = Date.now();
+  try {
+    const [doneDoc, pendingDoc] = await Promise.all([
+      mongoGetAppStateDoc(offlineHandledDocId(groupJid)),
+      mongoGetAppStateDoc(offlineReviewDocId(groupJid)),
+    ]);
+    if (doneDoc && doneDoc.handled && typeof doneDoc.handled === 'object') {
+      const map = pruneHandledMap(groupJid, nowMs);
+      for (const [id, ts] of Object.entries(doneDoc.handled as Record<string, unknown>)) {
+        const n = Number(ts);
+        if (id && Number.isFinite(n) && n >= nowMs - OFFLINE_HANDLED_TTL_MS) {
+          map.set(id, n);
+        }
+      }
+      pruneHandledMap(groupJid, nowMs);
+    }
+    if (pendingDoc && !pendingOfflineReviews.has(groupJid)) {
+      const exp = Number(pendingDoc.expiresAtMs || 0);
+      const status = pendingDoc.status;
+      if (exp > nowMs && (status === 'pending' || status === 'processing') && Array.isArray(pendingDoc.items)) {
+        pendingOfflineReviews.set(groupJid, {
+          reviewId: String(pendingDoc.reviewId || `off_${nowMs}`),
+          groupJid,
+          status: status === 'processing' ? 'pending' : 'pending',
+          items: pendingDoc.items as OfflineViolationItem[],
+          promptPosted: Boolean(pendingDoc.promptPosted),
+          promptMessageId: typeof pendingDoc.promptMessageId === 'string' ? pendingDoc.promptMessageId : null,
+          promptSenderUid: typeof pendingDoc.promptSenderUid === 'string' ? pendingDoc.promptSenderUid : null,
+          createdAtMs: Number(pendingDoc.createdAtMs || nowMs),
+          updatedAtMs: Number(pendingDoc.updatedAtMs || nowMs),
+          expiresAtMs: exp,
+          resolvedByUid: null,
+          decision: null,
+        });
+      } else if (exp <= nowMs || status === 'resolved') {
+        void mongoDeleteAppStateDoc(offlineReviewDocId(groupJid));
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function hydrateOfflineDmReviewFromMongo(ownerUid: string): Promise<void> {
+  if (!ownerUid || !isMongoAppStateConfigured()) return;
+  const scopeKey = `dm:${ownerUid}`;
+  if (hydratedOfflineScopes.has(scopeKey)) return;
+  hydratedOfflineScopes.add(scopeKey);
+  const nowMs = Date.now();
+  try {
+    const [doneDoc, pendingDoc] = await Promise.all([
+      mongoGetAppStateDoc(offlineHandledDocId(scopeKey)),
+      mongoGetAppStateDoc(offlineReviewDocId(scopeKey)),
+    ]);
+    if (doneDoc && doneDoc.handled && typeof doneDoc.handled === 'object') {
+      const map = pruneHandledMap(scopeKey, nowMs);
+      for (const [id, ts] of Object.entries(doneDoc.handled as Record<string, unknown>)) {
+        const n = Number(ts);
+        if (id && Number.isFinite(n) && n >= nowMs - OFFLINE_HANDLED_TTL_MS) {
+          map.set(id, n);
+        }
+      }
+      pruneHandledMap(scopeKey, nowMs);
+    }
+    if (pendingDoc && !pendingOfflineDmReviews.has(ownerUid)) {
+      const exp = Number(pendingDoc.expiresAtMs || 0);
+      const status = pendingDoc.status;
+      if (exp > nowMs && (status === 'pending' || status === 'processing') && Array.isArray(pendingDoc.items)) {
+        pendingOfflineDmReviews.set(ownerUid, {
+          reviewId: String(pendingDoc.reviewId || `dm_off_${nowMs}`),
+          ownerUid,
+          status: 'pending',
+          items: pendingDoc.items as OfflineDmReviewItem[],
+          promptPosted: Boolean(pendingDoc.promptPosted),
+          promptMessageId: typeof pendingDoc.promptMessageId === 'string' ? pendingDoc.promptMessageId : null,
+          createdAtMs: Number(pendingDoc.createdAtMs || nowMs),
+          updatedAtMs: Number(pendingDoc.updatedAtMs || nowMs),
+          expiresAtMs: exp,
+          decision: null,
+        });
+      } else if (exp <= nowMs || status === 'resolved') {
+        void mongoDeleteAppStateDoc(offlineReviewDocId(scopeKey));
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function recordOfflineGroupViolation(
+  groupJid: string,
+  item: OfflineViolationItem
+): PendingOfflineReview | null {
+  if (!groupJid || !groupJid.endsWith('@g.us') || !item.id) return null;
+  if (isOfflineEventAlreadyHandled(groupJid, item.id)) return null;
+  const nowMs = Date.now();
+  let review = pendingOfflineReviews.get(groupJid);
+  if (!review || review.status === 'resolved' || review.expiresAtMs <= nowMs) {
+    review = {
+      reviewId: `off_${nowMs}_${crypto.randomBytes(4).toString('hex')}`,
+      groupJid,
+      status: 'pending',
+      items: [],
+      promptPosted: false,
+      promptMessageId: null,
+      promptSenderUid: null,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: nowMs + OFFLINE_REVIEW_TTL_MS,
+      resolvedByUid: null,
+      decision: null,
+    };
+    pendingOfflineReviews.set(groupJid, review);
+  }
+  if (review.status !== 'pending') return null;
+  if (review.items.some((existing) => existing.id === item.id)) {
+    return review;
+  }
+  if (review.items.length < MAX_OFFLINE_REVIEW_ITEMS) {
+    review.items.push(item);
+    review.updatedAtMs = nowMs;
+    schedulePersistPendingGroupReview(groupJid);
+  }
+  return review;
+}
+
+export function getPendingOfflineReview(groupJid: string): PendingOfflineReview | null {
+  const review = pendingOfflineReviews.get(groupJid);
+  if (!review) return null;
+  if (review.expiresAtMs <= Date.now()) {
+    pendingOfflineReviews.delete(groupJid);
+    if (isMongoAppStateConfigured()) {
+      void mongoDeleteAppStateDoc(offlineReviewDocId(groupJid));
+    }
+    return null;
+  }
+  return review;
+}
+
+export function markOfflineReviewPromptPosted(
+  groupJid: string,
+  reviewId: string,
+  promptMessageId?: string | null,
+  promptSenderUid?: string | null
+): void {
+  const review = pendingOfflineReviews.get(groupJid);
+  if (!review || review.reviewId !== reviewId) return;
+  review.promptPosted = true;
+  review.promptMessageId = promptMessageId ?? null;
+  review.promptSenderUid = promptSenderUid ?? null;
+  review.updatedAtMs = Date.now();
+  schedulePersistPendingGroupReview(groupJid);
+}
+
+/**
+ * Atomic first-connected-admin-wins lock for `.yes` / `.no` offline review replies.
+ * Even when 100 connected PHANTOM admins exist in a group, ONLY the first reply wins.
+ */
+export function claimOfflineReviewDecision(params: {
+  groupJid: string;
+  ownerUid: string;
+  decision: 'yes' | 'no';
+}): { claimed: true; review: PendingOfflineReview } | { claimed: false; reason: 'none' | 'already_handled' | 'expired' } {
+  const review = pendingOfflineReviews.get(params.groupJid);
+  if (!review) return { claimed: false, reason: 'none' };
+  const nowMs = Date.now();
+  if (review.expiresAtMs <= nowMs) {
+    pendingOfflineReviews.delete(params.groupJid);
+    if (isMongoAppStateConfigured()) {
+      void mongoDeleteAppStateDoc(offlineReviewDocId(params.groupJid));
+    }
+    return { claimed: false, reason: 'expired' };
+  }
+  if (review.status !== 'pending' || review.items.length === 0) {
+    return { claimed: false, reason: 'already_handled' };
+  }
+  review.status = 'processing';
+  review.resolvedByUid = params.ownerUid;
+  review.decision = params.decision;
+  review.updatedAtMs = nowMs;
+  return { claimed: true, review };
+}
+
+/**
+ * Marks all reviewed event IDs as handled in the 24h MongoDB ledger and DELETES the
+ * completed pending review document from MongoDB so nothing ever repeats and storage stays clean.
+ */
+export async function finishOfflineReviewDecision(
+  groupJid: string,
+  reviewId: string,
+  handledIds?: string[]
+): Promise<void> {
+  const prevTimer = persistOfflineTimers.get(groupJid);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    persistOfflineTimers.delete(groupJid);
+  }
+  const review = pendingOfflineReviews.get(groupJid);
+  const idsToMark =
+    handledIds && handledIds.length > 0
+      ? handledIds
+      : review && review.reviewId === reviewId
+      ? review.items.map((i) => i.id)
+      : [];
+  if (idsToMark.length > 0) {
+    markHandledIdsLocal(groupJid, idsToMark);
+  }
+  if (review && review.reviewId === reviewId) {
+    review.status = 'resolved';
+    pendingOfflineReviews.delete(groupJid);
+  }
+  if (isMongoAppStateConfigured()) {
+    await Promise.all([
+      idsToMark.length > 0 ? persistHandledIdsToMongo(groupJid) : Promise.resolve(),
+      mongoDeleteAppStateDoc(offlineReviewDocId(groupJid)),
+    ]);
+  }
+}
+
+export function recordOfflineDmEvent(
+  ownerUid: string,
+  item: OfflineDmReviewItem
+): PendingOfflineDmReview | null {
+  if (!ownerUid || !item.id) return null;
+  const scopeKey = `dm:${ownerUid}`;
+  if (isOfflineEventAlreadyHandled(scopeKey, item.id)) return null;
+  const nowMs = Date.now();
+  let review = pendingOfflineDmReviews.get(ownerUid);
+  if (!review || review.status === 'resolved' || review.expiresAtMs <= nowMs) {
+    review = {
+      reviewId: `dm_off_${nowMs}_${crypto.randomBytes(4).toString('hex')}`,
+      ownerUid,
+      status: 'pending',
+      items: [],
+      promptPosted: false,
+      promptMessageId: null,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      expiresAtMs: nowMs + OFFLINE_REVIEW_TTL_MS,
+      decision: null,
+    };
+    pendingOfflineDmReviews.set(ownerUid, review);
+  }
+  if (review.status !== 'pending') return null;
+  if (review.items.some((existing) => existing.id === item.id)) {
+    return review;
+  }
+  if (review.items.length < MAX_OFFLINE_REVIEW_ITEMS) {
+    review.items.push(item);
+    review.updatedAtMs = nowMs;
+    schedulePersistPendingDmReview(ownerUid);
+  }
+  return review;
+}
+
+export function getPendingOfflineDmReview(ownerUid: string): PendingOfflineDmReview | null {
+  const review = pendingOfflineDmReviews.get(ownerUid);
+  if (!review) return null;
+  if (review.expiresAtMs <= Date.now()) {
+    pendingOfflineDmReviews.delete(ownerUid);
+    if (isMongoAppStateConfigured()) {
+      void mongoDeleteAppStateDoc(offlineReviewDocId(`dm:${ownerUid}`));
+    }
+    return null;
+  }
+  return review;
+}
+
+export function markOfflineDmReviewPromptPosted(
+  ownerUid: string,
+  reviewId: string,
+  promptMessageId?: string | null
+): void {
+  const review = pendingOfflineDmReviews.get(ownerUid);
+  if (!review || review.reviewId !== reviewId) return;
+  review.promptPosted = true;
+  review.promptMessageId = promptMessageId ?? null;
+  review.updatedAtMs = Date.now();
+  schedulePersistPendingDmReview(ownerUid);
+}
+
+export function claimOfflineDmReviewDecision(
+  ownerUid: string,
+  decision: 'yes' | 'no'
+): { claimed: true; review: PendingOfflineDmReview } | { claimed: false; reason: 'none' | 'already_handled' | 'expired' } {
+  const review = pendingOfflineDmReviews.get(ownerUid);
+  if (!review) return { claimed: false, reason: 'none' };
+  const nowMs = Date.now();
+  if (review.expiresAtMs <= nowMs) {
+    pendingOfflineDmReviews.delete(ownerUid);
+    if (isMongoAppStateConfigured()) {
+      void mongoDeleteAppStateDoc(offlineReviewDocId(`dm:${ownerUid}`));
+    }
+    return { claimed: false, reason: 'expired' };
+  }
+  if (review.status !== 'pending' || review.items.length === 0) {
+    return { claimed: false, reason: 'already_handled' };
+  }
+  review.status = 'processing';
+  review.decision = decision;
+  review.updatedAtMs = nowMs;
+  return { claimed: true, review };
+}
+
+export async function finishOfflineDmReviewDecision(
+  ownerUid: string,
+  reviewId: string,
+  handledIds?: string[]
+): Promise<void> {
+  const scopeKey = `dm:${ownerUid}`;
+  const prevTimer = persistOfflineTimers.get(scopeKey);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    persistOfflineTimers.delete(scopeKey);
+  }
+  const review = pendingOfflineDmReviews.get(ownerUid);
+  const idsToMark =
+    handledIds && handledIds.length > 0
+      ? handledIds
+      : review && review.reviewId === reviewId
+      ? review.items.map((i) => i.id)
+      : [];
+  if (idsToMark.length > 0) {
+    markHandledIdsLocal(scopeKey, idsToMark);
+  }
+  if (review && review.reviewId === reviewId) {
+    review.status = 'resolved';
+    pendingOfflineDmReviews.delete(ownerUid);
+  }
+  if (isMongoAppStateConfigured()) {
+    await Promise.all([
+      idsToMark.length > 0 ? persistHandledIdsToMongo(scopeKey) : Promise.resolve(),
+      mongoDeleteAppStateDoc(offlineReviewDocId(scopeKey)),
+    ]);
   }
 }
 

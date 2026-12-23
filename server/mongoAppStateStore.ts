@@ -9,7 +9,14 @@ const MAX_ERROR_LEN = 240;
 
 export interface MongoAppStateDoc {
   _id: string;
-  kind: 'group_shared' | 'bot_config' | 'access_cache' | 'autoreply_hud' | 'autoreply_hud_code';
+  kind:
+    | 'group_shared'
+    | 'bot_config'
+    | 'access_cache'
+    | 'autoreply_hud'
+    | 'autoreply_hud_code'
+    | 'offline_review'
+    | 'offline_review_done';
   data: Record<string, unknown>;
   updatedAt: string;
 }
