@@ -10,7 +10,11 @@ import {
   type VerifiedRequestUser,
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
-import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
+import {
+  bumpAdminSyncVersion,
+  bumpConfigSyncVersion,
+  bumpUserSyncVersion,
+} from './adminSyncVersion.ts';
 import type { CustomerSessionHooks } from './paymentOrdersService.ts';
 import {
   isFirestoreQuotaLikeError,
@@ -384,12 +388,12 @@ const customerDashboardInFlight = new Map<string, Promise<CustomerDashboardResul
 export function invalidatePlansCache(): void {
   plansCache = null;
   pricingRulerCache = null;
-  bumpAdminSyncVersion();
+  bumpConfigSyncVersion();
 }
 
 export function invalidateBankDetailsCache(): void {
   bankDetailsCache = null;
-  bumpAdminSyncVersion();
+  bumpConfigSyncVersion();
 }
 
 export function invalidateCustomerDashboardCache(uid?: string): void {
@@ -398,6 +402,7 @@ export function invalidateCustomerDashboardCache(uid?: string): void {
   } else {
     customerDashboardCache.clear();
   }
+  bumpUserSyncVersion(uid);
 }
 
 async function readPricingRulerStep(db: Firestore): Promise<number> {
@@ -2317,6 +2322,7 @@ export function invalidatePaidAccessCache(uid?: string): void {
     paidAccessCache.clear();
   }
   invalidateCustomerDashboardCache(uid);
+  bumpAdminSyncVersion();
   schedulePersistAccessCache();
 }
 

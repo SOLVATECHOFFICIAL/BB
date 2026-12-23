@@ -1423,7 +1423,7 @@ export class MultiCustomerSessionManager {
       objectKey?: string | null;
     }
   >();
-  private static readonly DISCOVERY_CACHE_TTL_MS = 30 * 60_000;
+  private static readonly DISCOVERY_CACHE_TTL_MS = 6 * 60 * 60_000;
 
   /**
    * Discovers saved non-revoked customer sessions across both Firestore/R2 metadata

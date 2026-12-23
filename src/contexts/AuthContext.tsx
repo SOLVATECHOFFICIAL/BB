@@ -18,6 +18,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
+import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import {
   OperationType,
   auth,
@@ -184,15 +185,47 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [getIdToken, signOutUser]
   );
 
-  // Load verified customer profile once from Firestore (with server sync fallback)
+  // Load verified customer profile from local cache first; only hit server/Firestore
+  // when uncached or when server's zero-DB-read userVersion indicates an update.
   useEffect(() => {
     if (!authReady || !user || !emailVerified) return;
 
+    const profileCacheKey = `phantom_profile_cache_v1:${user.uid}`;
+    const cached = readLocalCache<{ profile: CustomerProfile; userVersion: number }>(
+      profileCacheKey
+    );
     let cancelled = false;
-    setProfileLoading(true);
+
+    if (cached?.profile && cached.profile.uid === user.uid) {
+      setProfile(cached.profile);
+      setProfileLoading(false);
+    } else {
+      setProfileLoading(true);
+    }
     setProfileError(null);
 
     void (async () => {
+      let remoteUserVersion = cached?.userVersion ?? 0;
+      if (cached?.profile && cached.profile.accountStatus !== 'pending_verification') {
+        try {
+          const verRes = await authFetch('/api/sync-version', { cache: 'no-store' });
+          if (verRes.ok) {
+            const verPayload = (await verRes.json()) as { userVersion?: number };
+            remoteUserVersion =
+              typeof verPayload.userVersion === 'number' ? verPayload.userVersion : 0;
+            if (remoteUserVersion === cached.userVersion) {
+              return;
+            }
+          } else {
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
+
+      if (cancelled) return;
+
       // First ask trusted server /api/auth/me to promote pending_verification -> active when applicable
       let serverProfile: CustomerProfile | null = null;
       try {
@@ -212,6 +245,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (cancelled) return;
       if (serverProfile) {
         setProfile(serverProfile);
+        writeLocalCache(profileCacheKey, {
+          profile: serverProfile,
+          userVersion: remoteUserVersion || 1,
+        });
         setProfileLoading(false);
         return;
       }
@@ -222,7 +259,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data() as Partial<CustomerProfile>;
-          setProfile({
+          const loadedProfile: CustomerProfile = {
             uid: user.uid,
             fullName: typeof data.fullName === 'string' ? data.fullName : user.displayName || '',
             email: typeof data.email === 'string' ? data.email : user.email || '',
@@ -236,10 +273,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 : 'active',
             createdAt: data.createdAt,
             updatedAt: data.updatedAt,
+          };
+          setProfile(loadedProfile);
+          writeLocalCache(profileCacheKey, {
+            profile: loadedProfile,
+            userVersion: remoteUserVersion || 1,
           });
         } else {
           // Graceful fallback if the profile document has not yet been provisioned in Firestore
-          setProfile({
+          const fallbackProfile: CustomerProfile = {
             uid: user.uid,
             fullName: user.displayName || user.email?.split('@')[0] || 'PHANTOM Customer',
             email: user.email || '',
@@ -247,6 +289,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             phoneNumberNormalized: '',
             role: 'customer',
             accountStatus: 'active',
+          };
+          setProfile(fallbackProfile);
+          writeLocalCache(profileCacheKey, {
+            profile: fallbackProfile,
+            userVersion: remoteUserVersion || 1,
           });
         }
       } catch (err) {

@@ -7878,7 +7878,7 @@ export class BaileysManager {
   }
 
   private liveLicenseSnapshotCache: { data: LiveLicenseCardInput; cachedAtMs: number } | null = null;
-  private static readonly LIVE_LICENSE_CACHE_TTL_MS = 5 * 60_000;
+  private static readonly LIVE_LICENSE_CACHE_TTL_MS = 24 * 60 * 60_000;
 
   private async getLiveUserLicenseSnapshot(): Promise<LiveLicenseCardInput> {
     if (
@@ -10565,7 +10565,7 @@ export class BaileysManager {
     sock: WASocket,
     groupJids: string[]
   ): Promise<void> {
-    const PIC_TTL_MS = 15 * 60 * 1000;
+    const PIC_TTL_MS = 6 * 60 * 60 * 1000;
     const now = Date.now();
     let updatedAny = false;
     for (const jid of groupJids) {

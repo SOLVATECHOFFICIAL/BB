@@ -111,14 +111,13 @@ export function PairTabView({
   );
 
   // Never show Pair when Railway/server is offline or restoring saved session keys!
-  // Switch straight to Pair mode when unlinked, auto-reconnect paused after 2 tries, storage timed out, or no session exists.
+  // For old users with a saved session, ONLY switch automatically to Pairing Code
+  // when WhatsApp genuinely confirmed the device was unlinked from their phone.
   const showPairMode =
     serverOnline &&
     !restoringSessionBackup &&
     !isReallyConnected &&
     (isConfirmedPhoneUnlink ||
-      autoReconnectPaused ||
-      isStorageTimeoutError ||
       !hasValidReconnectableSession ||
       state.status === 'qr' ||
       state.status === 'pairing');
@@ -424,13 +423,22 @@ export function PairTabView({
         {/* Pair mode — single universal pairing code flow (no QR clutter) */}
         {showPairMode && (
           <div className="space-y-4" data-testid="first-time-pair-panel">
-            {(autoReconnectPaused || isStorageTimeoutError) && !state.pairingCode && (
+            {isConfirmedPhoneUnlink && !state.pairingCode && (
+              <div
+                data-testid="whatsapp-unlinked-banner"
+                className="rounded-xl bg-rose-500/10 border border-rose-500/35 px-3.5 py-2.5 text-[11px] text-rose-100 leading-relaxed"
+              >
+                <strong className="text-rose-200">You unlinked your WhatsApp.</strong>{' '}
+                Your phone removed this device from Linked Devices, so we can&apos;t reconnect automatically. Get a pairing code below to link your WhatsApp again.
+              </div>
+            )}
+            {(autoReconnectPaused || isStorageTimeoutError) && !isConfirmedPhoneUnlink && !state.pairingCode && (
               <div
                 data-testid="auto-reconnect-paused-banner"
                 className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-[11px] text-amber-100 leading-relaxed"
               >
-                <strong className="text-amber-200">Auto-reconnect paused.</strong>{' '}
-                We tried restoring your saved session and could not reach it. Tap <strong className="text-white">Get Pairing Code</strong> below to link fresh right now — your bot settings stay safe.
+                <strong className="text-amber-200">Could not reach your saved session.</strong>{' '}
+                Tap <strong className="text-white">Get Pairing Code</strong> below if you want to link fresh right now — your bot settings stay safe.
               </div>
             )}
             <form onSubmit={handlePairingSubmit} className="space-y-3.5">

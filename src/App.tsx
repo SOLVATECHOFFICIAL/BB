@@ -29,6 +29,7 @@ import {
   subscribeForegroundPush,
   syncExistingPushToken,
 } from './utils/pwa';
+import { readLocalCache, writeLocalCache } from './utils/localSyncCache';
 import {
   formatCountdownMMSS,
   type CustomerNotification,
@@ -410,6 +411,7 @@ export default function App() {
     useState<BrowserSessionVaultRecord | null>(null);
   const [restoringSessionBackup, setRestoringSessionBackup] = useState(false);
   const [autoReconnectPaused, setAutoReconnectPaused] = useState(false);
+  const [autoReconnectTick, setAutoReconnectTick] = useState(0);
   const vaultExportInFlightRef = useRef(false);
   const vaultRestoreInFlightRef = useRef(false);
   const autoReconnectInFlightRef = useRef(false);
@@ -483,7 +485,15 @@ export default function App() {
     }
   }, [user]);
 
-  const fetchSubscriptionSummary = useCallback(async () => {
+  const lastSyncVersionsRef = useRef<{ configVersion: number; userVersion: number }>({
+    configVersion: 0,
+    userVersion: 0,
+  });
+
+  const subCacheKey = user?.uid ? `phantom_sub_cache_v1:${user.uid}` : null;
+  const notifCacheKey = user?.uid ? `phantom_notif_cache_v1:${user.uid}` : null;
+
+  const fetchSubscriptionSummary = useCallback(async (knownVersions?: { configVersion: number; userVersion: number }) => {
     if (!isSignedInSession) return;
     try {
       const res = await apiFetch('/api/subscriptions/me', { cache: 'no-store' });
@@ -496,8 +506,9 @@ export default function App() {
         subscription?: CustomerSubscription;
       };
       const serverMs = data.serverTime ? Date.parse(data.serverTime) : NaN;
+      const offsetMs = Number.isFinite(serverMs) ? serverMs - Date.now() : 0;
       if (Number.isFinite(serverMs)) {
-        setServerOffsetMs(serverMs - Date.now());
+        setServerOffsetMs(offsetMs);
         setServerTickNow(serverMs);
       }
       setServerIsAdmin(Boolean(data.isAdmin));
@@ -513,14 +524,27 @@ export default function App() {
           setLicenseNotice(null);
         }
       }
+      if (subCacheKey) {
+        const versions = knownVersions ?? lastSyncVersionsRef.current;
+        writeLocalCache(subCacheKey, {
+          configVersion: versions.configVersion,
+          userVersion: versions.userVersion,
+          isAdmin: Boolean(data.isAdmin),
+          accountSuspended: Boolean(data.accountSuspended),
+          suspensionReason: data.suspensionReason ?? null,
+          subscription: data.subscription ?? null,
+          serverOffsetMs: offsetMs,
+          cachedAt: new Date().toISOString(),
+        });
+      }
     } catch {
       // Ignore transient failures; real access security is enforced on backend
     } finally {
       setAdminStatusChecked(true);
     }
-  }, [isSignedInSession, apiFetch]);
+  }, [isSignedInSession, apiFetch, subCacheKey]);
 
-  const fetchNotifications = useCallback(async () => {
+  const fetchNotifications = useCallback(async (knownVersions?: { configVersion: number; userVersion: number }) => {
     if (!isSignedInSession) return;
     try {
       const res = await apiFetch('/api/notifications', { cache: 'no-store' });
@@ -530,10 +554,19 @@ export default function App() {
         unreadCount?: number;
       };
       const list = Array.isArray(data.notifications) ? data.notifications : [];
+      const unreadCount = typeof data.unreadCount === 'number' ? data.unreadCount : 0;
       setNotifications(list);
-      setUnreadNotificationCount(
-        typeof data.unreadCount === 'number' ? data.unreadCount : 0
-      );
+      setUnreadNotificationCount(unreadCount);
+      if (notifCacheKey) {
+        const versions = knownVersions ?? lastSyncVersionsRef.current;
+        writeLocalCache(notifCacheKey, {
+          configVersion: versions.configVersion,
+          userVersion: versions.userVersion,
+          notifications: list,
+          unreadCount,
+          cachedAt: new Date().toISOString(),
+        });
+      }
 
       // Fire a local device alert once per unseen unread notification when permitted
       if (
@@ -560,7 +593,7 @@ export default function App() {
     } catch {
       // Non-fatal
     }
-  }, [isVerifiedSession, apiFetch]);
+  }, [isSignedInSession, apiFetch, notifCacheKey]);
 
   const handleMarkNotificationRead = useCallback(
     async (id: string) => {
@@ -569,71 +602,190 @@ export default function App() {
           method: 'POST',
         });
         if (res.ok) {
-          setNotifications((prev) =>
-            prev.map((n) => (n.id === id ? { ...n, read: true } : n))
-          );
+          setNotifications((prev) => {
+            const next = prev.map((n) => (n.id === id ? { ...n, read: true } : n));
+            if (notifCacheKey) {
+              const unread = next.filter((n) => !n.read).length;
+              writeLocalCache(notifCacheKey, {
+                configVersion: lastSyncVersionsRef.current.configVersion,
+                userVersion: lastSyncVersionsRef.current.userVersion,
+                notifications: next,
+                unreadCount: unread,
+                cachedAt: new Date().toISOString(),
+              });
+            }
+            return next;
+          });
           setUnreadNotificationCount((c) => Math.max(0, c - 1));
         }
       } catch {
         // Ignore transient failure
       }
     },
-    [apiFetch]
+    [apiFetch, notifCacheKey]
   );
 
   const handleMarkAllNotificationsRead = useCallback(async () => {
     try {
       const res = await apiFetch('/api/notifications/read-all', { method: 'POST' });
       if (res.ok) {
-        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+        setNotifications((prev) => {
+          const next = prev.map((n) => ({ ...n, read: true }));
+          if (notifCacheKey) {
+            writeLocalCache(notifCacheKey, {
+              configVersion: lastSyncVersionsRef.current.configVersion,
+              userVersion: lastSyncVersionsRef.current.userVersion,
+              notifications: next,
+              unreadCount: 0,
+              cachedAt: new Date().toISOString(),
+            });
+          }
+          return next;
+        });
         setUnreadNotificationCount(0);
       }
     } catch {
       // Ignore transient failure
     }
-  }, [apiFetch]);
+  }, [apiFetch, notifCacheKey]);
 
   const handleDismissNotification = useCallback(
     async (id: string) => {
       const target = notifications.find((n) => n.id === id);
-      setNotifications((prev) => prev.filter((n) => n.id !== id));
-      if (target && !target.read) {
-        setUnreadNotificationCount((c) => Math.max(0, c - 1));
+      const next = notifications.filter((n) => n.id !== id);
+      const nextUnread =
+        target && !target.read
+          ? Math.max(0, unreadNotificationCount - 1)
+          : unreadNotificationCount;
+      setNotifications(next);
+      setUnreadNotificationCount(nextUnread);
+      if (notifCacheKey) {
+        writeLocalCache(notifCacheKey, {
+          configVersion: lastSyncVersionsRef.current.configVersion,
+          userVersion: lastSyncVersionsRef.current.userVersion,
+          notifications: next,
+          unreadCount: nextUnread,
+          cachedAt: new Date().toISOString(),
+        });
       }
       try {
         await apiFetch(`/api/notifications/${encodeURIComponent(id)}/dismiss`, {
           method: 'POST',
         });
       } catch {
-        // Non-fatal; will reconcile on next poll
+        // Non-fatal; will reconcile on next version change
       }
     },
-    [apiFetch, notifications]
+    [apiFetch, notifications, unreadNotificationCount, notifCacheKey]
   );
 
-  // Fetch authoritative subscription status, admin flag & persistent notifications once signed in
+  // Instant localStorage hydration + zero-DB-read real-time version-gated sync:
+  // Keeps subscription summary & notifications cached locally forever and ONLY
+  // re-fetches from the server when configVersion or userVersion actually changes.
   useEffect(() => {
-    if (!isSignedInSession) return;
-    let lastNotifFetchMs = Date.now();
-    void fetchSubscriptionSummary();
-    void fetchNotifications();
-    const id = window.setInterval(() => {
+    if (!isSignedInSession || !subCacheKey || !notifCacheKey) return;
+
+    type CachedSub = {
+      configVersion?: number;
+      userVersion?: number;
+      isAdmin?: boolean;
+      accountSuspended?: boolean;
+      suspensionReason?: string | null;
+      subscription?: CustomerSubscription | null;
+      serverOffsetMs?: number;
+    };
+    type CachedNotif = {
+      configVersion?: number;
+      userVersion?: number;
+      notifications?: CustomerNotification[];
+      unreadCount?: number;
+    };
+
+    const cachedSub = readLocalCache<CachedSub>(subCacheKey);
+    const cachedNotif = readLocalCache<CachedNotif>(notifCacheKey);
+    if (cachedSub) {
+      if (typeof cachedSub.serverOffsetMs === 'number' && Number.isFinite(cachedSub.serverOffsetMs)) {
+        setServerOffsetMs(cachedSub.serverOffsetMs);
+        setServerTickNow(Date.now() + cachedSub.serverOffsetMs);
+      }
+      setServerIsAdmin(Boolean(cachedSub.isAdmin));
+      setAccountSuspended(Boolean(cachedSub.accountSuspended));
+      setSuspensionReason(cachedSub.suspensionReason ?? null);
+      if (cachedSub.subscription) {
+        setSubscription(cachedSub.subscription);
+        setSubscriptionStatus(cachedSub.subscription.status);
+      }
+      setAdminStatusChecked(true);
+      lastSyncVersionsRef.current = {
+        configVersion: cachedSub.configVersion ?? 0,
+        userVersion: cachedSub.userVersion ?? 0,
+      };
+    }
+    if (cachedNotif && Array.isArray(cachedNotif.notifications)) {
+      setNotifications(cachedNotif.notifications);
+      setUnreadNotificationCount(
+        typeof cachedNotif.unreadCount === 'number' ? cachedNotif.unreadCount : 0
+      );
+    }
+
+    let cancelled = false;
+    const syncIfChanged = async () => {
       if (document.hidden) return;
-      lastNotifFetchMs = Date.now();
-      void fetchNotifications();
-    }, 5 * 60_000);
+      try {
+        const res = await apiFetch('/api/sync-version', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const payload = (await res.json()) as {
+          configVersion?: number;
+          userVersion?: number;
+        };
+        const remoteConfig =
+          typeof payload.configVersion === 'number' ? payload.configVersion : 0;
+        const remoteUser =
+          typeof payload.userVersion === 'number' ? payload.userVersion : 0;
+        const prev = lastSyncVersionsRef.current;
+        const nextVersions = { configVersion: remoteConfig, userVersion: remoteUser };
+        const needsSub =
+          !readLocalCache<CachedSub>(subCacheKey) ||
+          remoteUser !== prev.userVersion ||
+          remoteConfig !== prev.configVersion;
+        const needsNotif =
+          !readLocalCache<CachedNotif>(notifCacheKey) ||
+          remoteUser !== prev.userVersion ||
+          remoteConfig !== prev.configVersion;
+
+        if (needsSub || needsNotif) {
+          lastSyncVersionsRef.current = nextVersions;
+          const tasks: Promise<unknown>[] = [];
+          if (needsSub) tasks.push(fetchSubscriptionSummary(nextVersions));
+          if (needsNotif) tasks.push(fetchNotifications(nextVersions));
+          await Promise.all(tasks);
+        }
+      } catch {
+        if (!cancelled && !readLocalCache<CachedSub>(subCacheKey)) {
+          await fetchSubscriptionSummary();
+        }
+        if (!cancelled && !readLocalCache<CachedNotif>(notifCacheKey)) {
+          await fetchNotifications();
+        }
+      }
+    };
+
+    void syncIfChanged();
+    const id = window.setInterval(() => {
+      void syncIfChanged();
+    }, 20_000);
     const onVisibility = () => {
-      if (!document.hidden && Date.now() - lastNotifFetchMs >= 2 * 60_000) {
-        lastNotifFetchMs = Date.now();
-        void fetchNotifications();
+      if (!document.hidden) {
+        void syncIfChanged();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      cancelled = true;
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isSignedInSession, fetchSubscriptionSummary, fetchNotifications]);
+  }, [isSignedInSession, apiFetch, subCacheKey, notifCacheKey, fetchSubscriptionSummary, fetchNotifications]);
 
   // Admin-only RAM-backed WhatsApp broadcast progress tracker (runs across every tab)
   const fetchAdminBroadcastStatus = useCallback(async () => {
@@ -942,18 +1094,20 @@ export default function App() {
     ) {
       return;
     }
-    if (autoReconnectAttemptsRef.current >= 2) {
-      setAutoReconnectPaused(true);
-      return;
-    }
     const uid = user.uid;
     const now = Date.now();
-    if (
-      vaultRestoreInFlightRef.current ||
-      autoReconnectInFlightRef.current ||
-      now - lastAutoReconnectAtRef.current < 8_000
-    ) {
+    // Bounded gentle backoff (10s -> 20s -> 40s -> 60s max) — never give up or force re-pairing
+    // for old users unless WhatsApp genuinely unlinked the device.
+    const retryDelayMs = Math.min(60_000, 10_000 * Math.pow(2, Math.min(autoReconnectAttemptsRef.current, 3)));
+    const elapsedMs = now - lastAutoReconnectAtRef.current;
+    if (vaultRestoreInFlightRef.current || autoReconnectInFlightRef.current) {
       return;
+    }
+    if (elapsedMs < retryDelayMs) {
+      const waitTimer = window.setTimeout(() => {
+        setAutoReconnectTick((t) => t + 1);
+      }, retryDelayMs - elapsedMs);
+      return () => window.clearTimeout(waitTimer);
     }
 
     const timedFetch = async (url: string, init: RequestInit = {}, timeoutMs = 18_000) => {
@@ -968,21 +1122,16 @@ export default function App() {
 
     const recordAutoFailure = (code?: string, errText?: string) => {
       autoReconnectAttemptsRef.current += 1;
-      const immediatePause =
-        Boolean(
-          code &&
-            /STORAGE_TIMEOUT|MONGODB_TIMEOUT|NO_BACKUP_FOUND|BACKUP_UNAVAILABLE|STORAGE_NOT_CONFIGURED|MISSING_ENCRYPTION_KEY|SESSION_REVOKED/i.test(
-              code
-            )
-        ) ||
+      const confirmedRevoked =
+        Boolean(code && /SESSION_REVOKED/i.test(code)) &&
         Boolean(
           errText &&
-            /MongoNetworkTimeoutError|MongoServerSelectionError|timed out|Cooling down/i.test(
-              errText
-            )
+            /401|loggedOut|unlinked this device|removed from linked devices/i.test(errText)
         );
-      if (immediatePause || autoReconnectAttemptsRef.current >= 2) {
+      if (confirmedRevoked) {
         setAutoReconnectPaused(true);
+      } else {
+        setAutoReconnectTick((t) => t + 1);
       }
     };
 
@@ -1084,6 +1233,7 @@ export default function App() {
     licenseNotice,
     isConfirmedPhoneUnlink,
     autoReconnectPaused,
+    autoReconnectTick,
     whatsappState.socketLive,
     whatsappState.status,
     whatsappState.hasSavedSession,
@@ -1478,9 +1628,7 @@ export default function App() {
             return;
           }
         }
-        autoReconnectAttemptsRef.current = 2;
-        setAutoReconnectPaused(true);
-        setWhatsappActionError(data.error || 'Failed to reconnect WhatsApp session.');
+        setWhatsappActionError(data.error || 'Could not reconnect just now — retrying in the background.');
         // Refresh full snapshot in case session was removed on phone
         const statusRes = await fetchWithTimeout(
           '/api/whatsapp/status',
@@ -1498,12 +1646,10 @@ export default function App() {
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       if (!isTimeout) setServerOnline(false);
-      autoReconnectAttemptsRef.current = 2;
-      setAutoReconnectPaused(true);
       setWhatsappActionError(
         isTimeout
-          ? 'Reconnect timed out while waiting for the server. Tap Get Pairing Code to link fresh, or Reconnect again shortly.'
-          : 'Server is currently down. Your session is saved — tap Reconnect once it wakes up.'
+          ? 'Reconnect timed out while checking your saved backup. Your session is still safe — PHANTOM will keep retrying automatically.'
+          : 'Server is currently down. Your session is saved — it will reconnect automatically once it wakes up.'
       );
     } finally {
       setWhatsappBusy(false);
@@ -3239,6 +3385,7 @@ export default function App() {
           {activeTab === 'subscription' && (
             <SubscriptionTabView
               authFetch={apiFetch}
+              cacheKey={user.uid}
               isAdmin={isAdmin}
               emailVerified={emailVerified}
               onOpenAdminLicenses={() => {

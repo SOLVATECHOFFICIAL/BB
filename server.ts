@@ -673,6 +673,20 @@ async function bootstrap() {
     }
   });
 
+  // Zero-DB-read version endpoints so browsers keep data cached locally forever
+  // and only re-fetch when an actual change occurs.
+  app.get('/api/public/sync-version', async (_req, res) => {
+    const { getPublicConfigVersion } = await import('./server/adminSyncVersion.ts');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicConfigVersion());
+  });
+
+  app.get('/api/sync-version', requireAuthenticatedUser, async (req, res) => {
+    const { getSyncVersionsForUser } = await import('./server/adminSyncVersion.ts');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getSyncVersionsForUser(req.authUser!.uid));
+  });
+
   // --- Phase 3 & 5: Customer Subscription, OPay Payment Orders & Licence Endpoints ---
   app.get('/api/subscriptions/plans', requireAuthenticatedUser, async (_req, res) => {
     try {
@@ -3124,10 +3138,12 @@ async function bootstrap() {
         }
       }
       const subExpiryMs = access.allowed ? getCachedPaidAccessExpiryMs(uid) : null;
-      const cacheUntilMs =
-        subExpiryMs !== null && Number.isFinite(subExpiryMs)
+      const DENIED_CACHE_TTL_MS = 5 * 60_000;
+      const cacheUntilMs = access.allowed
+        ? subExpiryMs !== null && Number.isFinite(subExpiryMs)
           ? Math.min(nowMs + AUTO_RECONNECT_CACHE_TTL_MS, subExpiryMs)
-          : nowMs + AUTO_RECONNECT_CACHE_TTL_MS;
+          : nowMs + AUTO_RECONNECT_CACHE_TTL_MS
+        : nowMs + DENIED_CACHE_TTL_MS;
       autoReconnectCache.set(uid, {
         allowed: access.allowed,
         expiresAtMs: cacheUntilMs,
@@ -3156,7 +3172,7 @@ async function bootstrap() {
   }
   const reconnectTimer = setInterval(() => {
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
-  }, 5 * 60_000);
+  }, 60_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
   }

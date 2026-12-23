@@ -81,7 +81,7 @@ interface CachedAccountMeta {
   cachedAt: number;
 }
 
-const ACCOUNT_META_CACHE_TTL_MS = 15_000;
+const ACCOUNT_META_CACHE_TTL_MS = 24 * 60 * 60_000;
 const ACCOUNT_META_LOOKUP_TIMEOUT_MS = 1200;
 const ACCOUNT_META_MAX_ENTRIES = 500;
 const accountMetaCache = new Map<string, CachedAccountMeta>();

@@ -6,7 +6,11 @@ import {
   getAdminMessaging,
 } from './firebaseAdmin.ts';
 import { loadUserBotConfig, saveUserBotConfigPatch } from './groupSharedStateService.ts';
-import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
+import {
+  bumpAdminSyncVersion,
+  bumpConfigSyncVersion,
+  bumpUserSyncVersion,
+} from './adminSyncVersion.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
@@ -725,10 +729,13 @@ const userNotifCache = new Map<
 
 function invalidateUserNotificationCache(uid?: string): void {
   if (uid) {
-    userNotifCache.delete(`${uid}:user`);
-    userNotifCache.delete(`${uid}:admin`);
+    const cleanUid = uid.split(':')[0] || uid;
+    userNotifCache.delete(`${cleanUid}:user`);
+    userNotifCache.delete(`${cleanUid}:admin`);
+    bumpUserSyncVersion(cleanUid);
   } else {
     userNotifCache.clear();
+    bumpConfigSyncVersion();
   }
 }
 
@@ -738,12 +745,13 @@ function invalidateAdminNotificationCaches(): void {
       userNotifCache.delete(key);
     }
   }
+  bumpAdminSyncVersion();
 }
 
 function invalidateAllNotificationCaches(): void {
   globalBroadcastCache = null;
   userNotifCache.clear();
-  bumpAdminSyncVersion();
+  bumpConfigSyncVersion();
 }
 
 export async function listGlobalBroadcasts(limitCount = 25): Promise<CustomerNotification[]> {
@@ -907,8 +915,7 @@ export async function markNotificationRead(params: {
         },
         { merge: true }
       );
-    invalidateUserNotificationCache(`${params.uid}:user`);
-    invalidateUserNotificationCache(`${params.uid}:admin`);
+    invalidateUserNotificationCache(params.uid);
     return true;
   }
 
@@ -918,8 +925,7 @@ export async function markNotificationRead(params: {
     return false;
   }
   await ref.update({ read: true });
-  invalidateUserNotificationCache(`${params.uid}:user`);
-  invalidateUserNotificationCache(`${params.uid}:admin`);
+  invalidateUserNotificationCache(params.uid);
   return true;
 }
 
@@ -950,8 +956,7 @@ export async function dismissNotification(params: {
         },
         { merge: true }
       );
-    invalidateUserNotificationCache(`${params.uid}:user`);
-    invalidateUserNotificationCache(`${params.uid}:admin`);
+    invalidateUserNotificationCache(params.uid);
     return true;
   }
 
@@ -961,8 +966,7 @@ export async function dismissNotification(params: {
     return false;
   }
   await ref.update({ read: true, dismissed: true });
-  invalidateUserNotificationCache(`${params.uid}:user`);
-  invalidateUserNotificationCache(`${params.uid}:admin`);
+  invalidateUserNotificationCache(params.uid);
   return true;
 }
 
@@ -1032,8 +1036,7 @@ export async function markAllNotificationsRead(params: {
 
   if (updated > 0) {
     await batch.commit();
-    invalidateUserNotificationCache(`${params.uid}:user`);
-    invalidateUserNotificationCache(`${params.uid}:admin`);
+    invalidateUserNotificationCache(params.uid);
   }
   return updated;
 }

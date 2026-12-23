@@ -1,9 +1,16 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ACTIVE_SEASON_UPDATE,
   type SeasonUpdateConfig,
   type SeasonUpdatePublicStatus,
 } from '../config/update';
+import {
+  readLocalCache,
+  writeLocalCache,
+  type VersionedLocalEntry,
+} from '../utils/localSyncCache';
+
+const SEASON_CACHE_KEY = 'phantom_season_cache_v1';
 
 interface SeasonContextValue {
   enabled: boolean;
@@ -24,39 +31,89 @@ const SeasonContext = createContext<SeasonContextValue>({
 });
 
 export function SeasonProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<SeasonUpdatePublicStatus>({
-    enabled: false,
-    updatedAt: null,
-    activeUpdate: ACTIVE_SEASON_UPDATE,
+  const initialCache = readLocalCache<VersionedLocalEntry<SeasonUpdatePublicStatus>>(SEASON_CACHE_KEY);
+  const [state, setState] = useState<SeasonUpdatePublicStatus>(() => {
+    if (initialCache?.data && typeof initialCache.data.enabled === 'boolean') {
+      return {
+        enabled: Boolean(initialCache.data.enabled),
+        updatedAt: initialCache.data.updatedAt ?? null,
+        activeUpdate: initialCache.data.activeUpdate ?? ACTIVE_SEASON_UPDATE,
+      };
+    }
+    return {
+      enabled: false,
+      updatedAt: null,
+      activeUpdate: ACTIVE_SEASON_UPDATE,
+    };
   });
-  const [loaded, setLoaded] = useState(false);
+  const [loaded, setLoaded] = useState(() => Boolean(initialCache?.data));
+  const cachedVersionRef = useRef<number>(initialCache?.version ?? 0);
 
-  const applyServerState = useCallback((next: SeasonUpdatePublicStatus) => {
-    setState({
+  const applyServerState = useCallback((next: SeasonUpdatePublicStatus, configVersion?: number) => {
+    const normalized: SeasonUpdatePublicStatus = {
       enabled: Boolean(next.enabled),
       updatedAt: next.updatedAt ?? null,
       activeUpdate: next.activeUpdate ?? ACTIVE_SEASON_UPDATE,
-    });
+    };
+    setState(normalized);
     setLoaded(true);
+    const nextVersion = typeof configVersion === 'number' ? configVersion : cachedVersionRef.current;
+    cachedVersionRef.current = nextVersion;
+    writeLocalCache<VersionedLocalEntry<SeasonUpdatePublicStatus>>(SEASON_CACHE_KEY, {
+      data: normalized,
+      version: nextVersion,
+      cachedAt: new Date().toISOString(),
+    });
   }, []);
 
-  const refreshSeason = useCallback(async () => {
+  const refreshSeason = useCallback(async (knownConfigVersion?: number) => {
     try {
       const res = await fetch('/api/season/status', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as SeasonUpdatePublicStatus;
       if (typeof data?.enabled === 'boolean') {
-        applyServerState(data);
+        applyServerState(data, knownConfigVersion);
       }
     } catch {
-      // Keep current visual state if network is momentarily unavailable
+      // Keep cached visual state if network is momentarily unavailable
     } finally {
       setLoaded(true);
     }
   }, [applyServerState]);
 
+  // Real-time version-gated sync: reads local cache immediately (0 flicker) and
+  // only re-fetches /api/season/status when the server's zero-DB-read configVersion bumps.
   useEffect(() => {
-    void refreshSeason();
+    let cancelled = false;
+    const checkVersionAndSync = async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch('/api/public/sync-version', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const payload = (await res.json()) as { configVersion?: number };
+        const remoteVersion = typeof payload?.configVersion === 'number' ? payload.configVersion : 0;
+        if (remoteVersion > 0 && (remoteVersion !== cachedVersionRef.current || !readLocalCache(SEASON_CACHE_KEY))) {
+          await refreshSeason(remoteVersion);
+        }
+      } catch {
+        if (!readLocalCache(SEASON_CACHE_KEY) && !cancelled) {
+          await refreshSeason();
+        }
+      }
+    };
+    void checkVersionAndSync();
+    const id = window.setInterval(() => {
+      void checkVersionAndSync();
+    }, 20_000);
+    const onVisibility = () => {
+      if (!document.hidden) void checkVersionAndSync();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [refreshSeason]);
 
   // Reflect active season on <html data-season="..."> for zero-flicker site-wide theme switch

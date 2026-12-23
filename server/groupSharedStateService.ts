@@ -166,7 +166,7 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
 }
 
 // In-memory TTL caches & lightweight zero-write telemetry counters for 300+ user efficiency
-const DEFAULT_CACHE_TTL_MS = 30 * 60_000;
+const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60_000;
 const MISSING_FALLBACK_TTL_MS = 24 * 60 * 60_000;
 const MAX_CACHE_ENTRIES = 1000;
 const MAX_MISSING_GROUP_CACHE = 5000;

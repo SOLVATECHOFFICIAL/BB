@@ -9,6 +9,7 @@ import {
   mongoGetBotConfigDoc,
   mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
+import { bumpConfigSyncVersion } from './adminSyncVersion.ts';
 
 const SEASON_DOC_ID = 'system:season_update';
 const SEASON_FILE_PATH = path.resolve(process.cwd(), 'data', 'season-update.json');
@@ -122,6 +123,8 @@ export async function setSeasonUpdateEnabled(
       // Local file already persisted
     }
   }
+
+  bumpConfigSyncVersion();
 
   return {
     enabled: next.enabled,

@@ -7,7 +7,10 @@ import {
   type VerifiedRequestUser,
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
-import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
+import {
+  bumpAdminSyncVersion,
+  bumpUserSyncVersion,
+} from './adminSyncVersion.ts';
 import { invalidatePaidAccessCache } from './subscriptionService.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
@@ -139,11 +142,13 @@ const customerOrdersInFlight = new Map<string, Promise<CustomerOrdersResult>>();
 export function invalidateSuspensionCache(uid?: string): void {
   if (uid) suspensionCache.delete(uid);
   else suspensionCache.clear();
+  bumpUserSyncVersion(uid);
 }
 
 export function invalidateCustomerOrdersCache(uid?: string): void {
   if (uid) customerOrdersCache.delete(uid);
   else customerOrdersCache.clear();
+  bumpUserSyncVersion(uid);
 }
 
 export async function isAccountSuspended(uid: string): Promise<SuspensionResult> {
