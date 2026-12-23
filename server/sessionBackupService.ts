@@ -240,6 +240,11 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   private listAllCache: { items: SessionBackupMetadata[]; cachedAtMs: number } | null = null;
   private static readonly META_CACHE_TTL_MS = 24 * 60 * 60_000;
   private static readonly LIST_ALL_CACHE_TTL_MS = 24 * 60 * 60_000;
+  private static readonly EMPTY_LIST_CACHE_TTL_MS = 2 * 60_000;
+
+  public clearListAllCache(): void {
+    this.listAllCache = null;
+  }
 
   private setMetaCache(uid: string, data: SessionBackupMetadata | null): void {
     if (this.metaCache.size >= 1500) {
@@ -380,18 +385,34 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   public async listAll(): Promise<SessionBackupMetadata[]> {
     const db = this.requireDbInProduction();
     if (!db) return this.fallback.listAll();
-    if (
-      this.listAllCache &&
-      Date.now() - this.listAllCache.cachedAtMs < FirestoreSessionMetadataStore.LIST_ALL_CACHE_TTL_MS
-    ) {
-      return this.listAllCache.items;
+    if (this.listAllCache) {
+      const ttl =
+        this.listAllCache.items.length > 0
+          ? FirestoreSessionMetadataStore.LIST_ALL_CACHE_TTL_MS
+          : FirestoreSessionMetadataStore.EMPTY_LIST_CACHE_TTL_MS;
+      if (Date.now() - this.listAllCache.cachedAtMs < ttl) {
+        return this.listAllCache.items;
+      }
     }
-    const snap = await db.collection('whatsappSessions').limit(500).get();
-    const items = snap.docs.map((d) => this.mapDoc(d.id, d.data() as Record<string, unknown>));
+    const items: SessionBackupMetadata[] = [];
+    const PAGE_SIZE = 500;
+    const MAX_PAGES = 4; // Up to 2,000 session docs
+    let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      let query = db.collection('whatsappSessions').orderBy('__name__').limit(PAGE_SIZE);
+      if (lastDoc) query = query.startAfter(lastDoc);
+      const snap = await query.get();
+      if (snap.empty) break;
+      for (const d of snap.docs) {
+        items.push(this.mapDoc(d.id, d.data() as Record<string, unknown>));
+      }
+      if (snap.docs.length < PAGE_SIZE) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
     const now = Date.now();
     this.listAllCache = { items, cachedAtMs: now };
     for (const item of items) {
-      if (this.metaCache.size >= 1500) break;
+      if (this.metaCache.size >= 2000) break;
       this.metaCache.set(item.uid, { data: item, cachedAtMs: now });
     }
     return items;
@@ -726,12 +747,27 @@ export class SessionBackupService {
    * backed-up customer UIDs whose Firestore metadata doc may be missing or stale
    * (e.g., if a container restarted before metadata finalized).
    */
-  public async listBackupUidsFromStorage(maxObjects = 500): Promise<string[]> {
+  public invalidateDiscoveryCache(): void {
+    const store = this.metadataStore as { clearListAllCache?: () => void };
+    store.clearListAllCache?.();
+  }
+
+  public async listBackupUidsFromStorage(maxObjects = 10_000): Promise<string[]> {
     if (!this.provider.configured) return [];
     try {
       const objects = await this.provider.listObjects('sessions/');
+      // Prioritize latest.enc.json pointers first so every customer UID is discovered even when
+      // older versioned backup objects fill storage listings.
+      const prioritized = [...objects].sort((a, b) => {
+        const aLatest = /\/latest\.enc\.json$/i.test(a.key) ? 0 : 1;
+        const bLatest = /\/latest\.enc\.json$/i.test(b.key) ? 0 : 1;
+        if (aLatest !== bLatest) return aLatest - bLatest;
+        return a.key.localeCompare(b.key);
+      });
       const uids = new Set<string>();
-      for (const obj of objects.slice(0, maxObjects)) {
+      const limit = Math.max(1, maxObjects);
+      for (let i = 0; i < prioritized.length && i < limit; i += 1) {
+        const obj = prioritized[i];
         const parts = obj.key.split('/');
         if (parts.length < 3 || parts[0] !== 'sessions') continue;
         const rawUid = parts[1];

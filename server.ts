@@ -39,6 +39,7 @@ import {
   getBankPaymentDetails,
   getCachedPaidAccessExpiryMs,
   getCustomerSubscriptionDashboard,
+  getKnownActiveSubscriptionUids,
   getPlans,
   grantTimeToUserByAdmin,
   invalidateAdminOverviewCache,
@@ -1762,7 +1763,9 @@ async function bootstrap() {
 
   app.post('/api/admin/sessions/reconnect-now', async (_req, res) => {
     try {
-      const result = await sessionManager.forceReconnectAllSavedSessions(canAutoReconnectUidRef);
+      const result = await sessionManager.forceReconnectAllSavedSessions(canAutoReconnectUidRef, {
+        getExtraCandidateUids: getKnownActiveSubscriptionUids,
+      });
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reconnect saved sessions.', 'RECONNECT_ALL_ERROR');
@@ -3195,40 +3198,51 @@ async function bootstrap() {
   const AUTO_RECONNECT_CACHE_TTL_MS = 24 * 60 * 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
-      return false;
+      throw new Error('Firebase Admin not ready yet');
     }
     const nowMs = Date.now();
     const cached = autoReconnectCache.get(uid);
     if (cached && cached.expiresAtMs > nowMs) {
       return cached.allowed;
     }
-    try {
-      const access = await checkPaidBotAccess(
-        { uid, email: '', name: '', emailVerified: true },
-        sessionHooks
-      );
-      if (autoReconnectCache.size > 2000) {
-        for (const [k, v] of autoReconnectCache.entries()) {
-          if (v.expiresAtMs <= nowMs) autoReconnectCache.delete(k);
-        }
+    const access = await checkPaidBotAccess(
+      { uid, email: '', name: '', emailVerified: true },
+      sessionHooks
+    );
+    if (autoReconnectCache.size > 2000) {
+      for (const [k, v] of autoReconnectCache.entries()) {
+        if (v.expiresAtMs <= nowMs) autoReconnectCache.delete(k);
       }
-      const subExpiryMs = access.allowed ? getCachedPaidAccessExpiryMs(uid) : null;
-      const DENIED_CACHE_TTL_MS = 5 * 60_000;
-      const cacheUntilMs = access.allowed
-        ? subExpiryMs !== null && Number.isFinite(subExpiryMs)
+    }
+    if (access.allowed) {
+      const subExpiryMs = getCachedPaidAccessExpiryMs(uid);
+      const cacheUntilMs =
+        subExpiryMs !== null && Number.isFinite(subExpiryMs)
           ? Math.min(nowMs + AUTO_RECONNECT_CACHE_TTL_MS, subExpiryMs)
-          : nowMs + AUTO_RECONNECT_CACHE_TTL_MS
-        : nowMs + DENIED_CACHE_TTL_MS;
+          : nowMs + AUTO_RECONNECT_CACHE_TTL_MS;
       autoReconnectCache.set(uid, {
-        allowed: access.allowed,
+        allowed: true,
         expiresAtMs: cacheUntilMs,
       });
-      return access.allowed;
-    } catch {
+      return true;
+    }
+    // Only cache genuine permanent denials (expired/missing subscription or suspended account).
+    // Transient errors bubble up so sessionManager retries quickly instead of locking out for 5m.
+    if (access.code === 'SUBSCRIPTION_REQUIRED' || access.code === 'ACCOUNT_SUSPENDED') {
+      const DENIED_CACHE_TTL_MS = 5 * 60_000;
+      autoReconnectCache.set(uid, {
+        allowed: false,
+        expiresAtMs: nowMs + DENIED_CACHE_TTL_MS,
+      });
       return false;
     }
+    throw new Error(access.error || access.code || 'Temporary eligibility check error');
   };
   canAutoReconnectUidRef = canAutoReconnectUid;
+
+  const reconnectOptions = {
+    getExtraCandidateUids: getKnownActiveSubscriptionUids,
+  };
 
   // Background server-side sweeps (Firestore sweep every 15m; zero-cost cached & live worker expiry check every 30s)
   const sweepTimer = setInterval(() => {
@@ -3246,7 +3260,7 @@ async function bootstrap() {
     cachedExpiryTimer.unref();
   }
   const reconnectTimer = setInterval(() => {
-    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
   }, 60_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
@@ -3256,6 +3270,7 @@ async function bootstrap() {
   let shuttingDown = false;
   let startupReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupFinalRetryTimer: ReturnType<typeof setTimeout> | null = null;
   const handleShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -3265,6 +3280,7 @@ async function bootstrap() {
     clearInterval(reconnectTimer);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
+    if (startupFinalRetryTimer) clearTimeout(startupFinalRetryTimer);
     try {
       for (const client of wss.clients) {
         if (client.readyState === WebSocket.OPEN) {
@@ -3336,10 +3352,11 @@ async function bootstrap() {
         '[PHANTOM] WARNING (Encryption): SESSION_ENCRYPTION_KEY is missing or invalid; encrypted session backups are paused.'
       );
     }
-    // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy)
+    // Recover all saved non-revoked active-license sessions automatically after restart (e.g. Railway redeploy/switch)
+    // without requiring anyone to open the website.
     startupReconnectTimer = setTimeout(() => {
       if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
       }
     }, 1500);
     if (typeof startupReconnectTimer.unref === 'function') {
@@ -3348,11 +3365,23 @@ async function bootstrap() {
     // Second safety sweep shortly after boot to catch any transient storage/network warm-up failures
     startupRetryTimer = setTimeout(() => {
       if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid);
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
+          ...reconnectOptions,
+          forceDiscovery: true,
+        });
       }
     }, 15_000);
     if (typeof startupRetryTimer.unref === 'function') {
       startupRetryTimer.unref();
+    }
+    // Third warm-up sweep at 45s in case MongoDB Atlas / Firestore took longer on a fresh Railway switch
+    startupFinalRetryTimer = setTimeout(() => {
+      if (!shuttingDown) {
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
+      }
+    }, 45_000);
+    if (typeof startupFinalRetryTimer.unref === 'function') {
+      startupFinalRetryTimer.unref();
     }
   });
 }

@@ -2435,6 +2435,93 @@ export function getCachedPaidAccessExpiryMs(uid: string): number | null {
   return paidAccessCache.get(uid)?.expiresAtMs ?? null;
 }
 
+/**
+ * Returns every known active/trial subscriber and admin UID from the MongoDB-mirrored
+ * in-memory access cache plus (when Firestore is ready and not in quota cooldown) live
+ * Firestore `subscriptions` and `admins` collections. Used on server startup/redeploy so
+ * active bots auto-reconnect in the background even if nobody opens the website.
+ */
+export async function getKnownActiveSubscriptionUids(): Promise<string[]> {
+  await ensureAccessCacheLoaded();
+  const uids = new Set<string>();
+  const nowMs = Date.now();
+  for (const [uid, entry] of paidAccessCache.entries()) {
+    if (!uid || entry.suspended) continue;
+    if (entry.isAdmin) {
+      uids.add(uid);
+      continue;
+    }
+    if (entry.allowed && (entry.expiresAtMs === null || entry.expiresAtMs > nowMs)) {
+      uids.add(uid);
+    }
+  }
+
+  const db = getAdminFirestore();
+  if (!db || isFirestoreQuotaCooldownActive()) {
+    return Array.from(uids);
+  }
+
+  try {
+    const adminSnap = await db.collection('admins').limit(100).get();
+    for (const d of adminSnap.docs) {
+      if (d.id) uids.add(d.id);
+    }
+  } catch (err) {
+    if (tripFirestoreQuotaCooldown(err)) {
+      return Array.from(uids);
+    }
+  }
+
+  try {
+    let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+    const maxPages = 8; // Up to 2,000 active/trial subscriptions
+    for (let page = 0; page < maxPages; page += 1) {
+      let query = db
+        .collection('subscriptions')
+        .where('status', 'in', ['active', 'trial_active'])
+        .orderBy('__name__')
+        .limit(SWEEP_PAGE_SIZE);
+      if (lastDoc) query = query.startAfter(lastDoc);
+      const snap = await query.get();
+      if (snap.empty) break;
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() as Record<string, unknown>;
+        const sub = mapSubscriptionDoc(docSnap.id, data);
+        const expiryMs = resolveSubscriptionExpiryMs(sub);
+        if (expiryMs === null || expiryMs > nowMs) {
+          uids.add(docSnap.id);
+        }
+      }
+      if (snap.docs.length < SWEEP_PAGE_SIZE) break;
+      lastDoc = snap.docs[snap.docs.length - 1];
+    }
+  } catch (err) {
+    if (tripFirestoreQuotaCooldown(err)) {
+      return Array.from(uids);
+    }
+    // Fallback without orderBy('__name__') if composite index is absent
+    try {
+      const snap = await db
+        .collection('subscriptions')
+        .where('status', 'in', ['active', 'trial_active'])
+        .limit(1000)
+        .get();
+      for (const docSnap of snap.docs) {
+        const data = docSnap.data() as Record<string, unknown>;
+        const sub = mapSubscriptionDoc(docSnap.id, data);
+        const expiryMs = resolveSubscriptionExpiryMs(sub);
+        if (expiryMs === null || expiryMs > nowMs) {
+          uids.add(docSnap.id);
+        }
+      }
+    } catch (fallbackErr) {
+      tripFirestoreQuotaCooldown(fallbackErr);
+    }
+  }
+
+  return Array.from(uids);
+}
+
 async function disconnectUidSafely(
   uid: string,
   hooks: CustomerSessionHooks | BaileysManager | null

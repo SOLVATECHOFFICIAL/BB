@@ -842,3 +842,218 @@ test('B2 Class B cap exceeded stops retries immediately and pauses background cl
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('autoReconnectSavedSessions discovers active subscribers from getExtraCandidateUids and retries empty discovery', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-extra-discovery-'));
+  let metaCalls = 0;
+  let extraCalls = 0;
+  const uid = 'active-user-from-mongo';
+  const reconnectedUids: string[] = [];
+
+  const mockBackups = {
+    getProviderKind: () => 'mock',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => null,
+    listAllSessionMetadata: async () => {
+      metaCalls += 1;
+      return [];
+    },
+    listBackupUidsFromStorage: async () => [],
+    restoreSessionToDir: async ({ targetDir }: { targetDir: string }) => {
+      await fs.mkdir(targetDir, { recursive: true });
+      await fs.writeFile(path.join(targetDir, 'creds.json'), JSON.stringify({ registered: true }));
+      return { restored: true, version: 1, fileCount: 1 };
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => {
+      let connected = false;
+      return {
+        ownerUid: wUid,
+        getAuthDir: () => authDir,
+        getSnapshot: () =>
+          makeSnapshot({
+            status: connected ? 'connected' : 'disconnected',
+            socketLive: connected,
+            hasSavedSession: true,
+          }),
+        subscribe: () => () => undefined,
+        setAuthStateUpdateListener: () => undefined,
+        hasLocalRegisteredCreds: async () => true,
+        disconnect: async () => makeSnapshot({ status: 'disconnected' }),
+        reconnect: async () => {
+          reconnectedUids.push(wUid);
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        forceReconnectWithAuthOnDisk: async () => {
+          reconnectedUids.push(wUid);
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        updateLicenseConfig: async () => undefined,
+        shutdown: async () => undefined,
+      };
+    },
+  });
+
+  try {
+    const res = await manager.autoReconnectSavedSessions(async () => true, {
+      getExtraCandidateUids: async () => {
+        extraCalls += 1;
+        return [uid];
+      },
+    });
+    assert.equal(metaCalls, 1);
+    assert.equal(extraCalls, 1);
+    assert.equal(res.reconnected, 1);
+    assert.deepEqual(reconnectedUids, [uid]);
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('autoReconnectSavedSessions checks eligibility before worker cap and drops unrecoverable sessions after retry', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-slot-guard-'));
+  const expiredUid = 'user-expired-first';
+  const activeUid = 'user-active-second';
+  const transientUid = 'user-transient-err';
+  let transientAttempts = 0;
+  let workerSpawns = 0;
+
+  const mockBackups = {
+    getProviderKind: () => 'mock',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => null,
+    listAllSessionMetadata: async () => [
+      { uid: expiredUid, backupVersion: 1, sessionRevoked: false, backupStatus: 'verified' },
+      { uid: activeUid, backupVersion: 1, sessionRevoked: false, backupStatus: 'verified' },
+      { uid: transientUid, backupVersion: 1, sessionRevoked: false, backupStatus: 'verified' },
+    ],
+    restoreSessionToDir: async ({
+      targetUid,
+      targetDir,
+    }: {
+      targetUid: string;
+      targetDir: string;
+    }) => {
+      if (targetUid === activeUid) {
+        await fs.mkdir(targetDir, { recursive: true });
+        await fs.writeFile(path.join(targetDir, 'creds.json'), JSON.stringify({ registered: true }));
+        return { restored: true, version: 1, fileCount: 1 };
+      }
+      return { restored: false, reason: 'NO_BACKUP_FOUND' };
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    maxConcurrentWorkers: 1,
+    sessionBackups: mockBackups,
+    workerFactory: ({ uid: wUid, authDir }) => {
+      workerSpawns += 1;
+      let connected = false;
+      return {
+        ownerUid: wUid,
+        getAuthDir: () => authDir,
+        getSnapshot: () =>
+          makeSnapshot({
+            status: connected ? 'connected' : 'disconnected',
+            socketLive: connected,
+            hasSavedSession: wUid === activeUid,
+          }),
+        subscribe: () => () => undefined,
+        setAuthStateUpdateListener: () => undefined,
+        hasLocalRegisteredCreds: async () => wUid === activeUid,
+        disconnect: async () => makeSnapshot({ status: 'disconnected' }),
+        reconnect: async () => {
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        forceReconnectWithAuthOnDisk: async () => {
+          connected = true;
+          return makeSnapshot({ status: 'connected', socketLive: true, hasSavedSession: true });
+        },
+        updateLicenseConfig: async () => undefined,
+        shutdown: async () => undefined,
+      };
+    },
+  });
+
+  try {
+    const res = await manager.autoReconnectSavedSessions(async (uid) => {
+      if (uid === expiredUid) return false;
+      if (uid === transientUid) {
+        transientAttempts += 1;
+        throw new Error('Cold start Firestore timeout');
+      }
+      return true;
+    });
+    assert.equal(res.reconnected, 1);
+    assert.equal(res.dropped, 1);
+    assert.equal(transientAttempts, 1);
+    // Only the eligible active user should have spawned a worker — expired user didn't take the slot!
+    assert.equal(workerSpawns, 1);
+    assert.equal(manager.getWorkerCount(), 1);
+    assert.ok(manager.getExistingWorker(activeUid));
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('listBackupUidsFromStorage discovers UIDs beyond 500 objects and prioritizes latest.enc.json', async () => {
+  const { MemorySessionMetadataStore, SessionBackupService: RealService } = await import(
+    '../../server/sessionBackupService.ts'
+  );
+  const { MockR2StorageProvider } = await import('../../server/r2StorageProvider.ts');
+  const { loadEncryptionKeyRing } = await import('../../server/sessionEncryption.ts');
+  const cryptoMod = await import('node:crypto');
+
+  const provider = new MockR2StorageProvider();
+  // Seed 520 versioned objects under early UIDs plus 1 latest pointer under a late UID
+  for (let i = 0; i < 520; i += 1) {
+    await provider.putObject({
+      key: `sessions/aaa_early_user/primary/v${i}.enc.json`,
+      body: Buffer.from('{}'),
+      contentType: 'application/json',
+    });
+  }
+  await provider.putObject({
+    key: 'sessions/zzz_late_user/primary/latest.enc.json',
+    body: Buffer.from('{}'),
+    contentType: 'application/json',
+  });
+
+  const service = new RealService({
+    provider,
+    metadataStore: new MemorySessionMetadataStore(),
+    keyRingLoader: () =>
+      loadEncryptionKeyRing({
+        SESSION_ENCRYPTION_KEY: cryptoMod.randomBytes(32).toString('hex'),
+        SESSION_ENCRYPTION_KEY_ID: 'v1',
+      }),
+    workerId: 'w-list-discovery',
+  });
+
+  const discovered = await service.listBackupUidsFromStorage();
+  assert.ok(discovered.includes('aaa_early_user'));
+  assert.ok(discovered.includes('zzz_late_user'));
+});
+

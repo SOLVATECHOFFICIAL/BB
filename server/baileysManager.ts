@@ -2577,6 +2577,19 @@ export class BaileysManager {
         }
         this.emitState();
         if (parsed.registered) {
+          // Avoid tearing down a socket that reconnectWithR2Restore() / forceReconnectWithAuthOnDisk()
+          // already started while async startup file loads were running.
+          if (
+            this.disposed ||
+            this.manualDisconnect ||
+            this.removedFromPhone ||
+            this.sock ||
+            this.status === 'connecting' ||
+            this.status === 'connected' ||
+            this.status === 'pairing'
+          ) {
+            return;
+          }
           await this.startSocket({ mode: 'qr' });
         }
       } catch {
@@ -4345,6 +4358,24 @@ export class BaileysManager {
             this.settlePendingPairingError(errorObj);
           }
         } else if (options.mode === 'qr') {
+          // Never strand an already-registered background bot on a QR screen if WhatsApp emits
+          // a transient QR challenge before closing/reconnecting. Intentional QR pairing always
+          // wipes auth first so state.creds.registered is false.
+          if (state.creds.registered && this.hasSavedSession) {
+            console.warn('[PHANTOM][reconnect] Ignoring unexpected QR event for registered session; keeping auto-reconnect alive:', {
+              ownerUid: this.ownerUid,
+            });
+            this.reconnectAttempts += 1;
+            this.status = 'connecting';
+            this.connectingSinceMs = 0;
+            this.recoveryInProgress = true;
+            this.lastError =
+              'Waiting for WhatsApp session handshake. Auto-reconnecting in the background...';
+            this.emitState();
+            this.ensureReconnectWatchdog();
+            this.scheduleSafeReconnect(mySeq, { slowRetry: true, mode: 'qr' });
+            return;
+          }
           try {
             this.qrDataUrl = await QRCode.toDataURL(qr, {
               width: 280,

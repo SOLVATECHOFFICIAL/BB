@@ -462,7 +462,26 @@ export async function isUserAdmin(
   if (!db) return false;
   try {
     const snap = await db.collection('admins').doc(uid).get();
-    const result = snap.exists;
+    let result = snap.exists;
+    if (!result && (!authUser?.email || !authUser.email.trim()) && adminApp) {
+      // Background boot auto-reconnect runs without an HTTP ID token (email is empty).
+      // Verify directly against Firebase Auth so Super Admin auto-reconnects even if the
+      // admins/{uid} anchor doc hasn't been written yet.
+      try {
+        const fbUser = await getAuth(adminApp).getUser(uid);
+        if (fbUser.emailVerified && isSuperAdminEmail(fbUser.email)) {
+          result = true;
+          await ensureSuperAdminAnchorIfEligible({
+            uid,
+            email: fbUser.email ?? null,
+            emailVerified: true,
+            name: fbUser.displayName ?? null,
+          });
+        }
+      } catch {
+        // Non-fatal: fall through to cached/false
+      }
+    }
     if (adminRoleCache.size >= ADMIN_ROLE_CACHE_MAX_ENTRIES) {
       const oldest = adminRoleCache.keys().next().value;
       if (oldest) adminRoleCache.delete(oldest);

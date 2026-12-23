@@ -136,6 +136,8 @@ export class MultiCustomerSessionManager {
   private static readonly RESTORE_TIMEOUT_MS = 15_000;
   private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 2 * 60_000;
   private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
+  private static readonly MISSING_BACKUP_DROP_AFTER_ATTEMPTS = 2;
+  private readonly missingBackupAttemptsByUid = new Map<string, number>();
   // Notify at most once per server boot/update per user (or when user explicitly taps Reconnect)
   private readonly announcedConnectUids = new Set<string>();
   private readonly pendingManualConnectNotify = new Set<string>();
@@ -185,7 +187,7 @@ export class MultiCustomerSessionManager {
     const envLimit = Number(process.env.MAX_CONCURRENT_WORKERS);
     this.maxConcurrentWorkers = Math.max(
       1,
-      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 12)
+      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 50)
     );
     this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
     this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 5 * 60_000);
@@ -1460,10 +1462,16 @@ export class MultiCustomerSessionManager {
    * backoff is checked BEFORE calling canReconnectUid().
    */
   public async forceReconnectAllSavedSessions(
-    canReconnectUid?: (uid: string) => Promise<boolean>
-  ): Promise<{ checked: number; reconnected: number; skipped: number; discovered: number }> {
+    canReconnectUid?: (uid: string) => Promise<boolean>,
+    options?: { getExtraCandidateUids?: () => Promise<string[]> }
+  ): Promise<{ checked: number; reconnected: number; skipped: number; dropped: number; discovered: number }> {
     this.storageCapCooldownUntilMs = 0;
     this.lastDiscoveryAtMs = 0;
+    this.missingBackupAttemptsByUid.clear();
+    if (this.sessionBackups) {
+      const store = this.sessionBackups as { invalidateDiscoveryCache?: () => void };
+      store.invalidateDiscoveryCache?.();
+    }
     for (const uid of this.cachedDiscoveredUids) {
       this.reconnectionQueue.remove(uid);
     }
@@ -1472,6 +1480,7 @@ export class MultiCustomerSessionManager {
     }
     const result = await this.autoReconnectSavedSessions(canReconnectUid, {
       forceDiscovery: true,
+      getExtraCandidateUids: options?.getExtraCandidateUids,
     });
     return {
       ...result,
@@ -1481,15 +1490,21 @@ export class MultiCustomerSessionManager {
 
   public async autoReconnectSavedSessions(
     canReconnectUid?: (uid: string) => Promise<boolean>,
-    options?: { forceDiscovery?: boolean }
-  ): Promise<{ checked: number; reconnected: number; skipped: number }> {
+    options?: {
+      forceDiscovery?: boolean;
+      getExtraCandidateUids?: () => Promise<string[]>;
+    }
+  ): Promise<{ checked: number; reconnected: number; skipped: number; dropped: number }> {
     if (this.shuttingDown || this.autoReconnectInFlight) {
-      return { checked: 0, reconnected: 0, skipped: 0 };
+      return { checked: 0, reconnected: 0, skipped: 0, dropped: 0 };
     }
     this.autoReconnectInFlight = true;
     let checked = 0;
     let reconnected = 0;
     let skipped = 0;
+    let dropped = 0;
+    let retrying = 0;
+    let discoveredCount = 0;
 
     try {
       const nowMs = Date.now();
@@ -1499,6 +1514,10 @@ export class MultiCustomerSessionManager {
         nowMs - this.lastDiscoveryAtMs >= MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS;
 
       if (shouldRefreshDiscovery && this.sessionBackups) {
+        if (options?.forceDiscovery) {
+          const store = this.sessionBackups as { invalidateDiscoveryCache?: () => void };
+          store.invalidateDiscoveryCache?.();
+        }
         const nextDiscovered = new Set<string>();
         const nextRevoked = new Set<string>();
         const nextMetaByUid = new Map<
@@ -1554,7 +1573,7 @@ export class MultiCustomerSessionManager {
         ) {
           const storageUids = await this.withTimeout(
             this.sessionBackups.listBackupUidsFromStorage(),
-            10_000,
+            12_000,
             'Scanning backup storage'
           ).catch(() => []);
           for (const uid of storageUids) {
@@ -1563,17 +1582,34 @@ export class MultiCustomerSessionManager {
             }
           }
         }
+        // Union with active subscribers & admins supplied by the server (MongoDB cache / Firestore)
+        // so Railway switches with empty local disk find every active user immediately.
+        if (options?.getExtraCandidateUids) {
+          const extraUids = await this.withTimeout(
+            options.getExtraCandidateUids(),
+            10_000,
+            'Listing active subscriber UIDs'
+          ).catch(() => []);
+          for (const rawUid of extraUids) {
+            if (!rawUid || nextRevoked.has(rawUid)) continue;
+            try {
+              nextDiscovered.add(assertValidUid(rawUid));
+            } catch {
+              // Skip invalid UID
+            }
+          }
+        }
 
         this.cachedDiscoveredUids = nextDiscovered;
         this.cachedRevokedUids = nextRevoked;
         this.cachedMetaByUid = nextMetaByUid;
-        // If Firestore discovery failed and we still have no users, retry in 2 minutes instead of locking out for 30 minutes.
-        this.lastDiscoveryAtMs =
-          firestoreMetaOk || nextDiscovered.size > 0
-            ? nowMs
-            : nowMs -
-              (MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS -
-                MultiCustomerSessionManager.DISCOVERY_RETRY_COOLDOWN_MS);
+        // Never lock in an empty discovery for 6 hours after a cold Railway boot / warm-up race.
+        const hasAnyDiscovery = nextDiscovered.size > 0 || nextRevoked.size > 0;
+        this.lastDiscoveryAtMs = hasAnyDiscovery
+          ? nowMs
+          : nowMs -
+            (MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS -
+              MultiCustomerSessionManager.DISCOVERY_RETRY_COOLDOWN_MS);
       }
 
       const candidateUids = new Set<string>(this.cachedDiscoveredUids);
@@ -1600,16 +1636,10 @@ export class MultiCustomerSessionManager {
         if (!revokedUids.has(uid)) candidateUids.add(uid);
       }
 
+      discoveredCount = candidateUids.size;
       const queue = Array.from(candidateUids);
       const processCandidate = async (uid: string): Promise<void> => {
         if (this.shuttingDown) return;
-        if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
-          await this.evictIdleWorkers(true);
-          if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
-            skipped += 1;
-            return;
-          }
-        }
         checked += 1;
 
         const existing = this.workers.get(uid);
@@ -1632,16 +1662,21 @@ export class MultiCustomerSessionManager {
               const stillEligible = await canReconnectUid(uid).catch(() => true);
               if (!stillEligible) {
                 await this.disconnectCustomerNonDestructive(uid);
+                dropped += 1;
+                return;
               }
             }
             skipped += 1;
             return;
           }
-          if (
-            snap.status === 'qr' ||
-            snap.status === 'pairing' ||
-            (snap.removedFromPhone && snap.failureCategory === 'auth_revoked')
-          ) {
+          if (snap.removedFromPhone && snap.failureCategory === 'auth_revoked') {
+            this.cachedRevokedUids.add(uid);
+            this.reconnectionQueue.remove(uid);
+            await this.stopWorker(uid);
+            dropped += 1;
+            return;
+          }
+          if (snap.status === 'qr' || snap.status === 'pairing') {
             skipped += 1;
             return;
           }
@@ -1653,10 +1688,64 @@ export class MultiCustomerSessionManager {
           return;
         }
 
+        // Verify eligibility FIRST so inactive/expired users never waste worker capacity slots.
         if (canReconnectUid) {
-          const eligible = await canReconnectUid(uid).catch(() => false);
+          let eligible = false;
+          try {
+            eligible = await canReconnectUid(uid);
+          } catch (err) {
+            // Transient Firestore/network cold-start error: retry shortly instead of caching expiry
+            const msg = err instanceof Error ? err.message : 'Eligibility check failed';
+            this.reconnectionQueue.markFailure(uid, msg, 'network_interruption');
+            retrying += 1;
+            return;
+          }
           if (!eligible) {
+            if (existing) {
+              await this.disconnectCustomerNonDestructive(uid);
+            }
             this.reconnectionQueue.markFailure(uid, 'Not eligible for auto-reconnect', 'licence_expired');
+            dropped += 1;
+            return;
+          }
+        }
+
+        if (!existing) {
+          const authDir = this.getCustomerAuthDir(uid);
+          const hasLocal = await this.hasLocalRegisteredCredsFile(authDir);
+          const cachedMeta = this.cachedMetaByUid.get(uid);
+          const meta =
+            cachedMeta !== undefined
+              ? cachedMeta
+              : this.sessionBackups && !this.cachedDiscoveredUids.has(uid)
+              ? await this.sessionBackups.getSessionMetadata(uid).catch(() => null)
+              : null;
+          if (isSessionEffectivelyRevoked(meta)) {
+            this.cachedRevokedUids.add(uid);
+            this.reconnectionQueue.remove(uid);
+            dropped += 1;
+            return;
+          }
+          const hasMeta = this.hasRecoverableMeta(meta);
+          if (!hasLocal && this.isStorageCapCoolingDown()) {
+            skipped += 1;
+            return;
+          }
+          if (!hasLocal && !hasMeta && !this.isCloudBackupReady()) {
+            skipped += 1;
+            return;
+          }
+        }
+
+        // Check worker capacity only for confirmed eligible, non-revoked active candidates.
+        if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
+          await this.evictIdleWorkers(true);
+          if (this.workers.size >= this.maxConcurrentWorkers && !this.workers.has(uid)) {
+            console.warn('[session-manager] worker capacity reached; active bot deferred:', {
+              uid,
+              workers: this.workers.size,
+              maxConcurrentWorkers: this.maxConcurrentWorkers,
+            });
             skipped += 1;
             return;
           }
@@ -1668,51 +1757,57 @@ export class MultiCustomerSessionManager {
         }
 
         try {
-          if (!existing) {
-            const authDir = this.getCustomerAuthDir(uid);
-            const hasLocal = await this.hasLocalRegisteredCredsFile(authDir);
-            const cachedMeta = this.cachedMetaByUid.get(uid);
-            const meta =
-              cachedMeta !== undefined
-                ? cachedMeta
-                : this.sessionBackups && !this.cachedDiscoveredUids.has(uid)
-                ? await this.sessionBackups.getSessionMetadata(uid).catch(() => null)
-                : null;
-            if (isSessionEffectivelyRevoked(meta)) {
-              this.cachedRevokedUids.add(uid);
-              this.reconnectionQueue.releaseInFlight(uid);
-              skipped += 1;
-              return;
-            }
-            const hasMeta = this.hasRecoverableMeta(meta);
-            if (!hasLocal && this.isStorageCapCoolingDown()) {
-              this.reconnectionQueue.releaseInFlight(uid);
-              skipped += 1;
-              return;
-            }
-            if (!hasLocal && !hasMeta && !this.isCloudBackupReady()) {
-              this.reconnectionQueue.releaseInFlight(uid);
-              skipped += 1;
-              return;
-            }
-          }
           await this.reconnectWithR2Restore(uid);
+          this.missingBackupAttemptsByUid.delete(uid);
           this.reconnectionQueue.markSuccess(uid);
           reconnected += 1;
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Auto-reconnect failed';
-          const isRevoked =
-            err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED';
-          const isMissingBackup =
-            err instanceof WorkerManagerError && err.code === 'BACKUP_UNAVAILABLE';
+          const errCode = err instanceof WorkerManagerError ? err.code : '';
+          const isRevoked = errCode === 'SESSION_REVOKED';
+          const isUnrecoverableKey =
+            errCode === 'DECRYPTION_FAILED' ||
+            errCode === 'CORRUPTED_BACKUP' ||
+            errCode === 'INVALID_SESSION_BUNDLE';
+          const isConfirmedNoBackup =
+            errCode === 'NO_BACKUP_FOUND' || errCode === 'BACKUP_UNAVAILABLE';
+
           if (isRevoked) {
+            this.cachedRevokedUids.add(uid);
             this.reconnectionQueue.remove(uid);
-          } else if (isMissingBackup) {
+            this.missingBackupAttemptsByUid.delete(uid);
+            await this.stopWorker(uid).catch(() => undefined);
+            console.log('[session-manager] dropped revoked session during auto-reconnect:', { uid });
+            dropped += 1;
+          } else if (isUnrecoverableKey) {
             this.reconnectionQueue.markFailure(uid, msg, 'backup_unavailable');
+            await this.stopWorker(uid).catch(() => undefined);
+            console.error('[session-manager] dropped session with unreadable backup:', {
+              uid,
+              code: errCode,
+              error: msg,
+            });
+            dropped += 1;
+          } else if (isConfirmedNoBackup && this.isCloudBackupReady() && !this.isStorageCapCoolingDown()) {
+            const misses = (this.missingBackupAttemptsByUid.get(uid) ?? 0) + 1;
+            this.missingBackupAttemptsByUid.set(uid, misses);
+            this.reconnectionQueue.markFailure(uid, msg, 'backup_unavailable');
+            if (misses >= MultiCustomerSessionManager.MISSING_BACKUP_DROP_AFTER_ATTEMPTS) {
+              await this.stopWorker(uid).catch(() => undefined);
+              console.warn('[session-manager] dropped unrecoverable session (no backup found):', {
+                uid,
+                attempts: misses,
+                code: errCode,
+              });
+              dropped += 1;
+            } else {
+              retrying += 1;
+            }
           } else {
+            // Transient / phone-dead / network / WhatsApp timeout: keep retrying in background!
             this.reconnectionQueue.markFailure(uid, msg, 'network_interruption');
+            retrying += 1;
           }
-          skipped += 1;
         }
       };
 
@@ -1726,16 +1821,19 @@ export class MultiCustomerSessionManager {
       this.autoReconnectInFlight = false;
     }
 
-    if (checked > 0 || reconnected > 0 || skipped > 0) {
+    if (checked > 0 || reconnected > 0 || dropped > 0 || retrying > 0) {
       console.log('[session-manager] auto-reconnect sweep:', {
+        discovered: discoveredCount,
         checked,
         reconnected,
+        retrying,
+        dropped,
         skipped,
         workers: this.workers.size,
         maxConcurrentWorkers: this.maxConcurrentWorkers,
       });
     }
-    return { checked, reconnected, skipped };
+    return { checked, reconnected, skipped, dropped };
   }
 
   public async stopWorker(uid: string): Promise<void> {
