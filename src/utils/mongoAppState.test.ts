@@ -223,3 +223,23 @@ test('user bot config and paid access cache persist in MongoDB and deleteUserMon
   const first = (doc?.scheduledStatuses as Array<Record<string, unknown>>)[0];
   assert.equal('mediaBase64' in first, false);
 });
+
+test('missing group and user configs in MongoDB mode create defaults on Mongo with 0 Firestore reads', async () => {
+  const { adapter, docs } = createMemoryMongoAdapter();
+  setMongoAppStateAdapterForTests(adapter);
+  resetSharedStateForTests();
+
+  const missingGroup = '999888777@g.us';
+  const groupState = await getSharedGroupState(missingGroup);
+  const userCfg = await loadUserBotConfig('uid_new_user');
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(groupState.groupJid, missingGroup);
+  assert.equal(docs.has(`group_shared:${missingGroup}`), true);
+  assert.ok(userCfg && typeof userCfg.updatedAt === 'string');
+  assert.equal(docs.has('bot_config:uid_new_user'), true);
+
+  const metrics = getFirestoreCostMetrics();
+  assert.equal(metrics.firestoreReads, 0);
+  assert.equal(metrics.firestoreWrites, 0);
+});

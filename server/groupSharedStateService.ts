@@ -181,7 +181,12 @@ const missingGroupFallbackCheckedAt = new Map<string, number>();
 const missingUserFallbackCheckedAt = new Map<string, number>();
 
 function isFirestoreAppStateFallbackDisabled(): boolean {
-  return process.env.DISABLE_FIRESTORE_APP_STATE_FALLBACK === 'true';
+  // Strictly OFF by default in MongoDB mode so missing groups/configs use ZERO Firestore reads.
+  // Set ENABLE_FIRESTORE_APP_STATE_FALLBACK=true only if doing a one-time migration from legacy Firestore docs.
+  return (
+    process.env.DISABLE_FIRESTORE_APP_STATE_FALLBACK === 'true' ||
+    process.env.ENABLE_FIRESTORE_APP_STATE_FALLBACK !== 'true'
+  );
 }
 
 function markMissingGroupFallback(docId: string, nowMs: number): void {
@@ -397,7 +402,7 @@ export async function getSharedGroupState(
       return mapped;
     }
 
-    // One-time lazy migration from Firestore if present, enabled, and not recently confirmed missing
+    // One-time lazy migration ONLY when explicitly enabled via ENABLE_FIRESTORE_APP_STATE_FALLBACK=true
     const skipFallback =
       isFirestoreAppStateFallbackDisabled() || isMissingGroupFallbackRecent(docId, nowMs);
     const db = skipFallback || isLocalQuotaCooldownActive() ? null : getAdminFirestore();
@@ -415,6 +420,8 @@ export async function getSharedGroupState(
           void mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(mapped));
         } else {
           markMissingGroupFallback(docId, nowMs);
+          costMetrics.mongoWrites += 1;
+          void mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(mapped));
         }
         return mapped;
       } catch (err) {
@@ -424,6 +431,9 @@ export async function getSharedGroupState(
     if (cached) return structuredClone(cached);
     const empty = createEmptySharedGroupState(groupJid);
     setBoundedGroupCache(groupJid, empty, nowMs);
+    // Keep missing docs out of Firestore permanently by initializing default in MongoDB
+    costMetrics.mongoWrites += 1;
+    void mongoUpsertGroupSharedDoc(docId, sharedGroupStateToRecord(empty));
     return empty;
   }
 
@@ -1108,7 +1118,7 @@ export async function loadUserBotConfig(
       return config;
     }
 
-    // One-time lazy migration from Firestore userBotConfigs if present, enabled, and not recently confirmed missing
+    // One-time lazy migration ONLY when explicitly enabled via ENABLE_FIRESTORE_APP_STATE_FALLBACK=true
     const skipFallback =
       isFirestoreAppStateFallbackDisabled() || isMissingUserFallbackRecent(uid, nowMs);
     const db = skipFallback || isLocalQuotaCooldownActive() ? null : getAdminFirestore();
@@ -1118,7 +1128,11 @@ export async function loadUserBotConfig(
         const snap = await db.collection('userBotConfigs').doc(uid).get();
         if (!snap.exists) {
           markMissingUserFallback(uid, nowMs);
-          return null;
+          const defaultCfg: PersistedUserBotConfig = { updatedAt: new Date(nowMs).toISOString() };
+          setBoundedUserCache(uid, defaultCfg, nowMs);
+          costMetrics.mongoWrites += 1;
+          void mongoUpsertBotConfigDoc(uid, defaultCfg as Record<string, unknown>);
+          return defaultCfg;
         }
         missingUserFallbackCheckedAt.delete(uid);
         const config = mapUserBotConfigData(snap.data() as Record<string, unknown>);
@@ -1130,7 +1144,12 @@ export async function loadUserBotConfig(
         noteQuotaError(err);
       }
     }
-    return cached ? structuredClone(cached) : null;
+    if (cached) return structuredClone(cached);
+    const defaultCfg: PersistedUserBotConfig = { updatedAt: new Date(nowMs).toISOString() };
+    setBoundedUserCache(uid, defaultCfg, nowMs);
+    costMetrics.mongoWrites += 1;
+    void mongoUpsertBotConfigDoc(uid, defaultCfg as Record<string, unknown>);
+    return defaultCfg;
   }
 
   // 2) Legacy Firestore-only path (when MONGODB_URI is not configured)
