@@ -1246,11 +1246,24 @@ export default function App() {
     }
   }, []);
 
+  const fetchWithTimeout = useCallback(
+    async (url: string, init: RequestInit = {}, timeoutMs = 35_000): Promise<Response> => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await apiFetch(url, { ...init, signal: controller.signal });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    },
+    [apiFetch]
+  );
+
   const handleConnectQr = useCallback(async (deviceProfile: 'android' | 'ubuntu') => {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await apiFetch('/api/whatsapp/connect/qr', {
+      const res = await fetchWithTimeout('/api/whatsapp/connect/qr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ deviceProfile }),
@@ -1258,7 +1271,7 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         if (data?.code === 'SESSION_ALREADY_EXISTS') {
-          const reconRes = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+          const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
           const reconData = await reconRes.json().catch(() => ({}));
           if (reconRes.ok) {
             setServerOnline(true);
@@ -1273,20 +1286,25 @@ export default function App() {
         setServerOnline(true);
         setWhatsappState(data as WhatsAppStateSnapshot);
       }
-    } catch {
-      setServerOnline(false);
-      setWhatsappActionError('Network error while contacting WhatsApp bot server.');
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      if (!isTimeout) setServerOnline(false);
+      setWhatsappActionError(
+        isTimeout
+          ? 'QR request timed out. Please try again in a few seconds.'
+          : 'Network error while contacting WhatsApp bot server.'
+      );
     } finally {
       setWhatsappBusy(false);
     }
-  }, []);
+  }, [fetchWithTimeout]);
 
   const handleConnectPairing = useCallback(
     async (deviceProfile: 'android' | 'ubuntu') => {
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
-        const res = await apiFetch('/api/whatsapp/connect/pairing', {
+        const res = await fetchWithTimeout('/api/whatsapp/connect/pairing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ deviceProfile }),
@@ -1294,7 +1312,7 @@ export default function App() {
         const data = await res.json();
         if (!res.ok) {
           if (data?.code === 'SESSION_ALREADY_EXISTS') {
-            const reconRes = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+            const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
             const reconData = await reconRes.json().catch(() => ({}));
             if (reconRes.ok) {
               setServerOnline(true);
@@ -1309,14 +1327,19 @@ export default function App() {
           setServerOnline(true);
           setWhatsappState(data as WhatsAppStateSnapshot);
         }
-      } catch {
-        setServerOnline(false);
-        setWhatsappActionError('Network error while requesting pairing code.');
+      } catch (err) {
+        const isTimeout = err instanceof Error && err.name === 'AbortError';
+        if (!isTimeout) setServerOnline(false);
+        setWhatsappActionError(
+          isTimeout
+            ? 'Pairing code request timed out. Please check your connection and try again.'
+            : 'Network error while requesting pairing code.'
+        );
       } finally {
         setWhatsappBusy(false);
       }
     },
-    []
+    [fetchWithTimeout]
   );
 
   const handleReconnectWhatsApp = useCallback(async () => {
@@ -1331,7 +1354,7 @@ export default function App() {
         user?.uid &&
         browserVaultRecord.uid === user.uid
       ) {
-        const importRes = await apiFetch('/api/whatsapp/session-vault/import', {
+        const importRes = await fetchWithTimeout('/api/whatsapp/session-vault/import', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
@@ -1344,12 +1367,12 @@ export default function App() {
         }
       }
 
-      const res = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+      const res = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         // One fallback attempt via browser vault if reconnect reported missing session
         if (browserVaultRecord?.bundle && user?.uid && browserVaultRecord.uid === user.uid) {
-          const retryImport = await apiFetch('/api/whatsapp/session-vault/import', {
+          const retryImport = await fetchWithTimeout('/api/whatsapp/session-vault/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
@@ -1362,7 +1385,11 @@ export default function App() {
         }
         setWhatsappActionError(data.error || 'Failed to reconnect WhatsApp session.');
         // Refresh full snapshot in case session was removed on phone
-        const statusRes = await apiFetch('/api/whatsapp/status', { cache: 'no-store' });
+        const statusRes = await fetchWithTimeout(
+          '/api/whatsapp/status',
+          { cache: 'no-store' },
+          15_000
+        );
         if (statusRes.ok) {
           setServerOnline(true);
           setWhatsappState((await statusRes.json()) as WhatsAppStateSnapshot);
@@ -1371,10 +1398,13 @@ export default function App() {
         setServerOnline(true);
         setWhatsappState(data as WhatsAppStateSnapshot);
       }
-    } catch {
-      setServerOnline(false);
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      if (!isTimeout) setServerOnline(false);
       setWhatsappActionError(
-        'Server is currently down. Your session is saved — tap Reconnect once it wakes up.'
+        isTimeout
+          ? 'Reconnect timed out while waiting for the server. Tap Reconnect again shortly.'
+          : 'Server is currently down. Your session is saved — tap Reconnect once it wakes up.'
       );
     } finally {
       setWhatsappBusy(false);

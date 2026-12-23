@@ -115,6 +115,15 @@ export class MultiCustomerSessionManager {
   private readonly workers = new Map<string, WorkerEntry>();
   private readonly spawnMutexes = new Map<string, Promise<unknown>>();
   private readonly reconnectionQueue = new ReconnectionQueue();
+  private readonly distributedLeasesEnabled: boolean;
+  private readonly lastSpawnRestoreByUid = new Map<
+    string,
+    {
+      outcome: 'restored' | 'revoked' | 'skipped' | 'none';
+      reason?: string | null;
+      error?: { status: number; code: string; message: string } | null;
+    }
+  >();
   private leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private shuttingDown = false;
@@ -122,6 +131,26 @@ export class MultiCustomerSessionManager {
   private lastStorageCapAtMs = 0;
   private lastStorageCapMessage = '';
   private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
+  private static readonly METADATA_TIMEOUT_MS = 6_000;
+  private static readonly RESTORE_TIMEOUT_MS = 15_000;
+  private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 2 * 60_000;
+
+  private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new WorkerManagerError(504, 'TIMEOUT', `${label} timed out after ${Math.round(ms / 1000)}s.`));
+          }, ms);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
 
   private isStorageCapCoolingDown(): boolean {
     return Date.now() < this.storageCapCooldownUntilMs;
@@ -162,6 +191,7 @@ export class MultiCustomerSessionManager {
 
     const enableLeaseRenewal =
       Boolean(options.leaseRenewIntervalMs) || process.env.ENABLE_DISTRIBUTED_LEASES === 'true';
+    this.distributedLeasesEnabled = enableLeaseRenewal;
     this.startBackgroundMaintenance(enableLeaseRenewal);
   }
 
@@ -272,10 +302,18 @@ export class MultiCustomerSessionManager {
   private async tryRestoreFromR2(
     uid: string,
     authDir: string
-  ): Promise<{ outcome: 'restored' | 'revoked' | 'skipped' | 'none'; reason?: string | null }> {
+  ): Promise<{
+    outcome: 'restored' | 'revoked' | 'skipped' | 'none';
+    reason?: string | null;
+    error?: { status: number; code: string; message: string } | null;
+  }> {
     if (!this.sessionBackups) return { outcome: 'skipped' };
 
-    const meta = await this.sessionBackups.getSessionMetadata(uid).catch((err) => {
+    const meta = await this.withTimeout(
+      this.sessionBackups.getSessionMetadata(uid),
+      MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
+      'Reading session metadata'
+    ).catch((err) => {
       console.warn('[session-manager] failed to read session metadata before restore:', {
         uid,
         error: err instanceof Error ? err.message : String(err),
@@ -292,27 +330,59 @@ export class MultiCustomerSessionManager {
     }
 
     if (await this.hasLocalCreds(authDir)) return { outcome: 'skipped' };
+    const providerConfigured =
+      typeof this.sessionBackups.isProviderConfigured === 'function'
+        ? this.sessionBackups.isProviderConfigured()
+        : this.sessionBackups.getProviderKind() === 'mock';
+    if (!providerConfigured) {
+      console.warn('[session-manager] skipping cloud session restore because R2/B2 storage is not configured.');
+      return {
+        outcome: 'skipped',
+        reason: 'STORAGE_NOT_CONFIGURED',
+        error: {
+          status: 503,
+          code: 'STORAGE_NOT_CONFIGURED',
+          message: 'Cloud backup storage (B2/R2) is not configured on the server. Restore cannot run until storage credentials are set.',
+        },
+      };
+    }
     if (!isEncryptionConfigured() && this.sessionBackups.getProviderKind() !== 'mock') {
       console.warn('[session-manager] skipping cloud session restore because SESSION_ENCRYPTION_KEY is not configured.');
-      return { outcome: 'skipped' };
-    }
-    if (!this.isCloudBackupReady()) {
-      console.warn('[session-manager] skipping cloud session restore because R2/B2 storage is not configured.');
-      return { outcome: 'skipped' };
+      return {
+        outcome: 'skipped',
+        reason: 'MISSING_ENCRYPTION_KEY',
+        error: {
+          status: 503,
+          code: 'MISSING_ENCRYPTION_KEY',
+          message: 'SESSION_ENCRYPTION_KEY is missing on the server. Restore cannot decrypt your saved session until it is set.',
+        },
+      };
     }
     if (this.isStorageCapCoolingDown()) {
-      return { outcome: 'skipped', reason: 'STORAGE_CAP_EXCEEDED' };
+      return {
+        outcome: 'skipped',
+        reason: 'STORAGE_CAP_EXCEEDED',
+        error: {
+          status: 503,
+          code: 'AccessDenied',
+          message: this.lastStorageCapMessage || 'Cloud storage cap exceeded; restores are temporarily paused.',
+        },
+      };
     }
 
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const result = await this.sessionBackups.restoreSessionToDir({
-          actorUid: uid,
-          targetUid: uid,
-          sessionId: 'primary',
-          targetDir: authDir,
-          forceTakeover: true,
-        });
+        const result = await this.withTimeout(
+          this.sessionBackups.restoreSessionToDir({
+            actorUid: uid,
+            targetUid: uid,
+            sessionId: 'primary',
+            targetDir: authDir,
+            forceTakeover: true,
+          }),
+          MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+          'Restoring saved session'
+        );
         if (result.restored) {
           if (meta?.sessionRevoked) {
             void this.sessionBackups.clearSessionRevoked(uid).catch(() => undefined);
@@ -342,12 +412,24 @@ export class MultiCustomerSessionManager {
         });
         return { outcome: 'none', reason: result.reason ?? 'NO_BACKUP_FOUND' };
       } catch (err) {
+        const errObj = err as { statusCode?: number; status?: number; code?: string; name?: string; message?: string };
+        const status =
+          typeof errObj?.statusCode === 'number'
+            ? errObj.statusCode
+            : typeof errObj?.status === 'number'
+              ? errObj.status
+              : 503;
         const msg = err instanceof Error ? err.message : String(err);
         const isQuota = isStorageQuotaOrAuthError(err);
         if (isQuota) {
           this.tripStorageCapCooldown(err);
         }
-        const errCode = (err as { code?: string })?.code || '';
+        const errCode =
+          typeof errObj?.code === 'string' && errObj.code.trim()
+            ? errObj.code.trim()
+            : typeof errObj?.name === 'string' && errObj.name.trim()
+              ? errObj.name.trim()
+              : 'RESTORE_FAILED';
         const isPermanent =
           isQuota ||
           errCode === 'DECRYPTION_FAILED' ||
@@ -364,7 +446,11 @@ export class MultiCustomerSessionManager {
         if (attempt === 1 && !isPermanent) {
           await new Promise((r) => setTimeout(r, 600));
         } else {
-          return { outcome: 'none', reason: msg };
+          return {
+            outcome: 'none',
+            reason: msg,
+            error: { status, code: errCode, message: msg },
+          };
         }
       }
     }
@@ -437,11 +523,15 @@ export class MultiCustomerSessionManager {
       const authDir = path.resolve(baseDir, 'auth');
       let leaseHeld = false;
 
-      if (this.sessionBackups) {
+      if (this.sessionBackups && this.distributedLeasesEnabled) {
         try {
-          await this.sessionBackups.acquireWorkerLease(safeUid, 'primary', Date.now(), {
-            forceTakeover: true,
-          });
+          await this.withTimeout(
+            this.sessionBackups.acquireWorkerLease(safeUid, 'primary', Date.now(), {
+              forceTakeover: true,
+            }),
+            MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
+            'Acquiring worker lease'
+          );
           leaseHeld = true;
         } catch (err) {
           const msg =
@@ -453,6 +543,7 @@ export class MultiCustomerSessionManager {
       try {
         await fs.mkdir(authDir, { recursive: true });
         const restoreOutcome = await this.tryRestoreFromR2(safeUid, authDir);
+        this.lastSpawnRestoreByUid.set(safeUid, restoreOutcome);
 
         const worker = this.workerFactory({ uid: safeUid, baseDir, authDir });
 
@@ -763,7 +854,11 @@ export class MultiCustomerSessionManager {
   > {
     const safeUid = assertValidUid(uid);
     const meta = this.sessionBackups
-      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      ? await this.withTimeout(
+          this.sessionBackups.getSessionMetadata(safeUid),
+          MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
+          'Checking session metadata'
+        ).catch(() => null)
       : null;
 
     if (isSessionEffectivelyRevoked(meta)) {
@@ -827,9 +922,11 @@ export class MultiCustomerSessionManager {
         this.sessionBackups &&
         typeof this.sessionBackups.listCustomerBackups === 'function'
       ) {
-        const objects = await this.sessionBackups
-          .listCustomerBackups({ actorUid: safeUid, targetUid: safeUid })
-          .catch(() => null);
+        const objects = await this.withTimeout(
+          this.sessionBackups.listCustomerBackups({ actorUid: safeUid, targetUid: safeUid }),
+          MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
+          'Checking MongoDB session backups'
+        ).catch(() => null);
         if (objects && objects.length === 0) {
           return { allowed: true, reason: 'no_session' };
         }
@@ -856,7 +953,11 @@ export class MultiCustomerSessionManager {
     const safeUid = assertValidUid(uid);
 
     const meta = this.sessionBackups
-      ? await this.sessionBackups.getSessionMetadata(safeUid).catch(() => null)
+      ? await this.withTimeout(
+          this.sessionBackups.getSessionMetadata(safeUid),
+          MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
+          'Checking session metadata'
+        ).catch(() => null)
       : null;
 
     if (isSessionEffectivelyRevoked(meta)) {
@@ -868,19 +969,27 @@ export class MultiCustomerSessionManager {
       throw new WorkerManagerError(409, 'SESSION_REVOKED', reason);
     }
 
+    const wasWorkerAlreadyLoaded = this.workers.has(safeUid);
     const worker = await this.getOrCreateWorker(safeUid);
+    const spawnRestore = !wasWorkerAlreadyLoaded ? this.lastSpawnRestoreByUid.get(safeUid) : undefined;
+    this.lastSpawnRestoreByUid.delete(safeUid);
     const authDir = worker.getAuthDir();
     let hasLocalReg = worker.hasLocalRegisteredCreds
       ? await worker.hasLocalRegisteredCreds()
       : await this.hasLocalRegisteredCredsFile(authDir);
-    let restoredFromCloud = false;
+    let restoredFromCloud = spawnRestore?.outcome === 'restored';
+    if (restoredFromCloud) {
+      hasLocalReg = true;
+    }
 
-    let restoreError: { status: number; code: string; message: string } | null = null;
-    let restoreReason: string | null = null;
+    let restoreError: { status: number; code: string; message: string } | null =
+      spawnRestore?.error ?? null;
+    let restoreReason: string | null = spawnRestore?.reason ?? null;
     const isBackupExpected = this.hasRecoverableMeta(meta);
 
-    // Always attempt R2/B2 restore when local credentials are missing/unregistered
-    if (!hasLocalReg && this.sessionBackups) {
+    // Always attempt R2/B2/MongoDB restore when local credentials are missing/unregistered.
+    // Reuse the outcome when getOrCreateWorker() literally just ran tryRestoreFromR2() so we never double-hammer storage.
+    if (!hasLocalReg && this.sessionBackups && wasWorkerAlreadyLoaded) {
       if (!this.isCloudBackupReady()) {
         const providerConfigured =
           typeof this.sessionBackups.isProviderConfigured === 'function'
@@ -907,13 +1016,17 @@ export class MultiCustomerSessionManager {
       } else {
         for (let attempt = 1; attempt <= 2; attempt += 1) {
           try {
-            const restored = await this.sessionBackups.restoreSessionToDir({
-              actorUid: safeUid,
-              targetUid: safeUid,
-              sessionId: 'primary',
-              targetDir: authDir,
-              forceTakeover: true,
-            });
+            const restored = await this.withTimeout(
+              this.sessionBackups.restoreSessionToDir({
+                actorUid: safeUid,
+                targetUid: safeUid,
+                sessionId: 'primary',
+                targetDir: authDir,
+                forceTakeover: true,
+              }),
+              MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+              'Restoring saved session'
+            );
             if (restored.restored) {
               restoredFromCloud = true;
               hasLocalReg = true;
@@ -1050,13 +1163,17 @@ export class MultiCustomerSessionManager {
       // If active creds failed and R2/B2 backup exists, force one restore attempt and retry
       if (this.sessionBackups && this.isCloudBackupReady()) {
         try {
-          const restored = await this.sessionBackups.restoreSessionToDir({
-            actorUid: safeUid,
-            targetUid: safeUid,
-            sessionId: 'primary',
-            targetDir: authDir,
-            forceTakeover: true,
-          });
+          const restored = await this.withTimeout(
+            this.sessionBackups.restoreSessionToDir({
+              actorUid: safeUid,
+              targetUid: safeUid,
+              sessionId: 'primary',
+              targetDir: authDir,
+              forceTakeover: true,
+            }),
+            MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+            'Retrying session restore'
+          );
           if (restored.restored) {
             if (meta?.sessionRevoked) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
@@ -1272,7 +1389,11 @@ export class MultiCustomerSessionManager {
         >();
 
         let firestoreMetaOk = true;
-        const allMeta = await this.sessionBackups.listAllSessionMetadata().catch(() => {
+        const allMeta = await this.withTimeout(
+          this.sessionBackups.listAllSessionMetadata(),
+          10_000,
+          'Listing session metadata'
+        ).catch(() => {
           firestoreMetaOk = false;
           return null;
         });
@@ -1306,7 +1427,11 @@ export class MultiCustomerSessionManager {
           !this.isStorageCapCoolingDown() &&
           typeof this.sessionBackups.listBackupUidsFromStorage === 'function'
         ) {
-          const storageUids = await this.sessionBackups.listBackupUidsFromStorage().catch(() => []);
+          const storageUids = await this.withTimeout(
+            this.sessionBackups.listBackupUidsFromStorage(),
+            10_000,
+            'Scanning backup storage'
+          ).catch(() => []);
           for (const uid of storageUids) {
             if (!nextRevoked.has(uid)) {
               nextDiscovered.add(uid);
@@ -1317,7 +1442,13 @@ export class MultiCustomerSessionManager {
         this.cachedDiscoveredUids = nextDiscovered;
         this.cachedRevokedUids = nextRevoked;
         this.cachedMetaByUid = nextMetaByUid;
-        this.lastDiscoveryAtMs = nowMs;
+        // If Firestore discovery failed and we still have no users, retry in 2 minutes instead of locking out for 30 minutes.
+        this.lastDiscoveryAtMs =
+          firestoreMetaOk || nextDiscovered.size > 0
+            ? nowMs
+            : nowMs -
+              (MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS -
+                MultiCustomerSessionManager.DISCOVERY_RETRY_COOLDOWN_MS);
       }
 
       const candidateUids = new Set<string>(this.cachedDiscoveredUids);
@@ -1448,7 +1579,7 @@ export class MultiCustomerSessionManager {
         }
       };
 
-      const BATCH_SIZE = 4;
+      const BATCH_SIZE = 6;
       for (let i = 0; i < queue.length; i += BATCH_SIZE) {
         if (this.shuttingDown) break;
         const batch = queue.slice(i, i + BATCH_SIZE);
@@ -1458,11 +1589,13 @@ export class MultiCustomerSessionManager {
       this.autoReconnectInFlight = false;
     }
 
-    if (checked > 0 || reconnected > 0) {
+    if (checked > 0 || reconnected > 0 || skipped > 0) {
       console.log('[session-manager] auto-reconnect sweep:', {
         checked,
         reconnected,
         skipped,
+        workers: this.workers.size,
+        maxConcurrentWorkers: this.maxConcurrentWorkers,
       });
     }
     return { checked, reconnected, skipped };

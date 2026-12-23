@@ -103,6 +103,41 @@ import {
 } from '../src/utils/vivParser.ts';
 
 installAndroidLoginHooks();
+
+let cachedWaVersion: { version: [number, number, number]; fetchedAtMs: number } | null = null;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60_000;
+
+async function withTimeLimit<T>(promise: Promise<T>, ms: number, fallback?: T): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T | undefined>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function getCachedLatestWaVersion(): Promise<[number, number, number] | undefined> {
+  const now = Date.now();
+  if (cachedWaVersion && now - cachedWaVersion.fetchedAtMs < WA_VERSION_CACHE_TTL_MS) {
+    return cachedWaVersion.version;
+  }
+  try {
+    const latest = await withTimeLimit(fetchLatestBaileysVersion(), 3_500);
+    if (latest?.version) {
+      cachedWaVersion = { version: latest.version, fetchedAtMs: now };
+      return latest.version;
+    }
+  } catch {
+    // Fall through to cached or default version
+  }
+  return cachedWaVersion?.version;
+}
 import {
   type AutoReactConfig,
   type AutoReactLogEntry,
@@ -3152,7 +3187,7 @@ export class BaileysManager {
         current.ev.removeAllListeners('groups.upsert');
         current.ev.removeAllListeners('groups.update');
         current.ev.removeAllListeners('group-participants.update');
-        await current.end(undefined);
+        await withTimeLimit(Promise.resolve(current.end(undefined)), 2_500);
       } catch {
         // Ignore socket teardown errors
       }
@@ -3271,14 +3306,14 @@ export class BaileysManager {
     this.removedFromPhone = false;
     if (this.sock && this.status === 'connected') {
       try {
-        await this.sock.logout('Switching WhatsApp link mode');
+        await withTimeLimit(this.sock.logout('Switching WhatsApp link mode'), 3_000);
       } catch {
         // Continue teardown if logout times out
       }
     }
-    await this.backupCurrentSession();
-    await this.teardownSocket();
-    await this.wipeAuthDir();
+    await withTimeLimit(this.backupCurrentSession(), 4_000);
+    await withTimeLimit(this.teardownSocket(), 3_500);
+    await withTimeLimit(this.wipeAuthDir(), 3_000);
     this.connectedUser = null;
     await this.saveDeviceProfile(deviceProfile === 'android' ? 'android' : 'ubuntu');
 
@@ -3868,15 +3903,8 @@ export class BaileysManager {
     this.authKeys = state.keys;
     this.hasSavedSession = Boolean(state.creds?.registered);
 
-    let version: [number, number, number] | undefined;
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      version = latest.version;
-      this.currentWaVersion = version ? version.join('.') : null;
-    } catch {
-      version = undefined;
-      this.currentWaVersion = null;
-    }
+    const version = await getCachedLatestWaVersion();
+    this.currentWaVersion = version ? version.join('.') : null;
 
     const sock = makeWASocket({
       ...(version ? { version } : {}),

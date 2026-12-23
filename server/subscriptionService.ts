@@ -1987,78 +1987,134 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   return { revokedCodes, previousPlan };
 }
 
-export async function getAdminOverview() {
-  const db = requireDb();
-  const [paymentsSnap, subsSnap, licensesSnap, auditSnap] = await Promise.all([
-    db.collection('paymentSubmissions').orderBy('createdAt', 'desc').limit(100).get().catch(async () =>
-      db.collection('paymentSubmissions').limit(100).get()
-    ),
-    db.collection('subscriptions').limit(200).get(),
-    db.collection('licenseCodes').limit(200).get(),
-    db.collection('paymentAuditLogs').orderBy('createdAt', 'desc').limit(50).get().catch(async () =>
-      db.collection('paymentAuditLogs').limit(50).get()
-    ),
-  ]);
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 60_000;
+let adminOverviewCache: {
+  data: {
+    counts: {
+      pendingPayments: number;
+      activeSubscriptions: number;
+      expiredSubscriptions: number;
+      unusedLicenses: number;
+    };
+    payments: PaymentSubmission[];
+    licenses: LicenseCodeRecord[];
+    auditLogs: PaymentAuditEntry[];
+  };
+  cachedAtMs: number;
+} | null = null;
+let adminOverviewInFlight: Promise<{
+  counts: {
+    pendingPayments: number;
+    activeSubscriptions: number;
+    expiredSubscriptions: number;
+    unusedLicenses: number;
+  };
+  payments: PaymentSubmission[];
+  licenses: LicenseCodeRecord[];
+  auditLogs: PaymentAuditEntry[];
+}> | null = null;
 
-  const payments = paymentsSnap.docs
-    .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
-    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+export function invalidateAdminOverviewCache(): void {
+  adminOverviewCache = null;
+}
 
-  const subCounts = { active: 0, pending_payment: 0, expired: 0, suspended: 0 };
-  for (const d of subsSnap.docs) {
-    const s = String(d.data()?.status || 'none');
-    if (s in subCounts) subCounts[s as keyof typeof subCounts] += 1;
+export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
+  const nowMs = Date.now();
+  if (
+    !options?.forceRefresh &&
+    adminOverviewCache &&
+    nowMs - adminOverviewCache.cachedAtMs < ADMIN_OVERVIEW_CACHE_TTL_MS
+  ) {
+    return adminOverviewCache.data;
+  }
+  if (!options?.forceRefresh && adminOverviewInFlight) {
+    return adminOverviewInFlight;
   }
 
-  const licenses: LicenseCodeRecord[] = licensesSnap.docs
-    .map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: d.id,
-        maskedCode: typeof data.maskedCode === 'string' ? data.maskedCode : 'PHM-****-****-****',
-        planId: typeof data.planId === 'string' ? data.planId : '',
-        planName: typeof data.planName === 'string' ? data.planName : '',
-        durationDays: typeof data.durationDays === 'number' ? data.durationDays : 30,
-        isLifetime: Boolean(data.isLifetime || data.planId === LIFETIME_PLAN_ID),
-        status: (data.status === 'redeemed' || data.status === 'revoked'
-          ? data.status
-          : 'unused') as LicenseCodeRecord['status'],
-        createdBy: typeof data.createdBy === 'string' ? data.createdBy : null,
-        createdAt: toIso(data.createdAt),
-        redeemedBy: typeof data.redeemedBy === 'string' ? data.redeemedBy : null,
-        redeemedAt: toIso(data.redeemedAt),
-        revokedBy: typeof data.revokedBy === 'string' ? data.revokedBy : null,
-        revokedAt: toIso(data.revokedAt),
-      };
-    })
-    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+  const run = (async () => {
+    const db = requireDb();
+    const [paymentsSnap, subsSnap, licensesSnap, auditSnap] = await Promise.all([
+      db.collection('paymentSubmissions').orderBy('createdAt', 'desc').limit(100).get().catch(async () =>
+        db.collection('paymentSubmissions').limit(100).get()
+      ),
+      db.collection('subscriptions').limit(200).get(),
+      db.collection('licenseCodes').limit(200).get(),
+      db.collection('paymentAuditLogs').orderBy('createdAt', 'desc').limit(50).get().catch(async () =>
+        db.collection('paymentAuditLogs').limit(50).get()
+      ),
+    ]);
 
-  const auditLogs: PaymentAuditEntry[] = auditSnap.docs
-    .map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        id: d.id,
-        action: (typeof data.action === 'string' ? data.action : 'submitted') as PaymentAuditEntry['action'],
-        uid: typeof data.uid === 'string' ? data.uid : null,
-        actorUid: typeof data.actorUid === 'string' ? data.actorUid : null,
-        paymentId: typeof data.paymentId === 'string' ? data.paymentId : null,
-        note: typeof data.note === 'string' ? data.note : null,
-        createdAt: toIso(data.createdAt),
-      };
-    })
-    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+    const payments = paymentsSnap.docs
+      .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
 
-  return {
-    counts: {
-      pendingPayments: payments.filter((p) => p.status === 'pending').length,
-      activeSubscriptions: subCounts.active,
-      expiredSubscriptions: subCounts.expired,
-      unusedLicenses: licenses.filter((l) => l.status === 'unused').length,
-    },
-    payments,
-    licenses,
-    auditLogs,
-  };
+    const subCounts = { active: 0, pending_payment: 0, expired: 0, suspended: 0 };
+    for (const d of subsSnap.docs) {
+      const s = String(d.data()?.status || 'none');
+      if (s in subCounts) subCounts[s as keyof typeof subCounts] += 1;
+    }
+
+    const licenses: LicenseCodeRecord[] = licensesSnap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          maskedCode: typeof data.maskedCode === 'string' ? data.maskedCode : 'PHM-****-****-****',
+          planId: typeof data.planId === 'string' ? data.planId : '',
+          planName: typeof data.planName === 'string' ? data.planName : '',
+          durationDays: typeof data.durationDays === 'number' ? data.durationDays : 30,
+          isLifetime: Boolean(data.isLifetime || data.planId === LIFETIME_PLAN_ID),
+          status: (data.status === 'redeemed' || data.status === 'revoked'
+            ? data.status
+            : 'unused') as LicenseCodeRecord['status'],
+          createdBy: typeof data.createdBy === 'string' ? data.createdBy : null,
+          createdAt: toIso(data.createdAt),
+          redeemedBy: typeof data.redeemedBy === 'string' ? data.redeemedBy : null,
+          redeemedAt: toIso(data.redeemedAt),
+          revokedBy: typeof data.revokedBy === 'string' ? data.revokedBy : null,
+          revokedAt: toIso(data.revokedAt),
+        };
+      })
+      .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+    const auditLogs: PaymentAuditEntry[] = auditSnap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          action: (typeof data.action === 'string' ? data.action : 'submitted') as PaymentAuditEntry['action'],
+          uid: typeof data.uid === 'string' ? data.uid : null,
+          actorUid: typeof data.actorUid === 'string' ? data.actorUid : null,
+          paymentId: typeof data.paymentId === 'string' ? data.paymentId : null,
+          note: typeof data.note === 'string' ? data.note : null,
+          createdAt: toIso(data.createdAt),
+        };
+      })
+      .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+    const result = {
+      counts: {
+        pendingPayments: payments.filter((p) => p.status === 'pending').length,
+        activeSubscriptions: subCounts.active,
+        expiredSubscriptions: subCounts.expired,
+        unusedLicenses: licenses.filter((l) => l.status === 'unused').length,
+      },
+      payments,
+      licenses,
+      auditLogs,
+    };
+    adminOverviewCache = { data: result, cachedAtMs: Date.now() };
+    return result;
+  })();
+
+  adminOverviewInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (adminOverviewInFlight === run) {
+      adminOverviewInFlight = null;
+    }
+  }
 }
 
 /**

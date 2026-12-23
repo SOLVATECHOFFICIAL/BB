@@ -880,7 +880,7 @@ export async function reinstateAccountByAdmin(params: {
   return { restoredStatus, reconnected };
 }
 
-export async function getAdminPaymentOrdersAndSuspensions(): Promise<{
+type AdminPaymentOrdersOverviewResult = {
   paymentOrders: PaymentOrder[];
   suspensionHistory: SuspensionHistoryEntry[];
   customers: Array<{
@@ -900,9 +900,33 @@ export async function getAdminPaymentOrdersAndSuspensions(): Promise<{
     sessionRevoked: boolean;
     createdAt: string | null;
   }>;
-}> {
-  const db = requireDb();
+};
+
+const ADMIN_ORDERS_CACHE_TTL_MS = 60_000;
+let adminOrdersCache: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number } | null = null;
+let adminOrdersInFlight: Promise<AdminPaymentOrdersOverviewResult> | null = null;
+
+export function invalidateAdminPaymentOrdersCache(): void {
+  adminOrdersCache = null;
+}
+
+export async function getAdminPaymentOrdersAndSuspensions(options?: {
+  forceRefresh?: boolean;
+}): Promise<AdminPaymentOrdersOverviewResult> {
   const nowMs = Date.now();
+  if (
+    !options?.forceRefresh &&
+    adminOrdersCache &&
+    nowMs - adminOrdersCache.cachedAtMs < ADMIN_ORDERS_CACHE_TTL_MS
+  ) {
+    return adminOrdersCache.data;
+  }
+  if (!options?.forceRefresh && adminOrdersInFlight) {
+    return adminOrdersInFlight;
+  }
+
+  const run = (async (): Promise<AdminPaymentOrdersOverviewResult> => {
+    const db = requireDb();
   const [ordersSnap, suspSnap, usersSnap, subsSnap, sessionsSnap] = await Promise.all([
     db
       .collection('paymentOrders')
@@ -988,7 +1012,19 @@ export async function getAdminPaymentOrdersAndSuspensions(): Promise<{
     };
   });
 
-  return { paymentOrders, suspensionHistory, customers };
+    const result = { paymentOrders, suspensionHistory, customers };
+    adminOrdersCache = { data: result, cachedAtMs: Date.now() };
+    return result;
+  })();
+
+  adminOrdersInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (adminOrdersInFlight === run) {
+      adminOrdersInFlight = null;
+    }
+  }
 }
 
 let paymentSweepQuotaCooldownUntilMs = 0;

@@ -41,6 +41,7 @@ import {
   getCustomerSubscriptionDashboard,
   getPlans,
   grantTimeToUserByAdmin,
+  invalidateAdminOverviewCache,
   invalidatePaidAccessCache,
   redeemLicenseCode,
   rejectPaymentByAdmin,
@@ -71,6 +72,7 @@ import {
   expireStalePaymentOrders,
   getAdminPaymentOrdersAndSuspensions,
   getCustomerPaymentOrders,
+  invalidateAdminPaymentOrdersCache,
   isAccountSuspended,
   reinstateAccountByAdmin,
   rejectPaymentOrderByAdmin,
@@ -1060,9 +1062,10 @@ async function bootstrap() {
     }
   });
 
-  app.get('/api/admin/overview', async (_req, res) => {
+  app.get('/api/admin/overview', async (req, res) => {
     try {
-      const overview = await getAdminOverview();
+      const forceRefresh = req.query?.force === '1';
+      const overview = await getAdminOverview({ forceRefresh });
       res.json(overview);
     } catch (err) {
       sendKnownError(res, err, 'Failed to load admin overview.', 'SUBSCRIPTION_ERROR');
@@ -1228,6 +1231,8 @@ async function bootstrap() {
         baileys: targetBaileys,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to approve payment.', 'SUBSCRIPTION_ERROR');
@@ -1242,15 +1247,17 @@ async function bootstrap() {
         paymentId: req.params.paymentId,
         note,
       });
+      invalidateAdminOverviewCache();
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reject payment.', 'SUBSCRIPTION_ERROR');
     }
   });
 
-  app.get('/api/admin/payment-orders', async (_req, res) => {
+  app.get('/api/admin/payment-orders', async (req, res) => {
     try {
-      const result = await getAdminPaymentOrdersAndSuspensions();
+      const forceRefresh = req.query?.force === '1';
+      const result = await getAdminPaymentOrdersAndSuspensions({ forceRefresh });
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to load OPay payment orders.', 'PAYMENT_ORDER_ERROR');
@@ -1266,6 +1273,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to approve OPay payment order.', 'PAYMENT_ORDER_ERROR');
@@ -1285,6 +1294,7 @@ async function bootstrap() {
         orderId: req.params.orderId,
         rejectionReason,
       });
+      invalidateAdminPaymentOrdersCache();
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reject OPay payment order.', 'PAYMENT_ORDER_ERROR');
@@ -1305,6 +1315,8 @@ async function bootstrap() {
         reason,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to suspend account.', 'SUSPENSION_ERROR');
@@ -1320,6 +1332,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to reinstate account.', 'REINSTATE_ERROR');
@@ -1335,10 +1349,11 @@ async function bootstrap() {
     }
   });
 
-  app.get('/api/admin/users', async (_req, res) => {
+  app.get('/api/admin/users', async (req, res) => {
     try {
+      const forceRefresh = req.query?.force === '1';
       const [data, workersOverview] = await Promise.all([
-        getAdminPaymentOrdersAndSuspensions(),
+        getAdminPaymentOrdersAndSuspensions({ forceRefresh }),
         Promise.resolve(sessionManager.getAdminWorkersOverview()),
       ]);
       const verifiedMap = await getEmailVerifiedByUidMap(data.customers.map((c) => c.uid));
@@ -1467,6 +1482,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to add time to user account.', 'ADD_TIME_ERROR');
@@ -1484,6 +1501,7 @@ async function bootstrap() {
         rawPhone,
         countryDialCode,
       });
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to update customer phone number.', 'PHONE_UPDATE_ERROR');
@@ -1499,6 +1517,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to remove customer licences.', 'LICENSE_REVOKE_ERROR');
@@ -1520,6 +1540,8 @@ async function bootstrap() {
         targetUid: req.params.uid,
       });
       invalidatePaidAccessCache(req.params.uid);
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to delete customer account.', 'DELETE_USER_ERROR');
@@ -1802,7 +1824,13 @@ async function bootstrap() {
         return;
       }
 
-      const permanent = await getCustomerPermanentPhone(req.authUser!.uid);
+      const permanent = await Promise.race([
+        getCustomerPermanentPhone(req.authUser!.uid),
+        new Promise<never>((_, reject) => {
+          const t = setTimeout(() => reject(new Error('Account phone verification timed out. Please retry shortly.')), 6_000);
+          if (typeof t.unref === 'function') t.unref();
+        }),
+      ]);
       if (!permanent.adminConfigured) {
         res.status(503).json({
           code: 'ADMIN_NOT_CONFIGURED',

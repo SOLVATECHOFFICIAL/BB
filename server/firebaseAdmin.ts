@@ -1052,6 +1052,22 @@ export async function syncAndGetServerProfile(
  * Fetches a customer's permanent, immutable registered phone number strictly from
  * the trusted Firestore users/{uid} record.
  */
+const PERMANENT_PHONE_CACHE_TTL_MS = 5 * 60_000;
+const permanentPhoneCache = new Map<
+  string,
+  {
+    adminConfigured: boolean;
+    phoneNumber: string | null;
+    phoneNumberNormalized: string | null;
+    expiresAtMs: number;
+  }
+>();
+
+export function invalidateCustomerPermanentPhoneCache(uid?: string): void {
+  if (uid) permanentPhoneCache.delete(uid);
+  else permanentPhoneCache.clear();
+}
+
 export async function getCustomerPermanentPhone(uid: string): Promise<{
   adminConfigured: boolean;
   phoneNumber: string | null;
@@ -1065,28 +1081,42 @@ export async function getCustomerPermanentPhone(uid: string): Promise<{
       phoneNumberNormalized: null,
     };
   }
-  const snap = await adminDb.collection('users').doc(uid).get();
-  if (!snap.exists) {
+  const now = Date.now();
+  const cached = permanentPhoneCache.get(uid);
+  if (cached && cached.expiresAtMs > now) {
     return {
-      adminConfigured: true,
-      phoneNumber: null,
-      phoneNumberNormalized: null,
+      adminConfigured: cached.adminConfigured,
+      phoneNumber: cached.phoneNumber,
+      phoneNumberNormalized: cached.phoneNumberNormalized,
     };
   }
-  const data = snap.data() as Record<string, unknown>;
-  const phoneNumber =
-    typeof data.phoneNumber === 'string' && data.phoneNumber.trim()
-      ? data.phoneNumber.trim()
-      : null;
-  const phoneNumberNormalized =
-    typeof data.phoneNumberNormalized === 'string' && data.phoneNumberNormalized.trim()
-      ? data.phoneNumberNormalized.trim()
-      : null;
-  return {
-    adminConfigured: true,
-    phoneNumber,
-    phoneNumberNormalized,
-  };
+  const snap = await adminDb.collection('users').doc(uid).get();
+  const payload = !snap.exists
+    ? {
+        adminConfigured: true,
+        phoneNumber: null,
+        phoneNumberNormalized: null,
+      }
+    : (() => {
+        const data = snap.data() as Record<string, unknown>;
+        return {
+          adminConfigured: true,
+          phoneNumber:
+            typeof data.phoneNumber === 'string' && data.phoneNumber.trim()
+              ? data.phoneNumber.trim()
+              : null,
+          phoneNumberNormalized:
+            typeof data.phoneNumberNormalized === 'string' && data.phoneNumberNormalized.trim()
+              ? data.phoneNumberNormalized.trim()
+              : null,
+        };
+      })();
+  if (permanentPhoneCache.size >= 1000) {
+    const firstKey = permanentPhoneCache.keys().next().value;
+    if (firstKey !== undefined) permanentPhoneCache.delete(firstKey);
+  }
+  permanentPhoneCache.set(uid, { ...payload, expiresAtMs: now + PERMANENT_PHONE_CACHE_TTL_MS });
+  return payload;
 }
 
 /**
@@ -1220,6 +1250,8 @@ export async function changeCustomerPhoneByAdmin(params: {
     note: `Admin changed phone from ${result.oldPhone || 'none'} to ${nextE164}.`,
     createdAt: FieldValue.serverTimestamp(),
   });
+
+  invalidateCustomerPermanentPhoneCache(cleanUid);
 
   return {
     uid: cleanUid,
