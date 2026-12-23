@@ -852,7 +852,7 @@ export function AutomationTabView({
       <div
         className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
           section !== 'autoreply'
-            ? 'sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06]'
+            ? 'sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06]'
             : ''
         }`}
       >
@@ -906,7 +906,7 @@ export function AutomationTabView({
                 type="button"
                 data-testid={`automation-subtab-${item.id}`}
                 onClick={() => setSubTab(item.id)}
-                className={`min-h-[34px] px-3 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
+                className={`min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg transition-colors truncate tabular-nums ${
                   subTab === item.id
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-200'
@@ -2378,8 +2378,8 @@ export function AutomationTabView({
       {subTab === 'autoreply' && (
         <div className="space-y-3.5">
           {/* Pinned Sticky Master Bar (Switch + Add Rule + Gray/Green Save + Revert) */}
-          <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors px-3 sm:px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0">
               <div className="flex items-center gap-2 min-w-0">
                 <MessageSquareReply
                   className="w-4 h-4 text-[#A78BFA] shrink-0"
@@ -2397,13 +2397,13 @@ export function AutomationTabView({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 max-w-full min-w-0">
                 <button
                   type="button"
                   data-testid="autoreply-info-toggle"
                   onClick={() => setShowInfo((v) => !v)}
                   aria-expanded={showInfo}
-                  className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                  className={`min-h-[34px] inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
                     showInfo
                       ? 'bg-[#8B5CF6]/15 text-[#C4B5FD] border-[#8B5CF6]/35'
                       : 'bg-[#181824] text-zinc-300 border-white/[0.12] hover:text-zinc-100'
@@ -2415,7 +2415,7 @@ export function AutomationTabView({
                 <button
                   type="button"
                   onClick={openNewRuleForm}
-                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] whitespace-nowrap"
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] whitespace-nowrap"
                 >
                   <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                   Rule
@@ -2432,7 +2432,7 @@ export function AutomationTabView({
                           ? 'Toggle between your 2 latest saved HUD versions'
                           : 'No previous saved version yet'
                       }
-                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-40 text-zinc-200 border border-white/[0.12] whitespace-nowrap"
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-40 text-zinc-200 border border-white/[0.12] whitespace-nowrap"
                     >
                       <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
                       {hudReverting
@@ -2786,7 +2786,7 @@ export function AutomationTabView({
               {/* Similarity Percent Control (shown only for Similar mode) */}
               {matchMode === 'similar' && (
                 <div className="rounded-lg bg-[#0E0E15] border border-white/[0.08] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2.5 flex-1 min-w-[180px]">
+                  <div className="flex items-center gap-2.5 flex-1 min-w-0 basis-40">
                     <span className="text-[11px] font-mono text-[#A78BFA] tabular-nums whitespace-nowrap">
                       Match ≥ {similarityPercent}%
                     </span>

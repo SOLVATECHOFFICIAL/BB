@@ -419,7 +419,7 @@ export function GroupsTabView({
   return (
     <div className="space-y-4 phantom-view-enter">
       {/* Sticky Header + Search + Sort + Filter Toolbar */}
-      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2.5 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
+      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2.5 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
@@ -450,7 +450,7 @@ export function GroupsTabView({
 
         {/* Search + Sort + Filter Toolbar */}
         <section className="space-y-2">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-col min-[380px]:flex-row items-stretch min-[380px]:items-center gap-2 min-w-0">
             <div className="relative flex-1 min-w-0">
               <Search
                 className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -475,7 +475,7 @@ export function GroupsTabView({
                 value={groupSort}
                 onChange={(e) => setGroupSort(e.target.value as GroupSort)}
                 aria-label="Sort groups"
-                className="min-h-[40px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-200 focus:outline-none focus:border-[#8B5CF6] appearance-none"
+                className="w-full min-[380px]:w-auto min-h-[40px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-200 focus:outline-none focus:border-[#8B5CF6] appearance-none"
               >
                 <option value="smart">Smart</option>
                 <option value="admin">Admin First</option>
@@ -486,7 +486,7 @@ export function GroupsTabView({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+          <div className="flex items-center gap-1.5 max-w-full overflow-x-auto pb-0.5">
             {(
               [
                 { id: 'all', label: `All Groups (${groups.length})` },

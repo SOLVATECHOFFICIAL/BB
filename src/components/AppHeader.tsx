@@ -151,7 +151,7 @@ export function AppHeader({
 
   return (
     <header className="sticky top-0 z-30 h-14 lg:h-16 bg-[#0D0D14]/95 backdrop-blur-md border-b border-zinc-800/80 pt-safe">
-      <div className="w-full max-w-[1600px] mx-auto h-full px-3.5 sm:px-6 lg:px-8 xl:px-10 flex items-center justify-between gap-4">
+      <div className="w-full max-w-[1600px] mx-auto h-full px-3 sm:px-6 lg:px-8 xl:px-10 flex items-center justify-between gap-2 sm:gap-4 min-w-0">
         {/* Mobile/Tablet Brand + Desktop Contextual Title */}
         <div className="flex items-center gap-3 min-w-0">
           <button
@@ -227,7 +227,7 @@ export function AppHeader({
               role="dialog"
               aria-label="Account profile"
               data-testid="profile-menu-popover"
-              className="absolute right-0 mt-2 w-[290px] sm:w-[316px] rounded-2xl phantom-panel-accent p-4 space-y-3.5 z-50 phantom-view-enter"
+              className="absolute right-0 mt-2 w-[min(316px,calc(100vw-1.5rem))] max-w-[calc(100vw-1.5rem)] rounded-2xl phantom-panel-accent p-3.5 sm:p-4 space-y-3.5 z-50 phantom-view-enter"
             >
               {/* Authenticated Customer Identity */}
               <div className="flex items-start gap-3 pb-3.5 border-b border-zinc-800">
@@ -275,12 +275,14 @@ export function AppHeader({
 
               {/* Current Licence / Trial & Remaining Time */}
               <div className="rounded-xl bg-[#151324] border border-[#8B5CF6]/30 px-3.5 py-3 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                    <CalendarClock className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
-                    {isAdmin
-                      ? 'Admin Unlimited'
-                      : subscription?.planName || 'No active plan'}
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                  <span className="text-[11px] text-zinc-400 flex items-center gap-1.5 min-w-0">
+                    <CalendarClock className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                    <span className="truncate">
+                      {isAdmin
+                        ? 'Admin Unlimited'
+                        : subscription?.planName || 'No active plan'}
+                    </span>
                   </span>
                   <span
                     className={`text-[11px] font-semibold shrink-0 ${

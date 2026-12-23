@@ -2891,7 +2891,7 @@ export default function App() {
   return (
     <div
       data-testid="app-shell"
-      className="relative min-h-screen flex bg-[#0A0A0F] text-zinc-100"
+      className="relative w-full max-w-full min-h-screen flex overflow-x-clip bg-[#0A0A0F] text-zinc-100"
     >
       <SeasonalOverlay enabled={season.enabled} config={season.activeUpdate} />
       {/* Desktop Navigation Sidebar */}
@@ -2924,7 +2924,7 @@ export default function App() {
           onNavigateTab={handleNavigateTab}
         />
 
-        <main className="flex-1 w-full max-w-[1600px] mx-auto px-3.5 sm:px-6 lg:px-8 xl:px-10 pt-4 sm:pt-6 pb-24 lg:pb-10">
+        <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-6 pb-24 lg:pb-10 overflow-x-clip">
           {!emailVerified && <VerifyEmailBanner variant="banner" />}
           <AiHelpBanner />
 
@@ -3050,7 +3050,7 @@ export default function App() {
             >
               <div className="flex items-start gap-3 text-xs sm:text-sm text-rose-100 min-w-0">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-                <div className="space-y-0.5">
+                <div className="space-y-0.5 min-w-0 flex-1 break-words">
                   <p className="font-bold text-rose-200">Account Suspended</p>
                   <p className="text-rose-100/90 leading-relaxed">
                     {effectiveSuspensionReason}
@@ -3085,7 +3085,7 @@ export default function App() {
                 role="status"
                 className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-100"
               >
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1 break-words">
                   <p className="font-semibold text-white">{importantNotif.title}</p>
                   <p className="text-zinc-300 mt-0.5">{importantNotif.message}</p>
                 </div>
@@ -3124,9 +3124,9 @@ export default function App() {
                 data-testid="global-trial-banner"
                 className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
               >
-                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 min-w-0">
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 min-w-0 flex-1">
                   <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <span className="truncate">
+                  <span className="break-words min-w-0">
                     Free trial active ·{' '}
                     <span className="font-mono font-semibold text-[#C4B5FD] tabular-nums">
                       {formatCountdownMMSS(

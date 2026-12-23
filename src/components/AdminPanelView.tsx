@@ -1547,7 +1547,7 @@ export function AdminPanelView({
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="admin-panel-view">
       {/* Header */}
-      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-start gap-3 min-w-0">
           <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
             <ShieldCheck className="w-5 h-5 text-[#A78BFA]" aria-hidden="true" />
@@ -1559,7 +1559,7 @@ export function AdminPanelView({
               </h1>
               <PageRefChip tab="admin" refTag="admin_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
             </div>
-            <p className="text-xs text-zinc-400 mt-0.5 truncate">
+            <p className="text-xs text-zinc-400 mt-0.5 leading-snug">
               Manage users, live bots, 5-minute orders, pricing plans, and private lifetime codes.
             </p>
           </div>
@@ -1628,10 +1628,10 @@ export function AdminPanelView({
         ].map((kpi) => (
           <div
             key={kpi.label}
-            className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4"
+            className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-3 sm:p-4 min-w-0"
           >
-            <p className="text-[11px] font-medium text-zinc-400">{kpi.label}</p>
-            <p className={`text-2xl font-bold mt-1 tabular-nums ${kpi.tone}`}>{kpi.value}</p>
+            <p className="text-[11px] font-medium text-zinc-400 truncate">{kpi.label}</p>
+            <p className={`text-xl sm:text-2xl font-bold mt-1 tabular-nums ${kpi.tone}`}>{kpi.value}</p>
           </div>
         ))}
       </div>
@@ -1673,8 +1673,8 @@ export function AdminPanelView({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                   <span className="text-zinc-400 font-medium">Reads vs Daily Free Limit</span>
                   <span className="font-mono text-zinc-100 tabular-nums">
                     {firestoreUsage.reads.toLocaleString()} / {readQuota.toLocaleString()} ({readPct}%)
@@ -1688,8 +1688,8 @@ export function AdminPanelView({
                 </div>
               </div>
 
-              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
+              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                   <span className="text-zinc-400 font-medium">Writes vs Safety Target</span>
                   <span className="font-mono text-zinc-100 tabular-nums">
                     {firestoreUsage.writes.toLocaleString()} / {writeQuota.toLocaleString()} ({writePct}%)

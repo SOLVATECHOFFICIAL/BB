@@ -686,7 +686,7 @@ export function SubscriptionTabView({
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="subscription-view">
       {/* Header Row */}
-      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
@@ -927,7 +927,7 @@ export function SubscriptionTabView({
                 type="button"
                 disabled={Boolean(creatingOrderPlanId) || status === 'suspended'}
                 onClick={() => void handleTapPlan(plan)}
-                className={`group text-left rounded-xl p-3.5 border transition-all disabled:opacity-60 ${
+                className={`group min-w-0 text-left rounded-xl p-3 sm:p-3.5 border transition-all disabled:opacity-60 ${
                   isActiveBox
                     ? 'bg-[#19142B] border-[#8B5CF6] ring-1 ring-[#8B5CF6]/50'
                     : 'bg-[#12121A] border-zinc-800/90 hover:border-[#8B5CF6]/60 hover:bg-[#171526]'
@@ -954,12 +954,12 @@ export function SubscriptionTabView({
                         -{pricing.discountPercent}%
                       </span>
                     </div>
-                    <p className="text-lg font-bold text-[#C4B5FD] tabular-nums leading-tight">
+                    <p className="text-base sm:text-lg font-bold text-[#C4B5FD] tabular-nums leading-tight break-words">
                       {finalPriceLabel}
                     </p>
                   </div>
                 ) : (
-                  <p className="text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight">
+                  <p className="text-base sm:text-lg font-bold text-[#C4B5FD] tabular-nums mt-1.5 leading-tight break-words">
                     {isCreating ? 'Opening...' : finalPriceLabel}
                   </p>
                 )}

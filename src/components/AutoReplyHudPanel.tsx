@@ -206,8 +206,8 @@ export function AutoReplyHudPanel({
 
       {/* Active & Previous Code Display */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-        <div className="rounded-xl bg-[#0D0D14] border border-white/[0.07] p-3 flex items-center justify-between gap-2">
-          <div className="min-w-0">
+        <div className="rounded-xl bg-[#0D0D14] border border-white/[0.07] p-3 flex flex-wrap items-center justify-between gap-2 min-w-0">
+          <div className="min-w-0 flex-1">
             <p className="text-[10px] font-mono uppercase tracking-wider text-zinc-500">
               {hud?.activeSlot === 'previous' ? 'Active (Reverted Key)' : 'Your HUD Code'}
             </p>
@@ -287,8 +287,8 @@ export function AutoReplyHudPanel({
       )}
 
       {canUndoImport && (
-        <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2">
-          <span className="text-[11px] text-amber-200">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500/10 border border-amber-500/25 px-3 py-2">
+          <span className="text-[11px] text-amber-200 min-w-0 flex-1">
             Imported a HUD setup — want to go back?
           </span>
           <button
@@ -306,7 +306,7 @@ export function AutoReplyHudPanel({
       {preview && (
         <ModalPortal>
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-            <div className="w-full max-w-md rounded-2xl bg-[#12121A] border border-white/[0.12] shadow-2xl overflow-hidden">
+            <div className="w-full max-w-[min(28rem,calc(100vw-1.5rem))] rounded-2xl bg-[#12121A] border border-white/[0.12] shadow-2xl overflow-hidden">
               <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08]">
                 <div>
                   <h3 className="text-sm font-semibold text-zinc-100">
@@ -335,10 +335,10 @@ export function AutoReplyHudPanel({
                       key={`${rule.id}_${idx}`}
                       className="rounded-xl bg-[#0D0D14] border border-white/[0.07] px-3 py-2 space-y-0.5"
                     >
-                      <p className="text-xs font-medium text-zinc-100 truncate">
+                      <p className="text-xs font-medium text-zinc-100 break-words">
                         Trigger: <span className="text-[#C4B5FD]">{rule.trigger}</span>
                       </p>
-                      <p className="text-[11px] text-zinc-400 line-clamp-2">{rule.reply}</p>
+                      <p className="text-[11px] text-zinc-400 line-clamp-2 break-words">{rule.reply}</p>
                     </div>
                   ))
                 )}

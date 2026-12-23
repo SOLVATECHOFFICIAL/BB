@@ -35,10 +35,10 @@ export function BottomTabBar({
     <nav
       aria-label="Primary navigation"
       data-testid="bottom-tab-bar"
-      className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0D0D14]/96 backdrop-blur-md border-t border-zinc-800/85 pb-safe"
+      className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#0D0D14]/96 backdrop-blur-md border-t border-zinc-800/85 pb-safe overflow-x-clip"
     >
       <div
-        className={`max-w-xl mx-auto grid ${
+        className={`w-full max-w-xl mx-auto grid ${
           isAdmin ? 'grid-cols-7' : 'grid-cols-6'
         } h-16 px-0.5`}
       >
@@ -57,7 +57,7 @@ export function BottomTabBar({
               data-testid={`tab-${tab.id}`}
               aria-current={isActive ? 'page' : undefined}
               onClick={() => onChangeTab(tab.id)}
-              className={`relative flex flex-col items-center justify-center gap-1 min-h-[48px] px-0.5 transition-colors ${
+              className={`relative flex flex-col items-center justify-center gap-1 min-w-0 w-full overflow-hidden min-h-[48px] px-0.5 transition-colors ${
                 isActive ? 'text-[#A78BFA]' : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
@@ -93,9 +93,9 @@ export function BottomTabBar({
                 )}
               </span>
 
-              <span className="flex items-center gap-0.5 text-[10px] font-medium leading-none tracking-tight whitespace-nowrap">
-                <span className="sm:hidden">{tab.shortLabel}</span>
-                <span className="hidden sm:inline">{tab.label}</span>
+              <span className="flex items-center justify-center gap-0.5 max-w-full px-0.5 text-[9px] min-[390px]:text-[10px] font-medium leading-none tracking-tight">
+                <span className="sm:hidden truncate max-w-full">{tab.shortLabel}</span>
+                <span className="hidden sm:inline truncate max-w-full">{tab.label}</span>
                 {meta && (
                   <span
                     className={`hidden md:inline font-mono text-[10px] tabular-nums ${
@@ -116,7 +116,7 @@ export function BottomTabBar({
             data-testid="tab-company"
             aria-current={activeTab === 'company' ? 'page' : undefined}
             onClick={() => onChangeTab('company')}
-            className={`relative flex flex-col items-center justify-center gap-1 min-h-[48px] px-0.5 transition-colors ${
+            className={`relative flex flex-col items-center justify-center gap-1 min-w-0 w-full overflow-hidden min-h-[48px] px-0.5 transition-colors ${
               activeTab === 'company' ? 'text-[#A78BFA]' : 'text-zinc-400 hover:text-zinc-200'
             }`}
           >
@@ -142,8 +142,8 @@ export function BottomTabBar({
                 </span>
               )}
             </span>
-            <span className="flex items-center gap-0.5 text-[10px] font-medium leading-none tracking-tight whitespace-nowrap">
-              Company
+            <span className="flex items-center justify-center gap-0.5 max-w-full px-0.5 text-[9px] min-[390px]:text-[10px] font-medium leading-none tracking-tight">
+              <span className="truncate max-w-full">Company</span>
             </span>
           </button>
         )}

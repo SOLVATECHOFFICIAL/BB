@@ -187,8 +187,8 @@ export function DashboardView({
         </div>
 
         {/* Live Session Line */}
-        <div className="mt-6 pt-5 border-t border-zinc-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-xs min-w-0">
+        <div className="mt-6 pt-5 border-t border-zinc-800/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs min-w-0">
             {!serverOnline ? (
               <WifiOff className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
             ) : (

@@ -783,7 +783,7 @@ export function PhantomAiFloat({
                       )}px`,
                     }),
               }}
-              className="fixed z-40 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-[#151522]/95 hover:bg-[#1E1A33] border border-[#8B5CF6]/55 text-[11px] font-semibold text-zinc-100 shadow-[0_8px_24px_rgba(0,0,0,0.5)] transition-colors cursor-pointer whitespace-nowrap"
+              className="fixed z-40 inline-flex items-center gap-1.5 max-w-[calc(100vw-88px)] px-2.5 py-1.5 rounded-full bg-[#151522]/95 hover:bg-[#1E1A33] border border-[#8B5CF6]/55 text-[11px] font-semibold text-zinc-100 shadow-[0_8px_24px_rgba(0,0,0,0.5)] transition-colors cursor-pointer whitespace-nowrap"
             >
               {isOnLeftHalf && (
                 <ArrowLeft
@@ -791,7 +791,7 @@ export function PhantomAiFloat({
                   aria-hidden="true"
                 />
               )}
-              <span>Confused? Chat AI</span>
+              <span className="truncate">Confused? Chat AI</span>
               {!isOnLeftHalf && (
                 <ArrowRight
                   className="w-3.5 h-3.5 text-[#A78BFA] motion-safe:animate-pulse shrink-0"

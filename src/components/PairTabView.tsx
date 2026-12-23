@@ -221,7 +221,7 @@ export function PairTabView({
   return (
     <div className="max-w-[1520px] mx-auto space-y-6 phantom-view-enter">
       {/* Header */}
-      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-center justify-between gap-2.5">
+      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start sm:items-center justify-between gap-2.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-white">
@@ -507,10 +507,10 @@ export function PairTabView({
                 </div>
               )}
               {state.pairingCode && (
-                <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-4 flex items-center justify-between gap-3">
+                <div className="rounded-xl bg-[#0A0A0F] border border-[#8B5CF6]/45 p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
                   <span
                     data-testid="wa-pairing-code"
-                    className="font-mono text-2xl font-bold tracking-[0.18em] text-[#C4B5FD] tabular-nums"
+                    className="font-mono text-xl min-[380px]:text-2xl font-bold tracking-[0.12em] sm:tracking-[0.18em] text-[#C4B5FD] tabular-nums break-all"
                   >
                     {state.pairingCode}
                   </span>

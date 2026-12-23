@@ -98,8 +98,8 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
   })();
 
   return (
-    <div className="max-w-[920px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
-      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
+    <div className="max-w-[920px] w-full min-w-0 mx-auto py-1 sm:py-2 space-y-5">
+      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
         <div className="space-y-1 min-w-0">
           <button
             type="button"
@@ -299,7 +299,7 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
                   <p className="text-[14px] font-semibold text-zinc-100">
                     {result.owner.name || 'Hidden name'}
                   </p>
-                  <p className="text-[13px] font-mono text-[#C4B5FD]">
+                  <p className="text-[13px] font-mono text-[#C4B5FD] break-all">
                     {result.owner.phone || 'Phone number protected by WhatsApp'}
                   </p>
                 </div>
