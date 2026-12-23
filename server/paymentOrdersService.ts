@@ -985,11 +985,49 @@ type AdminPaymentOrdersOverviewResult = {
 };
 
 const ADMIN_ORDERS_CACHE_TTL_MS = 24 * 60 * 60_000;
+const ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS = 60_000;
 let adminOrdersCache: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number } | null = null;
+let adminOrdersDirtyAtMs = 0;
 let adminOrdersInFlight: Promise<AdminPaymentOrdersOverviewResult> | null = null;
 
-export function invalidateAdminPaymentOrdersCache(): void {
-  adminOrdersCache = null;
+export function invalidateAdminPaymentOrdersCache(options?: { hard?: boolean }): void {
+  if (options?.hard) {
+    adminOrdersCache = null;
+    adminOrdersDirtyAtMs = 0;
+  } else {
+    // Coalesce rapid mutations into at most 1 re-scan per minute instead of wiping 5 collections on every click
+    adminOrdersDirtyAtMs = Date.now();
+  }
+  bumpAdminSyncVersion();
+}
+
+export function patchCachedAdminCustomer(
+  uid: string,
+  patch: Partial<AdminPaymentOrdersOverviewResult['customers'][number]>
+): void {
+  if (!adminOrdersCache || !uid) return;
+  const nextCustomers = adminOrdersCache.data.customers.map((c) =>
+    c.uid === uid ? { ...c, ...patch } : c
+  );
+  adminOrdersCache = {
+    ...adminOrdersCache,
+    data: { ...adminOrdersCache.data, customers: nextCustomers },
+  };
+  bumpAdminSyncVersion();
+}
+
+export function patchCachedAdminOrder(
+  orderId: string,
+  patch: Partial<AdminPaymentOrdersOverviewResult['paymentOrders'][number]>
+): void {
+  if (!adminOrdersCache || !orderId) return;
+  const nextOrders = adminOrdersCache.data.paymentOrders.map((o) =>
+    o.id === orderId ? { ...o, ...patch } : o
+  );
+  adminOrdersCache = {
+    ...adminOrdersCache,
+    data: { ...adminOrdersCache.data, paymentOrders: nextOrders },
+  };
   bumpAdminSyncVersion();
 }
 
@@ -1001,8 +1039,12 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
   forceRefresh?: boolean;
 }): Promise<AdminPaymentOrdersOverviewResult> {
   const nowMs = Date.now();
+  const isDirtyAndCooledDown =
+    adminOrdersDirtyAtMs > 0 &&
+    nowMs - (adminOrdersCache?.cachedAtMs ?? 0) >= ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS;
   if (
     !options?.forceRefresh &&
+    !isDirtyAndCooledDown &&
     adminOrdersCache &&
     nowMs - adminOrdersCache.cachedAtMs < ADMIN_ORDERS_CACHE_TTL_MS
   ) {
@@ -1090,7 +1132,7 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
         : typeof sub?.planName === 'string'
         ? sub.planName
         : null,
-      isLifetime: isAdminRow ? true : Boolean(sub?.isLifetime),
+      isLifetime: isAdminRow ? true : Boolean(sub?.isLifetime || sub?.planId === 'lifetime'),
       expiresAt: isAdminRow ? null : toIso(sub?.expiresAt),
       trialExpiresAt: isAdminRow ? null : toIso(sub?.trialExpiresAt),
       hasSavedSession: Boolean(sess?.lastBackupAt || sess?.latestObjectKey),
@@ -1101,6 +1143,7 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
 
     const result = { paymentOrders, suspensionHistory, customers };
     adminOrdersCache = { data: result, cachedAtMs: Date.now() };
+    adminOrdersDirtyAtMs = 0;
     return result;
   })();
 

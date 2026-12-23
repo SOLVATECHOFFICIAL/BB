@@ -222,7 +222,7 @@ function mapSubscriptionDoc(uid: string, data?: Record<string, unknown>): Custom
     planName: typeof data.planName === 'string' ? data.planName : null,
     status,
     durationDays: typeof data.durationDays === 'number' ? data.durationDays : null,
-    isLifetime: Boolean(data.isLifetime),
+    isLifetime: Boolean(data.isLifetime || data.planId === LIFETIME_PLAN_ID),
     activatedAt: toIso(data.activatedAt),
     expiresAt: toIso(data.expiresAt),
     trialEligible: typeof data.trialEligible === 'boolean' ? data.trialEligible : !data.trialUsed,
@@ -1131,22 +1131,27 @@ export async function approvePaymentByAdmin(params: {
       subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
     );
 
+    const paymentIsLifetime = Boolean(
+      payment.planId === LIFETIME_PLAN_ID || payment.planDurationDays === 0
+    );
+    const keepLifetime = Boolean(currentSub.isLifetime || paymentIsLifetime);
     const currentExpiryIso =
       currentSub.status === 'trial_active'
         ? currentSub.trialExpiresAt || currentSub.expiresAt
         : currentSub.expiresAt;
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
-    const nextExpiryMs = calculateNextExpiryMs({
-      nowMs,
-      currentStatus: currentSub.status,
-      currentExpiresAtMs: currentExpiryMs,
-      durationDays: payment.planDurationDays,
-    });
+    const nextExpiryMs = keepLifetime
+      ? null
+      : calculateNextExpiryMs({
+          nowMs,
+          currentStatus: currentSub.status,
+          currentExpiresAtMs: currentExpiryMs,
+          durationDays: payment.planDurationDays,
+        });
     const nextActivatedAtMs =
       (currentSub.status === 'active' || currentSub.status === 'trial_active') &&
-      currentExpiryMs &&
-      currentExpiryMs > nowMs &&
-      currentSub.activatedAt
+      currentSub.activatedAt &&
+      (keepLifetime || (currentExpiryMs && currentExpiryMs > nowMs))
         ? Date.parse(currentSub.activatedAt)
         : nowMs;
 
@@ -1164,12 +1169,13 @@ export async function approvePaymentByAdmin(params: {
 
     tx.set(subRef, {
       uid: payment.uid,
-      planId: payment.planId,
-      planName: payment.planName,
+      planId: keepLifetime ? LIFETIME_PLAN_ID : payment.planId,
+      planName: keepLifetime ? LIFETIME_PLAN_NAME : payment.planName,
       status: 'active',
-      durationDays: payment.planDurationDays,
+      durationDays: keepLifetime ? 0 : payment.planDurationDays,
+      isLifetime: keepLifetime,
       activatedAt: Timestamp.fromMillis(nextActivatedAtMs),
-      expiresAt: Timestamp.fromMillis(nextExpiryMs),
+      expiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
       trialEligible: false,
       trialUsed: true,
       trialStartedAt: currentSub.trialStartedAt
@@ -2534,6 +2540,59 @@ export function getCachedPaidAccessExpiryMs(uid: string): number | null {
   return paidAccessCache.get(uid)?.expiresAtMs ?? null;
 }
 
+export function getCachedPaidAccessSummary(uid: string): CachedPaidAccessEntry | null {
+  return paidAccessCache.get(uid) ?? null;
+}
+
+// Lightweight Admin-only Firestore read/write/cache telemetry (reset on server restart)
+const firestoreTelemetry = {
+  reads: 0,
+  writes: 0,
+  cacheHits: 0,
+  cacheMisses: 0,
+  startedAt: new Date().toISOString(),
+};
+
+export function recordFirestoreRead(count = 1): void {
+  firestoreTelemetry.reads += Math.max(0, Math.floor(count));
+}
+
+export function recordFirestoreWrite(count = 1): void {
+  firestoreTelemetry.writes += Math.max(0, Math.floor(count));
+}
+
+export function recordFirestoreCacheHit(count = 1): void {
+  firestoreTelemetry.cacheHits += Math.max(0, Math.floor(count));
+}
+
+export function getFirestoreUsageStats(): {
+  reads: number;
+  writes: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cachedUsers: number;
+  quotaCooldownActive: boolean;
+  quotaCooldownUntilIso: string | null;
+  hitRatePercent: number;
+  startedAt: string;
+} {
+  const totalLookups = firestoreTelemetry.cacheHits + firestoreTelemetry.cacheMisses;
+  return {
+    reads: firestoreTelemetry.reads,
+    writes: firestoreTelemetry.writes,
+    cacheHits: firestoreTelemetry.cacheHits,
+    cacheMisses: firestoreTelemetry.cacheMisses,
+    cachedUsers: paidAccessCache.size,
+    quotaCooldownActive: isFirestoreQuotaCooldownActive(),
+    quotaCooldownUntilIso: isFirestoreQuotaCooldownActive()
+      ? new Date(firestoreQuotaCooldownUntilMs).toISOString()
+      : null,
+    hitRatePercent:
+      totalLookups > 0 ? Math.round((firestoreTelemetry.cacheHits / totalLookups) * 100) : 100,
+    startedAt: firestoreTelemetry.startedAt,
+  };
+}
+
 /**
  * Returns every known active/trial subscriber and admin UID from the MongoDB-mirrored
  * in-memory access cache plus (when Firestore is ready and not in quota cooldown) live
@@ -2696,11 +2755,48 @@ async function evaluateCachedPaidAccess(
 }
 
 const emittedCachedWarningKeys = new Set<string>();
+const WARNING_DEDUPE_PATH = path.resolve(process.cwd(), 'data', 'expiry-warning-dedupe.json');
+let warningDedupeLoaded = false;
+let warningDedupePersistTimer: NodeJS.Timeout | null = null;
+
+async function ensureWarningDedupeLoaded(): Promise<void> {
+  if (warningDedupeLoaded) return;
+  warningDedupeLoaded = true;
+  try {
+    const raw = await fs.readFile(WARNING_DEDUPE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && item.trim()) {
+          emittedCachedWarningKeys.add(item);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal if file does not exist yet
+  }
+}
+
+function schedulePersistWarningDedupe(): void {
+  if (warningDedupePersistTimer) return;
+  warningDedupePersistTimer = setTimeout(() => {
+    warningDedupePersistTimer = null;
+    const list = Array.from(emittedCachedWarningKeys).slice(-4000);
+    void fs
+      .mkdir(path.dirname(WARNING_DEDUPE_PATH), { recursive: true })
+      .then(() => fs.writeFile(WARNING_DEDUPE_PATH, JSON.stringify(list), 'utf8'))
+      .catch(() => undefined);
+  }, 5_000);
+  if (typeof warningDedupePersistTimer.unref === 'function') {
+    warningDedupePersistTimer.unref();
+  }
+}
 
 export async function runCachedSubscriptionExpirySweep(
   hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<number> {
   await ensureAccessCacheLoaded();
+  await ensureWarningDedupeLoaded();
   const nowMs = Date.now();
   let expiredCount = 0;
   for (const [uid, entry] of paidAccessCache.entries()) {
@@ -2719,7 +2815,7 @@ export async function runCachedSubscriptionExpirySweep(
       expiredCount += 1;
       continue;
     }
-    // Automatic 1 day / 12h / 30m / 5m expiry warnings from the 30s in-memory sweep (zero extra Firestore reads)
+    // Automatic 1 day / 12h / 30m / 5m expiry warnings from the 30s in-memory sweep (persisted across restarts)
     const windowDef = selectExpiryWarningWindow(remainingMs, false);
     if (windowDef) {
       const dedupeKey = `${uid}:${windowDef.key}:${Math.floor(entry.expiresAtMs / 60_000)}`;
@@ -2728,8 +2824,10 @@ export async function runCachedSubscriptionExpirySweep(
           emittedCachedWarningKeys.clear();
         }
         emittedCachedWarningKeys.add(dedupeKey);
+        schedulePersistWarningDedupe();
         const db = getAdminFirestore();
         if (db && !isFirestoreQuotaCooldownActive()) {
+          recordFirestoreRead(1);
           void db
             .collection('subscriptions')
             .doc(uid)
@@ -2909,6 +3007,7 @@ export async function checkPaidBotAccess(
   // Serve fresh in-memory cache while enforcing real-clock expiry on every single call
   const cached = paidAccessCache.get(user.uid);
   if (cached && Date.now() - cached.cachedAtMs < ACCESS_LIVE_CACHE_TTL_MS) {
+    firestoreTelemetry.cacheHits += 1;
     if (cached.suspended && !cached.isAdmin) {
       return {
         allowed: false,
@@ -2922,12 +3021,14 @@ export async function checkPaidBotAccess(
     }
     if (cached.allowed) {
       if (cached.expiresAtMs !== null && Date.now() >= cached.expiresAtMs) {
-        // Real clock passed expiry inside TTL window — fall through to live Firestore expiry check
+        // Real clock passed expiry inside TTL window — pause immediately & verify live
         invalidatePaidAccessCache(user.uid);
+        await disconnectUidSafely(user.uid, hooks);
       } else {
         return { allowed: true };
       }
     } else {
+      await disconnectUidSafely(user.uid, hooks);
       return {
         allowed: false,
         status: cached.status || 402,
@@ -2938,6 +3039,8 @@ export async function checkPaidBotAccess(
   }
 
   try {
+    firestoreTelemetry.cacheMisses += 1;
+    firestoreTelemetry.reads += 2;
     // Always enforce account suspension separately from subscription status
     const userSnap = await db.collection('users').doc(user.uid).get();
     const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;

@@ -732,11 +732,14 @@ export class MultiCustomerSessionManager {
     this.reconnectionQueue.remove(safeUid);
     const entry = this.workers.get(safeUid);
     if (!entry) return;
+    await entry.worker
+      .updateLicenseConfig({ source: 'firebase', active: false, isLifetime: false })
+      .catch(() => undefined);
     await this.backupSessionNow(safeUid);
     if (typeof entry.worker.pauseForExpiredLicense === 'function') {
       await entry.worker
         .pauseForExpiredLicense(
-          'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
+          'Your licence has expired or been revoked. Your WhatsApp credentials are saved — renew to reconnect automatically.'
         )
         .catch(() => undefined);
       return;

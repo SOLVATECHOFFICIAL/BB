@@ -151,6 +151,11 @@ import {
   pickRandomEmoji,
 } from '../src/utils/autoReact.ts';
 import {
+  extractMessageTextForReaction,
+  pickSmartReactionEmoji,
+} from '../src/utils/smartReaction.ts';
+import { getCachedPaidAccessSummary } from './subscriptionService.ts';
+import {
   DEFAULT_CHANNEL_REACT_EMOJIS,
   MAX_CHANNEL_REACT_LOGS,
   coerceChannelJid,
@@ -3743,8 +3748,9 @@ export class BaileysManager {
 
   public isLicenseExpiredNow(): boolean {
     const cfg = this.licenseConfig;
-    if (cfg.source !== 'firebase') return false;
     if (cfg.isLifetime && cfg.active) return false;
+    // Always honor explicit revocation/deactivation and elapsed expiry timestamps,
+    // regardless of whether source was synced from 'firebase' or restored from cache.
     if (!cfg.active) return true;
     if (cfg.expiresAt) {
       const expMs = Date.parse(cfg.expiresAt);
@@ -6318,7 +6324,13 @@ export class BaileysManager {
     const groupConfig = this.autoReactConfig.groups[chatJid];
     if (!groupConfig?.enabled) return;
 
-    const emoji = pickRandomEmoji(this.autoReactConfig.emojis);
+    const messageText = extractMessageTextForReaction(msg.message);
+    const emoji =
+      pickSmartReactionEmoji({
+        text: messageText,
+        configuredEmojis: this.autoReactConfig.emojis,
+        seed: msgId,
+      }) ?? pickRandomEmoji(this.autoReactConfig.emojis);
     if (!emoji) return;
 
     const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
@@ -7188,7 +7200,13 @@ export class BaileysManager {
       if (oldest) this.autoReactedChannelKeys.delete(oldest);
     }
 
-    const emoji = pickChannelReactionEmoji(this.channelAutoReactConfig);
+    const channelText = extractMessageTextForReaction(msg.message);
+    const emoji =
+      pickSmartReactionEmoji({
+        text: channelText,
+        configuredEmojis: this.channelAutoReactConfig.emojis,
+        seed: `${check.channelJid}:${check.serverId}`,
+      }) ?? pickChannelReactionEmoji(this.channelAutoReactConfig);
     const channelName = this.channelMap.get(check.channelJid)?.name || check.channelJid;
 
     // Gentle jitter delay so reactions look natural and avoid burst limits
@@ -8037,6 +8055,42 @@ export class BaileysManager {
         source: 'local',
         siteUrl,
       };
+    }
+
+    // Reuse the zero-cost in-memory paid access cache before hitting 3 Firestore docs per worker
+    const cachedAccess = getCachedPaidAccessSummary(this.ownerUid);
+    if (cachedAccess) {
+      const cachedExpired =
+        !cachedAccess.isAdmin &&
+        cachedAccess.expiresAtMs !== null &&
+        Date.now() >= cachedAccess.expiresAtMs;
+      const derived: LiveLicenseCardInput = {
+        planName: cachedAccess.isAdmin
+          ? 'Admin Unlimited'
+          : this.licenseConfig.isLifetime && cachedAccess.allowed
+          ? LIFETIME_PLAN_NAME
+          : this.licenseConfig.planName || 'PHANTOM Licence',
+        status: cachedAccess.isAdmin
+          ? 'active'
+          : cachedAccess.allowed && !cachedExpired
+          ? 'active'
+          : cachedExpired
+          ? 'expired'
+          : 'none',
+        isAdmin: cachedAccess.isAdmin,
+        isLifetime: cachedAccess.isAdmin || Boolean(this.licenseConfig.isLifetime && cachedAccess.allowed),
+        expiresAt:
+          cachedAccess.expiresAtMs !== null
+            ? new Date(cachedAccess.expiresAtMs).toISOString()
+            : this.licenseConfig.expiresAt,
+        trialExpiresAt: null,
+        accountSuspended: Boolean(cachedAccess.suspended && !cachedAccess.isAdmin),
+        suspensionReason: cachedAccess.suspensionReason ?? null,
+        source: 'firestore',
+        siteUrl,
+      };
+      this.liveLicenseSnapshotCache = { data: derived, cachedAtMs: Date.now() };
+      return derived;
     }
 
     try {
@@ -9828,6 +9882,28 @@ export class BaileysManager {
       ...this.autoReplyConfig,
       enabled: Boolean(enabled),
     };
+    await this.persistAutoReplyConfig();
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  /**
+   * Atomically replaces the entire Auto-Reply config (used by HUD Save, Revert, and Redeem).
+   */
+  public async replaceAutoReplyConfig(
+    enabled: boolean,
+    rawRules: Partial<AutoReplyRule>[]
+  ): Promise<WhatsAppStateSnapshot> {
+    const cleanRules: AutoReplyRule[] = [];
+    for (const raw of (Array.isArray(rawRules) ? rawRules : []).slice(0, MAX_AUTO_REPLY_RULES)) {
+      const sanitized = sanitizeAutoReplyRule(raw);
+      if (sanitized) cleanRules.push(sanitized);
+    }
+    this.autoReplyConfig = {
+      enabled: Boolean(enabled),
+      rules: cleanRules,
+    };
+    this.autoReplyCooldowns.clear();
     await this.persistAutoReplyConfig();
     this.emitState();
     return this.getSnapshot();

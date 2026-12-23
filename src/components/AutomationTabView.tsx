@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   BellOff,
@@ -13,6 +13,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  Save,
   Search,
   Shield,
   ShieldAlert,
@@ -20,6 +21,7 @@ import {
   Square,
   Sticker,
   Trash2,
+  Undo2,
   UserPlus,
   Zap,
 } from 'lucide-react';
@@ -103,6 +105,9 @@ import {
 import { formatShortTime } from '../types/whatsapp';
 import { ModalPortal } from './ModalPortal';
 import { ToggleSwitch } from './ToggleSwitch';
+import { PageRefChip } from './PageRefChip';
+import { AutoReplyHudPanel } from './AutoReplyHudPanel';
+import type { AutoReplyHudSnapshot, HudImportMode } from '../utils/autoReplyHud';
 
 export type AutomationSubTab = 'controls' | 'protections' | 'autoreply' | 'logs';
 
@@ -218,6 +223,11 @@ interface AutomationTabViewProps {
   onCancelScheduledStatus: (id: string) => Promise<void>;
   onDeleteScheduledStatus: (id: string) => Promise<void>;
   onOpenAutoReplyTab?: () => void;
+  apiFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  pendingHudCode?: string | null;
+  onClearPendingHudCode?: () => void;
+  onAutoReplyDirtyChange?: (isDirty: boolean, saveNow: () => Promise<boolean>) => void;
+  onApplyAutoReplySnapshot?: (state: unknown) => void;
 }
 
 const COMMANDS = [
@@ -333,6 +343,11 @@ export function AutomationTabView({
   onCancelScheduledStatus,
   onDeleteScheduledStatus,
   onOpenAutoReplyTab,
+  apiFetch,
+  pendingHudCode,
+  onClearPendingHudCode,
+  onAutoReplyDirtyChange,
+  onApplyAutoReplySnapshot,
 }: AutomationTabViewProps) {
   const [internalSubTab, setInternalSubTab] = useState<AutomationSubTab>(
     section === 'security'
@@ -442,7 +457,203 @@ export function AutomationTabView({
     return () => window.clearInterval(timer);
   }, [scheduledStatuses]);
 
-  const activeRuleCount = autoReplyConfig.rules.filter((r) => r.enabled).length;
+  // --- Auto-Reply Local Draft + 2-Key HUD Save / Revert / Safety Net ---
+  const DRAFT_STORAGE_KEY = 'phantom_autoreply_draft_v1';
+  const [draftEnabled, setDraftEnabled] = useState<boolean>(autoReplyConfig.enabled);
+  const [draftRules, setDraftRules] = useState<AutoReplyRule[]>(autoReplyConfig.rules);
+  const [hudSnapshot, setHudSnapshot] = useState<AutoReplyHudSnapshot | null>(null);
+  const [hudLoading, setHudLoading] = useState(false);
+  const [hudSaving, setHudSaving] = useState(false);
+  const [hudReverting, setHudReverting] = useState(false);
+  const [hudNotice, setHudNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [undoBackup, setUndoBackup] = useState<{ enabled: boolean; rules: AutoReplyRule[] } | null>(null);
+  const draftDirtyRef = useRef(false);
+  const idleSaveTimerRef = useRef<number | null>(null);
+
+  const isDraftMode = Boolean(apiFetch);
+
+  const computeIsDirty = useCallback(
+    (enabledVal: boolean, rulesVal: AutoReplyRule[]) => {
+      if (!isDraftMode) return false;
+      if (enabledVal !== autoReplyConfig.enabled) return true;
+      return JSON.stringify(rulesVal) !== JSON.stringify(autoReplyConfig.rules);
+    },
+    [isDraftMode, autoReplyConfig.enabled, autoReplyConfig.rules]
+  );
+
+  const hasUnsavedAutoReplyChanges = useMemo(
+    () => computeIsDirty(draftEnabled, draftRules),
+    [computeIsDirty, draftEnabled, draftRules]
+  );
+  draftDirtyRef.current = hasUnsavedAutoReplyChanges;
+
+  const effectiveAutoReplyEnabled = isDraftMode ? draftEnabled : autoReplyConfig.enabled;
+  const effectiveAutoReplyRules = isDraftMode ? draftRules : autoReplyConfig.rules;
+
+  // Keep draft aligned with server snapshot when there are no unsaved local edits
+  useEffect(() => {
+    if (!draftDirtyRef.current) {
+      setDraftEnabled(autoReplyConfig.enabled);
+      setDraftRules(autoReplyConfig.rules);
+    }
+  }, [autoReplyConfig.enabled, autoReplyConfig.rules]);
+
+  // Load HUD snapshot once when entering Auto-Reply (zero Firestore — MongoDB/local only)
+  useEffect(() => {
+    if (!apiFetch || subTab !== 'autoreply') return;
+    let cancelled = false;
+    setHudLoading(true);
+    void apiFetch('/api/whatsapp/auto-reply/hud')
+      .then((res) => res.json().catch(() => ({})))
+      .then((data) => {
+        if (!cancelled && data.hud) {
+          setHudSnapshot(data.hud as AutoReplyHudSnapshot);
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setHudLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiFetch, subTab]);
+
+  // Persist local draft immediately so browser crashes/offline never lose unsaved rules
+  useEffect(() => {
+    if (!isDraftMode) return;
+    try {
+      if (hasUnsavedAutoReplyChanges) {
+        localStorage.setItem(
+          DRAFT_STORAGE_KEY,
+          JSON.stringify({ enabled: draftEnabled, rules: draftRules, updatedAt: Date.now() })
+        );
+      } else {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [isDraftMode, hasUnsavedAutoReplyChanges, draftEnabled, draftRules]);
+
+  const handleSaveAutoReplyHud = useCallback(async (): Promise<boolean> => {
+    if (!apiFetch || hudSaving) return false;
+    setHudSaving(true);
+    setHudNotice(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/auto-reply/hud/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: draftEnabled,
+          rules: draftRules,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHudNotice({ tone: 'error', text: data.error || 'Could not save Auto-Reply HUD.' });
+        return false;
+      }
+      if (data.hud) {
+        setHudSnapshot(data.hud as AutoReplyHudSnapshot);
+      }
+      if (data.state) {
+        onApplyAutoReplySnapshot?.(data.state);
+      }
+      try {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      } catch {
+        // Ignore
+      }
+      const newCode = data.hud?.current?.code ? ` · New HUD: ${data.hud.current.code}` : '';
+      setHudNotice({ tone: 'ok', text: `Saved all Auto-Reply changes${newCode}` });
+      window.setTimeout(() => setHudNotice((curr) => (curr?.tone === 'ok' ? null : curr)), 4500);
+      return true;
+    } catch {
+      setHudNotice({ tone: 'error', text: 'Network error while saving — draft kept safely on this device.' });
+      return false;
+    } finally {
+      setHudSaving(false);
+    }
+  }, [apiFetch, hudSaving, draftEnabled, draftRules, onApplyAutoReplySnapshot]);
+
+  const handleRevertAutoReplyHud = useCallback(async () => {
+    if (!apiFetch || hudReverting || !hudSnapshot?.previous) return;
+    setHudReverting(true);
+    setHudNotice(null);
+    try {
+      const res = await apiFetch('/api/whatsapp/auto-reply/hud/revert', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setHudNotice({ tone: 'error', text: data.error || 'Could not revert HUD.' });
+        return;
+      }
+      if (data.hud) setHudSnapshot(data.hud as AutoReplyHudSnapshot);
+      if (data.state?.autoReplyConfig) {
+        setDraftEnabled(Boolean(data.state.autoReplyConfig.enabled));
+        setDraftRules(data.state.autoReplyConfig.rules as AutoReplyRule[]);
+        onApplyAutoReplySnapshot?.(data.state);
+      }
+      setHudNotice({
+        tone: 'ok',
+        text: data.hud?.activeSlot === 'previous'
+          ? `Reverted to previous HUD (${data.hud.previous?.code || ''})`
+          : `Switched back to latest HUD (${data.hud.current?.code || ''})`,
+      });
+    } catch {
+      setHudNotice({ tone: 'error', text: 'Network error while reverting.' });
+    } finally {
+      setHudReverting(false);
+    }
+  }, [apiFetch, hudReverting, hudSnapshot, onApplyAutoReplySnapshot]);
+
+  // Notify App.tsx so switching away from Auto-Reply warns the user
+  useEffect(() => {
+    onAutoReplyDirtyChange?.(hasUnsavedAutoReplyChanges, handleSaveAutoReplyHud);
+  }, [hasUnsavedAutoReplyChanges, handleSaveAutoReplyHud, onAutoReplyDirtyChange]);
+
+  // 5-minute idle auto-save + browser close/leave warning + background save on close
+  useEffect(() => {
+    if (!isDraftMode || !hasUnsavedAutoReplyChanges) {
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+        idleSaveTimerRef.current = null;
+      }
+      return;
+    }
+
+    idleSaveTimerRef.current = window.setTimeout(() => {
+      void handleSaveAutoReplyHud();
+    }, 5 * 60_000);
+
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = 'You have unsaved Auto-Reply changes. Save first or they will be auto-saved.';
+    };
+
+    const onPageHide = () => {
+      if (!draftDirtyRef.current || !apiFetch) return;
+      void apiFetch('/api/whatsapp/auto-reply/hud/save', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: draftEnabled, rules: draftRules }),
+      }).catch(() => undefined);
+    };
+
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      if (idleSaveTimerRef.current !== null) {
+        window.clearTimeout(idleSaveTimerRef.current);
+        idleSaveTimerRef.current = null;
+      }
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [isDraftMode, hasUnsavedAutoReplyChanges, draftEnabled, draftRules, handleSaveAutoReplyHud, apiFetch]);
+
+  const activeRuleCount = effectiveAutoReplyRules.filter((r) => r.enabled).length;
   const pendingSchedulesCount = scheduledStatuses.filter(
     (s) => s.status === 'awaiting_time' || s.status === 'pending'
   ).length;
@@ -532,7 +743,7 @@ export function AutomationTabView({
     if (!candidate) return null;
     return findAutoReplyRuleConflict(
       candidate,
-      autoReplyConfig.rules,
+      effectiveAutoReplyRules,
       editingRuleId || undefined
     );
   }, [
@@ -545,13 +756,13 @@ export function AutomationTabView({
     scope,
     cooldownSeconds,
     caseSensitive,
-    autoReplyConfig.rules,
+    effectiveAutoReplyRules,
   ]);
 
   const liveTestMatch = useMemo(() => {
     if (!showInfo || !testSample.trim()) return null;
-    return previewAutoReplyMatch(autoReplyConfig.rules, testSample, testScope);
-  }, [showInfo, testSample, testScope, autoReplyConfig.rules]);
+    return previewAutoReplyMatch(effectiveAutoReplyRules, testSample, testScope);
+  }, [showInfo, testSample, testScope, effectiveAutoReplyRules]);
 
   const handleSubmitRule = async (e: FormEvent) => {
     e.preventDefault();
@@ -570,6 +781,24 @@ export function AutomationTabView({
         cooldownSeconds,
         caseSensitive,
       };
+      if (isDraftMode) {
+        const nextCandidate = sanitizeAutoReplyRule({
+          id: editingRuleId || `draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          ...payload,
+          enabled: editingRuleId
+            ? draftRules.find((r) => r.id === editingRuleId)?.enabled ?? true
+            : true,
+        });
+        if (nextCandidate) {
+          setDraftRules((prev) =>
+            editingRuleId
+              ? prev.map((r) => (r.id === editingRuleId ? nextCandidate : r))
+              : [nextCandidate, ...prev]
+          );
+          resetForm();
+        }
+        return;
+      }
       const ok = editingRuleId
         ? await onUpdateAutoReplyRule(editingRuleId, payload)
         : await onAddAutoReplyRule({ ...payload, enabled: true });
@@ -2094,53 +2323,151 @@ export function AutomationTabView({
       {/* Sub-Tab 2: Auto-Reply */}
       {subTab === 'autoreply' && (
         <div className="space-y-3.5">
-          {/* Master Bar */}
-          <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors px-4 py-3 flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <MessageSquareReply
-                className="w-4 h-4 text-[#A78BFA] shrink-0"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-zinc-100">Auto-Reply</p>
-                <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
-                  {activeRuleCount}/{autoReplyConfig.rules.length} active · 1 answer per trigger
-                </p>
+          {/* Pinned Sticky Master Bar (Switch + Add Rule + Gray/Green Save + Revert) */}
+          <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <MessageSquareReply
+                  className="w-4 h-4 text-[#A78BFA] shrink-0"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                    Auto-Reply
+                    <PageRefChip tab="autoreply" refTag="autoreply_page" label="Link" className="!min-h-[24px] !py-0.5 !px-2 !text-[10px]" />
+                  </p>
+                  <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
+                    {activeRuleCount}/{effectiveAutoReplyRules.length} active
+                    {hasUnsavedAutoReplyChanges ? ' · Unsaved draft' : ' · Saved'}
+                  </p>
+                </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                data-testid="autoreply-info-toggle"
-                onClick={() => setShowInfo((v) => !v)}
-                aria-expanded={showInfo}
-                className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                  showInfo
-                    ? 'bg-[#8B5CF6]/15 text-[#C4B5FD] border-[#8B5CF6]/35'
-                    : 'bg-[#181824] text-zinc-300 border-white/[0.12] hover:text-zinc-100'
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="autoreply-info-toggle"
+                  onClick={() => setShowInfo((v) => !v)}
+                  aria-expanded={showInfo}
+                  className={`min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                    showInfo
+                      ? 'bg-[#8B5CF6]/15 text-[#C4B5FD] border-[#8B5CF6]/35'
+                      : 'bg-[#181824] text-zinc-300 border-white/[0.12] hover:text-zinc-100'
+                  }`}
+                >
+                  <Info className="w-3.5 h-3.5" aria-hidden="true" />
+                  Info
+                </button>
+                <button
+                  type="button"
+                  onClick={openNewRuleForm}
+                  className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                  Rule
+                </button>
+                {isDraftMode && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="autoreply-revert-button"
+                      disabled={hudReverting || !hudSnapshot?.previous}
+                      onClick={() => void handleRevertAutoReplyHud()}
+                      title={
+                        hudSnapshot?.previous
+                          ? 'Toggle between your 2 latest saved HUD versions'
+                          : 'No previous saved version yet'
+                      }
+                      className="min-h-[34px] inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] disabled:opacity-40 text-zinc-200 border border-white/[0.12] whitespace-nowrap"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      {hudReverting
+                        ? '...'
+                        : hudSnapshot?.activeSlot === 'previous'
+                        ? 'Latest'
+                        : 'Revert'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="autoreply-save-hud-button"
+                      disabled={!hasUnsavedAutoReplyChanges || hudSaving}
+                      onClick={() => void handleSaveAutoReplyHud()}
+                      className={`min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold rounded-lg border transition-colors whitespace-nowrap ${
+                        hasUnsavedAutoReplyChanges
+                          ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white shadow-sm'
+                          : 'bg-zinc-800/80 border-white/[0.08] text-zinc-500 cursor-not-allowed'
+                      }`}
+                    >
+                      <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                      {hudSaving ? 'Saving...' : 'Save'}
+                    </button>
+                  </>
+                )}
+                <ToggleSwitch
+                  checked={effectiveAutoReplyEnabled}
+                  label="Auto-Reply Master"
+                  testId="autoreply-master-toggle"
+                  size="sm"
+                  debounceMs={isDraftMode ? 0 : 420}
+                  onChange={(next) => {
+                    if (isDraftMode) {
+                      setDraftEnabled(next);
+                    } else {
+                      onUpdateAutoReplyEnabled(next);
+                    }
+                  }}
+                />
+              </div>
+            </section>
+
+            {hudNotice && (
+              <div
+                className={`rounded-xl px-3 py-2 text-[11px] font-medium border ${
+                  hudNotice.tone === 'ok'
+                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                    : 'bg-rose-500/15 border-rose-500/35 text-rose-200'
                 }`}
               >
-                <Info className="w-3.5 h-3.5" aria-hidden="true" />
-                More Info
-              </button>
-              <button
-                type="button"
-                onClick={openNewRuleForm}
-                className="min-h-[34px] inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                Rule
-              </button>
-              <ToggleSwitch
-                checked={autoReplyConfig.enabled}
-                label="Auto-Reply Master"
-                testId="autoreply-master-toggle"
-                size="sm"
-                onChange={(next) => onUpdateAutoReplyEnabled(next)}
-              />
-            </div>
-          </section>
+                {hudNotice.text}
+              </div>
+            )}
+          </div>
+
+          {isDraftMode && apiFetch && (
+            <AutoReplyHudPanel
+              hud={hudSnapshot}
+              loading={hudLoading}
+              existingRuleCount={effectiveAutoReplyRules.length}
+              pendingHudCode={pendingHudCode}
+              onClearPendingHudCode={onClearPendingHudCode}
+              apiFetch={apiFetch}
+              onVisibilityChanged={(nextHud) => setHudSnapshot(nextHud)}
+              canUndoImport={Boolean(undoBackup)}
+              onUndoLastImport={() => {
+                if (!undoBackup) return;
+                setDraftEnabled(undoBackup.enabled);
+                setDraftRules(undoBackup.rules);
+                setUndoBackup(null);
+                setHudNotice({ tone: 'ok', text: 'Restored rules from before your last import — tap Save to commit.' });
+              }}
+              onImportComplete={({ hud, enabled, rules, importedCount, mode }: {
+                hud: AutoReplyHudSnapshot;
+                enabled: boolean;
+                rules: AutoReplyRule[];
+                importedCount: number;
+                mode: HudImportMode;
+              }) => {
+                setUndoBackup({ enabled: draftEnabled, rules: draftRules });
+                setHudSnapshot(hud);
+                setDraftEnabled(enabled);
+                setDraftRules(rules);
+                setHudNotice({
+                  tone: 'ok',
+                  text: `Imported ${importedCount} rule${importedCount === 1 ? '' : 's'} (${mode}) · Your new unique HUD code: ${hud.current?.code || ''}`,
+                });
+              }}
+            />
+          )}
 
           {/* Compact More Info Guide + Live Tester */}
           {showInfo && (
@@ -2241,12 +2568,12 @@ export function AutomationTabView({
             </section>
           )}
 
-          {/* Add / Edit Rule Form */}
+          {/* Add / Edit Rule Form (pinned sticky while scrolling through rules) */}
           {showForm && (
             <form
               onSubmit={handleSubmitRule}
               data-testid="autoreply-rule-form"
-              className="rounded-xl bg-[#12121A] border border-[#8B5CF6]/30 p-4 space-y-3"
+              className="sticky top-[132px] lg:top-[140px] z-10 rounded-xl bg-[#12121A]/98 backdrop-blur-md border border-[#8B5CF6]/40 shadow-xl p-4 space-y-3"
             >
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-[#A78BFA]">
@@ -2511,7 +2838,7 @@ export function AutomationTabView({
           )}
 
           {/* Master OFF Frozen Notice */}
-          {!autoReplyConfig.enabled && (
+          {!effectiveAutoReplyEnabled && (
             <div
               data-testid="autoreply-frozen-banner"
               className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-200"
@@ -2526,19 +2853,19 @@ export function AutomationTabView({
           {/* Rules List */}
           <section
             className={`rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors overflow-hidden transition-opacity ${
-              !autoReplyConfig.enabled ? 'opacity-55' : ''
+              !effectiveAutoReplyEnabled ? 'opacity-55' : ''
             }`}
           >
-            {autoReplyConfig.rules.length === 0 ? (
+            {effectiveAutoReplyRules.length === 0 ? (
               <div className="px-5 py-10 text-center space-y-1.5">
                 <p className="text-sm font-medium text-zinc-200">No auto-reply rules yet</p>
                 <p className="text-xs text-zinc-500">
-                  Tap <strong>+ Rule</strong> to add one, or <strong>More Info</strong> to test how matching works.
+                  Tap <strong>+ Rule</strong> to add one, or <strong>Info</strong> to test how matching works.
                 </p>
               </div>
             ) : (
               <div className="divide-y divide-white/[0.06]">
-                {autoReplyConfig.rules.map((rule) => (
+                {effectiveAutoReplyRules.map((rule) => (
                   <div
                     key={rule.id}
                     className="px-4 py-3 flex items-start justify-between gap-3 hover:bg-[#181824]/50 transition-colors"
@@ -2591,18 +2918,31 @@ export function AutomationTabView({
                       </button>
                       <ToggleSwitch
                         checked={rule.enabled}
-                        disabled={!autoReplyConfig.enabled}
+                        disabled={!effectiveAutoReplyEnabled}
                         label={`Rule ${rule.trigger}`}
                         size="sm"
                         showText={false}
-                        onChange={(next) =>
-                          onUpdateAutoReplyRule(rule.id, { enabled: next })
-                        }
+                        debounceMs={isDraftMode ? 0 : 420}
+                        onChange={(next) => {
+                          if (isDraftMode) {
+                            setDraftRules((prev) =>
+                              prev.map((r) => (r.id === rule.id ? { ...r, enabled: next } : r))
+                            );
+                          } else {
+                            void onUpdateAutoReplyRule(rule.id, { enabled: next });
+                          }
+                        }}
                       />
                       <button
                         type="button"
                         aria-label={`Delete rule ${rule.trigger}`}
-                        onClick={() => onDeleteAutoReplyRule(rule.id)}
+                        onClick={() => {
+                          if (isDraftMode) {
+                            setDraftRules((prev) => prev.filter((r) => r.id !== rule.id));
+                          } else {
+                            onDeleteAutoReplyRule(rule.id);
+                          }
+                        }}
                         className="min-h-[30px] w-7 inline-flex items-center justify-center rounded-md text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10"
                       >
                         <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />

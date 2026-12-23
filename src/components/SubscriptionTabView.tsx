@@ -160,6 +160,7 @@ export function SubscriptionTabView({
 
   const [licenseInput, setLicenseInput] = useState('');
   const [redeemingLicense, setRedeemingLicense] = useState(false);
+  const [confirmLifetimeRedeem, setConfirmLifetimeRedeem] = useState(false);
   const [licenseMessage, setLicenseMessage] = useState<{
     tone: 'ok' | 'error';
     text: string;
@@ -568,6 +569,16 @@ export function SubscriptionTabView({
       setLicenseMessage({ tone: 'error', text: err });
       return;
     }
+
+    if (subscription?.isLifetime && !confirmLifetimeRedeem) {
+      setConfirmLifetimeRedeem(true);
+      setLicenseMessage({
+        tone: 'error',
+        text: 'Your account already has Unlimited (Lifetime) access. Redeeming another code will consume the code while keeping your Unlimited access intact — tap Redeem again if you are sure.',
+      });
+      return;
+    }
+    setConfirmLifetimeRedeem(false);
 
     setRedeemingLicense(true);
     try {

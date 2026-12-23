@@ -39,6 +39,7 @@ import {
   getBankPaymentDetails,
   getCachedPaidAccessExpiryMs,
   getCustomerSubscriptionDashboard,
+  getFirestoreUsageStats,
   getKnownActiveSubscriptionUids,
   getPlans,
   grantTimeToUserByAdmin,
@@ -57,6 +58,15 @@ import {
   updateBankDetailsByAdmin,
   upsertPlanByAdmin,
 } from './server/subscriptionService.ts';
+import {
+  HudHttpError,
+  getUserAutoReplyHud,
+  previewAutoReplyHudByCode,
+  redeemAutoReplyHudCode,
+  revertUserAutoReplyHud,
+  saveUserAutoReplyHud,
+  setUserAutoReplyHudVisibility,
+} from './server/autoReplyHudService.ts';
 import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
 import {
   getSeasonUpdateState,
@@ -1100,6 +1110,10 @@ async function bootstrap() {
     } catch (err) {
       sendKnownError(res, err, 'Failed to update seasonal switch.', 'SEASON_ERROR');
     }
+  });
+
+  app.get('/api/admin/firestore-usage', requireAdminUser, async (_req, res) => {
+    res.json(getFirestoreUsageStats());
   });
 
   app.get('/api/admin/overview', async (req, res) => {
@@ -2240,6 +2254,12 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/reconnect', async (req, res) => {
     try {
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
+      if (!access.allowed) {
+        await sessionManager.disconnectCustomerNonDestructive(req.authUser!.uid).catch(() => undefined);
+        res.status(access.status).json({ error: access.error, code: access.code });
+        return;
+      }
       if (req.body && req.body.manual === true) {
         sessionManager.markManualReconnectRequested(req.authUser!.uid);
       }
@@ -2331,6 +2351,12 @@ async function bootstrap() {
       return;
     }
     try {
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
+      if (!access.allowed) {
+        await sessionManager.disconnectCustomerNonDestructive(req.authUser!.uid).catch(() => undefined);
+        res.status(access.status).json({ error: access.error, code: access.code });
+        return;
+      }
       const meta = await sessionBackups.getSessionMetadata(req.authUser!.uid).catch(() => null);
       if (meta?.sessionRevoked && isSessionEffectivelyRevoked(meta)) {
         res.status(409).json({
@@ -2994,6 +3020,126 @@ async function bootstrap() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : 'Failed to delete auto-reply rule.',
+      });
+    }
+  });
+
+  // --- Zero-Firestore Auto-Reply HUD (2-key history, Revert, Public/Private, Unique-on-Redeem) ---
+  app.get('/api/whatsapp/auto-reply/hud', async (req, res) => {
+    try {
+      const hud = await getUserAutoReplyHud(req.authUser!.uid);
+      res.json({ hud });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Auto-Reply HUD.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/auto-reply/hud/save', async (req, res) => {
+    try {
+      const enabled = Boolean(req.body?.enabled);
+      const rules = Array.isArray(req.body?.rules) ? req.body.rules : [];
+      const visibility =
+        req.body?.visibility === 'private' || req.body?.visibility === 'public'
+          ? req.body.visibility
+          : undefined;
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.replaceAutoReplyConfig(enabled, rules);
+      const hud = await saveUserAutoReplyHud({
+        uid: req.authUser!.uid,
+        enabled: state.autoReplyConfig.enabled,
+        rules: state.autoReplyConfig.rules,
+        visibility,
+      });
+      res.json({ state, hud });
+    } catch (err) {
+      if (err instanceof HudHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to save Auto-Reply HUD.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/auto-reply/hud/revert', async (req, res) => {
+    try {
+      const { snapshot: hud, activeVersion } = await revertUserAutoReplyHud(req.authUser!.uid);
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.replaceAutoReplyConfig(
+        activeVersion.enabled,
+        activeVersion.rules
+      );
+      res.json({ state, hud });
+    } catch (err) {
+      if (err instanceof HudHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to revert Auto-Reply HUD.',
+      });
+    }
+  });
+
+  app.put('/api/whatsapp/auto-reply/hud/visibility', async (req, res) => {
+    const visibility = req.body?.visibility === 'private' ? 'private' : 'public';
+    try {
+      const hud = await setUserAutoReplyHudVisibility(req.authUser!.uid, visibility);
+      res.json({ hud });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update HUD visibility.',
+      });
+    }
+  });
+
+  app.get('/api/whatsapp/auto-reply/hud/preview/:code', async (req, res) => {
+    try {
+      const preview = await previewAutoReplyHudByCode(req.params.code, req.authUser!.uid);
+      res.json({ preview });
+    } catch (err) {
+      if (err instanceof HudHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to preview Auto-Reply HUD.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/auto-reply/hud/redeem', async (req, res) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
+    try {
+      const baileys = await getCustomerWorker(req);
+      const currentCfg = baileys.getSnapshot().autoReplyConfig;
+      const result = await redeemAutoReplyHudCode({
+        uid: req.authUser!.uid,
+        code,
+        mode,
+        existingEnabled: currentCfg.enabled,
+        existingRules: currentCfg.rules,
+      });
+      const state = await baileys.replaceAutoReplyConfig(
+        result.appliedEnabled,
+        result.appliedRules
+      );
+      res.json({
+        state,
+        hud: result.snapshot,
+        importedCount: result.importedCount,
+      });
+    } catch (err) {
+      if (err instanceof HudHttpError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to redeem Auto-Reply HUD.',
       });
     }
   });

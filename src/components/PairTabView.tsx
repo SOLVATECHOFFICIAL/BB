@@ -38,6 +38,7 @@ interface PairTabViewProps {
   localVaultSavedAt?: string | null;
   restoringSessionBackup?: boolean;
   autoReconnectPaused?: boolean;
+  licenceActive?: boolean;
   onConnectQr: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
   onConnectPairing: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
   onReconnect: () => void;
@@ -61,6 +62,7 @@ export function PairTabView({
   localVaultSavedAt = null,
   restoringSessionBackup = false,
   autoReconnectPaused = false,
+  licenceActive = true,
   onConnectPairing,
   onReconnect,
   onRefreshStatus,
@@ -69,7 +71,7 @@ export function PairTabView({
 }: PairTabViewProps) {
   const [copiedCode, setCopiedCode] = useState(false);
 
-  const controlsDisabled = busyAction || accountSuspended;
+  const controlsDisabled = busyAction || accountSuspended || !licenceActive;
   const isReallyConnected =
     serverOnline && state.status === 'connected' && state.socketLive;
   const connection = getConnectionSummary(state, serverOnline);
@@ -491,19 +493,30 @@ export function PairTabView({
                 <KeyRound className="w-4 h-4" aria-hidden="true" />
                 {busyAction ? 'Getting Code...' : 'Get Pairing Code'}
               </button>
-              <button
-                type="button"
-                data-testid="reconnect-button"
-                disabled={controlsDisabled || !serverOnline}
-                onClick={onReconnect}
-                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/40 transition-colors"
-              >
-                <RotateCw
-                  className={`w-4 h-4 ${busyAction ? 'animate-spin' : ''}`}
-                  aria-hidden="true"
-                />
-                {busyAction ? 'Reconnecting...' : 'Reconnect Saved Session'}
-              </button>
+              {!licenceActive ? (
+                <button
+                  type="button"
+                  data-testid="reconnect-locked-renew-button"
+                  onClick={() => onNavigateTab('subscription')}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-amber-500 hover:bg-amber-400 text-[#1F1402] transition-colors"
+                >
+                  Renew / Get Licence to Reconnect
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="reconnect-button"
+                  disabled={controlsDisabled || !serverOnline}
+                  onClick={onReconnect}
+                  className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold rounded-xl bg-[#181824] hover:bg-[#222233] disabled:opacity-50 text-[#C4B5FD] border border-[#8B5CF6]/40 transition-colors"
+                >
+                  <RotateCw
+                    className={`w-4 h-4 ${busyAction ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {busyAction ? 'Reconnecting...' : 'Reconnect Saved Session'}
+                </button>
+              )}
               {isStorageTimeoutError && (
                 <button
                   type="button"

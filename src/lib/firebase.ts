@@ -91,42 +91,10 @@ let connectionTested = false;
 export async function testFirestoreConnection(): Promise<boolean> {
   if (connectionTested) return true;
   connectionTested = true;
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await getDocFromServer(doc(db, 'test', 'connection'));
-      return true;
-    } catch (error) {
-      const code =
-        typeof error === 'object' && error !== null && 'code' in error
-          ? String((error as { code?: unknown }).code ?? '')
-          : '';
-      const message = error instanceof Error ? error.message : String(error ?? '');
-
-      // Permission denied on default-deny test path proves live Firestore reachability.
-      if (code === 'permission-denied' || /Missing or insufficient permissions/i.test(message)) {
-        return true;
-      }
-
-      const isOfflineLike =
-        code === 'unavailable' || /the client is offline|Could not reach Cloud Firestore/i.test(message);
-
-      if (isOfflineLike && attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 1500));
-        continue;
-      }
-
-      if (isOfflineLike) {
-        console.warn(
-          'Firestore temporarily unreachable; continuing with server API fallback.'
-        );
-        return false;
-      }
-
-      return true;
-    }
-  }
-  return false;
+  // Do NOT probe a default-deny document (e.g. test/connection) on page load:
+  // every visit logs a Firestore Rules Deny and wastes a read request.
+  // Live connectivity is verified organically by authenticated API/SDK calls.
+  return Boolean(db && auth);
 }
 
 export { app };

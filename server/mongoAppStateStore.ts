@@ -9,7 +9,7 @@ const MAX_ERROR_LEN = 240;
 
 export interface MongoAppStateDoc {
   _id: string;
-  kind: 'group_shared' | 'bot_config' | 'access_cache';
+  kind: 'group_shared' | 'bot_config' | 'access_cache' | 'autoreply_hud' | 'autoreply_hud_code';
   data: Record<string, unknown>;
   updatedAt: string;
 }
@@ -421,5 +421,56 @@ export async function deleteUserMongoState(uid: string): Promise<void> {
     ]);
   } catch {
     // Non-fatal during account deletion
+  }
+}
+
+export async function mongoGetAppStateDoc(id: string): Promise<Record<string, unknown> | null> {
+  if (!id) return null;
+  const adapter = await getAdapter();
+  if (!adapter) return null;
+  try {
+    const doc = await adapter.findOne({ _id: id });
+    return doc?.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function mongoUpsertAppStateDoc(
+  id: string,
+  kind: MongoAppStateDoc['kind'],
+  data: Record<string, unknown>
+): Promise<boolean> {
+  if (!id) return false;
+  const adapter = await getAdapter();
+  if (!adapter) return false;
+  try {
+    const nowIso = new Date().toISOString();
+    await adapter.upsert({
+      _id: id,
+      kind,
+      data,
+      updatedAt: nowIso,
+    });
+    return true;
+  } catch (err) {
+    console.warn('[mongo-state] failed to upsert doc:', {
+      id,
+      kind,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return false;
+  }
+}
+
+export async function mongoDeleteAppStateDoc(id: string): Promise<boolean> {
+  if (!id) return false;
+  const adapter = await getAdapter();
+  if (!adapter) return false;
+  try {
+    await adapter.deleteOne({ _id: id });
+    return true;
+  } catch {
+    return false;
   }
 }
