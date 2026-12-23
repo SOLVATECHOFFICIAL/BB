@@ -10,6 +10,7 @@ import {
   type VerifiedRequestUser,
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
+import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
 import type { CustomerSessionHooks } from './paymentOrdersService.ts';
 import {
   isFirestoreQuotaLikeError,
@@ -344,8 +345,8 @@ export async function ensureOneTimeTrialIfEligible(
   return result.sub;
 }
 
-const CONFIG_CACHE_TTL_MS = 30 * 60_000;
-const CUSTOMER_DASHBOARD_CACHE_TTL_MS = 5 * 60_000;
+const CONFIG_CACHE_TTL_MS = 24 * 60 * 60_000;
+const CUSTOMER_DASHBOARD_CACHE_TTL_MS = 24 * 60 * 60_000;
 const CUSTOMER_DASHBOARD_CACHE_MAX = 500;
 
 type PlansResult = {
@@ -383,10 +384,12 @@ const customerDashboardInFlight = new Map<string, Promise<CustomerDashboardResul
 export function invalidatePlansCache(): void {
   plansCache = null;
   pricingRulerCache = null;
+  bumpAdminSyncVersion();
 }
 
 export function invalidateBankDetailsCache(): void {
   bankDetailsCache = null;
+  bumpAdminSyncVersion();
 }
 
 export function invalidateCustomerDashboardCache(uid?: string): void {
@@ -2137,7 +2140,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   return { revokedCodes, previousPlan };
 }
 
-const ADMIN_OVERVIEW_CACHE_TTL_MS = 10 * 60_000;
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 24 * 60 * 60_000;
 let adminOverviewCache: {
   data: {
     counts: {
@@ -2166,6 +2169,7 @@ let adminOverviewInFlight: Promise<{
 
 export function invalidateAdminOverviewCache(): void {
   adminOverviewCache = null;
+  bumpAdminSyncVersion();
 }
 
 export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
@@ -2284,7 +2288,7 @@ interface CachedPaidAccessEntry {
 }
 
 const FIRESTORE_QUOTA_COOLDOWN_MS = 10 * 60_000;
-const ACCESS_LIVE_CACHE_TTL_MS = 5 * 60_000;
+const ACCESS_LIVE_CACHE_TTL_MS = 24 * 60 * 60_000;
 const FULL_WARM_SWEEP_INTERVAL_MS = 60 * 60_000;
 const SWEEP_PAGE_SIZE = 250;
 const ACCESS_CACHE_PATH = path.resolve(process.cwd(), '.baileys_customers', '_access_cache.json');

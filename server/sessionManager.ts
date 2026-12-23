@@ -1434,6 +1434,26 @@ export class MultiCustomerSessionManager {
    * and then at most every 30 minutes (instead of every 30s sweep), and reconnection
    * backoff is checked BEFORE calling canReconnectUid().
    */
+  public async forceReconnectAllSavedSessions(
+    canReconnectUid?: (uid: string) => Promise<boolean>
+  ): Promise<{ checked: number; reconnected: number; skipped: number; discovered: number }> {
+    this.storageCapCooldownUntilMs = 0;
+    this.lastDiscoveryAtMs = 0;
+    for (const uid of this.cachedDiscoveredUids) {
+      this.reconnectionQueue.remove(uid);
+    }
+    for (const uid of this.workers.keys()) {
+      this.reconnectionQueue.remove(uid);
+    }
+    const result = await this.autoReconnectSavedSessions(canReconnectUid, {
+      forceDiscovery: true,
+    });
+    return {
+      ...result,
+      discovered: this.cachedDiscoveredUids.size,
+    };
+  }
+
   public async autoReconnectSavedSessions(
     canReconnectUid?: (uid: string) => Promise<boolean>,
     options?: { forceDiscovery?: boolean }

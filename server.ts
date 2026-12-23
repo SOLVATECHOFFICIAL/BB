@@ -268,6 +268,8 @@ async function bootstrap() {
   // --- Public Readiness, Auth Health, Safe Diagnostics & SEO Crawlers ---
   let cachedFirebaseDiag: { expiresAt: number; payload: Record<string, unknown> } | null = null;
 
+  let canAutoReconnectUidRef: (uid: string) => Promise<boolean> = async () => false;
+
   app.get('/api/health', (_req, res) => {
     const authHealth = getAuthHealth();
     const storageStatus = getStorageConfigStatus();
@@ -452,6 +454,8 @@ async function bootstrap() {
         confirmPassword:
           typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '',
       });
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
       res.status(201).json({ profile });
     } catch (err) {
       sendKnownError(res, err, 'Failed to create account. Please try again.', 'REGISTRATION_FAILED');
@@ -1661,6 +1665,21 @@ async function bootstrap() {
       res.json(overview);
     } catch (err) {
       sendKnownError(res, err, 'Failed to load storage usage metrics.', 'SESSION_STORAGE_ERROR');
+    }
+  });
+
+  app.get('/api/admin/sync-version', async (_req, res) => {
+    const { getAdminSyncVersion } = await import('./server/adminSyncVersion.ts');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getAdminSyncVersion());
+  });
+
+  app.post('/api/admin/sessions/reconnect-now', async (_req, res) => {
+    try {
+      const result = await sessionManager.forceReconnectAllSavedSessions(canAutoReconnectUidRef);
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to reconnect saved sessions.', 'RECONNECT_ALL_ERROR');
     }
   });
 
@@ -3084,7 +3103,7 @@ async function bootstrap() {
     });
   });
 
-  const AUTO_RECONNECT_CACHE_TTL_MS = 10 * 60_000;
+  const AUTO_RECONNECT_CACHE_TTL_MS = 24 * 60 * 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
       return false;
@@ -3118,6 +3137,7 @@ async function bootstrap() {
       return false;
     }
   };
+  canAutoReconnectUidRef = canAutoReconnectUid;
 
   // Background server-side sweeps (Firestore sweep every 15m; zero-cost cached & live worker expiry check every 30s)
   const sweepTimer = setInterval(() => {

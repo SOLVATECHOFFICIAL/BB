@@ -247,6 +247,57 @@ function renderBotStatusLabel(status: AdminUserRow['botStatus']) {
   }
 }
 
+interface CachedAdminSnapshot {
+  version: number;
+  counts: OverviewCounts;
+  payments: PaymentSubmission[];
+  paymentOrders: PaymentOrder[];
+  suspensionHistory: SuspensionHistoryEntry[];
+  users: AdminUserRow[];
+  licenses: LicenseCodeRecord[];
+  auditLogs: PaymentAuditEntry[];
+  plans: SubscriptionPlan[];
+  rulerStep?: number;
+  bankDetails: BankPaymentDetails;
+  codeGenStatus: {
+    allowed: boolean;
+    reason: string | null;
+    isAdmin: boolean;
+    licenseActive: boolean;
+  } | null;
+  broadcasts: GlobalBroadcastItem[];
+  metrics: AdminMetricsSnapshot | null;
+}
+
+const adminSnapshotMemoryCache = new Map<string, CachedAdminSnapshot>();
+const ADMIN_CACHE_STORAGE_PREFIX = 'phantom_admin_cache_v1:';
+
+function readCachedAdminSnapshot(uid: string): CachedAdminSnapshot | null {
+  const mem = adminSnapshotMemoryCache.get(uid);
+  if (mem) return mem;
+  try {
+    const raw = window.localStorage.getItem(`${ADMIN_CACHE_STORAGE_PREFIX}${uid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedAdminSnapshot;
+    if (parsed && typeof parsed.version === 'number' && parsed.counts && Array.isArray(parsed.users)) {
+      adminSnapshotMemoryCache.set(uid, parsed);
+      return parsed;
+    }
+  } catch {
+    // Ignore storage quota or parse errors
+  }
+  return null;
+}
+
+function writeCachedAdminSnapshot(uid: string, snap: CachedAdminSnapshot): void {
+  adminSnapshotMemoryCache.set(uid, snap);
+  try {
+    window.localStorage.setItem(`${ADMIN_CACHE_STORAGE_PREFIX}${uid}`, JSON.stringify(snap));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function AdminPanelView({
   authFetch,
   currentUid,
@@ -262,6 +313,8 @@ export function AdminPanelView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [checkingStorageHealth, setCheckingStorageHealth] = useState(false);
+  const [reconnectingSaved, setReconnectingSaved] = useState(false);
+  const [reconnectNowNotice, setReconnectNowNotice] = useState<string | null>(null);
   const [storageHealth, setStorageHealth] = useState<{
     ok: boolean;
     provider: string;
@@ -410,14 +463,68 @@ export function AdminPanelView({
   const [cleanupResult, setCleanupResult] = useState<SafeCleanupResult | null>(null);
   const [flushingStorage, setFlushingStorage] = useState(false);
 
+  const applyCachedSnapshot = useCallback((snap: CachedAdminSnapshot) => {
+    const resolvedPlans = sortPlansLowestFirst(
+      Array.isArray(snap.plans) && snap.plans.length > 0 ? snap.plans : PHANTOM_PRICING_PLANS
+    );
+    setCounts(snap.counts);
+    setPayments(snap.payments || []);
+    setPaymentOrders(snap.paymentOrders || []);
+    setSuspensionHistory(snap.suspensionHistory || []);
+    setUsers(snap.users || []);
+    setLicenses(snap.licenses || []);
+    setAuditLogs(snap.auditLogs || []);
+    setPlans(resolvedPlans);
+    if (typeof snap.rulerStep === 'number') {
+      setRulerStep(clampPricingRulerStep(snap.rulerStep));
+    }
+    setBankForm({
+      ...EMPTY_BANK_DETAILS,
+      ...(snap.bankDetails || {}),
+      whatsappSupportNumber:
+        snap.bankDetails?.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP,
+    });
+    if (snap.codeGenStatus) setCodeGenStatus(snap.codeGenStatus);
+    if (Array.isArray(snap.broadcasts)) setBroadcasts(snap.broadcasts);
+    if (snap.metrics) setMetrics(snap.metrics);
+    setLicensePlanId((prev) => {
+      if (prev === LIFETIME_PLAN_ID) return prev;
+      if (prev && resolvedPlans.some((p) => p.id === prev)) return prev;
+      return resolvedPlans[0]?.id || 'plan_1d';
+    });
+  }, []);
+
   const loadAdminData = useCallback(
-    async (silent = false) => {
-      if (silent) setRefreshing(true);
+    async (silent = false, options?: { onlyIfChanged?: boolean }) => {
+      const cacheKey = currentUid || 'default';
+      const cached = readCachedAdminSnapshot(cacheKey);
+      if (cached && !silent) {
+        applyCachedSnapshot(cached);
+        setLoading(false);
+      }
+
+      if (options?.onlyIfChanged && cached) {
+        try {
+          const verRes = await authFetch('/api/admin/sync-version', { cache: 'no-store' });
+          if (verRes.ok) {
+            const verBody = (await verRes.json()) as { version?: number };
+            if (typeof verBody.version === 'number' && verBody.version === cached.version) {
+              return;
+            }
+          }
+        } catch {
+          // Keep showing cached data if version check fails
+          return;
+        }
+      }
+
+      if (silent || cached) setRefreshing(true);
       else setLoading(true);
       setError(null);
 
       try {
         const [
+          verRes,
           overviewRes,
           plansRes,
           bankRes,
@@ -426,17 +533,22 @@ export function AdminPanelView({
           usersRes,
           broadcastsRes,
           metricsRes,
-          cleanupRes,
         ] = await Promise.all([
-          authFetch('/api/admin/overview', { cache: 'no-store' }),
+          authFetch('/api/admin/sync-version', { cache: 'no-store' }).catch(() => null),
+          authFetch(silent ? '/api/admin/overview?force=1' : '/api/admin/overview', {
+            cache: 'no-store',
+          }),
           authFetch('/api/admin/plans', { cache: 'no-store' }),
           authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
           authFetch('/api/licenses/can-generate', { cache: 'no-store' }),
-          authFetch('/api/admin/payment-orders', { cache: 'no-store' }).catch(() => null),
-          authFetch('/api/admin/users', { cache: 'no-store' }).catch(() => null),
+          authFetch(silent ? '/api/admin/payment-orders?force=1' : '/api/admin/payment-orders', {
+            cache: 'no-store',
+          }).catch(() => null),
+          authFetch(silent ? '/api/admin/users?force=1' : '/api/admin/users', {
+            cache: 'no-store',
+          }).catch(() => null),
           authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
           authFetch('/api/admin/metrics', { cache: 'no-store' }).catch(() => null),
-          authFetch('/api/admin/storage-cleanup/preview', { cache: 'no-store' }).catch(() => null),
         ]);
 
         if (!overviewRes.ok) {
@@ -444,6 +556,8 @@ export function AdminPanelView({
           throw new Error(errBody.error || 'Administrator access required.');
         }
 
+        const versionBody =
+          verRes && verRes.ok ? ((await verRes.json()) as { version?: number }) : {};
         const overview = (await overviewRes.json()) as {
           counts: OverviewCounts;
           payments: PaymentSubmission[];
@@ -466,69 +580,67 @@ export function AdminPanelView({
         const usersData =
           usersRes && usersRes.ok ? ((await usersRes.json()) as { users?: AdminUserRow[] }) : {};
 
+        let nextCodeGenStatus = cached?.codeGenStatus ?? null;
         if (codeGenRes.ok) {
-          const genData = (await codeGenRes.json()) as {
+          nextCodeGenStatus = (await codeGenRes.json()) as {
             allowed: boolean;
             reason: string | null;
             isAdmin: boolean;
             licenseActive: boolean;
           };
-          setCodeGenStatus(genData);
         }
+        let nextBroadcasts = cached?.broadcasts ?? [];
         if (broadcastsRes && broadcastsRes.ok) {
           const bData = (await broadcastsRes.json()) as { broadcasts?: GlobalBroadcastItem[] };
-          setBroadcasts(Array.isArray(bData.broadcasts) ? bData.broadcasts : []);
+          nextBroadcasts = Array.isArray(bData.broadcasts) ? bData.broadcasts : [];
         }
+        let nextMetrics = cached?.metrics ?? null;
         if (metricsRes && metricsRes.ok) {
-          const mData = (await metricsRes.json()) as AdminMetricsSnapshot;
-          setMetrics(mData);
-        }
-        if (cleanupRes && cleanupRes.ok) {
-          const cData = (await cleanupRes.json()) as SafeCleanupPreview;
-          setCleanupPreview(cData);
+          nextMetrics = (await metricsRes.json()) as AdminMetricsSnapshot;
         }
 
-        const resolvedPlans = sortPlansLowestFirst(
-          Array.isArray(plansData.plans) && plansData.plans.length > 0
-            ? plansData.plans
-            : PHANTOM_PRICING_PLANS
-        );
+        const snapshot: CachedAdminSnapshot = {
+          version: typeof versionBody.version === 'number' ? versionBody.version : (cached?.version ?? 1),
+          counts: overview.counts,
+          payments: overview.payments || [],
+          paymentOrders: ordersData.paymentOrders || [],
+          suspensionHistory: ordersData.suspensionHistory || [],
+          users: usersData.users || [],
+          licenses: overview.licenses || [],
+          auditLogs: overview.auditLogs || [],
+          plans:
+            Array.isArray(plansData.plans) && plansData.plans.length > 0
+              ? plansData.plans
+              : PHANTOM_PRICING_PLANS,
+          rulerStep: typeof plansData.rulerStep === 'number' ? plansData.rulerStep : undefined,
+          bankDetails: bankData.details || EMPTY_BANK_DETAILS,
+          codeGenStatus: nextCodeGenStatus,
+          broadcasts: nextBroadcasts,
+          metrics: nextMetrics,
+        };
 
-        setCounts(overview.counts);
-        setPayments(overview.payments || []);
-        setPaymentOrders(ordersData.paymentOrders || []);
-        setSuspensionHistory(ordersData.suspensionHistory || []);
-        setUsers(usersData.users || []);
-        setLicenses(overview.licenses || []);
-        setAuditLogs(overview.auditLogs || []);
-        setPlans(resolvedPlans);
-        if (typeof plansData.rulerStep === 'number') {
-          setRulerStep(clampPricingRulerStep(plansData.rulerStep));
-        }
-        setBankForm({
-          ...EMPTY_BANK_DETAILS,
-          ...(bankData.details || {}),
-          whatsappSupportNumber:
-            bankData.details?.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP,
-        });
-
-        setLicensePlanId((prev) => {
-          if (prev === LIFETIME_PLAN_ID) return prev;
-          if (prev && resolvedPlans.some((p) => p.id === prev)) return prev;
-          return resolvedPlans[0]?.id || 'plan_1d';
-        });
+        writeCachedAdminSnapshot(cacheKey, snapshot);
+        applyCachedSnapshot(snapshot);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to load admin console.');
+        if (!cached) {
+          setError(err instanceof Error ? err.message : 'Unable to load admin console.');
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [authFetch]
+    [applyCachedSnapshot, authFetch, currentUid]
   );
 
   useEffect(() => {
-    void loadAdminData(false);
+    void loadAdminData(false, { onlyIfChanged: true });
+    // Lightweight zero-Firestore-read real-time version check every 15s while Admin tab is open
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void loadAdminData(true, { onlyIfChanged: true });
+    }, 15_000);
+    return () => window.clearInterval(timer);
   }, [loadAdminData]);
 
   // Live preview of auto-generated Naira plan name, week/day breakdown, and description
@@ -1557,16 +1669,77 @@ export function AdminPanelView({
             </p>
           </div>
 
-          <button
-            type="button"
-            data-testid="test-storage-connection-button"
-            disabled={checkingStorageHealth}
-            onClick={async () => {
-              setCheckingStorageHealth(true);
-              try {
-                const res = await authFetch('/api/admin/storage-health', { cache: 'no-store' });
-                const body = await res.json().catch(() => ({}));
-                if (!res.ok) {
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="reconnect-saved-now-button"
+              disabled={reconnectingSaved}
+              onClick={async () => {
+                setReconnectingSaved(true);
+                setReconnectNowNotice(null);
+                try {
+                  const res = await authFetch('/api/admin/sessions/reconnect-now', {
+                    method: 'POST',
+                  });
+                  const body = (await res.json().catch(() => ({}))) as {
+                    discovered?: number;
+                    checked?: number;
+                    reconnected?: number;
+                    skipped?: number;
+                    error?: string;
+                  };
+                  if (!res.ok) {
+                    setReconnectNowNotice(body.error || 'Could not trigger reconnect sweep.');
+                    return;
+                  }
+                  setReconnectNowNotice(
+                    `Checked ${body.checked ?? 0} saved user(s) (${body.discovered ?? 0} found in storage) — reconnected ${body.reconnected ?? 0}, skipped ${body.skipped ?? 0}.`
+                  );
+                } catch (err) {
+                  setReconnectNowNotice(
+                    err instanceof Error ? err.message : 'Network error triggering reconnect.'
+                  );
+                } finally {
+                  setReconnectingSaved(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50 transition shrink-0"
+            >
+              <Wifi
+                className={`w-3.5 h-3.5 ${reconnectingSaved ? 'animate-pulse' : ''}`}
+                aria-hidden="true"
+              />
+              {reconnectingSaved ? 'Reconnecting...' : 'Reconnect Saved Now'}
+            </button>
+
+            <button
+              type="button"
+              data-testid="test-storage-connection-button"
+              disabled={checkingStorageHealth}
+              onClick={async () => {
+                setCheckingStorageHealth(true);
+                try {
+                  const res = await authFetch('/api/admin/storage-health', { cache: 'no-store' });
+                  const body = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                    setStorageHealth({
+                      ok: false,
+                      provider: 'unknown',
+                      configured: false,
+                      bucketName: '',
+                      latencyMs: null,
+                      canRead: false,
+                      canWrite: false,
+                      sessionDocsCount: null,
+                      errorCode: String(body.code || `HTTP_${res.status}`),
+                      errorMessage: String(body.error || 'Could not run storage health check.'),
+                      diagnosis: String(body.error || 'Could not reach the storage health endpoint.'),
+                      checkedAt: new Date().toISOString(),
+                    });
+                    return;
+                  }
+                  setStorageHealth(body);
+                } catch (err) {
                   setStorageHealth({
                     ok: false,
                     provider: 'unknown',
@@ -1576,42 +1749,31 @@ export function AdminPanelView({
                     canRead: false,
                     canWrite: false,
                     sessionDocsCount: null,
-                    errorCode: String(body.code || `HTTP_${res.status}`),
-                    errorMessage: String(body.error || 'Could not run storage health check.'),
-                    diagnosis: String(body.error || 'Could not reach the storage health endpoint.'),
+                    errorCode: 'NETWORK_ERROR',
+                    errorMessage: err instanceof Error ? err.message : 'Network error',
+                    diagnosis: 'Could not reach your backend server to test MongoDB.',
                     checkedAt: new Date().toISOString(),
                   });
-                  return;
+                } finally {
+                  setCheckingStorageHealth(false);
                 }
-                setStorageHealth(body);
-              } catch (err) {
-                setStorageHealth({
-                  ok: false,
-                  provider: 'unknown',
-                  configured: false,
-                  bucketName: '',
-                  latencyMs: null,
-                  canRead: false,
-                  canWrite: false,
-                  sessionDocsCount: null,
-                  errorCode: 'NETWORK_ERROR',
-                  errorMessage: err instanceof Error ? err.message : 'Network error',
-                  diagnosis: 'Could not reach your backend server to test MongoDB.',
-                  checkedAt: new Date().toISOString(),
-                });
-              } finally {
-                setCheckingStorageHealth(false);
-              }
-            }}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#8B5CF6]/15 border border-[#8B5CF6]/40 text-[#DDD6FE] hover:bg-[#8B5CF6]/25 disabled:opacity-50 transition shrink-0"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${checkingStorageHealth ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            {checkingStorageHealth ? 'Testing...' : 'Test Connection'}
-          </button>
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#8B5CF6]/15 border border-[#8B5CF6]/40 text-[#DDD6FE] hover:bg-[#8B5CF6]/25 disabled:opacity-50 transition shrink-0"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${checkingStorageHealth ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {checkingStorageHealth ? 'Testing...' : 'Test Connection'}
+            </button>
+          </div>
         </div>
+
+        {reconnectNowNotice && (
+          <p className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 px-3 py-2 text-[11px] text-emerald-100">
+            {reconnectNowNotice}
+          </p>
+        )}
 
         {storageHealth && (
           <div

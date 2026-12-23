@@ -238,8 +238,8 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     { data: SessionBackupMetadata | null; cachedAtMs: number }
   >();
   private listAllCache: { items: SessionBackupMetadata[]; cachedAtMs: number } | null = null;
-  private static readonly META_CACHE_TTL_MS = 10 * 60_000;
-  private static readonly LIST_ALL_CACHE_TTL_MS = 30 * 60_000;
+  private static readonly META_CACHE_TTL_MS = 24 * 60 * 60_000;
+  private static readonly LIST_ALL_CACHE_TTL_MS = 24 * 60 * 60_000;
 
   private setMetaCache(uid: string, data: SessionBackupMetadata | null): void {
     if (this.metaCache.size >= 1500) {
@@ -951,7 +951,9 @@ export class SessionBackupService {
       const keyRing = this.loadKeyRingOrThrow();
       const { sorted, digest } = canonicalizeBundle(check.payload.files);
 
-      await this.acquireWorkerLease(safeUid, safeSession);
+      if (process.env.ENABLE_DISTRIBUTED_LEASES === 'true') {
+        await this.acquireWorkerLease(safeUid, safeSession);
+      }
 
       const nowIso = new Date().toISOString();
       const existing =
@@ -1376,7 +1378,13 @@ export class SessionBackupService {
     this.assertStorageReadyForProduction();
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
     const preMeta = await this.metadataStore.get(safeTarget).catch((err) => {
-      if (isFirestoreQuotaLikeError(err)) return null;
+      if (isFirestoreQuotaLikeError(err) || this.provider.kind === 'mongodb') {
+        console.warn('[session-backup] metadata read skipped during restore — checking storage directly:', {
+          uid: safeTarget,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
       throw err;
     });
     if (isSessionEffectivelyRevoked(preMeta)) {
@@ -1386,17 +1394,19 @@ export class SessionBackupService {
       };
     }
 
-    await this.acquireWorkerLease(safeTarget, safeSession, Date.now(), {
-      forceTakeover: params.forceTakeover ?? true,
-    }).catch((err) => {
-      if (isFirestoreQuotaLikeError(err)) {
-        console.warn('[session-backup] skipping Firestore worker lease during quota exhaustion:', {
-          uid: safeTarget,
-        });
-        return;
-      }
-      throw err;
-    });
+    if (process.env.ENABLE_DISTRIBUTED_LEASES === 'true') {
+      await this.acquireWorkerLease(safeTarget, safeSession, Date.now(), {
+        forceTakeover: params.forceTakeover ?? true,
+      }).catch((err) => {
+        if (isFirestoreQuotaLikeError(err) || this.provider.kind === 'mongodb') {
+          console.warn('[session-backup] skipping Firestore worker lease during restore:', {
+            uid: safeTarget,
+          });
+          return;
+        }
+        throw err;
+      });
+    }
 
     const retrieved = await this.retrieveAndDecryptBackup({
       actorUid: params.actorUid,
@@ -1434,7 +1444,7 @@ export class SessionBackupService {
         });
       }
     } catch (err) {
-      if (!isFirestoreQuotaLikeError(err)) {
+      if (!isFirestoreQuotaLikeError(err) && this.provider.kind !== 'mongodb') {
         throw err;
       }
     }

@@ -403,7 +403,7 @@ export async function probeFirestoreConnectivity(timeoutMs = 4000): Promise<{
   }
 }
 
-const ADMIN_ROLE_CACHE_TTL_MS = 5 * 60_000;
+const ADMIN_ROLE_CACHE_TTL_MS = 24 * 60 * 60_000;
 const ADMIN_ROLE_CACHE_MAX_ENTRIES = 500;
 const adminRoleCache = new Map<string, { isAdmin: boolean; cachedAt: number }>();
 const confirmedSuperAdminAnchors = new Set<string>();
@@ -1052,7 +1052,7 @@ export async function syncAndGetServerProfile(
  * Fetches a customer's permanent, immutable registered phone number strictly from
  * the trusted Firestore users/{uid} record.
  */
-const PERMANENT_PHONE_CACHE_TTL_MS = 5 * 60_000;
+const PERMANENT_PHONE_CACHE_TTL_MS = 24 * 60 * 60_000;
 const permanentPhoneCache = new Map<
   string,
   {

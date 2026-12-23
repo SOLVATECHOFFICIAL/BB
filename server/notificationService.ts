@@ -6,6 +6,7 @@ import {
   getAdminMessaging,
 } from './firebaseAdmin.ts';
 import { loadUserBotConfig, saveUserBotConfigPatch } from './groupSharedStateService.ts';
+import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
@@ -708,9 +709,9 @@ export async function createGlobalNotification(params: {
   return mapNotificationDoc(snap.id, snap.data() as Record<string, unknown>, false);
 }
 
-const GLOBAL_NOTIF_CACHE_TTL_MS = 15 * 60_000;
-const ADMIN_NOTIF_CACHE_TTL_MS = 5 * 60_000;
-const USER_NOTIF_CACHE_TTL_MS = 5 * 60_000;
+const GLOBAL_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
+const ADMIN_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
+const USER_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
 const USER_NOTIF_CACHE_MAX_ENTRIES = 500;
 
 let globalBroadcastCache: { items: CustomerNotification[]; cachedAt: number } | null = null;
@@ -742,6 +743,7 @@ function invalidateAdminNotificationCaches(): void {
 function invalidateAllNotificationCaches(): void {
   globalBroadcastCache = null;
   userNotifCache.clear();
+  bumpAdminSyncVersion();
 }
 
 export async function listGlobalBroadcasts(limitCount = 25): Promise<CustomerNotification[]> {

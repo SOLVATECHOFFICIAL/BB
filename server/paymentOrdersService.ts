@@ -7,6 +7,7 @@ import {
   type VerifiedRequestUser,
 } from './firebaseAdmin.ts';
 import { createNotification } from './notificationService.ts';
+import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
 import { invalidatePaidAccessCache } from './subscriptionService.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
@@ -124,8 +125,8 @@ function mapSuspensionHistoryDoc(id: string, data: Record<string, unknown>): Sus
   };
 }
 
-const SUSPENSION_CACHE_TTL_MS = 5 * 60_000;
-const CUSTOMER_ORDERS_CACHE_TTL_MS = 5 * 60_000;
+const SUSPENSION_CACHE_TTL_MS = 24 * 60 * 60_000;
+const CUSTOMER_ORDERS_CACHE_TTL_MS = 24 * 60 * 60_000;
 const MAX_UID_CACHE_ENTRIES = 500;
 
 type SuspensionResult = { suspended: boolean; reason: string | null; suspendedAt: string | null };
@@ -978,12 +979,13 @@ type AdminPaymentOrdersOverviewResult = {
   }>;
 };
 
-const ADMIN_ORDERS_CACHE_TTL_MS = 10 * 60_000;
+const ADMIN_ORDERS_CACHE_TTL_MS = 24 * 60 * 60_000;
 let adminOrdersCache: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number } | null = null;
 let adminOrdersInFlight: Promise<AdminPaymentOrdersOverviewResult> | null = null;
 
 export function invalidateAdminPaymentOrdersCache(): void {
   adminOrdersCache = null;
+  bumpAdminSyncVersion();
 }
 
 export async function getAdminPaymentOrdersAndSuspensions(options?: {
