@@ -141,16 +141,36 @@ export class MultiCustomerSessionManager {
   private lastStorageCapMessage = '';
   private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
   private static readonly METADATA_TIMEOUT_MS = 12_000;
-  private static readonly RESTORE_TIMEOUT_MS = 30_000;
+  private static readonly RESTORE_TIMEOUT_MS = 75_000;
   private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 60_000;
   private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
   // Never permanently drop an active-license, non-revoked customer after 2 transient failures.
   private static readonly MISSING_BACKUP_DROP_AFTER_ATTEMPTS = Number.POSITIVE_INFINITY;
   private readonly missingBackupAttemptsByUid = new Map<string, number>();
+  // Users whose restore timed out get single-file serialized retries so big bundles never fight for Atlas bandwidth
+  private readonly slowRestoreUids = new Set<string>();
+  private slowRestoreChain: Promise<void> = Promise.resolve();
   // Notify at most once per server boot/update per user (or when user explicitly taps Reconnect)
   private readonly announcedConnectUids = new Set<string>();
   private readonly pendingManualConnectNotify = new Set<string>();
   private readonly lastRevokedNotifyAtMs = new Map<string, number>();
+
+  private async runWithRestoreSlot<T>(uid: string, task: () => Promise<T>): Promise<T> {
+    if (!this.slowRestoreUids.has(uid)) {
+      return task();
+    }
+    const prev = this.slowRestoreChain;
+    let release!: () => void;
+    this.slowRestoreChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
 
   private async withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -395,19 +415,22 @@ export class MultiCustomerSessionManager {
       };
     }
 
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const result = await this.withTimeout(
-          this.sessionBackups.restoreSessionToDir({
-            actorUid: uid,
-            targetUid: uid,
-            sessionId: 'primary',
-            targetDir: authDir,
-            forceTakeover: true,
-          }),
-          MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
-          'Restoring saved session'
+        const result = await this.runWithRestoreSlot(uid, () =>
+          this.withTimeout(
+            this.sessionBackups!.restoreSessionToDir({
+              actorUid: uid,
+              targetUid: uid,
+              sessionId: 'primary',
+              targetDir: authDir,
+              forceTakeover: true,
+            }),
+            MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+            'Restoring saved session'
+          )
         );
+        this.slowRestoreUids.delete(uid);
         if (result.restored) {
           if (meta?.sessionRevoked) {
             void this.sessionBackups.clearSessionRevoked(uid).catch(() => undefined);
@@ -457,9 +480,14 @@ export class MultiCustomerSessionManager {
               : 'RESTORE_FAILED';
         const isTimeoutOrNetwork =
           isMongoNetworkError(err) || errCode === 'TIMEOUT' || errCode === 'MONGODB_TIMEOUT';
-        // Never treat MongoDB cold-start timeouts or transient network hiccups as permanent!
+        if (isTimeoutOrNetwork) {
+          // Put this user into single-file serialized retry mode on the next queue pass
+          this.slowRestoreUids.add(uid);
+        }
+        // Do NOT stack overlapping retries on top of a timed-out MongoDB download; let the queue retry cleanly
         const isPermanent =
           isQuota ||
+          isTimeoutOrNetwork ||
           errCode === 'DECRYPTION_FAILED' ||
           errCode === 'CORRUPTED_BACKUP' ||
           errCode === 'INVALID_SESSION_BUNDLE' ||
@@ -467,16 +495,15 @@ export class MultiCustomerSessionManager {
           errCode === 'STORAGE_NOT_CONFIGURED' ||
           errCode === 'FORBIDDEN_NAMESPACE';
         const friendlyMsg = isTimeoutOrNetwork
-          ? `Cloud storage timed out (${msg}). Retrying automatically in the background.`
+          ? `Cloud storage timed out (${msg}). Retrying automatically one at a time.`
           : msg;
         console.warn('[session-manager] cloud session restore attempt failed:', {
           uid,
           attempt,
           error: msg,
         });
-        if (attempt < 3 && !isPermanent) {
-          const waitMs = attempt === 1 ? 1000 : 2500;
-          await new Promise((r) => setTimeout(r, waitMs));
+        if (attempt < 2 && !isPermanent) {
+          await new Promise((r) => setTimeout(r, 1200));
         } else {
           return {
             outcome: 'none',
@@ -1152,17 +1179,20 @@ export class MultiCustomerSessionManager {
       } else {
         for (let attempt = 1; attempt <= 2; attempt += 1) {
           try {
-            const restored = await this.withTimeout(
-              this.sessionBackups.restoreSessionToDir({
-                actorUid: safeUid,
-                targetUid: safeUid,
-                sessionId: 'primary',
-                targetDir: authDir,
-                forceTakeover: true,
-              }),
-              MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
-              'Restoring saved session'
+            const restored = await this.runWithRestoreSlot(safeUid, () =>
+              this.withTimeout(
+                this.sessionBackups!.restoreSessionToDir({
+                  actorUid: safeUid,
+                  targetUid: safeUid,
+                  sessionId: 'primary',
+                  targetDir: authDir,
+                  forceTakeover: true,
+                }),
+                MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+                'Restoring saved session'
+              )
             );
+            this.slowRestoreUids.delete(safeUid);
             if (restored.restored) {
               restoredFromCloud = true;
               hasLocalReg = true;
@@ -1210,8 +1240,11 @@ export class MultiCustomerSessionManager {
                 : 'Failed to restore saved session from cloud storage.';
             const isTimeoutOrNetwork =
               isMongoNetworkError(err) || code === 'TIMEOUT' || code === 'MONGODB_TIMEOUT';
+            if (isTimeoutOrNetwork) {
+              this.slowRestoreUids.add(safeUid);
+            }
             const friendlyMsg = isTimeoutOrNetwork
-              ? `Cloud storage timed out (${message}). Retry in a moment, or generate a new pairing code to link fresh.`
+              ? `Cloud storage timed out (${message}). Retrying automatically one at a time.`
               : message;
             restoreError = {
               status: isTimeoutOrNetwork ? 503 : status,
@@ -1309,17 +1342,20 @@ export class MultiCustomerSessionManager {
       // If active creds failed and R2/B2 backup exists, force one restore attempt and retry
       if (this.sessionBackups && this.isCloudBackupReady()) {
         try {
-          const restored = await this.withTimeout(
-            this.sessionBackups.restoreSessionToDir({
-              actorUid: safeUid,
-              targetUid: safeUid,
-              sessionId: 'primary',
-              targetDir: authDir,
-              forceTakeover: true,
-            }),
-            MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
-            'Retrying session restore'
+          const restored = await this.runWithRestoreSlot(safeUid, () =>
+            this.withTimeout(
+              this.sessionBackups!.restoreSessionToDir({
+                actorUid: safeUid,
+                targetUid: safeUid,
+                sessionId: 'primary',
+                targetDir: authDir,
+                forceTakeover: true,
+              }),
+              MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+              'Retrying session restore'
+            )
           );
+          this.slowRestoreUids.delete(safeUid);
           if (restored.restored) {
             if (meta?.sessionRevoked) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
@@ -1338,6 +1374,13 @@ export class MultiCustomerSessionManager {
         } catch (restoreErr) {
           if (restoreErr instanceof WorkerManagerError) throw restoreErr;
           const errObj = restoreErr as { statusCode?: number; code?: string; message?: string };
+          if (
+            isMongoNetworkError(restoreErr) ||
+            errObj?.code === 'TIMEOUT' ||
+            errObj?.code === 'MONGODB_TIMEOUT'
+          ) {
+            this.slowRestoreUids.add(safeUid);
+          }
           console.error('[session-manager] retry cloud session restore failed:', {
             uid: safeUid,
             code: errObj?.code || 'RESTORE_FAILED',

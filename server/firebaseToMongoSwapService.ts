@@ -1,11 +1,12 @@
-import { Timestamp } from 'firebase-admin/firestore';
-import { getAdminFirestore } from './firebaseAdmin.ts';
+import { Timestamp, type Firestore } from 'firebase-admin/firestore';
+import { getRawAdminFirestore, registerMongoCutoverResolver } from './firebaseAdmin.ts';
 import {
   getMongoAppDb,
   isMongoAppStateConfigured,
   mongoGetAppStateDoc,
   mongoUpsertAppStateDoc,
 } from './mongoAppStateStore.ts';
+import { createMongoRoutedFirestore } from './mongoFirestoreCompat.ts';
 import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
 
 export const SWAP_STATE_DOC_ID = 'system:firebase_to_mongo_swap';
@@ -77,13 +78,28 @@ const BATCH_PAUSE_MS = 120;
 let cachedSwapState: FirebaseToMongoSwapState | null = null;
 let loadedFromMongo = false;
 let jobRunningInProcess = false;
+let cachedMongoRoutedDb: Firestore | null = null;
+let cachedRawDbForRouter: Firestore | null = null;
 const listeners = new Set<SwapListener>();
+
+// Register the exclusive MongoDB cutover router so once Swap is completed,
+// every read/write/query/batch/transaction on moved collections goes strictly to MongoDB.
+registerMongoCutoverResolver(
+  () => isMongoAppStateConfigured() && cachedSwapState?.status === 'completed',
+  (rawDb) => {
+    if (!cachedMongoRoutedDb || cachedRawDbForRouter !== rawDb) {
+      cachedRawDbForRouter = rawDb;
+      cachedMongoRoutedDb = createMongoRoutedFirestore(rawDb);
+    }
+    return cachedMongoRoutedDb;
+  }
+);
 
 function createEmptyState(): FirebaseToMongoSwapState {
   return {
     status: 'idle',
     mongoConfigured: isMongoAppStateConfigured(),
-    firebaseAdminConfigured: Boolean(getAdminFirestore()),
+    firebaseAdminConfigured: Boolean(getRawAdminFirestore()),
     startedAt: null,
     completedAt: null,
     updatedAt: new Date().toISOString(),
@@ -146,7 +162,7 @@ function emitSwapState(state: FirebaseToMongoSwapState): void {
   const copy: FirebaseToMongoSwapState = {
     ...state,
     mongoConfigured: isMongoAppStateConfigured(),
-    firebaseAdminConfigured: Boolean(getAdminFirestore()),
+    firebaseAdminConfigured: Boolean(getRawAdminFirestore()),
     collections: state.collections.map((c) => ({ ...c })),
   };
   for (const listener of listeners) {
@@ -183,32 +199,38 @@ export async function loadSwapStateFromMongo(): Promise<FirebaseToMongoSwapState
     return {
       ...cachedSwapState,
       mongoConfigured: isMongoAppStateConfigured(),
-      firebaseAdminConfigured: Boolean(getAdminFirestore()),
+      firebaseAdminConfigured: Boolean(getRawAdminFirestore()),
       collections: cachedSwapState.collections.map((c) => ({ ...c })),
     };
   }
   if (!loadedFromMongo) {
-    loadedFromMongo = true;
     if (isMongoAppStateConfigured()) {
-      const doc = await mongoGetAppStateDoc(SWAP_STATE_DOC_ID).catch(() => null);
-      if (doc && typeof doc.status === 'string') {
-        const stored = doc as unknown as FirebaseToMongoSwapState;
-        // If server restarted mid-swap, mark as failed so Admin can safely resume/retry
-        const normalizedStatus: SwapRunStatus =
-          stored.status === 'running' && !jobRunningInProcess ? 'failed' : stored.status;
-        cachedSwapState = {
-          ...createEmptyState(),
-          ...stored,
-          status: normalizedStatus,
-          lastError:
-            stored.status === 'running' && !jobRunningInProcess
-              ? 'Server restarted during swap. Tap Swap again to safely resume — nothing was lost.'
-              : stored.lastError ?? null,
-          collections: Array.isArray(stored.collections) && stored.collections.length > 0
-            ? stored.collections
-            : createEmptyState().collections,
-        };
+      try {
+        const doc = await mongoGetAppStateDoc(SWAP_STATE_DOC_ID);
+        loadedFromMongo = true;
+        if (doc && typeof doc.status === 'string') {
+          const stored = doc as unknown as FirebaseToMongoSwapState;
+          // If server restarted mid-swap, mark as failed so Admin can safely resume/retry
+          const normalizedStatus: SwapRunStatus =
+            stored.status === 'running' && !jobRunningInProcess ? 'failed' : stored.status;
+          cachedSwapState = {
+            ...createEmptyState(),
+            ...stored,
+            status: normalizedStatus,
+            lastError:
+              stored.status === 'running' && !jobRunningInProcess
+                ? 'Server restarted during swap. Tap Swap again to safely resume — nothing was lost.'
+                : stored.lastError ?? null,
+            collections: Array.isArray(stored.collections) && stored.collections.length > 0
+              ? stored.collections
+              : createEmptyState().collections,
+          };
+        }
+      } catch {
+        // Leave loadedFromMongo false so the next call retries once MongoDB responds
       }
+    } else {
+      loadedFromMongo = true;
     }
   }
   if (!cachedSwapState) {
@@ -217,7 +239,7 @@ export async function loadSwapStateFromMongo(): Promise<FirebaseToMongoSwapState
   return {
     ...cachedSwapState,
     mongoConfigured: isMongoAppStateConfigured(),
-    firebaseAdminConfigured: Boolean(getAdminFirestore()),
+    firebaseAdminConfigured: Boolean(getRawAdminFirestore()),
     collections: cachedSwapState.collections.map((c) => ({ ...c })),
   };
 }
@@ -255,7 +277,7 @@ export async function startFirebaseToMongoSwap(actorUid: string): Promise<{
       state: current,
     };
   }
-  const db = getAdminFirestore();
+  const db = getRawAdminFirestore();
   if (!db) {
     return {
       ok: false,
@@ -307,7 +329,7 @@ async function sleepMs(ms: number): Promise<void> {
 }
 
 async function runSwapBackground(state: FirebaseToMongoSwapState): Promise<void> {
-  const fsDb = getAdminFirestore();
+  const fsDb = getRawAdminFirestore();
   const mongoDb = await getMongoAppDb();
   if (!fsDb || !mongoDb) {
     state.status = 'failed';

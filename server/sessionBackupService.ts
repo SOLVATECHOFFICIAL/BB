@@ -1215,6 +1215,7 @@ export class SessionBackupService {
     targetUid: string;
     sessionId?: string;
     objectKey?: string;
+    preloadedMetadata?: SessionBackupMetadata | null;
   }): Promise<{ bundle: SessionBundlePayload; objectKey: string; version: number } | null> {
     const safeTarget = assertValidUid(params.targetUid);
     if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
@@ -1226,10 +1227,13 @@ export class SessionBackupService {
     }
 
     const safeSession = assertValidSessionId(params.sessionId || 'primary');
-    const metadata = await this.metadataStore.get(safeTarget).catch((err) => {
-      if (isFirestoreQuotaLikeError(err)) return null;
-      throw err;
-    });
+    const metadata =
+      params.preloadedMetadata !== undefined
+        ? params.preloadedMetadata
+        : await this.metadataStore.get(safeTarget).catch((err) => {
+            if (isFirestoreQuotaLikeError(err)) return null;
+            throw err;
+          });
     const candidateKeys: string[] = [];
     const seenKeys = new Set<string>();
     const addCandidate = (key?: string | null) => {
@@ -1456,6 +1460,7 @@ export class SessionBackupService {
       actorIsAdmin: params.actorIsAdmin,
       targetUid: safeTarget,
       sessionId: safeSession,
+      preloadedMetadata: preMeta,
     });
     if (!retrieved) {
       return { restored: false, reason: 'NO_BACKUP_FOUND' };
@@ -1474,22 +1479,18 @@ export class SessionBackupService {
       await fs.rename(tmpPath, finalPath);
     }
 
-    try {
-      const existing = await this.metadataStore.get(safeTarget);
-      if (existing) {
-        const nowIso = new Date().toISOString();
-        await this.metadataStore.save({
-          ...existing,
+    // Persist lastRestoreAt in the background so slow cloud writes never trip the restore stopwatch
+    if (preMeta) {
+      const nowIso = new Date().toISOString();
+      void this.metadataStore
+        .save({
+          ...preMeta,
           backupStatus: 'restored',
           lastRestoreAt: nowIso,
           lastError: null,
           updatedAt: nowIso,
-        });
-      }
-    } catch (err) {
-      if (!isFirestoreQuotaLikeError(err) && this.provider.kind !== 'mongodb') {
-        throw err;
-      }
+        })
+        .catch(() => undefined);
     }
 
     return {

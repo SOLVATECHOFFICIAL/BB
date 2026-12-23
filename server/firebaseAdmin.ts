@@ -17,7 +17,11 @@ import {
   validateRegistrationInput,
   type RegistrationInput,
 } from '../src/utils/phoneAuth.ts';
-import { deleteUserMongoState } from './mongoAppStateStore.ts';
+import {
+  deleteUserMongoState,
+  mongoDeleteCollectionDoc,
+  mongoUpsertCollectionDoc,
+} from './mongoAppStateStore.ts';
 
 function sanitizeProjectId(raw?: string | null): string {
   const cleaned = String(raw ?? '')
@@ -350,8 +354,35 @@ export function getAuthHealth() {
   };
 }
 
+let mongoCutoverIsActive: (() => boolean) | null = null;
+let mongoCutoverGetDb: ((rawDb: Firestore | null) => Firestore) | null = null;
+
+/**
+ * Registers the MongoDB post-swap router so `getAdminFirestore()` serves all moved
+ * operational collections exclusively from MongoDB with zero Firestore calls.
+ */
+export function registerMongoCutoverResolver(
+  isActive: () => boolean,
+  getRoutedDb: (rawDb: Firestore | null) => Firestore
+): void {
+  mongoCutoverIsActive = isActive;
+  mongoCutoverGetDb = getRoutedDb;
+}
+
+/**
+ * Always returns the raw Firebase Admin Firestore instance (used only for the
+ * one-time Swap migration tool, connectivity probes, and auth identity locks).
+ */
+export function getRawAdminFirestore(): Firestore | null {
+  initAdminResources();
+  return adminDb;
+}
+
 export function getAdminFirestore(): Firestore | null {
   initAdminResources();
+  if (mongoCutoverIsActive && mongoCutoverGetDb && mongoCutoverIsActive()) {
+    return mongoCutoverGetDb(adminDb);
+  }
   return adminDb;
 }
 
@@ -369,7 +400,7 @@ export async function probeFirestoreConnectivity(timeoutMs = 4000): Promise<{
   error: string | null;
   latencyMs: number | null;
 }> {
-  const db = getAdminFirestore();
+  const db = getRawAdminFirestore();
   if (!db) {
     return {
       reachable: false,
@@ -427,16 +458,26 @@ async function ensureSuperAdminAnchorIfEligible(
     const adminRef = db.collection('admins').doc(authUser.uid);
     const snap = await adminRef.get();
     if (!snap.exists) {
+      const adminPayload = {
+        uid: authUser.uid,
+        email: SUPER_ADMIN_EMAIL,
+        role: 'super_admin',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
       await adminRef.set(
         {
-          uid: authUser.uid,
-          email: SUPER_ADMIN_EMAIL,
-          role: 'super_admin',
+          ...adminPayload,
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+      if (mongoCutoverIsActive?.()) {
+        void mongoUpsertCollectionDoc('fs_admins_mirror', authUser.uid, adminPayload).catch(
+          () => undefined
+        );
+      }
     }
     confirmedSuperAdminAnchors.add(authUser.uid);
   } catch {
@@ -957,6 +998,21 @@ export async function registerCustomerAccount(
       });
     });
 
+    if (mongoCutoverIsActive?.()) {
+      const nowIso = new Date().toISOString();
+      void mongoUpsertCollectionDoc('fs_users_mirror', createdUid, {
+        uid: createdUid,
+        fullName,
+        email,
+        phoneNumber,
+        phoneNumberNormalized,
+        role: 'customer',
+        accountStatus: 'pending_verification',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }).catch(() => undefined);
+    }
+
     return {
       uid: createdUid,
       fullName,
@@ -1003,7 +1059,8 @@ export async function syncAndGetServerProfile(
     await ensureSuperAdminAnchorIfEligible(authUser);
   }
 
-  const userRef = adminDb.collection('users').doc(authUser.uid);
+  const readDb = getAdminFirestore() || adminDb;
+  const userRef = readDb.collection('users').doc(authUser.uid);
   const snap = await userRef.get();
   if (!snap.exists) {
     if (isVerifiedSuperAdmin) {
@@ -1029,17 +1086,25 @@ export async function syncAndGetServerProfile(
   let accountStatus = data.accountStatus || 'pending_verification';
 
   if (authUser.emailVerified && accountStatus === 'pending_verification') {
-    await userRef.update({
+    await adminDb.collection('users').doc(authUser.uid).update({
       accountStatus: 'active',
       updatedAt: FieldValue.serverTimestamp(),
     });
+    if (mongoCutoverIsActive?.()) {
+      void mongoUpsertCollectionDoc('fs_users_mirror', authUser.uid, {
+        ...(data as Record<string, unknown>),
+        uid: authUser.uid,
+        accountStatus: 'active',
+        updatedAt: new Date().toISOString(),
+      }).catch(() => undefined);
+    }
     accountStatus = 'active';
   }
 
   // Re-verify trusted admin anchor doc OR cryptographically verified Super Admin email
   const adminSnap = isVerifiedSuperAdmin
     ? null
-    : await adminDb.collection('admins').doc(authUser.uid).get();
+    : await readDb.collection('admins').doc(authUser.uid).get();
   const effectiveRole: 'customer' | 'admin' =
     isVerifiedSuperAdmin || adminSnap?.exists ? 'admin' : 'customer';
 
@@ -1109,7 +1174,8 @@ export async function getCustomerPermanentPhone(uid: string): Promise<{
       phoneNumberNormalized: cached.phoneNumberNormalized,
     };
   }
-  const snap = await adminDb.collection('users').doc(uid).get();
+  const readDb = getAdminFirestore() || adminDb;
+  const snap = await readDb.collection('users').doc(uid).get();
   const payload = !snap.exists
     ? {
         adminConfigured: true,
@@ -1261,7 +1327,20 @@ export async function changeCustomerPhoneByAdmin(params: {
     return { oldPhone };
   });
 
-  await adminDb.collection('paymentAuditLogs').add({
+  const opDb = getAdminFirestore() || adminDb;
+  if (mongoCutoverIsActive?.()) {
+    const latestUserSnap = await adminDb.collection('users').doc(cleanUid).get().catch(() => null);
+    if (latestUserSnap?.exists) {
+      void mongoUpsertCollectionDoc('fs_users_mirror', cleanUid, {
+        ...(latestUserSnap.data() as Record<string, unknown>),
+        phoneNumber: nextDisplay,
+        phoneNumberNormalized: nextE164,
+        updatedAt: new Date().toISOString(),
+      }).catch(() => undefined);
+    }
+  }
+
+  await opDb.collection('paymentAuditLogs').add({
     action: 'phone_changed',
     uid: cleanUid,
     actorUid: params.adminUser.uid,
@@ -1372,34 +1451,44 @@ export async function deleteCustomerAccountByAdmin(params: {
   deletedRecords += await batchDeleteQuery(adminDb, 'phoneRegistry', 'uid', cleanUid).catch(() => 0);
   deletedRecords += await batchDeleteQuery(adminDb, 'nameRegistry', 'uid', cleanUid).catch(() => 0);
 
-  // Delete every licence code associated with this customer
-  const deletedLicenses = await batchDeleteQuery(adminDb, 'licenseCodes', 'redeemedBy', cleanUid).catch(() => 0);
+  const opDb = getAdminFirestore() || adminDb;
+
+  // Delete every licence code associated with this customer (routes to MongoDB post-swap)
+  const deletedLicenses = await batchDeleteQuery(opDb, 'licenseCodes', 'redeemedBy', cleanUid).catch(() => 0);
   deletedRecords += deletedLicenses;
 
-  // Delete all related collections
-  deletedRecords += await batchDeleteQuery(adminDb, 'paymentOrders', 'uid', cleanUid).catch(() => 0);
-  deletedRecords += await batchDeleteQuery(adminDb, 'paymentSubmissions', 'uid', cleanUid).catch(() => 0);
-  deletedRecords += await batchDeleteQuery(adminDb, 'activationHistory', 'uid', cleanUid).catch(() => 0);
-  deletedRecords += await batchDeleteQuery(adminDb, 'suspensionHistory', 'uid', cleanUid).catch(() => 0);
-  deletedRecords += await batchDeleteQuery(adminDb, 'pushSubscriptions', 'uid', cleanUid).catch(() => 0);
-  deletedRecords += await batchDeleteQuery(adminDb, 'notifications', 'recipientUid', cleanUid).catch(() => 0);
+  // Delete all related collections (routes to MongoDB post-swap)
+  deletedRecords += await batchDeleteQuery(opDb, 'paymentOrders', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(opDb, 'paymentSubmissions', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(opDb, 'activationHistory', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(opDb, 'suspensionHistory', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(opDb, 'pushSubscriptions', 'uid', cleanUid).catch(() => 0);
+  deletedRecords += await batchDeleteQuery(opDb, 'notifications', 'recipientUid', cleanUid).catch(() => 0);
 
-  // Delete direct uid-keyed documents
-  const directCollections = [
+  // Delete direct uid-keyed documents in operational DB (MongoDB post-swap)
+  const directOperationalCollections = [
     'subscriptions',
     'userBotConfigs',
     'whatsappSessions',
     'notificationStates',
-    'users',
   ];
-  for (const col of directCollections) {
-    const ref = adminDb.collection(col).doc(cleanUid);
+  for (const col of directOperationalCollections) {
+    const ref = opDb.collection(col).doc(cleanUid);
     const snap = await ref.get().catch(() => null);
     if (snap?.exists) {
       await ref.delete().catch(() => undefined);
       deletedRecords += 1;
     }
   }
+
+  // Delete auth anchor user doc + Mongo read mirror
+  const anchorUserRef = adminDb.collection('users').doc(cleanUid);
+  const anchorUserSnap = await anchorUserRef.get().catch(() => null);
+  if (anchorUserSnap?.exists) {
+    await anchorUserRef.delete().catch(() => undefined);
+    deletedRecords += 1;
+  }
+  await mongoDeleteCollectionDoc('fs_users_mirror', cleanUid).catch(() => undefined);
 
   // Also purge mirrored bot config and cached access entry from MongoDB
   await deleteUserMongoState(cleanUid).catch(() => undefined);
@@ -1424,7 +1513,7 @@ export async function deleteCustomerAccountByAdmin(params: {
     }
   }
 
-  await adminDb.collection('paymentAuditLogs').add({
+  await opDb.collection('paymentAuditLogs').add({
     action: 'account_deleted',
     uid: cleanUid,
     actorUid: params.adminUser.uid,

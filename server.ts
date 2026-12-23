@@ -389,8 +389,15 @@ async function bootstrap() {
     }
   };
 
-  // Preload one-time swap status into RAM on startup (0 Firestore reads)
-  void loadSwapStateFromMongo().catch(() => undefined);
+  // Preload one-time swap status into RAM before serving traffic or running queues
+  // so exclusive MongoDB routing is active from request #1 (bounded at 6s so boot never hangs).
+  await Promise.race([
+    loadSwapStateFromMongo().catch(() => undefined),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 6_000);
+      if (typeof t.unref === 'function') t.unref();
+    }),
+  ]);
 
   const sessionBackups = getSessionBackupService();
   const sessionManager = new MultiCustomerSessionManager({
@@ -4317,12 +4324,17 @@ async function bootstrap() {
 
   // Background server-side sweeps (Firestore sweep pauses completely once one-time Swap to MongoDB finishes!)
   const sweepTimer = setInterval(() => {
-    if (isFirebaseToMongoSwapCompleted()) {
-      void runCachedSubscriptionExpirySweep(sessionHooks);
-      return;
-    }
-    void runSubscriptionExpirySweep(sessionHooks);
-    void expireStalePaymentOrders();
+    void (async () => {
+      if (!isFirebaseToMongoSwapCompleted()) {
+        await loadSwapStateFromMongo().catch(() => undefined);
+      }
+      if (isFirebaseToMongoSwapCompleted()) {
+        await runCachedSubscriptionExpirySweep(sessionHooks);
+        return;
+      }
+      await runSubscriptionExpirySweep(sessionHooks);
+      await expireStalePaymentOrders();
+    })().catch(() => undefined);
   }, 15 * 60_000);
   if (typeof sweepTimer.unref === 'function') {
     sweepTimer.unref();
