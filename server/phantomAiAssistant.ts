@@ -68,6 +68,7 @@ const TAB_LABELS: Record<AppTabId, string> = {
   channel_check: 'Channel Check',
   subscription: 'Subscription & Licence',
   admin: 'Admin Panel',
+  company: 'Company',
 };
 
 const MIN_USER_TURNS_FOR_ADMIN_ESCALATION = 3;

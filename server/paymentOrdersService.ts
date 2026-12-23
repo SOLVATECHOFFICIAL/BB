@@ -993,6 +993,10 @@ export function invalidateAdminPaymentOrdersCache(): void {
   bumpAdminSyncVersion();
 }
 
+export function getCachedAdminCustomers(): AdminPaymentOrdersOverviewResult['customers'] {
+  return adminOrdersCache?.data?.customers ?? [];
+}
+
 export async function getAdminPaymentOrdersAndSuspensions(options?: {
   forceRefresh?: boolean;
 }): Promise<AdminPaymentOrdersOverviewResult> {

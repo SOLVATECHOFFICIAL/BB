@@ -2596,6 +2596,8 @@ async function evaluateCachedPaidAccess(
   return { allowed: true };
 }
 
+const emittedCachedWarningKeys = new Set<string>();
+
 export async function runCachedSubscriptionExpirySweep(
   hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<number> {
@@ -2604,7 +2606,8 @@ export async function runCachedSubscriptionExpirySweep(
   let expiredCount = 0;
   for (const [uid, entry] of paidAccessCache.entries()) {
     if (!entry.allowed || entry.isAdmin || entry.expiresAtMs === null) continue;
-    if (nowMs >= entry.expiresAtMs) {
+    const remainingMs = entry.expiresAtMs - nowMs;
+    if (remainingMs <= 0) {
       setCachedPaidAccess(uid, {
         ...entry,
         allowed: false,
@@ -2615,6 +2618,32 @@ export async function runCachedSubscriptionExpirySweep(
       });
       await disconnectUidSafely(uid, hooks);
       expiredCount += 1;
+      continue;
+    }
+    // Tighten 5m / 1h / 24h warning accuracy from the 30s in-memory sweep (zero extra Firestore reads!)
+    const windowDef = selectExpiryWarningWindow(remainingMs, false);
+    if (windowDef) {
+      const dedupeKey = `${uid}:${windowDef.key}:${Math.floor(entry.expiresAtMs / 60_000)}`;
+      if (!emittedCachedWarningKeys.has(dedupeKey)) {
+        if (emittedCachedWarningKeys.size > 5000) {
+          emittedCachedWarningKeys.clear();
+        }
+        emittedCachedWarningKeys.add(dedupeKey);
+        const db = getAdminFirestore();
+        if (db && !isFirestoreQuotaCooldownActive()) {
+          void db
+            .collection('subscriptions')
+            .doc(uid)
+            .get()
+            .then((snap) => {
+              if (!snap.exists) return;
+              const rawData = snap.data() as Record<string, unknown>;
+              const sub = mapSubscriptionDoc(uid, rawData);
+              return emitExpiryWarningNotificationIfNeeded(db, uid, sub, rawData, nowMs);
+            })
+            .catch(() => undefined);
+        }
+      }
     }
   }
   return expiredCount;

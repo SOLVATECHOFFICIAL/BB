@@ -67,7 +67,17 @@ import {
   parseOpenGraphChannelHtml,
 } from './src/utils/channelCheck.ts';
 import {
+  applyCompanyUserAction,
+  clearCompanyPendingQueue,
+  dispatchCompanyRecoveryMessages,
+  getCompanyHubSnapshot,
+  runCompanyAutoSendTick,
+  updateCompanyGroupRule,
+  type CompanyCustomerRecord,
+} from './server/companyRecoveryService.ts';
+import {
   PaymentOrderHttpError,
+  getCachedAdminCustomers,
   approvePaymentOrderByAdmin,
   createPaymentOrder,
   expireStalePaymentOrders,
@@ -1557,6 +1567,177 @@ async function bootstrap() {
     } catch (err) {
       const mapped = formatFriendlyAiError(err);
       res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
+    }
+  });
+
+  // --- Admin Company Recovery & Follow-Up Hub (MongoDB single doc / Zero Firestore!) ---
+  const getCompanyCustomers = async (forceRefresh = false): Promise<CompanyCustomerRecord[]> => {
+    const cached = !forceRefresh ? getCachedAdminCustomers() : [];
+    const baseCustomers =
+      cached.length > 0 && !forceRefresh
+        ? cached
+        : (await getAdminPaymentOrdersAndSuspensions({ forceRefresh })).customers;
+    const verifiedMap = await getEmailVerifiedByUidMap(baseCustomers.map((c) => c.uid)).catch(
+      () => new Map<string, boolean>()
+    );
+    return baseCustomers.map((c) => ({
+      ...c,
+      emailVerified: verifiedMap.has(c.uid)
+        ? Boolean(verifiedMap.get(c.uid))
+        : c.accountStatus !== 'pending_verification',
+    }));
+  };
+
+  const resolveAdminSender = (adminUid: string) => {
+    const worker = sessionManager.getExistingWorker(adminUid);
+    const snap = worker ? worker.getSnapshot() : null;
+    const connected = Boolean(
+      worker &&
+        snap?.socketLive &&
+        snap.status === 'connected' &&
+        typeof worker.sendDirectTextMessage === 'function'
+    );
+    const sendTextMessage = connected
+      ? (phoneDigits: string, text: string) => worker!.sendDirectTextMessage!(phoneDigits, text)
+      : null;
+    return { connected, sendTextMessage };
+  };
+
+  app.get('/api/admin/company/hub', async (req, res) => {
+    try {
+      const forceRefresh = req.query?.force === '1';
+      const [customers, workersOverview] = await Promise.all([
+        getCompanyCustomers(forceRefresh),
+        Promise.resolve(sessionManager.getAdminWorkersOverview()),
+      ]);
+      const { connected } = resolveAdminSender(req.authUser!.uid);
+      const snapshot = await getCompanyHubSnapshot({
+        customers,
+        workers: workersOverview.workers,
+        adminBotConnected: connected,
+        siteUrl: resolvePublicSiteUrl(req),
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(snapshot);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load Company hub.', 'COMPANY_HUB_ERROR');
+    }
+  });
+
+  app.post('/api/admin/company/rules/:groupId', async (req, res) => {
+    try {
+      const groupId = req.params.groupId as Parameters<typeof updateCompanyGroupRule>[0];
+      const rule = await updateCompanyGroupRule(groupId, {
+        autoSend: typeof req.body?.autoSend === 'boolean' ? req.body.autoSend : undefined,
+        cooldownHours:
+          req.body?.cooldownHours !== undefined ? Number(req.body.cooldownHours) : undefined,
+        maxReminders:
+          req.body?.maxReminders !== undefined ? Number(req.body.maxReminders) : undefined,
+        linkKey:
+          typeof req.body?.linkKey === 'string'
+            ? (req.body.linkKey as Parameters<typeof updateCompanyGroupRule>[1]['linkKey'])
+            : undefined,
+        message: typeof req.body?.message === 'string' ? req.body.message : undefined,
+        followUpMessage:
+          typeof req.body?.followUpMessage === 'string' ? req.body.followUpMessage : undefined,
+      });
+      res.json({ rule });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update group rule.', 'COMPANY_RULE_ERROR');
+    }
+  });
+
+  app.post('/api/admin/company/send', async (req, res) => {
+    try {
+      const uids = Array.isArray(req.body?.uids)
+        ? req.body.uids.filter((u: unknown): u is string => typeof u === 'string' && u.trim().length > 0)
+        : [];
+      const customMessage =
+        typeof req.body?.customMessage === 'string' ? req.body.customMessage : undefined;
+      const linkKeyOverride =
+        typeof req.body?.linkKey === 'string' ? req.body.linkKey : undefined;
+      const queueIfOffline = req.body?.queueIfOffline !== false;
+
+      const [customers, workersOverview] = await Promise.all([
+        getCompanyCustomers(false),
+        Promise.resolve(sessionManager.getAdminWorkersOverview()),
+      ]);
+      const { sendTextMessage } = resolveAdminSender(req.authUser!.uid);
+      const result = await dispatchCompanyRecoveryMessages({
+        uids,
+        customMessage,
+        linkKeyOverride,
+        customers,
+        workers: workersOverview.workers,
+        siteUrl: resolvePublicSiteUrl(req),
+        sendTextMessage,
+        queueIfOffline,
+      });
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to send recovery messages.', 'COMPANY_SEND_ERROR');
+    }
+  });
+
+  app.post('/api/admin/company/queue/send', async (req, res) => {
+    try {
+      const { connected, sendTextMessage } = resolveAdminSender(req.authUser!.uid);
+      if (!connected || !sendTextMessage) {
+        res.status(409).json({
+          error: 'Link your WhatsApp bot first in Pair / Connect to send queued messages.',
+          code: 'ADMIN_BOT_NOT_CONNECTED',
+        });
+        return;
+      }
+      const [customers, workersOverview] = await Promise.all([
+        getCompanyCustomers(false),
+        Promise.resolve(sessionManager.getAdminWorkersOverview()),
+      ]);
+      const result = await dispatchCompanyRecoveryMessages({
+        fromPendingQueue: true,
+        customers,
+        workers: workersOverview.workers,
+        siteUrl: resolvePublicSiteUrl(req),
+        sendTextMessage,
+        queueIfOffline: true,
+      });
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to send waiting queue.', 'COMPANY_QUEUE_SEND_ERROR');
+    }
+  });
+
+  app.delete('/api/admin/company/queue', async (req, res) => {
+    try {
+      const itemId = typeof req.query?.id === 'string' ? req.query.id : undefined;
+      const removed = await clearCompanyPendingQueue(itemId);
+      res.json({ removed });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to clear waiting queue.', 'COMPANY_QUEUE_CLEAR_ERROR');
+    }
+  });
+
+  app.post('/api/admin/company/users/:uid/action', async (req, res) => {
+    try {
+      const action = req.body?.action;
+      if (
+        action !== 'snooze' &&
+        action !== 'unsnooze' &&
+        action !== 'mute' &&
+        action !== 'unmute' &&
+        action !== 'resolve'
+      ) {
+        res.status(400).json({ error: 'Invalid action.' });
+        return;
+      }
+      const entry = await applyCompanyUserAction({
+        uid: req.params.uid,
+        action,
+        snoozeDays: req.body?.snoozeDays !== undefined ? Number(req.body.snoozeDays) : undefined,
+      });
+      res.json({ entry });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update user reminder status.', 'COMPANY_ACTION_ERROR');
     }
   });
 
@@ -3261,6 +3442,27 @@ async function bootstrap() {
   }
   const reconnectTimer = setInterval(() => {
     void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
+    // Zero-Firestore-read background check for Company auto-send recovery rules (only acts if admin enabled autoSend!)
+    const cachedCustomers = getCachedAdminCustomers();
+    if (cachedCustomers.length > 0) {
+      const workersOverview = sessionManager.getAdminWorkersOverview();
+      const onlineAdmin = workersOverview.workers.find((w) => {
+        if (!w.socketLive || w.status !== 'connected') return false;
+        const c = cachedCustomers.find((u) => u.uid === w.uid);
+        return Boolean(c && (c.role === 'admin' || c.role === 'super_admin'));
+      });
+      const adminWorker = onlineAdmin ? sessionManager.getExistingWorker(onlineAdmin.uid) : null;
+      const sendFn =
+        adminWorker && typeof adminWorker.sendDirectTextMessage === 'function'
+          ? (phoneDigits: string, text: string) => adminWorker.sendDirectTextMessage!(phoneDigits, text)
+          : null;
+      void runCompanyAutoSendTick({
+        customers: cachedCustomers,
+        workers: workersOverview.workers,
+        siteUrl: resolvePublicSiteUrl(),
+        sendTextMessage: sendFn,
+      }).catch(() => undefined);
+    }
   }, 60_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();

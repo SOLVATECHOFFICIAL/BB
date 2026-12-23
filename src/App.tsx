@@ -12,6 +12,7 @@ import { AutomationTabView, type AutomationSubTab } from './components/Automatio
 import { VaultTabView } from './components/VaultTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
+import { CompanyHubView } from './components/CompanyHubView';
 import { NotificationsView } from './components/NotificationsView';
 import { SettingsHubView } from './components/SettingsHubView';
 import { ChannelCheckView } from './components/ChannelCheckView';
@@ -181,7 +182,8 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'vault' ||
     value === 'channel_check' ||
     value === 'subscription' ||
-    value === 'admin'
+    value === 'admin' ||
+    value === 'company'
   );
 }
 
@@ -420,6 +422,7 @@ export default function App() {
   const lastAutoReconnectAtRef = useRef(0);
 
   const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
+  const [companyAttentionCount, setCompanyAttentionCount] = useState(0);
   const effectivelySuspended =
     !isAdmin && Boolean(accountSuspended || profile?.accountStatus === 'suspended');
   const effectiveSuspensionReason =
@@ -887,9 +890,14 @@ export default function App() {
     fetchSubscriptionSummary,
   ]);
 
-  // Redirect back to groups if a non-admin had 'admin' persisted from an earlier session
+  // Redirect back to groups if a non-admin had 'admin' or 'company' persisted from an earlier session
   useEffect(() => {
-    if (isVerifiedSession && adminStatusChecked && activeTab === 'admin' && !isAdmin) {
+    if (
+      isVerifiedSession &&
+      adminStatusChecked &&
+      (activeTab === 'admin' || activeTab === 'company') &&
+      !isAdmin
+    ) {
       setActiveTab('groups');
     }
   }, [isVerifiedSession, adminStatusChecked, activeTab, isAdmin]);
@@ -2841,6 +2849,7 @@ export default function App() {
         pendingCount={whatsappState.pendingStatuses.length}
         unreadNotificationCount={unreadNotificationCount}
         isAdmin={isAdmin}
+        companyAttentionCount={companyAttentionCount}
       />
 
       {/* Right Column: Top Header + Main Viewport */}
@@ -3414,6 +3423,15 @@ export default function App() {
               initialSection={adminInitialSection}
             />
           )}
+
+          {activeTab === 'company' && isAdmin && (
+            <CompanyHubView
+              authFetch={apiFetch}
+              onNavigatePair={() => handleNavigateTab('pair')}
+              onHubStatsChange={(attention) => setCompanyAttentionCount(attention)}
+              onBroadcastStarted={() => void fetchAdminBroadcastStatus()}
+            />
+          )}
         </main>
       </div>
 
@@ -3547,6 +3565,8 @@ export default function App() {
         connected={isReallyConnected}
         groupsCount={whatsappState.groups.length}
         unreadNotificationCount={unreadNotificationCount}
+        isAdmin={isAdmin}
+        companyAttentionCount={companyAttentionCount}
       />
     </div>
   );

@@ -1,5 +1,6 @@
 import {
   Bell,
+  Building2,
   CreditCard,
   FolderLock,
   Link2,
@@ -106,6 +107,7 @@ interface DesktopSidebarProps {
   pendingCount: number;
   unreadNotificationCount?: number;
   isAdmin?: boolean;
+  companyAttentionCount?: number;
 }
 
 export function DesktopSidebar({
@@ -117,6 +119,7 @@ export function DesktopSidebar({
   pendingCount,
   unreadNotificationCount = 0,
   isAdmin = false,
+  companyAttentionCount = 0,
 }: DesktopSidebarProps) {
   const getCounter = (id: AppTabId): string | null => {
     if (id === 'groups' && groupsCount > 0) return String(groupsCount);
@@ -232,6 +235,34 @@ export function DesktopSidebar({
       <nav className="flex-1 overflow-y-auto terminal-scroll px-3 py-4 space-y-5">
         <div className="space-y-1">
           {PHANTOM_PRIMARY_TABS.map((item) => renderItem(item, false))}
+          {isAdmin && (
+            <button
+              type="button"
+              data-testid="sidebar-tab-company"
+              aria-current={activeTab === 'company' ? 'page' : undefined}
+              onClick={() => onChangeTab('company')}
+              className={`w-full min-h-[42px] py-2 text-[13px] flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all ${
+                activeTab === 'company'
+                  ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+                  : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <Building2
+                  className={`w-4 h-4 shrink-0 ${
+                    activeTab === 'company' ? 'text-[#A78BFA]' : 'text-zinc-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="truncate whitespace-nowrap">Company</span>
+              </span>
+              {companyAttentionCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/35 font-mono text-[10px] font-bold leading-none tabular-nums">
+                  {companyAttentionCount > 99 ? '99+' : companyAttentionCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Prominent Desktop Quick Tools */}

@@ -60,7 +60,8 @@ export type AppTabId =
   | 'vault'
   | 'channel_check'
   | 'subscription'
-  | 'admin';
+  | 'admin'
+  | 'company';
 
 export type WhatsAppConnectionStatus =
   | 'disconnected'
