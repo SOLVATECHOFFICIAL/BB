@@ -140,7 +140,7 @@ export function buildPlansCardText(params: {
   } else {
     lines.push('🛒 *Buy / Activate on the website:*');
   }
-  lines.push(url);
+  lines.push(`${url}/s`);
   if (contact) {
     lines.push(`📞 Support: ${contact}`);
   }
@@ -174,7 +174,7 @@ export function buildExpireCardText(input: LiveLicenseCardInput): string {
   let statusLabel = 'Inactive';
   let validityLine = 'No active licence or trial';
   let expiryDateLine: string | null = null;
-  let actionLine: string | null = `Renew on website:\n${url}`;
+  let actionLine: string | null = `Renew on website:\n${url}/s`;
 
   if (input.isAdmin) {
     statusLabel = '∞ Admin Unlimited';

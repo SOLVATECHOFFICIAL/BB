@@ -125,6 +125,8 @@ QUICK FACTS:
 - Commands: \`.menu\`, \`.open\`, \`.close\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
 - Payments: show plans (\`getPaymentPlansAndBankDetails\`), confirm → create 5-min order (\`createPaymentOrder\`) → give bank details & button → confirm sender details → \`submitPaymentTransferDetails\`.
+- Short Links (NEVER output old \`/?tab=...\` URLs — always use these short paths when writing a link or drafting a WhatsApp message; every link automatically loads its own preview image, title & description on WhatsApp):
+  - Home / Sign In: \`/\` · Dashboard: \`/d\` · Pair Bot: \`/p\` · Groups & TagAll: \`/g\` · Controls & Status: \`/u\` · Auto-Reply: \`/a\` · Shared HUD: \`/h/CODE\` · Security: \`/sec\` · View-Once Vault: \`/v\` · Channels: \`/c\` · Plans & Licence: \`/s\` · Settings: \`/set\` · Updates: \`/n\` · Admin: \`/adm\` · Company Hub: \`/co\`.
 - Never dump JSON or internal tool names.
 `;
 
@@ -142,6 +144,7 @@ CONTEXT:
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
+- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Pair Bot), \`/g\` (Groups), \`/u\` (Controls), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/sec\` (Security), \`/v\` (Vault), \`/c\` (Channels), \`/s\` (Plans & Licence), \`/set\` (Settings), \`/n\` (Updates).
 `;
 
 export type PhantomAiStreamEvent =

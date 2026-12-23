@@ -36,6 +36,12 @@ import {
   pickAndroidCompanionBrowser,
   requestViewOnceResendDirect,
 } from './baileysAndroidPatch.ts';
+import {
+  buildLinkPreviewForText,
+  buildWhatsAppTextPayload,
+  extractFirstHttpUrl,
+  getRegisteredPrimaryOrigin,
+} from './linkPreviewService.ts';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import { PHANTOM_BRAND, formatBrowserProfileLabel } from '../src/utils/branding.ts';
@@ -4056,11 +4062,40 @@ export class BaileysManager {
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
       retryRequestDelayMs: 500,
+      generateHighQualityLinkPreview: true,
       getMessage: async (key: WAMessageKey) => {
         const stored = this.getStoredMessage(key.remoteJid || 'unknown', key.id || null);
         return stored?.message as proto.IMessage | undefined;
       },
     });
+
+    // Guarantee EVERY outbound text message containing a URL loads its preview image,
+    // title, and description before leaving WhatsApp (zero extra work when no URL or
+    // when linkPreview was already resolved by sendDirectTextMessage).
+    const rawSendMessage = sock.sendMessage.bind(sock);
+    sock.sendMessage = (async (jid, content, options) => {
+      if (
+        content &&
+        typeof content === 'object' &&
+        'text' in content &&
+        typeof (content as { text?: unknown }).text === 'string' &&
+        typeof (content as { linkPreview?: unknown }).linkPreview === 'undefined'
+      ) {
+        const text = (content as { text: string }).text;
+        if (extractFirstHttpUrl(text)) {
+          const preview = await buildLinkPreviewForText(text, {
+            uploadImage: sock.waUploadToServer,
+            baseOrigin: getRegisteredPrimaryOrigin(),
+          });
+          return rawSendMessage(
+            jid,
+            { ...content, linkPreview: preview },
+            options
+          );
+        }
+      }
+      return rawSendMessage(jid, content, options);
+    }) as WASocket['sendMessage'];
 
     this.sock = sock;
 
@@ -14186,7 +14221,11 @@ export class BaileysManager {
       }
     }
 
-    const sent = await sock.sendMessage(targetJid, { text: cleanText });
+    const payload = await buildWhatsAppTextPayload(cleanText, {
+      uploadImage: sock.waUploadToServer,
+      baseOrigin: getRegisteredPrimaryOrigin(),
+    });
+    const sent = await sock.sendMessage(targetJid, payload);
     const sentId = sent?.key?.id;
     if (sentId) {
       this.sendSentIds.add(sentId);

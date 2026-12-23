@@ -243,7 +243,7 @@ function buildGeneratorSystemInstruction(): string {
     'Rules:',
     '1. If the admin asks for multiple variations / plural "templates", generate 2 to 3 distinct options. Otherwise generate 1 strong template (or 2 if helpful when phrasing says "templates").',
     '2. Always use {name} for the user\'s name (and {email} only when relevant, like email verification or sign-in).',
-    '3. Do NOT put any raw URL or placeholder URL in `body` — the system automatically appends the verified deep link based on your chosen `linkKey`.',
+    '3. Do NOT put any raw URL, old `/?tab=...` URL, or placeholder URL in `body` — the system automatically appends the verified short link (e.g. `/p`, `/g`, `/s`, `/a`, `/v`) based on your chosen `linkKey`, and WhatsApp automatically loads that page\'s preview picture, title, and description before sending.',
     '4. Always pick the MOST helpful `linkKey` from this exact catalog (use "none" only if the admin explicitly asks for no link):',
     linkCatalog,
     '- "none": No link attached.',

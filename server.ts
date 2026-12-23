@@ -162,6 +162,7 @@ import {
   listSavedAdminTemplates,
   saveAdminTemplate,
 } from './server/adminMessageTemplatesService.ts';
+import { registerPublicSiteOrigin } from './server/linkPreviewService.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -171,6 +172,7 @@ function resolvePublicSiteUrl(req?: express.Request): string {
     .trim()
     .replace(/\/+$/, '');
   if (configured && /^https?:\/\//i.test(configured)) {
+    registerPublicSiteOrigin(configured);
     return configured;
   }
   if (req) {
@@ -183,7 +185,9 @@ function resolvePublicSiteUrl(req?: express.Request): string {
         .trim()
         .toLowerCase();
       const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
-      return `${proto}://${rawHost}`;
+      const origin = `${proto}://${rawHost}`;
+      registerPublicSiteOrigin(origin);
+      return origin;
     }
   }
   return DEFAULT_PUBLIC_SITE_URL;
