@@ -1664,6 +1664,16 @@ async function bootstrap() {
     }
   });
 
+  app.get('/api/admin/storage-health', async (_req, res) => {
+    try {
+      const report = await sessionBackups.checkStorageHealth();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(report);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to test storage connection.', 'STORAGE_HEALTH_ERROR');
+    }
+  });
+
   app.get('/api/admin/storage-cleanup/preview', async (_req, res) => {
     try {
       const localTemp = await sessionManager.inspectStaleTempFiles();

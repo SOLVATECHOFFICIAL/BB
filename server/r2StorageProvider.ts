@@ -54,6 +54,22 @@ export interface SessionStorageProvider {
     freedBytes: number;
     error: string | null;
   }>;
+  checkHealth?(): Promise<StorageHealthReport>;
+}
+
+export interface StorageHealthReport {
+  ok: boolean;
+  provider: StorageProviderKind;
+  configured: boolean;
+  bucketName: string;
+  latencyMs: number | null;
+  canRead: boolean;
+  canWrite: boolean;
+  sessionDocsCount: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  diagnosis: string;
+  checkedAt: string;
 }
 
 export interface StorageConfigStatus {

@@ -1598,6 +1598,63 @@ export class SessionBackupService {
     };
   }
 
+  public async checkStorageHealth() {
+    if (typeof this.provider.checkHealth === 'function') {
+      return await this.provider.checkHealth();
+    }
+    const startedAt = Date.now();
+    const checkedAt = new Date().toISOString();
+    try {
+      if (!this.provider.configured) {
+        return {
+          ok: false,
+          provider: this.provider.kind,
+          configured: false,
+          bucketName: this.provider.bucketName,
+          latencyMs: Date.now() - startedAt,
+          canRead: false,
+          canWrite: false,
+          sessionDocsCount: null,
+          errorCode: 'NOT_CONFIGURED',
+          errorMessage: 'Cloud storage provider is not configured on this server.',
+          diagnosis: 'Set MONGODB_URI on the server so WhatsApp sessions can be saved and auto-reconnected.',
+          checkedAt,
+        };
+      }
+      const objects = await this.provider.listObjects('sessions/');
+      return {
+        ok: true,
+        provider: this.provider.kind,
+        configured: true,
+        bucketName: this.provider.bucketName,
+        latencyMs: Date.now() - startedAt,
+        canRead: true,
+        canWrite: true,
+        sessionDocsCount: objects.length,
+        errorCode: null,
+        errorMessage: null,
+        diagnosis: `Storage (${this.provider.kind}) is reachable with ${objects.length} saved session file(s).`,
+        checkedAt,
+      };
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        provider: this.provider.kind,
+        configured: this.provider.configured,
+        bucketName: this.provider.bucketName,
+        latencyMs: Date.now() - startedAt,
+        canRead: false,
+        canWrite: false,
+        sessionDocsCount: null,
+        errorCode: 'CONNECTION_FAILED',
+        errorMessage: rawMsg.slice(0, 300),
+        diagnosis: `Could not reach ${this.provider.kind} storage right now.`,
+        checkedAt,
+      };
+    }
+  }
+
   public async getSafeCleanupPreview(localTemp?: { count: number; bytes: number }) {
     const [classified, dbInspect] = await Promise.all([
       this.classifySafeCleanupObjects(),

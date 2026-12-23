@@ -459,3 +459,49 @@ test('canStartFreshPairing returns STORAGE_TIMEOUT instead of SESSION_ALREADY_EX
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('MongoSessionStorageProvider.checkHealth reports healthy read/write and diagnoses network timeouts', async () => {
+  const { adapter } = createInMemoryMongoAdapter();
+  const okProvider = new MongoSessionStorageProvider({
+    uri: 'mongodb+srv://local-test.invalid/',
+    dbName: 'phantom_test',
+    collectionName: 'session_objects',
+    collectionAdapter: adapter,
+  });
+  await okProvider.putObject({ key: 'sessions/u1/primary/latest.enc.json', body: Buffer.from('abc') });
+  const healthy = await okProvider.checkHealth();
+  assert.equal(healthy.ok, true);
+  assert.equal(healthy.canRead, true);
+  assert.equal(healthy.canWrite, true);
+  assert.equal(healthy.sessionDocsCount, 1);
+
+  const timeoutErr = new Error('connection 120 to 65.62.31.51:27017 timed out');
+  timeoutErr.name = 'MongoNetworkTimeoutError';
+  const badProvider = new MongoSessionStorageProvider({
+    uri: 'mongodb+srv://local-test.invalid/',
+    dbName: 'phantom_test',
+    collectionName: 'session_objects',
+    collectionAdapter: {
+      replaceOne: async () => {
+        throw timeoutErr;
+      },
+      findOne: async () => {
+        throw timeoutErr;
+      },
+      findByPrefix: async () => {
+        throw timeoutErr;
+      },
+      deleteOne: async () => {
+        throw timeoutErr;
+      },
+      deleteByPrefix: async () => {
+        throw timeoutErr;
+      },
+    },
+  });
+  const failed = await badProvider.checkHealth();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.canRead, false);
+  assert.equal(failed.canWrite, false);
+  assert.match(failed.diagnosis, /0\.0\.0\.0\/0/);
+});

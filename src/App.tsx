@@ -409,8 +409,11 @@ export default function App() {
   const [browserVaultRecord, setBrowserVaultRecord] =
     useState<BrowserSessionVaultRecord | null>(null);
   const [restoringSessionBackup, setRestoringSessionBackup] = useState(false);
+  const [autoReconnectPaused, setAutoReconnectPaused] = useState(false);
   const vaultExportInFlightRef = useRef(false);
   const vaultRestoreInFlightRef = useRef(false);
+  const autoReconnectInFlightRef = useRef(false);
+  const autoReconnectAttemptsRef = useRef(0);
   const lastVaultExportAtRef = useRef(0);
   const lastAutoReconnectAtRef = useRef(0);
 
@@ -919,6 +922,11 @@ export default function App() {
   useEffect(() => {
     const licenseActive =
       isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active';
+    if (whatsappState.socketLive && whatsappState.status === 'connected') {
+      if (autoReconnectAttemptsRef.current !== 0) autoReconnectAttemptsRef.current = 0;
+      if (autoReconnectPaused) setAutoReconnectPaused(false);
+      return;
+    }
     if (
       !isVerifiedSession ||
       !user?.uid ||
@@ -927,19 +935,56 @@ export default function App() {
       !licenseActive ||
       Boolean(licenseNotice) ||
       isConfirmedPhoneUnlink ||
-      whatsappState.socketLive ||
-      whatsappState.status === 'connected' ||
+      autoReconnectPaused ||
       whatsappState.status === 'connecting' ||
       whatsappState.status === 'qr' ||
       whatsappState.status === 'pairing'
     ) {
       return;
     }
-    const uid = user.uid;
-    const now = Date.now();
-    if (vaultRestoreInFlightRef.current || now - lastAutoReconnectAtRef.current < 8_000) {
+    if (autoReconnectAttemptsRef.current >= 2) {
+      setAutoReconnectPaused(true);
       return;
     }
+    const uid = user.uid;
+    const now = Date.now();
+    if (
+      vaultRestoreInFlightRef.current ||
+      autoReconnectInFlightRef.current ||
+      now - lastAutoReconnectAtRef.current < 8_000
+    ) {
+      return;
+    }
+
+    const timedFetch = async (url: string, init: RequestInit = {}, timeoutMs = 18_000) => {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await apiFetch(url, { ...init, signal: controller.signal });
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
+    const recordAutoFailure = (code?: string, errText?: string) => {
+      autoReconnectAttemptsRef.current += 1;
+      const immediatePause =
+        Boolean(
+          code &&
+            /STORAGE_TIMEOUT|MONGODB_TIMEOUT|NO_BACKUP_FOUND|BACKUP_UNAVAILABLE|STORAGE_NOT_CONFIGURED|MISSING_ENCRYPTION_KEY|SESSION_REVOKED/i.test(
+              code
+            )
+        ) ||
+        Boolean(
+          errText &&
+            /MongoNetworkTimeoutError|MongoServerSelectionError|timed out|Cooling down/i.test(
+              errText
+            )
+        );
+      if (immediatePause || autoReconnectAttemptsRef.current >= 2) {
+        setAutoReconnectPaused(true);
+      }
+    };
 
     // Case 1: Railway came back with an empty disk, and our browser holds the keys -> give them back automatically!
     if (!whatsappState.hasSavedSession && browserVaultRecord?.bundle && browserVaultRecord.uid === uid) {
@@ -948,20 +993,23 @@ export default function App() {
       setRestoringSessionBackup(true);
       void (async () => {
         try {
-          const res = await apiFetch('/api/whatsapp/session-vault/import', {
+          const res = await timedFetch('/api/whatsapp/session-vault/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
-          });
+          }, 18_000);
           if (res.ok) {
             const next = (await res.json()) as WhatsAppStateSnapshot;
+            autoReconnectAttemptsRef.current = 0;
+            setAutoReconnectPaused(false);
             setWhatsappState(next);
-          } else if (res.status === 409) {
+          } else {
             const errData = (await res.json().catch(() => ({}))) as {
               code?: string;
               error?: string;
             };
             if (
+              res.status === 409 &&
               errData.code === 'SESSION_REVOKED' &&
               /401|loggedOut|unlinked this device|removed from linked devices/i.test(
                 errData.error || ''
@@ -970,9 +1018,10 @@ export default function App() {
               setBrowserVaultRecord(null);
               void clearBrowserSessionVault(uid);
             }
+            recordAutoFailure(errData.code, errData.error);
           }
-        } catch {
-          // Server dropped again — keep keys safely in browser vault
+        } catch (err) {
+          recordAutoFailure(undefined, err instanceof Error ? err.message : undefined);
         } finally {
           vaultRestoreInFlightRef.current = false;
           setRestoringSessionBackup(false);
@@ -981,34 +1030,47 @@ export default function App() {
       return;
     }
 
-    // Case 2: Server has saved creds (or previously connected session) and socket is disconnected -> auto-reconnect!
+    // Case 2: Server has saved creds (or previously connected session) and socket is disconnected -> auto-reconnect up to 2 times, then pause so user can pair fresh!
     if (
       (whatsappState.hasSavedSession || whatsappState.hasEverConnected) &&
       (whatsappState.status === 'disconnected' || whatsappState.status === 'error')
     ) {
+      autoReconnectInFlightRef.current = true;
       lastAutoReconnectAtRef.current = now;
       void (async () => {
         try {
-          const res = await apiFetch('/api/whatsapp/reconnect', { method: 'POST' });
+          const res = await timedFetch('/api/whatsapp/reconnect', { method: 'POST' }, 18_000);
           if (res.ok) {
             const next = (await res.json()) as WhatsAppStateSnapshot;
+            autoReconnectAttemptsRef.current = 0;
+            setAutoReconnectPaused(false);
             setWhatsappState(next);
             return;
           }
+          const errData = (await res.json().catch(() => ({}))) as {
+            code?: string;
+            error?: string;
+          };
           // If server cloud storage is unavailable/capped, hand back the browser vault copy immediately
           if (browserVaultRecord?.bundle && browserVaultRecord.uid === uid) {
-            const importRes = await apiFetch('/api/whatsapp/session-vault/import', {
+            const importRes = await timedFetch('/api/whatsapp/session-vault/import', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
-            });
+            }, 18_000);
             if (importRes.ok) {
               const next = (await importRes.json()) as WhatsAppStateSnapshot;
+              autoReconnectAttemptsRef.current = 0;
+              setAutoReconnectPaused(false);
               setWhatsappState(next);
+              return;
             }
           }
-        } catch {
-          // Keep retrying on next cycle
+          recordAutoFailure(errData.code, errData.error);
+        } catch (err) {
+          recordAutoFailure(undefined, err instanceof Error ? err.message : undefined);
+        } finally {
+          autoReconnectInFlightRef.current = false;
         }
       })();
     }
@@ -1021,6 +1083,7 @@ export default function App() {
     effectivelySuspended,
     licenseNotice,
     isConfirmedPhoneUnlink,
+    autoReconnectPaused,
     whatsappState.socketLive,
     whatsappState.status,
     whatsappState.hasSavedSession,
@@ -1263,18 +1326,27 @@ export default function App() {
     deviceProfile: 'android' | 'ubuntu',
     options?: { forceFresh?: boolean }
   ) => {
+    setAutoReconnectPaused(true);
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
-      const res = await fetchWithTimeout('/api/whatsapp/connect/qr', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          deviceProfile,
-          ...(options?.forceFresh ? { forceFresh: true } : {}),
-        }),
-      });
-      const data = await res.json();
+      const requestQr = async (forceFresh: boolean) => {
+        const res = await fetchWithTimeout('/api/whatsapp/connect/qr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceProfile,
+            ...(forceFresh ? { forceFresh: true } : {}),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        return { res, data };
+      };
+
+      let { res, data } = await requestQr(Boolean(options?.forceFresh));
+      if (!res.ok && data?.code === 'STORAGE_TIMEOUT' && !options?.forceFresh) {
+        ({ res, data } = await requestQr(true));
+      }
       if (!res.ok) {
         if (data?.code === 'SESSION_ALREADY_EXISTS' && !options?.forceFresh) {
           const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
@@ -1307,18 +1379,30 @@ export default function App() {
 
   const handleConnectPairing = useCallback(
     async (deviceProfile: 'android' | 'ubuntu', options?: { forceFresh?: boolean }) => {
+      // Immediately pause background auto-reconnect so it never fights the user's pairing code
+      setAutoReconnectPaused(true);
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
-        const res = await fetchWithTimeout('/api/whatsapp/connect/pairing', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            deviceProfile,
-            ...(options?.forceFresh ? { forceFresh: true } : {}),
-          }),
-        });
-        const data = await res.json();
+        const requestCode = async (forceFresh: boolean) => {
+          const res = await fetchWithTimeout('/api/whatsapp/connect/pairing', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              deviceProfile,
+              ...(forceFresh ? { forceFresh: true } : {}),
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          return { res, data };
+        };
+
+        let { res, data } = await requestCode(Boolean(options?.forceFresh));
+        // If MongoDB timed out checking an old backup while the user explicitly asked for a pairing code,
+        // skip the unreachable backup check immediately and generate the pairing code right away.
+        if (!res.ok && data?.code === 'STORAGE_TIMEOUT' && !options?.forceFresh) {
+          ({ res, data } = await requestCode(true));
+        }
         if (!res.ok) {
           if (data?.code === 'SESSION_ALREADY_EXISTS' && !options?.forceFresh) {
             const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
@@ -1352,6 +1436,8 @@ export default function App() {
   );
 
   const handleReconnectWhatsApp = useCallback(async () => {
+    autoReconnectAttemptsRef.current = 0;
+    setAutoReconnectPaused(false);
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
@@ -1376,8 +1462,8 @@ export default function App() {
         }
       }
 
-      const res = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' }, 20_000);
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         // One fallback attempt via browser vault if reconnect reported missing session
         if (browserVaultRecord?.bundle && user?.uid && browserVaultRecord.uid === user.uid) {
@@ -1385,13 +1471,15 @@ export default function App() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ bundle: browserVaultRecord.bundle }),
-          });
+          }, 18_000);
           if (retryImport.ok) {
             setServerOnline(true);
             setWhatsappState((await retryImport.json()) as WhatsAppStateSnapshot);
             return;
           }
         }
+        autoReconnectAttemptsRef.current = 2;
+        setAutoReconnectPaused(true);
         setWhatsappActionError(data.error || 'Failed to reconnect WhatsApp session.');
         // Refresh full snapshot in case session was removed on phone
         const statusRes = await fetchWithTimeout(
@@ -1410,15 +1498,17 @@ export default function App() {
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';
       if (!isTimeout) setServerOnline(false);
+      autoReconnectAttemptsRef.current = 2;
+      setAutoReconnectPaused(true);
       setWhatsappActionError(
         isTimeout
-          ? 'Reconnect timed out while waiting for the server. Tap Reconnect again shortly.'
+          ? 'Reconnect timed out while waiting for the server. Tap Get Pairing Code to link fresh, or Reconnect again shortly.'
           : 'Server is currently down. Your session is saved — tap Reconnect once it wakes up.'
       );
     } finally {
       setWhatsappBusy(false);
     }
-  }, [browserVaultRecord, user?.uid, whatsappState.hasSavedSession]);
+  }, [browserVaultRecord, fetchWithTimeout, user?.uid, whatsappState.hasSavedSession]);
 
   const handleDiscoverSessions = useCallback(async () => {
     setWhatsappActionError(null);
@@ -2930,6 +3020,7 @@ export default function App() {
               hasLocalSessionBackup={Boolean(browserVaultRecord)}
               localVaultSavedAt={browserVaultRecord?.savedAt ?? null}
               restoringSessionBackup={restoringSessionBackup}
+              autoReconnectPaused={autoReconnectPaused}
               onConnectQr={handleConnectQr}
               onConnectPairing={handleConnectPairing}
               onReconnect={handleReconnectWhatsApp}

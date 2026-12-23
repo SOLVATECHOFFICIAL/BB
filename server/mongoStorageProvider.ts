@@ -3,6 +3,7 @@ import { Binary, MongoClient, type Collection } from 'mongodb';
 import type { StorageProviderKind } from '../src/utils/sessionStorage.ts';
 import type {
   SessionStorageProvider,
+  StorageHealthReport,
   StoredObjectData,
   StoredObjectInfo,
 } from './r2StorageProvider.ts';
@@ -501,6 +502,158 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         error:
           'Unable to check Atlas sample_* databases automatically with this MongoDB user.',
       };
+    }
+  }
+
+  public async checkHealth(): Promise<StorageHealthReport> {
+    const startedAt = Date.now();
+    const checkedAt = new Date().toISOString();
+    const base: StorageHealthReport = {
+      ok: false,
+      provider: this.kind,
+      configured: true,
+      bucketName: this.bucketName,
+      latencyMs: null,
+      canRead: false,
+      canWrite: false,
+      sessionDocsCount: null,
+      errorCode: null,
+      errorMessage: null,
+      diagnosis: '',
+      checkedAt,
+    };
+
+    const probeKey = '_healthcheck/__phantom_ping__';
+    let tempClient: MongoClient | null = null;
+    try {
+      if (this.injectedAdapter) {
+        const docs = await this.injectedAdapter.findByPrefix('sessions/');
+        await this.injectedAdapter.replaceOne(
+          { _id: probeKey },
+          {
+            _id: probeKey,
+            body: new Binary(Buffer.from('ok')),
+            size: 2,
+            etag: '"ok"',
+            contentType: 'text/plain',
+            sha256: 'ok',
+            lastModified: checkedAt,
+          },
+          { upsert: true }
+        );
+        await this.injectedAdapter.deleteOne({ _id: probeKey });
+        this.recordSuccess();
+        return {
+          ...base,
+          ok: true,
+          latencyMs: Date.now() - startedAt,
+          canRead: true,
+          canWrite: true,
+          sessionDocsCount: docs.length,
+          diagnosis: 'MongoDB is reachable for reading and saving sessions.',
+        };
+      }
+
+      // Open a dedicated short-timeout diagnostic client so cooldown or stale pooled sockets never mask reality
+      tempClient = new MongoClient(this.uri, {
+        maxPoolSize: 2,
+        minPoolSize: 0,
+        serverSelectionTimeoutMS: 6_000,
+        connectTimeoutMS: 6_000,
+        socketTimeoutMS: 6_000,
+        retryWrites: true,
+        retryReads: true,
+      });
+      await tempClient.connect();
+      const db = tempClient.db(this.dbName);
+      await db.command({ ping: 1 });
+      const col = db.collection<MongoSessionObjectDoc>(this.collectionName);
+      const sessionDocsCount = await col.countDocuments({ _id: /^sessions\// }).catch(() => null);
+      const canRead = sessionDocsCount !== null;
+
+      let canWrite = false;
+      try {
+        await col.replaceOne(
+          { _id: probeKey },
+          {
+            body: new Binary(Buffer.from('ok')),
+            size: 2,
+            etag: '"ok"',
+            contentType: 'text/plain',
+            sha256: 'ok',
+            lastModified: checkedAt,
+          },
+          { upsert: true }
+        );
+        await col.deleteOne({ _id: probeKey });
+        canWrite = true;
+      } catch (writeErr) {
+        this.recordSuccess();
+        return {
+          ...base,
+          ok: false,
+          latencyMs: Date.now() - startedAt,
+          canRead,
+          canWrite: false,
+          sessionDocsCount,
+          errorCode: 'WRITE_FAILED',
+          errorMessage: writeErr instanceof Error ? writeErr.message : String(writeErr),
+          diagnosis:
+            'Connected to MongoDB and could read sessions, but writing failed. Check that your database user has Read/Write access and your Atlas cluster is not full (512 MB limit).',
+        };
+      }
+
+      this.recordSuccess();
+      this.resetClient();
+      return {
+        ...base,
+        ok: true,
+        latencyMs: Date.now() - startedAt,
+        canRead,
+        canWrite,
+        sessionDocsCount,
+        diagnosis:
+          sessionDocsCount && sessionDocsCount > 0
+            ? `MongoDB is healthy. Found ${sessionDocsCount} saved session file(s) and verified saving new sessions works.`
+            : 'MongoDB is healthy and ready to save and auto-reconnect new WhatsApp sessions.',
+      };
+    } catch (err) {
+      const e = err as { code?: unknown; name?: unknown; message?: unknown };
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const errorCode =
+        typeof e?.code === 'string' && e.code.trim()
+          ? e.code.trim()
+          : typeof e?.name === 'string' && e.name.trim()
+            ? e.name.trim()
+            : 'CONNECTION_FAILED';
+
+      let diagnosis = 'Could not reach MongoDB right now.';
+      if (/authentication failed|bad auth|unauthorized/i.test(rawMsg)) {
+        diagnosis =
+          'MongoDB rejected the username or password. Check MONGODB_URI on your server matches your Atlas Database User password.';
+      } else if (/ENOTFOUND|querySrv|EAI_AGAIN/i.test(rawMsg)) {
+        diagnosis =
+          'MongoDB cluster hostname could not be resolved. Check MONGODB_URI for typos or confirm your Atlas cluster is not deleted/paused.';
+      } else if (/space|quota|disk full|storage/i.test(rawMsg)) {
+        diagnosis =
+          'MongoDB storage appears full. Delete sample_* databases in Atlas Data Explorer or run Safe Storage Cleanup.';
+      } else if (/timed out|MongoServerSelectionError|MongoNetworkTimeoutError|ECONNREFUSED|ECONNRESET/i.test(rawMsg)) {
+        diagnosis =
+          'Server could not reach MongoDB (connection timed out). In MongoDB Atlas: 1) Check Network Access allows 0.0.0.0/0, 2) Check your cluster is not paused, 3) Check Metrics for M0 throttling/high load.';
+      }
+
+      return {
+        ...base,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        errorCode,
+        errorMessage: rawMsg.slice(0, 300),
+        diagnosis,
+      };
+    } finally {
+      if (tempClient) {
+        await tempClient.close(true).catch(() => undefined);
+      }
     }
   }
 

@@ -37,6 +37,7 @@ interface PairTabViewProps {
   hasLocalSessionBackup?: boolean;
   localVaultSavedAt?: string | null;
   restoringSessionBackup?: boolean;
+  autoReconnectPaused?: boolean;
   onConnectQr: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
   onConnectPairing: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
   onReconnect: () => void;
@@ -59,6 +60,7 @@ export function PairTabView({
   hasLocalSessionBackup = false,
   localVaultSavedAt = null,
   restoringSessionBackup = false,
+  autoReconnectPaused = false,
   onConnectPairing,
   onReconnect,
   onRefreshStatus,
@@ -109,12 +111,14 @@ export function PairTabView({
   );
 
   // Never show Pair when Railway/server is offline or restoring saved session keys!
-  // Only show Pair when online and WhatsApp truly unlinked (401 auth_revoked) or no session exists anywhere.
+  // Switch straight to Pair mode when unlinked, auto-reconnect paused after 2 tries, storage timed out, or no session exists.
   const showPairMode =
     serverOnline &&
     !restoringSessionBackup &&
     !isReallyConnected &&
     (isConfirmedPhoneUnlink ||
+      autoReconnectPaused ||
+      isStorageTimeoutError ||
       !hasValidReconnectableSession ||
       state.status === 'qr' ||
       state.status === 'pairing');
@@ -125,6 +129,10 @@ export function PairTabView({
     // Universal Chrome companion profile works on WhatsApp Business, regular WhatsApp, Android, and iPhone.
     // Browsers.android('Chrome') sends PlatformType.ANDROID_PHONE which WhatsApp Business rejects with
     // "Use the same app on both devices".
+    if (autoReconnectPaused || isStorageTimeoutError) {
+      onConnectPairing('ubuntu', { forceFresh: true });
+      return;
+    }
     onConnectPairing('ubuntu');
   };
 
@@ -416,6 +424,15 @@ export function PairTabView({
         {/* Pair mode — single universal pairing code flow (no QR clutter) */}
         {showPairMode && (
           <div className="space-y-4" data-testid="first-time-pair-panel">
+            {(autoReconnectPaused || isStorageTimeoutError) && !state.pairingCode && (
+              <div
+                data-testid="auto-reconnect-paused-banner"
+                className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2.5 text-[11px] text-amber-100 leading-relaxed"
+              >
+                <strong className="text-amber-200">Auto-reconnect paused.</strong>{' '}
+                We tried restoring your saved session and could not reach it. Tap <strong className="text-white">Get Pairing Code</strong> below to link fresh right now — your bot settings stay safe.
+              </div>
+            )}
             <form onSubmit={handlePairingSubmit} className="space-y-3.5">
               {registeredPhone && (
                 <div className="rounded-xl bg-[#0A0A0F]/80 border border-zinc-800 px-3.5 py-2.5 flex items-center justify-between gap-2">

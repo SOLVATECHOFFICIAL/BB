@@ -557,6 +557,9 @@ export class MultiCustomerSessionManager {
       try {
         await fs.mkdir(authDir, { recursive: true });
         const skipRestore = Boolean(options?.skipCloudRestore);
+        if (skipRestore) {
+          this.reconnectionQueue.remove(safeUid);
+        }
         const restoreOutcome = skipRestore
           ? { outcome: 'skipped' as const }
           : await this.tryRestoreFromR2(safeUid, authDir);
@@ -878,6 +881,27 @@ export class MultiCustomerSessionManager {
     | { allowed: false; status: number; code: string; error: string }
   > {
     const safeUid = assertValidUid(uid);
+
+    // When the user explicitly asks to generate a fresh pairing code after reconnect failed/paused,
+    // only block if their socket is literally live and connected right now — skip slow MongoDB checks.
+    if (options?.allowOverwriteUnreachableBackup) {
+      const activeEntry = this.workers.get(safeUid);
+      if (activeEntry) {
+        const snap = activeEntry.worker.getSnapshot();
+        if (snap.socketLive || snap.status === 'connected') {
+          return {
+            allowed: false,
+            status: 409,
+            code: 'SESSION_ALREADY_EXISTS',
+            error:
+              'Your WhatsApp session is already connected. Use Reconnect instead of starting a new pairing.',
+          };
+        }
+      }
+      this.reconnectionQueue.remove(safeUid);
+      return { allowed: true, reason: 'no_session' };
+    }
+
     const meta = this.sessionBackups
       ? await this.withTimeout(
           this.sessionBackups.getSessionMetadata(safeUid),

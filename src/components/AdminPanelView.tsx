@@ -261,6 +261,21 @@ export function AdminPanelView({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [checkingStorageHealth, setCheckingStorageHealth] = useState(false);
+  const [storageHealth, setStorageHealth] = useState<{
+    ok: boolean;
+    provider: string;
+    configured: boolean;
+    bucketName: string;
+    latencyMs: number | null;
+    canRead: boolean;
+    canWrite: boolean;
+    sessionDocsCount: number | null;
+    errorCode: string | null;
+    errorMessage: string | null;
+    diagnosis: string;
+    checkedAt: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!error) return;
@@ -1515,6 +1530,120 @@ export function AdminPanelView({
           </div>
         </section>
       )}
+
+      {/* Live MongoDB / Session Storage Connection Test */}
+      <section
+        className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4 space-y-3"
+        data-testid="admin-storage-health"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2">
+              {storageHealth ? (
+                storageHealth.ok ? (
+                  <Wifi className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                ) : (
+                  <WifiOff className="w-4 h-4 text-rose-400" aria-hidden="true" />
+                )
+              ) : (
+                <Activity className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+              )}
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                Session Storage Connection Check
+              </h2>
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              Live test to confirm MongoDB is reachable, existing user sessions are safe, and new pairing codes will save for auto-reconnect.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            data-testid="test-storage-connection-button"
+            disabled={checkingStorageHealth}
+            onClick={async () => {
+              setCheckingStorageHealth(true);
+              try {
+                const res = await authFetch('/api/admin/storage-health', { cache: 'no-store' });
+                const body = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                  setStorageHealth({
+                    ok: false,
+                    provider: 'unknown',
+                    configured: false,
+                    bucketName: '',
+                    latencyMs: null,
+                    canRead: false,
+                    canWrite: false,
+                    sessionDocsCount: null,
+                    errorCode: String(body.code || `HTTP_${res.status}`),
+                    errorMessage: String(body.error || 'Could not run storage health check.'),
+                    diagnosis: String(body.error || 'Could not reach the storage health endpoint.'),
+                    checkedAt: new Date().toISOString(),
+                  });
+                  return;
+                }
+                setStorageHealth(body);
+              } catch (err) {
+                setStorageHealth({
+                  ok: false,
+                  provider: 'unknown',
+                  configured: false,
+                  bucketName: '',
+                  latencyMs: null,
+                  canRead: false,
+                  canWrite: false,
+                  sessionDocsCount: null,
+                  errorCode: 'NETWORK_ERROR',
+                  errorMessage: err instanceof Error ? err.message : 'Network error',
+                  diagnosis: 'Could not reach your backend server to test MongoDB.',
+                  checkedAt: new Date().toISOString(),
+                });
+              } finally {
+                setCheckingStorageHealth(false);
+              }
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[#8B5CF6]/15 border border-[#8B5CF6]/40 text-[#DDD6FE] hover:bg-[#8B5CF6]/25 disabled:opacity-50 transition shrink-0"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${checkingStorageHealth ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            {checkingStorageHealth ? 'Testing...' : 'Test Connection'}
+          </button>
+        </div>
+
+        {storageHealth && (
+          <div
+            className={`rounded-xl border p-3.5 space-y-2 text-[11px] ${
+              storageHealth.ok
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+                : 'bg-rose-500/10 border-rose-500/30 text-rose-100'
+            }`}
+          >
+            <p className="font-semibold">
+              {storageHealth.ok
+                ? `Connected (${storageHealth.provider.toUpperCase()})`
+                : `Not Reachable (${storageHealth.errorCode || 'ERROR'})`}
+              {storageHealth.latencyMs !== null ? ` · ${storageHealth.latencyMs}ms` : ''}
+            </p>
+            <p className="leading-relaxed opacity-95">{storageHealth.diagnosis}</p>
+            <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[10px] opacity-85">
+              <span>Read: {storageHealth.canRead ? 'OK' : 'FAIL'}</span>
+              <span>Write: {storageHealth.canWrite ? 'OK' : 'FAIL'}</span>
+              {storageHealth.sessionDocsCount !== null && (
+                <span>Saved session files: {storageHealth.sessionDocsCount}</span>
+              )}
+              {storageHealth.bucketName && <span>Target: {storageHealth.bucketName}</span>}
+            </div>
+            {!storageHealth.ok && storageHealth.errorMessage && (
+              <p className="font-mono text-[10px] opacity-80 break-words">
+                Detail: {storageHealth.errorMessage}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* One-Tap Safe Storage Cleanup */}
       {cleanupPreview && (
