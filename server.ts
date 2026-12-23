@@ -1566,6 +1566,7 @@ async function bootstrap() {
         customDurationDays,
         isLifetime,
       });
+      invalidateAdminOverviewCache();
       res.status(201).json(generated);
     } catch (err) {
       sendKnownError(res, err, 'Failed to generate licence code.', 'SUBSCRIPTION_ERROR');
@@ -1575,6 +1576,7 @@ async function bootstrap() {
   app.post('/api/admin/licenses/:codeHash/revoke', async (req, res) => {
     try {
       await revokeLicenseCodeByAdmin(req.authUser!, req.params.codeHash);
+      invalidateAdminOverviewCache();
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
@@ -1795,12 +1797,17 @@ async function bootstrap() {
         ? 'android'
         : undefined;
     try {
-      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid);
+      const allowOverwriteUnreachableBackup = req.body?.forceFresh === true;
+      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid, {
+        allowOverwriteUnreachableBackup,
+      });
       if (!freshCheck.allowed) {
         res.status(freshCheck.status).json({ code: freshCheck.code, error: freshCheck.error });
         return;
       }
-      const baileys = await getCustomerWorker(req);
+      const baileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid, {
+        skipCloudRestore: true,
+      });
       const state = await baileys.connectWithQr(profile);
       res.json(state);
     } catch (err) {
@@ -1818,7 +1825,10 @@ async function bootstrap() {
     }
     const profile = req.body?.deviceProfile === 'android' ? 'android' : 'ubuntu';
     try {
-      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid);
+      const allowOverwriteUnreachableBackup = req.body?.forceFresh === true;
+      const freshCheck = await sessionManager.canStartFreshPairing(req.authUser!.uid, {
+        allowOverwriteUnreachableBackup,
+      });
       if (!freshCheck.allowed) {
         res.status(freshCheck.status).json({ code: freshCheck.code, error: freshCheck.error });
         return;
@@ -1866,13 +1876,13 @@ async function bootstrap() {
       }
 
       const pairingPhone = permanent.phoneNumberNormalized.replace(/^\+2340([789]\d{9})$/, '+234$1');
-      const baileys = await getCustomerWorker(req);
+      const baileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid, {
+        skipCloudRestore: true,
+      });
       const state = await baileys.connectWithPairingCode(pairingPhone, profile);
       res.json(state);
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to generate pairing code.',
-      });
+      sendKnownError(res, err, 'Failed to generate pairing code.');
     }
   });
 

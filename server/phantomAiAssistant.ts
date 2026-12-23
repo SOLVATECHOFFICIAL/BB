@@ -1533,12 +1533,12 @@ export async function runPhantomSupportAssistant(params: {
     }
   }
 
-  const ensureBaileys = async (): Promise<BaileysManager> => {
+  const ensureBaileys = async (options?: { skipCloudRestore?: boolean }): Promise<BaileysManager> => {
     if (!params.user.emailVerified) {
       throw new Error('Please verify your email address in the top banner before connecting or controlling WhatsApp.');
     }
     if (!baileys) {
-      baileys = await params.sessionManager.getOrCreateBaileys(params.user.uid);
+      baileys = await params.sessionManager.getOrCreateBaileys(params.user.uid, options);
     }
     return baileys;
   };
@@ -2515,7 +2515,9 @@ export async function runPhantomSupportAssistant(params: {
             tab: 'pair',
             badge: 'Link',
           });
-          const freshCheck = await params.sessionManager.canStartFreshPairing(params.user.uid);
+          const freshCheck = await params.sessionManager.canStartFreshPairing(params.user.uid, {
+            allowOverwriteUnreachableBackup: true,
+          });
           if (!freshCheck.allowed) {
             executedActions.push({ tool: name, summary: freshCheck.error, ok: false });
             return {
@@ -2541,7 +2543,7 @@ export async function runPhantomSupportAssistant(params: {
             /^\+2340([789]\d{9})$/,
             '+234$1'
           );
-          const b = await ensureBaileys();
+          const b = await ensureBaileys({ skipCloudRestore: true });
           const state = await b.connectWithPairingCode(pairingPhone, profile);
           invalidateAccountMetaCache(params.user.uid);
           stateChanged = true;

@@ -1259,18 +1259,24 @@ export default function App() {
     [apiFetch]
   );
 
-  const handleConnectQr = useCallback(async (deviceProfile: 'android' | 'ubuntu') => {
+  const handleConnectQr = useCallback(async (
+    deviceProfile: 'android' | 'ubuntu',
+    options?: { forceFresh?: boolean }
+  ) => {
     setWhatsappBusy(true);
     setWhatsappActionError(null);
     try {
       const res = await fetchWithTimeout('/api/whatsapp/connect/qr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ deviceProfile }),
+        body: JSON.stringify({
+          deviceProfile,
+          ...(options?.forceFresh ? { forceFresh: true } : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
-        if (data?.code === 'SESSION_ALREADY_EXISTS') {
+        if (data?.code === 'SESSION_ALREADY_EXISTS' && !options?.forceFresh) {
           const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
           const reconData = await reconRes.json().catch(() => ({}));
           if (reconRes.ok) {
@@ -1300,18 +1306,21 @@ export default function App() {
   }, [fetchWithTimeout]);
 
   const handleConnectPairing = useCallback(
-    async (deviceProfile: 'android' | 'ubuntu') => {
+    async (deviceProfile: 'android' | 'ubuntu', options?: { forceFresh?: boolean }) => {
       setWhatsappBusy(true);
       setWhatsappActionError(null);
       try {
         const res = await fetchWithTimeout('/api/whatsapp/connect/pairing', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deviceProfile }),
+          body: JSON.stringify({
+            deviceProfile,
+            ...(options?.forceFresh ? { forceFresh: true } : {}),
+          }),
         });
         const data = await res.json();
         if (!res.ok) {
-          if (data?.code === 'SESSION_ALREADY_EXISTS') {
+          if (data?.code === 'SESSION_ALREADY_EXISTS' && !options?.forceFresh) {
             const reconRes = await fetchWithTimeout('/api/whatsapp/reconnect', { method: 'POST' });
             const reconData = await reconRes.json().catch(() => ({}));
             if (reconRes.ok) {

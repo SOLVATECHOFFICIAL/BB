@@ -43,6 +43,25 @@ export interface MongoSessionCollectionAdapter {
 
 const SAMPLE_DB_PATTERN = /^sample_[a-z0-9_]+$/i;
 const PROTECTED_SYSTEM_DBS = new Set(['admin', 'local', 'config']);
+const MONGO_NETWORK_COOLDOWN_MS = 15_000;
+const MONGO_FAILURES_BEFORE_COOLDOWN = 2;
+
+export function isMongoNetworkError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  const name = String(e.name || '');
+  const code = String(e.code || '');
+  const msg = String(e.message || '');
+  return (
+    /MongoNetworkTimeoutError|MongoNetworkError|MongoServerSelectionError|MongoWaitQueueTimeoutError|MongoPoolClearedError/i.test(
+      name
+    ) ||
+    /^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|MONGODB_TIMEOUT)$/i.test(code) ||
+    /MongoNetworkTimeoutError|MongoServerSelectionError|socket timed out|connection \d+ to .+ timed out|server selection timed out/i.test(
+      msg
+    )
+  );
+}
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -62,6 +81,7 @@ function toBuffer(raw: Binary | Buffer | Uint8Array): Buffer {
  * - Stores each AES-256-GCM encrypted session bundle as 1 document keyed by `_id = objectKey`.
  * - Stores payload bytes as compact BSON Binary (no base64 inflation, 16 MB max per document).
  * - `listObjects()` projects `{ body: 0 }` so discovery never downloads session payloads.
+ * - Self-heals stale TCP socket pools on `MongoNetworkTimeoutError` and cools down briefly on repeated outages.
  * - Moving to a new Railway/VPS account only requires copying `MONGODB_URI` + `SESSION_ENCRYPTION_KEY`.
  */
 export class MongoSessionStorageProvider implements SessionStorageProvider {
@@ -76,6 +96,9 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
   private readonly injectedAdapter?: MongoSessionCollectionAdapter;
 
   private clientPromise: Promise<MongoClient> | null = null;
+  private consecutiveNetworkFailures = 0;
+  private networkCooldownUntilMs = 0;
+  private lastNetworkErrorMessage = '';
 
   constructor(params: {
     uri: string;
@@ -92,66 +115,143 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
     this.injectedAdapter = params.collectionAdapter;
   }
 
-  private async getCollection(): Promise<Collection<MongoSessionObjectDoc>> {
+  private assertNotCoolingDown(): void {
+    const now = Date.now();
+    if (now < this.networkCooldownUntilMs) {
+      const retrySeconds = Math.max(1, Math.ceil((this.networkCooldownUntilMs - now) / 1000));
+      const err = new Error(
+        `MongoDB connection recently timed out (${this.lastNetworkErrorMessage || 'network timeout'}). Cooling down for ${retrySeconds}s before retrying.`
+      ) as Error & { code: string; statusCode: number };
+      err.name = 'MongoNetworkTimeoutError';
+      err.code = 'MONGODB_TIMEOUT';
+      err.statusCode = 503;
+      throw err;
+    }
+  }
+
+  private recordSuccess(): void {
+    this.consecutiveNetworkFailures = 0;
+    this.networkCooldownUntilMs = 0;
+    this.lastNetworkErrorMessage = '';
+  }
+
+  private resetClient(stalePromise?: Promise<MongoClient> | null): void {
+    const target = stalePromise ?? this.clientPromise;
+    if (!target) return;
+    if (!stalePromise || this.clientPromise === stalePromise) {
+      this.clientPromise = null;
+    }
+    void target
+      .then((client) => client.close(true).catch(() => undefined))
+      .catch(() => undefined);
+  }
+
+  private handleOperationError(err: unknown, activePromise?: Promise<MongoClient> | null): void {
+    if (!isMongoNetworkError(err)) return;
+    this.resetClient(activePromise);
+    this.consecutiveNetworkFailures += 1;
+    const msg = err instanceof Error ? err.message : String(err);
+    this.lastNetworkErrorMessage = msg;
+    if (this.consecutiveNetworkFailures >= MONGO_FAILURES_BEFORE_COOLDOWN) {
+      this.networkCooldownUntilMs = Date.now() + MONGO_NETWORK_COOLDOWN_MS;
+      console.warn('[mongo-storage] repeated network timeouts — resetting pool and cooling down 15s:', {
+        failures: this.consecutiveNetworkFailures,
+        error: msg,
+      });
+    } else {
+      console.warn('[mongo-storage] network timeout — reset stale MongoClient pool for clean reconnect:', {
+        error: msg,
+      });
+    }
+  }
+
+  private async getCollection(): Promise<{
+    col: Collection<MongoSessionObjectDoc>;
+    promise: Promise<MongoClient>;
+  }> {
+    this.assertNotCoolingDown();
     if (!this.clientPromise) {
       const client = new MongoClient(this.uri, {
-        maxPoolSize: 5,
+        maxPoolSize: 10,
         minPoolSize: 0,
-        serverSelectionTimeoutMS: 10_000,
-        socketTimeoutMS: 20_000,
-        connectTimeoutMS: 10_000,
+        maxIdleTimeMS: 45_000,
+        waitQueueTimeoutMS: 8_000,
+        serverSelectionTimeoutMS: 8_000,
+        socketTimeoutMS: 12_000,
+        connectTimeoutMS: 8_000,
+        heartbeatFrequencyMS: 10_000,
         retryWrites: true,
         retryReads: true,
       });
-      this.clientPromise = client.connect().catch((err) => {
-        this.clientPromise = null;
+      const promise = client.connect().catch((err) => {
+        if (this.clientPromise === promise) {
+          this.clientPromise = null;
+        }
+        void client.close(true).catch(() => undefined);
         throw err;
       });
+      this.clientPromise = promise;
     }
-    const connected = await this.clientPromise;
-    return connected.db(this.dbName).collection<MongoSessionObjectDoc>(this.collectionName);
+    const activePromise = this.clientPromise;
+    try {
+      const connected = await activePromise;
+      return {
+        col: connected.db(this.dbName).collection<MongoSessionObjectDoc>(this.collectionName),
+        promise: activePromise,
+      };
+    } catch (err) {
+      this.handleOperationError(err, activePromise);
+      throw err;
+    }
   }
 
-  private async getAdapter(): Promise<MongoSessionCollectionAdapter> {
-    if (this.injectedAdapter) return this.injectedAdapter;
-    const col = await this.getCollection();
+  private async getAdapter(): Promise<{
+    adapter: MongoSessionCollectionAdapter;
+    activePromise: Promise<MongoClient> | null;
+  }> {
+    if (this.injectedAdapter) {
+      this.assertNotCoolingDown();
+      return { adapter: this.injectedAdapter, activePromise: null };
+    }
+    const { col, promise } = await this.getCollection();
     return {
-      replaceOne: (filter, replacement, options) => col.replaceOne(filter, replacement, options),
-      findOne: (filter, options) => col.findOne(filter, options),
-      findByPrefix: async (prefix) => {
-        const regex = new RegExp(`^${escapeRegex(prefix)}`);
-        const cursor = col
-          .find({ _id: { $regex: regex } }, { projection: { body: 0 } })
-          .sort({ _id: 1 });
-        return (await cursor.toArray()) as Array<Omit<MongoSessionObjectDoc, 'body'>>;
-      },
-      deleteOne: (filter) => col.deleteOne(filter),
-      deleteByPrefix: (prefix) => {
-        const regex = new RegExp(`^${escapeRegex(prefix)}`);
-        return col.deleteMany({ _id: { $regex: regex } });
-      },
-      listDatabases: async () => {
-        const connected = await this.clientPromise;
-        if (!connected) return [];
-        const res = await connected.db('admin').admin().listDatabases();
-        return (res.databases || []).map((d) => ({
-          name: String(d.name || ''),
-          sizeOnDisk: typeof d.sizeOnDisk === 'number' ? d.sizeOnDisk : 0,
-        }));
-      },
-      dropDatabase: async (targetDbName: string) => {
-        const normalized = String(targetDbName || '').trim();
-        if (
-          !SAMPLE_DB_PATTERN.test(normalized) ||
-          PROTECTED_SYSTEM_DBS.has(normalized.toLowerCase()) ||
-          normalized.toLowerCase() === this.dbName.toLowerCase()
-        ) {
-          throw new Error('Refused to drop non-sample database.');
-        }
-        const connected = await this.clientPromise;
-        if (!connected) return false;
-        const result = await connected.db(normalized).dropDatabase();
-        return Boolean(result);
+      activePromise: promise,
+      adapter: {
+        replaceOne: (filter, replacement, options) => col.replaceOne(filter, replacement, options),
+        findOne: (filter, options) => col.findOne(filter, options),
+        findByPrefix: async (prefix) => {
+          const regex = new RegExp(`^${escapeRegex(prefix)}`);
+          const cursor = col
+            .find({ _id: { $regex: regex } }, { projection: { body: 0 } })
+            .sort({ _id: 1 });
+          return (await cursor.toArray()) as Array<Omit<MongoSessionObjectDoc, 'body'>>;
+        },
+        deleteOne: (filter) => col.deleteOne(filter),
+        deleteByPrefix: (prefix) => {
+          const regex = new RegExp(`^${escapeRegex(prefix)}`);
+          return col.deleteMany({ _id: { $regex: regex } });
+        },
+        listDatabases: async () => {
+          const connected = await promise;
+          const res = await connected.db('admin').admin().listDatabases();
+          return (res.databases || []).map((d) => ({
+            name: String(d.name || ''),
+            sizeOnDisk: typeof d.sizeOnDisk === 'number' ? d.sizeOnDisk : 0,
+          }));
+        },
+        dropDatabase: async (targetDbName: string) => {
+          const normalized = String(targetDbName || '').trim();
+          if (
+            !SAMPLE_DB_PATTERN.test(normalized) ||
+            PROTECTED_SYSTEM_DBS.has(normalized.toLowerCase()) ||
+            normalized.toLowerCase() === this.dbName.toLowerCase()
+          ) {
+            throw new Error('Refused to drop non-sample database.');
+          }
+          const connected = await promise;
+          const result = await connected.db(normalized).dropDatabase();
+          return Boolean(result);
+        },
       },
     };
   }
@@ -167,10 +267,12 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
     const contentType = params.contentType || 'application/json';
     const lastModified = new Date().toISOString();
     const metadata = { ...(params.metadata ?? {}), 'x-phantom-sha256': sha256 };
+    let activePromise: Promise<MongoClient> | null = null;
 
     try {
-      const adapter = await this.getAdapter();
-      await adapter.replaceOne(
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      await resolved.adapter.replaceOne(
         { _id: params.key },
         {
           _id: params.key,
@@ -184,6 +286,7 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         },
         { upsert: true }
       );
+      this.recordSuccess();
       this.metrics?.recordUpload();
       return {
         key: params.key,
@@ -195,15 +298,19 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         metadata,
       };
     } catch (err) {
+      this.handleOperationError(err, activePromise);
       this.metrics?.recordFailure();
       throw err;
     }
   }
 
   public async getObject(key: string): Promise<StoredObjectData | null> {
+    let activePromise: Promise<MongoClient> | null = null;
     try {
-      const adapter = await this.getAdapter();
-      const doc = await adapter.findOne({ _id: key });
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      const doc = await resolved.adapter.findOne({ _id: key });
+      this.recordSuccess();
       if (!doc || !doc.body) return null;
       const body = toBuffer(doc.body);
       const sha256 = doc.sha256 || crypto.createHash('sha256').update(body).digest('hex');
@@ -221,31 +328,21 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         },
       };
     } catch (err) {
+      this.handleOperationError(err, activePromise);
       this.metrics?.recordFailure();
       throw err;
     }
   }
 
   public async headObject(key: string): Promise<StoredObjectInfo | null> {
-    const adapter = await this.getAdapter();
-    const doc = await adapter.findOne({ _id: key }, { projection: { body: 0 } });
-    if (!doc) return null;
-    return {
-      key: doc._id,
-      size: Number(doc.size ?? 0),
-      etag: doc.etag || '',
-      contentType: doc.contentType || 'application/json',
-      sha256: doc.sha256 || '',
-      lastModified: doc.lastModified || new Date().toISOString(),
-      metadata: doc.metadata,
-    };
-  }
-
-  public async listObjects(prefix: string): Promise<StoredObjectInfo[]> {
-    const adapter = await this.getAdapter();
-    const docs = await adapter.findByPrefix(prefix);
-    return docs
-      .map((doc) => ({
+    let activePromise: Promise<MongoClient> | null = null;
+    try {
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      const doc = await resolved.adapter.findOne({ _id: key }, { projection: { body: 0 } });
+      this.recordSuccess();
+      if (!doc) return null;
+      return {
         key: doc._id,
         size: Number(doc.size ?? 0),
         etag: doc.etag || '',
@@ -253,20 +350,67 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         sha256: doc.sha256 || '',
         lastModified: doc.lastModified || new Date().toISOString(),
         metadata: doc.metadata,
-      }))
-      .sort((a, b) => a.key.localeCompare(b.key));
+      };
+    } catch (err) {
+      this.handleOperationError(err, activePromise);
+      this.metrics?.recordFailure();
+      throw err;
+    }
+  }
+
+  public async listObjects(prefix: string): Promise<StoredObjectInfo[]> {
+    let activePromise: Promise<MongoClient> | null = null;
+    try {
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      const docs = await resolved.adapter.findByPrefix(prefix);
+      this.recordSuccess();
+      return docs
+        .map((doc) => ({
+          key: doc._id,
+          size: Number(doc.size ?? 0),
+          etag: doc.etag || '',
+          contentType: doc.contentType || 'application/json',
+          sha256: doc.sha256 || '',
+          lastModified: doc.lastModified || new Date().toISOString(),
+          metadata: doc.metadata,
+        }))
+        .sort((a, b) => a.key.localeCompare(b.key));
+    } catch (err) {
+      this.handleOperationError(err, activePromise);
+      this.metrics?.recordFailure();
+      throw err;
+    }
   }
 
   public async deleteObject(key: string): Promise<boolean> {
-    const adapter = await this.getAdapter();
-    const res = await adapter.deleteOne({ _id: key });
-    return Boolean(res.deletedCount && res.deletedCount > 0);
+    let activePromise: Promise<MongoClient> | null = null;
+    try {
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      const res = await resolved.adapter.deleteOne({ _id: key });
+      this.recordSuccess();
+      return Boolean(res.deletedCount && res.deletedCount > 0);
+    } catch (err) {
+      this.handleOperationError(err, activePromise);
+      this.metrics?.recordFailure();
+      throw err;
+    }
   }
 
   public async deletePrefix(prefix: string): Promise<number> {
-    const adapter = await this.getAdapter();
-    const res = await adapter.deleteByPrefix(prefix);
-    return Number(res.deletedCount ?? 0);
+    let activePromise: Promise<MongoClient> | null = null;
+    try {
+      const resolved = await this.getAdapter();
+      activePromise = resolved.activePromise;
+      const res = await resolved.adapter.deleteByPrefix(prefix);
+      this.recordSuccess();
+      return Number(res.deletedCount ?? 0);
+    } catch (err) {
+      this.handleOperationError(err, activePromise);
+      this.metrics?.recordFailure();
+      throw err;
+    }
   }
 
   public async inspectSafeCleanup(): Promise<{
@@ -274,7 +418,7 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
     totalStorageBytes: number | null;
   }> {
     try {
-      const adapter = await this.getAdapter();
+      const { adapter } = await this.getAdapter();
       if (!adapter.listDatabases) {
         return { sampleDatabases: [], totalStorageBytes: null };
       }
@@ -309,7 +453,7 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
     error: string | null;
   }> {
     try {
-      const adapter = await this.getAdapter();
+      const { adapter } = await this.getAdapter();
       if (!adapter.listDatabases || !adapter.dropDatabase) {
         return { droppedDatabases: [], freedBytes: 0, error: null };
       }

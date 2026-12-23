@@ -124,30 +124,61 @@ function mapSuspensionHistoryDoc(id: string, data: Record<string, unknown>): Sus
   };
 }
 
-export async function isAccountSuspended(uid: string): Promise<{
-  suspended: boolean;
-  reason: string | null;
-  suspendedAt: string | null;
-}> {
+const SUSPENSION_CACHE_TTL_MS = 5 * 60_000;
+const CUSTOMER_ORDERS_CACHE_TTL_MS = 5 * 60_000;
+const MAX_UID_CACHE_ENTRIES = 500;
+
+type SuspensionResult = { suspended: boolean; reason: string | null; suspendedAt: string | null };
+type CustomerOrdersResult = { orders: PaymentOrder[]; activeOrder: PaymentOrder | null; serverTime: string };
+
+const suspensionCache = new Map<string, { data: SuspensionResult; cachedAtMs: number }>();
+const customerOrdersCache = new Map<string, { data: CustomerOrdersResult; cachedAtMs: number }>();
+const customerOrdersInFlight = new Map<string, Promise<CustomerOrdersResult>>();
+
+export function invalidateSuspensionCache(uid?: string): void {
+  if (uid) suspensionCache.delete(uid);
+  else suspensionCache.clear();
+}
+
+export function invalidateCustomerOrdersCache(uid?: string): void {
+  if (uid) customerOrdersCache.delete(uid);
+  else customerOrdersCache.clear();
+}
+
+export async function isAccountSuspended(uid: string): Promise<SuspensionResult> {
   const db = getAdminFirestore();
   if (!db || !uid) return { suspended: false, reason: null, suspendedAt: null };
+  const now = Date.now();
+  const cached = suspensionCache.get(uid);
+  if (cached && now - cached.cachedAtMs < SUSPENSION_CACHE_TTL_MS) {
+    return cached.data;
+  }
   try {
     const snap = await db.collection('users').doc(uid).get();
-    if (!snap.exists) return { suspended: false, reason: null, suspendedAt: null };
-    const data = snap.data() as Record<string, unknown>;
-    if (data.accountStatus === 'suspended') {
-      return {
-        suspended: true,
-        reason:
-          typeof data.suspensionReason === 'string' && data.suspensionReason.trim()
-            ? data.suspensionReason.trim()
-            : 'Account suspended by administrator.',
-        suspendedAt: toIso(data.suspendedAt),
-      };
+    const result: SuspensionResult = !snap.exists
+      ? { suspended: false, reason: null, suspendedAt: null }
+      : (() => {
+          const data = snap.data() as Record<string, unknown>;
+          if (data.accountStatus === 'suspended') {
+            return {
+              suspended: true,
+              reason:
+                typeof data.suspensionReason === 'string' && data.suspensionReason.trim()
+                  ? data.suspensionReason.trim()
+                  : 'Account suspended by administrator.',
+              suspendedAt: toIso(data.suspendedAt),
+            };
+          }
+          return { suspended: false, reason: null, suspendedAt: null };
+        })();
+    if (suspensionCache.size >= MAX_UID_CACHE_ENTRIES) {
+      const oldest = suspensionCache.keys().next().value;
+      if (oldest) suspensionCache.delete(oldest);
     }
-    return { suspended: false, reason: null, suspendedAt: null };
+    suspensionCache.set(uid, { data: result, cachedAtMs: now });
+    return result;
   } catch {
-    return { suspended: false, reason: null, suspendedAt: null };
+    return cached?.data ?? { suspended: false, reason: null, suspendedAt: null };
   }
 }
 
@@ -299,6 +330,8 @@ export async function createPaymentOrder(
     updatedAt: FieldValue.serverTimestamp(),
   });
 
+  invalidateCustomerOrdersCache(user.uid);
+  invalidateAdminPaymentOrdersCache();
   const saved = await orderRef.get();
   return {
     order: mapOrderDoc(saved.id, saved.data() as Record<string, unknown>),
@@ -306,54 +339,89 @@ export async function createPaymentOrder(
   };
 }
 
-export async function getCustomerPaymentOrders(user: VerifiedRequestUser): Promise<{
-  orders: PaymentOrder[];
-  activeOrder: PaymentOrder | null;
-  serverTime: string;
-}> {
+export async function getCustomerPaymentOrders(
+  user: VerifiedRequestUser
+): Promise<CustomerOrdersResult> {
   const db = getAdminFirestore();
   const nowMs = Date.now();
   if (!db) {
     return { orders: [], activeOrder: null, serverTime: new Date(nowMs).toISOString() };
   }
 
-  const snap = await db
-    .collection('paymentOrders')
-    .where('uid', '==', user.uid)
-    .orderBy('createdAt', 'desc')
-    .limit(50)
-    .get()
-    .catch(async () =>
-      db.collection('paymentOrders').where('uid', '==', user.uid).limit(50).get()
-    );
-
-  const orders: PaymentOrder[] = [];
-  const expiredBatch = db.batch();
-  let expiredCount = 0;
-
-  for (const d of snap.docs) {
-    const order = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
-    if (order.status === 'awaiting_transfer' && isPaymentWindowExpired(order.windowExpiresAt, nowMs)) {
-      order.status = 'window_expired';
-      expiredBatch.update(d.ref, {
-        status: 'window_expired',
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      expiredCount += 1;
+  const cached = customerOrdersCache.get(user.uid);
+  if (cached && nowMs - cached.cachedAtMs < CUSTOMER_ORDERS_CACHE_TTL_MS) {
+    const activeExpMs = cached.data.activeOrder?.windowExpiresAt
+      ? Date.parse(cached.data.activeOrder.windowExpiresAt)
+      : null;
+    if (activeExpMs === null || nowMs < activeExpMs) {
+      return { ...cached.data, serverTime: new Date(nowMs).toISOString() };
     }
-    orders.push(order);
-  }
-  if (expiredCount > 0) {
-    await expiredBatch.commit().catch(() => undefined);
+    customerOrdersCache.delete(user.uid);
   }
 
-  orders.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
-  const activeOrder =
-    orders.find(
-      (o) => o.status === 'awaiting_transfer' && !isPaymentWindowExpired(o.windowExpiresAt, nowMs)
-    ) ?? null;
+  const inFlight = customerOrdersInFlight.get(user.uid);
+  if (inFlight) {
+    return inFlight;
+  }
 
-  return { orders, activeOrder, serverTime: new Date(nowMs).toISOString() };
+  const run = (async (): Promise<CustomerOrdersResult> => {
+    const snap = await db
+      .collection('paymentOrders')
+      .where('uid', '==', user.uid)
+      .orderBy('createdAt', 'desc')
+      .limit(50)
+      .get()
+      .catch(async () =>
+        db.collection('paymentOrders').where('uid', '==', user.uid).limit(50).get()
+      );
+
+    const orders: PaymentOrder[] = [];
+    const expiredBatch = db.batch();
+    let expiredCount = 0;
+
+    for (const d of snap.docs) {
+      const order = mapOrderDoc(d.id, d.data() as Record<string, unknown>);
+      if (order.status === 'awaiting_transfer' && isPaymentWindowExpired(order.windowExpiresAt, nowMs)) {
+        order.status = 'window_expired';
+        expiredBatch.update(d.ref, {
+          status: 'window_expired',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        expiredCount += 1;
+      }
+      orders.push(order);
+    }
+    if (expiredCount > 0) {
+      await expiredBatch.commit().catch(() => undefined);
+    }
+
+    orders.sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+    const activeOrder =
+      orders.find(
+        (o) => o.status === 'awaiting_transfer' && !isPaymentWindowExpired(o.windowExpiresAt, nowMs)
+      ) ?? null;
+
+    const result: CustomerOrdersResult = {
+      orders,
+      activeOrder,
+      serverTime: new Date(nowMs).toISOString(),
+    };
+    if (customerOrdersCache.size >= MAX_UID_CACHE_ENTRIES) {
+      const oldest = customerOrdersCache.keys().next().value;
+      if (oldest) customerOrdersCache.delete(oldest);
+    }
+    customerOrdersCache.set(user.uid, { data: result, cachedAtMs: Date.now() });
+    return result;
+  })();
+
+  customerOrdersInFlight.set(user.uid, run);
+  try {
+    return await run;
+  } finally {
+    if (customerOrdersInFlight.get(user.uid) === run) {
+      customerOrdersInFlight.delete(user.uid);
+    }
+  }
 }
 
 export async function submitPaymentOrderTransfer(
@@ -463,6 +531,8 @@ export async function submitPaymentOrderTransfer(
     linkTab: 'admin',
   });
 
+  invalidateCustomerOrdersCache(user.uid);
+  invalidateAdminPaymentOrdersCache();
   const updated = await orderRef.get();
   return mapOrderDoc(updated.id, updated.data() as Record<string, unknown>);
 }
@@ -608,6 +678,8 @@ export async function approvePaymentOrderByAdmin(params: {
   });
 
   invalidatePaidAccessCache(outcome.uid);
+  invalidateCustomerOrdersCache(outcome.uid);
+  invalidateAdminPaymentOrdersCache();
   params.hooks.onAccessChanged?.(outcome.uid);
   // Check if customer is currently suspended before reconnecting worker
   const susp = await isAccountSuspended(outcome.uid);
@@ -672,6 +744,8 @@ export async function rejectPaymentOrderByAdmin(params: {
     createdAt: FieldValue.serverTimestamp(),
   });
 
+  invalidateCustomerOrdersCache(outcome.uid);
+  invalidateAdminPaymentOrdersCache();
   await createNotification({
     recipientUid: outcome.uid,
     recipientRole: 'customer',
@@ -773,6 +847,7 @@ export async function suspendAccountByAdmin(params: {
     linkTab: 'dashboard',
   });
 
+  invalidateSuspensionCache(params.targetUid);
   invalidatePaidAccessCache(params.targetUid);
   // Non-destructive disconnect: preserves customer credentials & encrypted R2 session backups
   await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
@@ -867,6 +942,7 @@ export async function reinstateAccountByAdmin(params: {
     linkTab: hasActiveLicence ? 'dashboard' : 'subscription',
   });
 
+  invalidateSuspensionCache(params.targetUid);
   invalidatePaidAccessCache(params.targetUid);
   let reconnected = false;
   if (hasActiveLicence) {
@@ -902,7 +978,7 @@ type AdminPaymentOrdersOverviewResult = {
   }>;
 };
 
-const ADMIN_ORDERS_CACHE_TTL_MS = 60_000;
+const ADMIN_ORDERS_CACHE_TTL_MS = 10 * 60_000;
 let adminOrdersCache: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number } | null = null;
 let adminOrdersInFlight: Promise<AdminPaymentOrdersOverviewResult> | null = null;
 

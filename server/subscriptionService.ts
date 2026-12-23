@@ -344,24 +344,79 @@ export async function ensureOneTimeTrialIfEligible(
   return result.sub;
 }
 
-async function readPricingRulerStep(db: Firestore): Promise<number> {
-  try {
-    const rulerSnap = await db.doc('appConfig/pricingRuler').get();
-    if (!rulerSnap.exists) return PRICING_RULER_MIN_STEP;
-    const raw = rulerSnap.data()?.step;
-    return typeof raw === 'number' ? clampPricingRulerStep(raw) : PRICING_RULER_MIN_STEP;
-  } catch {
-    return PRICING_RULER_MIN_STEP;
-  }
-}
+const CONFIG_CACHE_TTL_MS = 30 * 60_000;
+const CUSTOMER_DASHBOARD_CACHE_TTL_MS = 5 * 60_000;
+const CUSTOMER_DASHBOARD_CACHE_MAX = 500;
 
-export async function getPlans(includeInactive = false): Promise<{
+type PlansResult = {
   plans: SubscriptionPlan[];
   source: 'firestore' | 'base_templates';
   adminConfigured: boolean;
   rulerStep: number;
   rulerMultiplier: number;
-}> {
+};
+
+let plansCache: { data: PlansResult; cachedAtMs: number } | null = null;
+let plansInFlight: Promise<PlansResult> | null = null;
+let pricingRulerCache: { step: number; cachedAtMs: number } | null = null;
+let bankDetailsCache: {
+  data: { details: BankPaymentDetails; adminConfigured: boolean };
+  cachedAtMs: number;
+} | null = null;
+let bankDetailsInFlight: Promise<{ details: BankPaymentDetails; adminConfigured: boolean }> | null =
+  null;
+
+type CustomerDashboardResult = {
+  adminConfigured: boolean;
+  isAdmin: boolean;
+  serverTime: string;
+  accountSuspended: boolean;
+  suspensionReason: string | null;
+  subscription: CustomerSubscription & { suspendedReason?: string | null };
+  payments: PaymentSubmission[];
+  activationHistory: ActivationHistoryEntry[];
+};
+
+const customerDashboardCache = new Map<string, { data: CustomerDashboardResult; cachedAtMs: number }>();
+const customerDashboardInFlight = new Map<string, Promise<CustomerDashboardResult>>();
+
+export function invalidatePlansCache(): void {
+  plansCache = null;
+  pricingRulerCache = null;
+}
+
+export function invalidateBankDetailsCache(): void {
+  bankDetailsCache = null;
+}
+
+export function invalidateCustomerDashboardCache(uid?: string): void {
+  if (uid) {
+    customerDashboardCache.delete(uid);
+  } else {
+    customerDashboardCache.clear();
+  }
+}
+
+async function readPricingRulerStep(db: Firestore): Promise<number> {
+  const now = Date.now();
+  if (pricingRulerCache && now - pricingRulerCache.cachedAtMs < CONFIG_CACHE_TTL_MS) {
+    return pricingRulerCache.step;
+  }
+  try {
+    const rulerSnap = await db.doc('appConfig/pricingRuler').get();
+    const step = !rulerSnap.exists
+      ? PRICING_RULER_MIN_STEP
+      : typeof rulerSnap.data()?.step === 'number'
+      ? clampPricingRulerStep(rulerSnap.data()!.step)
+      : PRICING_RULER_MIN_STEP;
+    pricingRulerCache = { step, cachedAtMs: now };
+    return step;
+  } catch {
+    return pricingRulerCache?.step ?? PRICING_RULER_MIN_STEP;
+  }
+}
+
+export async function getPlans(includeInactive = false): Promise<PlansResult> {
   const db = getAdminFirestore();
   if (!db) {
     return {
@@ -373,46 +428,74 @@ export async function getPlans(includeInactive = false): Promise<{
     };
   }
 
-  const [snap, rulerStep] = await Promise.all([
-    db.collection('subscriptionPlans').get(),
-    readPricingRulerStep(db),
-  ]);
-  const rulerMultiplier = getPricingRulerMultiplier(rulerStep);
-
-  if (snap.empty) {
-    const scaledDefaults = PHANTOM_PRICING_PLANS.map((p) => {
-      const base = p.basePrice ?? p.price ?? 0;
-      const nextPrice = applyPricingRulerToPrice(base, rulerStep);
-      const auto = autoGeneratePlanDetails(nextPrice, p.durationDays);
-      return {
-        ...p,
-        price: nextPrice,
-        basePrice: base,
-        description: auto.description,
-        sortOrder: nextPrice,
-      };
-    });
+  const now = Date.now();
+  if (plansCache && now - plansCache.cachedAtMs < CONFIG_CACHE_TTL_MS) {
     return {
-      plans: sortPlansLowestFirst(scaledDefaults),
-      source: 'base_templates',
-      adminConfigured: true,
-      rulerStep,
-      rulerMultiplier,
+      ...plansCache.data,
+      plans: includeInactive
+        ? plansCache.data.plans
+        : plansCache.data.plans.filter((p) => p.active),
     };
   }
 
-  const mapped = sortPlansLowestFirst(
-    snap.docs
-      .map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>))
-      // Lifetime / Unlimited is strictly admin-only and never exposed in the public plan catalog
-      .filter((p) => p.id !== LIFETIME_PLAN_ID)
-  );
+  if (!plansInFlight) {
+    const run = (async (): Promise<PlansResult> => {
+      const [snap, rulerStep] = await Promise.all([
+        db.collection('subscriptionPlans').get(),
+        readPricingRulerStep(db),
+      ]);
+      const rulerMultiplier = getPricingRulerMultiplier(rulerStep);
+
+      if (snap.empty) {
+        const scaledDefaults = PHANTOM_PRICING_PLANS.map((p) => {
+          const base = p.basePrice ?? p.price ?? 0;
+          const nextPrice = applyPricingRulerToPrice(base, rulerStep);
+          const auto = autoGeneratePlanDetails(nextPrice, p.durationDays);
+          return {
+            ...p,
+            price: nextPrice,
+            basePrice: base,
+            description: auto.description,
+            sortOrder: nextPrice,
+          };
+        });
+        const result: PlansResult = {
+          plans: sortPlansLowestFirst(scaledDefaults),
+          source: 'base_templates',
+          adminConfigured: true,
+          rulerStep,
+          rulerMultiplier,
+        };
+        plansCache = { data: result, cachedAtMs: Date.now() };
+        return result;
+      }
+
+      const mapped = sortPlansLowestFirst(
+        snap.docs
+          .map((d) => mapPlanDoc(d.id, d.data() as Record<string, unknown>))
+          // Lifetime / Unlimited is strictly admin-only and never exposed in the public plan catalog
+          .filter((p) => p.id !== LIFETIME_PLAN_ID)
+      );
+      const result: PlansResult = {
+        plans: mapped,
+        source: 'firestore',
+        adminConfigured: true,
+        rulerStep,
+        rulerMultiplier,
+      };
+      plansCache = { data: result, cachedAtMs: Date.now() };
+      return result;
+    })();
+    plansInFlight = run;
+    void run.finally(() => {
+      if (plansInFlight === run) plansInFlight = null;
+    });
+  }
+
+  const all = await plansInFlight;
   return {
-    plans: includeInactive ? mapped : mapped.filter((p) => p.active),
-    source: 'firestore',
-    adminConfigured: true,
-    rulerStep,
-    rulerMultiplier,
+    ...all,
+    plans: includeInactive ? all.plans : all.plans.filter((p) => p.active),
   };
 }
 
@@ -424,34 +507,54 @@ export async function getBankPaymentDetails(): Promise<{
   if (!db) {
     return { details: EMPTY_BANK_DETAILS, adminConfigured: false };
   }
-  const snap = await db.doc('appConfig/paymentDetails').get();
-  if (!snap.exists) {
-    return { details: EMPTY_BANK_DETAILS, adminConfigured: true };
+  const now = Date.now();
+  if (bankDetailsCache && now - bankDetailsCache.cachedAtMs < CONFIG_CACHE_TTL_MS) {
+    return bankDetailsCache.data;
   }
-  const data = snap.data() as Record<string, unknown>;
-  const bankName = typeof data.bankName === 'string' ? data.bankName : '';
-  const accountName = typeof data.accountName === 'string' ? data.accountName : '';
-  const accountNumber = typeof data.accountNumber === 'string' ? data.accountNumber : '';
-  const savedSupport =
-    typeof data.whatsappSupportNumber === 'string' && data.whatsappSupportNumber.trim()
-      ? data.whatsappSupportNumber.trim()
-      : OFFICIAL_SUPPORT_WHATSAPP;
-  return {
-    adminConfigured: true,
-    details: {
-      configured: Boolean(data.configured && bankName && accountName && accountNumber),
-      bankName,
-      accountName,
-      accountNumber,
-      instructions: typeof data.instructions === 'string' ? data.instructions : '',
-      whatsappSupportNumber: savedSupport,
-      manualPaymentInstructions:
-        typeof data.manualPaymentInstructions === 'string'
-          ? data.manualPaymentInstructions
-          : '',
-      updatedAt: toIso(data.updatedAt),
-    },
-  };
+  if (bankDetailsInFlight) {
+    return bankDetailsInFlight;
+  }
+
+  const run = (async () => {
+    const snap = await db.doc('appConfig/paymentDetails').get();
+    const result = !snap.exists
+      ? { details: EMPTY_BANK_DETAILS, adminConfigured: true }
+      : (() => {
+          const data = snap.data() as Record<string, unknown>;
+          const bankName = typeof data.bankName === 'string' ? data.bankName : '';
+          const accountName = typeof data.accountName === 'string' ? data.accountName : '';
+          const accountNumber = typeof data.accountNumber === 'string' ? data.accountNumber : '';
+          const savedSupport =
+            typeof data.whatsappSupportNumber === 'string' && data.whatsappSupportNumber.trim()
+              ? data.whatsappSupportNumber.trim()
+              : OFFICIAL_SUPPORT_WHATSAPP;
+          return {
+            adminConfigured: true,
+            details: {
+              configured: Boolean(data.configured && bankName && accountName && accountNumber),
+              bankName,
+              accountName,
+              accountNumber,
+              instructions: typeof data.instructions === 'string' ? data.instructions : '',
+              whatsappSupportNumber: savedSupport,
+              manualPaymentInstructions:
+                typeof data.manualPaymentInstructions === 'string'
+                  ? data.manualPaymentInstructions
+                  : '',
+              updatedAt: toIso(data.updatedAt),
+            },
+          };
+        })();
+    bankDetailsCache = { data: result, cachedAtMs: Date.now() };
+    return result;
+  })();
+
+  bankDetailsInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (bankDetailsInFlight === run) bankDetailsInFlight = null;
+  }
 }
 
 /**
@@ -637,7 +740,7 @@ async function emitExpiryWarningNotificationIfNeeded(
 export async function getCustomerSubscriptionDashboard(
   user: VerifiedRequestUser,
   hooks: CustomerSessionHooks | BaileysManager | null
-) {
+): Promise<CustomerDashboardResult> {
   const db = getAdminFirestore();
   if (!db) {
     return {
@@ -652,85 +755,123 @@ export async function getCustomerSubscriptionDashboard(
     };
   }
 
-  // Grant one-time 30-minute free trial atomically if this verified customer is brand new
-  await ensureOneTimeTrialIfEligible(db, user);
-
-  const [userSnap, subSnap, paymentsSnap, historySnap, adminFlag] = await Promise.all([
-    db.collection('users').doc(user.uid).get(),
-    db.collection('subscriptions').doc(user.uid).get(),
-    db
-      .collection('paymentSubmissions')
-      .where('uid', '==', user.uid)
-      .orderBy('createdAt', 'desc')
-      .limit(30)
-      .get()
-      .catch(async () =>
-        db.collection('paymentSubmissions').where('uid', '==', user.uid).limit(30).get()
-      ),
-    db
-      .collection('activationHistory')
-      .where('uid', '==', user.uid)
-      .orderBy('createdAt', 'desc')
-      .limit(50)
-      .get()
-      .catch(async () =>
-        db.collection('activationHistory').where('uid', '==', user.uid).limit(50).get()
-      ),
-    isUserAdmin(user.uid, user),
-  ]);
-
-  const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
-  const accountSuspended = !adminFlag && userData?.accountStatus === 'suspended';
-  const suspensionReason =
-    accountSuspended && typeof userData?.suspensionReason === 'string'
-      ? userData.suspensionReason
-      : accountSuspended
-      ? 'Account suspended by administrator.'
-      : null;
-
-  let subscription = mapSubscriptionDoc(
-    user.uid,
-    subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
-  );
-  if (adminFlag) {
-    subscription = {
-      ...subscription,
-      uid: user.uid,
-      planId: 'admin_unlimited',
-      planName: 'Admin Unlimited',
-      status: 'active',
-      durationDays: null,
-      isLifetime: true,
-      expiresAt: null,
-      trialEligible: false,
-      trialExpiresAt: null,
-    };
-  } else {
-    // Expiry ALWAYS counts down on server time even while suspended or disconnected!
-    subscription = await expireSubscriptionIfNeeded(db, user.uid, subscription, hooks);
+  const nowMs = Date.now();
+  const cached = customerDashboardCache.get(user.uid);
+  if (cached && nowMs - cached.cachedAtMs < CUSTOMER_DASHBOARD_CACHE_TTL_MS) {
+    const expIso =
+      cached.data.subscription.status === 'trial_active'
+        ? cached.data.subscription.trialExpiresAt || cached.data.subscription.expiresAt
+        : cached.data.subscription.status === 'active' && !cached.data.subscription.isLifetime
+        ? cached.data.subscription.expiresAt
+        : null;
+    const expMs = expIso ? Date.parse(expIso) : null;
+    if (expMs === null || nowMs < expMs) {
+      return { ...cached.data, serverTime: new Date(nowMs).toISOString() };
+    }
+    customerDashboardCache.delete(user.uid);
   }
 
-  const payments = paymentsSnap.docs
-    .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
-    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+  const existingFlight = customerDashboardInFlight.get(user.uid);
+  if (existingFlight) {
+    return existingFlight;
+  }
 
-  const activationHistory = historySnap.docs
-    .map((d) => mapActivationHistoryDoc(d.id, d.data() as Record<string, unknown>))
-    .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+  const run = (async (): Promise<CustomerDashboardResult> => {
+    // Grant one-time 30-minute free trial atomically if this verified customer is brand new
+    await ensureOneTimeTrialIfEligible(db, user);
 
-  return {
-    adminConfigured: true,
-    isAdmin: adminFlag,
-    serverTime: new Date().toISOString(),
-    accountSuspended,
-    suspensionReason,
-    subscription: {
-      ...subscription,
-      suspendedReason: suspensionReason,
-    },
-    payments,
-    activationHistory,
-  };
+    const [userSnap, subSnap, paymentsSnap, historySnap, adminFlag] = await Promise.all([
+      db.collection('users').doc(user.uid).get(),
+      db.collection('subscriptions').doc(user.uid).get(),
+      db
+        .collection('paymentSubmissions')
+        .where('uid', '==', user.uid)
+        .orderBy('createdAt', 'desc')
+        .limit(30)
+        .get()
+        .catch(async () =>
+          db.collection('paymentSubmissions').where('uid', '==', user.uid).limit(30).get()
+        ),
+      db
+        .collection('activationHistory')
+        .where('uid', '==', user.uid)
+        .orderBy('createdAt', 'desc')
+        .limit(50)
+        .get()
+        .catch(async () =>
+          db.collection('activationHistory').where('uid', '==', user.uid).limit(50).get()
+        ),
+      isUserAdmin(user.uid, user),
+    ]);
+
+    const userData = userSnap.exists ? (userSnap.data() as Record<string, unknown>) : undefined;
+    const accountSuspended = !adminFlag && userData?.accountStatus === 'suspended';
+    const suspensionReason =
+      accountSuspended && typeof userData?.suspensionReason === 'string'
+        ? userData.suspensionReason
+        : accountSuspended
+        ? 'Account suspended by administrator.'
+        : null;
+
+    let subscription = mapSubscriptionDoc(
+      user.uid,
+      subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
+    );
+    if (adminFlag) {
+      subscription = {
+        ...subscription,
+        uid: user.uid,
+        planId: 'admin_unlimited',
+        planName: 'Admin Unlimited',
+        status: 'active',
+        durationDays: null,
+        isLifetime: true,
+        expiresAt: null,
+        trialEligible: false,
+        trialExpiresAt: null,
+      };
+    } else {
+      // Expiry ALWAYS counts down on server time even while suspended or disconnected!
+      subscription = await expireSubscriptionIfNeeded(db, user.uid, subscription, hooks);
+    }
+
+    const payments = paymentsSnap.docs
+      .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+    const activationHistory = historySnap.docs
+      .map((d) => mapActivationHistoryDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
+
+    const result: CustomerDashboardResult = {
+      adminConfigured: true,
+      isAdmin: adminFlag,
+      serverTime: new Date().toISOString(),
+      accountSuspended,
+      suspensionReason,
+      subscription: {
+        ...subscription,
+        suspendedReason: suspensionReason,
+      },
+      payments,
+      activationHistory,
+    };
+    if (customerDashboardCache.size >= CUSTOMER_DASHBOARD_CACHE_MAX) {
+      const oldest = customerDashboardCache.keys().next().value;
+      if (oldest) customerDashboardCache.delete(oldest);
+    }
+    customerDashboardCache.set(user.uid, { data: result, cachedAtMs: Date.now() });
+    return result;
+  })();
+
+  customerDashboardInFlight.set(user.uid, run);
+  try {
+    return await run;
+  } finally {
+    if (customerDashboardInFlight.get(user.uid) === run) {
+      customerDashboardInFlight.delete(user.uid);
+    }
+  }
 }
 
 export async function submitBankTransferPayment(
@@ -909,6 +1050,8 @@ export async function submitBankTransferPayment(
     linkTab: 'admin',
   });
 
+  invalidateCustomerDashboardCache(user.uid);
+  invalidateAdminOverviewCache();
   const saved = await paymentRef.get();
   return mapPaymentDoc(saved.id, saved.data() as Record<string, unknown>);
 }
@@ -1144,6 +1287,8 @@ export async function rejectPaymentByAdmin(params: {
     linkTab: 'subscription',
   });
 
+  invalidateCustomerDashboardCache(outcome.uid);
+  invalidateAdminOverviewCache();
   return outcome;
 }
 
@@ -1177,6 +1322,7 @@ export async function upsertPlanByAdmin(
     actorUid: adminUser.uid,
     note: `Saved plan ${plan.name} (${formatDurationBreakdown(plan.durationDays)}, ₦${plan.price ?? 'unset'}).`,
   });
+  invalidatePlansCache();
   const saved = await planRef.get();
   return mapPlanDoc(saved.id, saved.data() as Record<string, unknown>);
 }
@@ -1272,6 +1418,7 @@ export async function setPricingRulerStepByAdmin(
     note: `Price ruler set to ${step} (×${multiplier.toFixed(1)}, +${step * 10}%).`,
   });
 
+  invalidatePlansCache();
   const refreshed = await getPlans(true);
   return { step, multiplier, plans: refreshed.plans };
 }
@@ -1327,6 +1474,7 @@ export async function resetPlansToDefaultByAdmin(
     note: `Reset all subscription prices to the ${PHANTOM_PRICING_PLANS.length} default PHANTOM tiers (ruler reset to 0 / ×1.0).`,
   });
 
+  invalidatePlansCache();
   const refreshed = await getPlans(true);
   return { step: 0, multiplier: 1, plans: refreshed.plans };
 }
@@ -1351,6 +1499,7 @@ export async function updateBankDetailsByAdmin(
     actorUid: adminUser.uid,
     note: `Updated bank transfer destination (${validated.data.bankName}).`,
   });
+  invalidateBankDetailsCache();
   const saved = await ref.get();
   return {
     ...validated.data,
@@ -1624,6 +1773,7 @@ export async function redeemLicenseCode(
   });
 
   invalidatePaidAccessCache(user.uid);
+  invalidateAdminOverviewCache();
   hooks?.onAccessChanged?.(user.uid);
   const licensePayload = {
     source: 'firebase' as const,
@@ -1987,7 +2137,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   return { revokedCodes, previousPlan };
 }
 
-const ADMIN_OVERVIEW_CACHE_TTL_MS = 60_000;
+const ADMIN_OVERVIEW_CACHE_TTL_MS = 10 * 60_000;
 let adminOverviewCache: {
   data: {
     counts: {
@@ -2162,6 +2312,7 @@ export function invalidatePaidAccessCache(uid?: string): void {
   } else {
     paidAccessCache.clear();
   }
+  invalidateCustomerDashboardCache(uid);
   schedulePersistAccessCache();
 }
 

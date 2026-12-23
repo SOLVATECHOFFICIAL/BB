@@ -8,6 +8,7 @@ import {
   type SessionBackupService,
 } from './sessionBackupService.ts';
 import { isEncryptionConfigured } from './sessionEncryption.ts';
+import { isMongoNetworkError } from './mongoStorageProvider.ts';
 import { createNotification, sendPushOnlyToUser } from './notificationService.ts';
 import {
   assertValidUid,
@@ -430,14 +431,20 @@ export class MultiCustomerSessionManager {
             : typeof errObj?.name === 'string' && errObj.name.trim()
               ? errObj.name.trim()
               : 'RESTORE_FAILED';
+        const isTimeoutOrNetwork =
+          isMongoNetworkError(err) || errCode === 'TIMEOUT' || errCode === 'MONGODB_TIMEOUT';
         const isPermanent =
           isQuota ||
+          isTimeoutOrNetwork ||
           errCode === 'DECRYPTION_FAILED' ||
           errCode === 'CORRUPTED_BACKUP' ||
           errCode === 'INVALID_SESSION_BUNDLE' ||
           errCode === 'MISSING_ENCRYPTION_KEY' ||
           errCode === 'STORAGE_NOT_CONFIGURED' ||
           errCode === 'FORBIDDEN_NAMESPACE';
+        const friendlyMsg = isTimeoutOrNetwork
+          ? `Cloud storage timed out (${msg}). Retry in a moment, or generate a new pairing code to link fresh.`
+          : msg;
         console.warn('[session-manager] cloud session restore attempt failed:', {
           uid,
           attempt,
@@ -448,8 +455,12 @@ export class MultiCustomerSessionManager {
         } else {
           return {
             outcome: 'none',
-            reason: msg,
-            error: { status, code: errCode, message: msg },
+            reason: friendlyMsg,
+            error: {
+              status: isTimeoutOrNetwork ? 503 : status,
+              code: isTimeoutOrNetwork ? 'STORAGE_TIMEOUT' : errCode,
+              message: friendlyMsg,
+            },
           };
         }
       }
@@ -486,7 +497,10 @@ export class MultiCustomerSessionManager {
     return entry.worker;
   }
 
-  public async getOrCreateWorker(uid: string): Promise<ManagedWorkerHandle> {
+  public async getOrCreateWorker(
+    uid: string,
+    options?: { skipCloudRestore?: boolean }
+  ): Promise<ManagedWorkerHandle> {
     if (this.shuttingDown) {
       throw new WorkerManagerError(503, 'SERVER_SHUTTING_DOWN', 'Server is shutting down. Try again shortly.');
     }
@@ -542,8 +556,13 @@ export class MultiCustomerSessionManager {
 
       try {
         await fs.mkdir(authDir, { recursive: true });
-        const restoreOutcome = await this.tryRestoreFromR2(safeUid, authDir);
-        this.lastSpawnRestoreByUid.set(safeUid, restoreOutcome);
+        const skipRestore = Boolean(options?.skipCloudRestore);
+        const restoreOutcome = skipRestore
+          ? { outcome: 'skipped' as const }
+          : await this.tryRestoreFromR2(safeUid, authDir);
+        if (!skipRestore) {
+          this.lastSpawnRestoreByUid.set(safeUid, restoreOutcome);
+        }
 
         const worker = this.workerFactory({ uid: safeUid, baseDir, authDir });
 
@@ -650,8 +669,11 @@ export class MultiCustomerSessionManager {
     });
   }
 
-  public async getOrCreateBaileys(uid: string): Promise<BaileysManager> {
-    const worker = await this.getOrCreateWorker(uid);
+  public async getOrCreateBaileys(
+    uid: string,
+    options?: { skipCloudRestore?: boolean }
+  ): Promise<BaileysManager> {
+    const worker = await this.getOrCreateWorker(uid, options);
     return worker as unknown as BaileysManager;
   }
 
@@ -848,7 +870,10 @@ export class MultiCustomerSessionManager {
    * previous session was revoked/logged out on WhatsApp Linked Devices) may
    * start a fresh pairing.
    */
-  public async canStartFreshPairing(uid: string): Promise<
+  public async canStartFreshPairing(
+    uid: string,
+    options?: { allowOverwriteUnreachableBackup?: boolean }
+  ): Promise<
     | { allowed: true; reason: 'no_session' | 'session_revoked' }
     | { allowed: false; status: number; code: string; error: string }
   > {
@@ -922,13 +947,34 @@ export class MultiCustomerSessionManager {
         this.sessionBackups &&
         typeof this.sessionBackups.listCustomerBackups === 'function'
       ) {
+        let storageCheckFailed = false;
+        let storageCheckErr: unknown = null;
         const objects = await this.withTimeout(
           this.sessionBackups.listCustomerBackups({ actorUid: safeUid, targetUid: safeUid }),
           MultiCustomerSessionManager.METADATA_TIMEOUT_MS,
           'Checking MongoDB session backups'
-        ).catch(() => null);
+        ).catch((err) => {
+          storageCheckFailed = true;
+          storageCheckErr = err;
+          return null;
+        });
         if (objects && objects.length === 0) {
           return { allowed: true, reason: 'no_session' };
+        }
+        if (storageCheckFailed) {
+          if (options?.allowOverwriteUnreachableBackup) {
+            return { allowed: true, reason: 'no_session' };
+          }
+          const detail =
+            storageCheckErr instanceof Error && storageCheckErr.message
+              ? storageCheckErr.message
+              : 'MongoDB timed out';
+          return {
+            allowed: false,
+            status: 503,
+            code: 'STORAGE_TIMEOUT',
+            error: `Cloud storage (MongoDB) timed out while checking your saved backup (${detail}). Retry reconnecting in a moment, or generate a new pairing code to link fresh immediately.`,
+          };
         }
       }
       return {
@@ -1072,7 +1118,16 @@ export class MultiCustomerSessionManager {
               err instanceof Error && err.message.trim()
                 ? err.message.trim()
                 : 'Failed to restore saved session from cloud storage.';
-            restoreError = { status, code, message };
+            const isTimeoutOrNetwork =
+              isMongoNetworkError(err) || code === 'TIMEOUT' || code === 'MONGODB_TIMEOUT';
+            const friendlyMsg = isTimeoutOrNetwork
+              ? `Cloud storage timed out (${message}). Retry in a moment, or generate a new pairing code to link fresh.`
+              : message;
+            restoreError = {
+              status: isTimeoutOrNetwork ? 503 : status,
+              code: isTimeoutOrNetwork ? 'STORAGE_TIMEOUT' : code,
+              message: friendlyMsg,
+            };
             console.error('[session-manager] cloud session restore failed:', {
               uid: safeUid,
               attempt,
@@ -1087,6 +1142,7 @@ export class MultiCustomerSessionManager {
             }
             const isPermanent =
               isQuota ||
+              isTimeoutOrNetwork ||
               code === 'DECRYPTION_FAILED' ||
               code === 'CORRUPTED_BACKUP' ||
               code === 'INVALID_SESSION_BUNDLE' ||

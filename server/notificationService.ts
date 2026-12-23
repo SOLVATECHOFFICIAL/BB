@@ -708,9 +708,9 @@ export async function createGlobalNotification(params: {
   return mapNotificationDoc(snap.id, snap.data() as Record<string, unknown>, false);
 }
 
-const GLOBAL_NOTIF_CACHE_TTL_MS = 5 * 60_000;
-const ADMIN_NOTIF_CACHE_TTL_MS = 60_000;
-const USER_NOTIF_CACHE_TTL_MS = 2 * 60_000;
+const GLOBAL_NOTIF_CACHE_TTL_MS = 15 * 60_000;
+const ADMIN_NOTIF_CACHE_TTL_MS = 5 * 60_000;
+const USER_NOTIF_CACHE_TTL_MS = 5 * 60_000;
 const USER_NOTIF_CACHE_MAX_ENTRIES = 500;
 
 let globalBroadcastCache: { items: CustomerNotification[]; cachedAt: number } | null = null;

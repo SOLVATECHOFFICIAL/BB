@@ -1,5 +1,6 @@
 import { MongoClient, type Collection } from 'mongodb';
 import type { ScheduledStatusItem } from '../src/utils/statusScheduler.ts';
+import { isMongoNetworkError } from './mongoStorageProvider.ts';
 
 export const MAX_MONGO_WARNING_HISTORY = 15;
 export const MAX_MONGO_SCHEDULED_STATUSES = 40;
@@ -22,10 +23,14 @@ export interface MongoAppStateAdapter {
 }
 
 const ACCESS_CACHE_DOC_ID = 'system:paid_access_cache';
+const MONGO_STATE_COOLDOWN_MS = 20_000;
+const MONGO_STATE_FAILURES_BEFORE_COOLDOWN = 2;
 
 let sharedClientPromise: Promise<MongoClient> | null = null;
 let sharedClientUri = '';
 let injectedAdapter: MongoAppStateAdapter | null = null;
+let consecutiveNetworkFailures = 0;
+let networkCooldownUntilMs = 0;
 
 export function isMongoAppStateConfigured(): boolean {
   if (injectedAdapter) return true;
@@ -34,6 +39,8 @@ export function isMongoAppStateConfigured(): boolean {
 
 export function setMongoAppStateAdapterForTests(adapter: MongoAppStateAdapter | null): void {
   injectedAdapter = adapter;
+  consecutiveNetworkFailures = 0;
+  networkCooldownUntilMs = 0;
 }
 
 export function isFirestoreQuotaLikeError(err: unknown): boolean {
@@ -57,55 +64,121 @@ function getMongoStateCollectionName(): string {
   return (process.env.MONGODB_APP_STATE_COLLECTION || 'phantom_app_state').trim() || 'phantom_app_state';
 }
 
-async function getMongoCollection(): Promise<Collection<MongoAppStateDoc>> {
+function resetSharedClient(stalePromise?: Promise<MongoClient> | null): void {
+  const target = stalePromise ?? sharedClientPromise;
+  if (!target) return;
+  if (!stalePromise || sharedClientPromise === stalePromise) {
+    sharedClientPromise = null;
+  }
+  void target
+    .then((client) => client.close(true).catch(() => undefined))
+    .catch(() => undefined);
+}
+
+function handleMongoStateSuccess(): void {
+  consecutiveNetworkFailures = 0;
+  networkCooldownUntilMs = 0;
+}
+
+function handleMongoStateError(err: unknown, activePromise?: Promise<MongoClient> | null): void {
+  if (!isMongoNetworkError(err)) return;
+  resetSharedClient(activePromise);
+  consecutiveNetworkFailures += 1;
+  if (consecutiveNetworkFailures >= MONGO_STATE_FAILURES_BEFORE_COOLDOWN) {
+    networkCooldownUntilMs = Date.now() + MONGO_STATE_COOLDOWN_MS;
+    console.warn('[mongo-state] repeated network timeouts — reset pool and cooling down 20s:', {
+      failures: consecutiveNetworkFailures,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function getMongoCollection(): Promise<{
+  col: Collection<MongoAppStateDoc>;
+  promise: Promise<MongoClient>;
+}> {
+  if (Date.now() < networkCooldownUntilMs) {
+    throw new Error('MongoDB app state is cooling down after recent network timeouts.');
+  }
   const uri = (process.env.MONGODB_URI || '').trim();
   if (!uri) {
     throw new Error('MONGODB_URI is not configured.');
   }
   if (!sharedClientPromise || sharedClientUri !== uri) {
+    resetSharedClient();
     sharedClientUri = uri;
     const client = new MongoClient(uri, {
-      maxPoolSize: 5,
+      maxPoolSize: 8,
       minPoolSize: 0,
+      maxIdleTimeMS: 45_000,
+      waitQueueTimeoutMS: 8_000,
       serverSelectionTimeoutMS: 8_000,
-      socketTimeoutMS: 15_000,
+      socketTimeoutMS: 10_000,
       connectTimeoutMS: 8_000,
+      heartbeatFrequencyMS: 10_000,
       retryWrites: true,
       retryReads: true,
     });
-    sharedClientPromise = client.connect().catch((err) => {
-      sharedClientPromise = null;
+    const promise = client.connect().catch((err) => {
+      if (sharedClientPromise === promise) {
+        sharedClientPromise = null;
+      }
+      void client.close(true).catch(() => undefined);
       throw err;
     });
+    sharedClientPromise = promise;
   }
-  const connected = await sharedClientPromise;
-  return connected.db(getMongoDbName()).collection<MongoAppStateDoc>(getMongoStateCollectionName());
+  const activePromise = sharedClientPromise;
+  try {
+    const connected = await activePromise;
+    return {
+      col: connected.db(getMongoDbName()).collection<MongoAppStateDoc>(getMongoStateCollectionName()),
+      promise: activePromise,
+    };
+  } catch (err) {
+    handleMongoStateError(err, activePromise);
+    throw err;
+  }
 }
 
 async function getAdapter(): Promise<MongoAppStateAdapter | null> {
   if (injectedAdapter) return injectedAdapter;
   if (!isMongoAppStateConfigured()) return null;
+  if (Date.now() < networkCooldownUntilMs) return null;
   try {
-    const col = await getMongoCollection();
+    const { col, promise } = await getMongoCollection();
+    const wrap = async <T>(fn: () => Promise<T>): Promise<T> => {
+      try {
+        const result = await fn();
+        handleMongoStateSuccess();
+        return result;
+      } catch (err) {
+        handleMongoStateError(err, promise);
+        throw err;
+      }
+    };
     return {
-      findOne: (filter) => col.findOne(filter),
+      findOne: (filter) => wrap(() => col.findOne(filter)),
       findManyByIds: (ids) =>
-        ids.length === 0 ? Promise.resolve([]) : col.find({ _id: { $in: ids } }).toArray(),
-      upsert: async (doc) => {
-        await col.replaceOne({ _id: doc._id }, doc, { upsert: true });
-      },
-      deleteOne: async (filter) => {
-        await col.deleteOne(filter);
-      },
-      unsetAccessCacheUid: async (uid) => {
-        await col.updateOne(
-          { _id: ACCESS_CACHE_DOC_ID },
-          {
-            $unset: { [`data.${uid}`]: '' },
-            $set: { updatedAt: new Date().toISOString() },
-          }
-        );
-      },
+        ids.length === 0 ? Promise.resolve([]) : wrap(() => col.find({ _id: { $in: ids } }).toArray()),
+      upsert: (doc) =>
+        wrap(async () => {
+          await col.replaceOne({ _id: doc._id }, doc, { upsert: true });
+        }),
+      deleteOne: (filter) =>
+        wrap(async () => {
+          await col.deleteOne(filter);
+        }),
+      unsetAccessCacheUid: (uid) =>
+        wrap(async () => {
+          await col.updateOne(
+            { _id: ACCESS_CACHE_DOC_ID },
+            {
+              $unset: { [`data.${uid}`]: '' },
+              $set: { updatedAt: new Date().toISOString() },
+            }
+          );
+        }),
     };
   } catch (err) {
     console.warn('[mongo-state] connection unavailable:', err instanceof Error ? err.message : String(err));

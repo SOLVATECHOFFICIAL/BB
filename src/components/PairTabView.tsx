@@ -37,8 +37,8 @@ interface PairTabViewProps {
   hasLocalSessionBackup?: boolean;
   localVaultSavedAt?: string | null;
   restoringSessionBackup?: boolean;
-  onConnectQr: (deviceProfile: DeviceProfile) => void;
-  onConnectPairing: (deviceProfile: DeviceProfile) => void;
+  onConnectQr: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
+  onConnectPairing: (deviceProfile: DeviceProfile, options?: { forceFresh?: boolean }) => void;
   onReconnect: () => void;
   onDiscoverSessions: () => void;
   onRestoreSession: (sessionId: string) => void;
@@ -100,6 +100,13 @@ export function PairTabView({
       Boolean(state.hasEverConnected) ||
       Boolean(hasLocalSessionBackup) ||
       state.savedSessions.some((s) => s.hasValidCreds && s.status !== 'expired'));
+
+  const isStorageTimeoutError = Boolean(
+    actionError &&
+      /MongoNetworkTimeoutError|MongoServerSelectionError|STORAGE_TIMEOUT|MONGODB_TIMEOUT|Cloud storage.*timed out|timed out while checking your saved backup/i.test(
+        actionError
+      )
+  );
 
   // Never show Pair when Railway/server is offline or restoring saved session keys!
   // Only show Pair when online and WhatsApp truly unlinked (401 auth_revoked) or no session exists anywhere.
@@ -386,6 +393,23 @@ export function PairTabView({
                 Refresh
               </button>
             </div>
+            {isStorageTimeoutError && (
+              <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-2.5">
+                <p className="text-[11px] text-amber-100 leading-relaxed">
+                  Cloud storage timed out while reaching your saved backup. You can retry reconnecting above, or generate a new pairing code right now to link fresh without waiting.
+                </p>
+                <button
+                  type="button"
+                  data-testid="force-fresh-pairing-button"
+                  disabled={controlsDisabled || !serverOnline}
+                  onClick={() => onConnectPairing('ubuntu', { forceFresh: true })}
+                  className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3.5 text-xs font-semibold rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors"
+                >
+                  <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  {busyAction ? 'Getting Code...' : 'Generate New Pairing Code'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -455,6 +479,18 @@ export function PairTabView({
                 />
                 {busyAction ? 'Reconnecting...' : 'Reconnect Saved Session'}
               </button>
+              {isStorageTimeoutError && (
+                <button
+                  type="button"
+                  data-testid="force-fresh-pairing-button"
+                  disabled={controlsDisabled || !serverOnline}
+                  onClick={() => onConnectPairing('ubuntu', { forceFresh: true })}
+                  className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 px-4 text-xs font-semibold rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-[#1F1402] transition-colors"
+                >
+                  <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                  {busyAction ? 'Getting Code...' : 'Generate New Pairing Code Anyway'}
+                </button>
+              )}
               <p className="text-[11px] text-zinc-400 text-center leading-relaxed">
                 Already linked before? PHANTOM tries to reconnect automatically in the background — or tap <strong className="text-zinc-200">Reconnect Saved Session</strong> above to restore from backup right now.
               </p>

@@ -345,3 +345,117 @@ test('safe cleanup deletes only duplicate versions, revoked backups, sample_* DB
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('MongoSessionStorageProvider detects MongoNetworkTimeoutError and cools down after repeated timeouts', async () => {
+  const { isMongoNetworkError } = await import('../../server/mongoStorageProvider.ts');
+  const timeoutErr = new Error('connection 120 to 65.62.31.51:27017 timed out');
+  timeoutErr.name = 'MongoNetworkTimeoutError';
+  assert.equal(isMongoNetworkError(timeoutErr), true);
+  assert.equal(isMongoNetworkError(new Error('permission denied')), false);
+
+  let findCalls = 0;
+  const failingAdapter: MongoSessionCollectionAdapter = {
+    async replaceOne() {
+      throw timeoutErr;
+    },
+    async findOne() {
+      findCalls += 1;
+      throw timeoutErr;
+    },
+    async findByPrefix() {
+      throw timeoutErr;
+    },
+    async deleteOne() {
+      throw timeoutErr;
+    },
+    async deleteByPrefix() {
+      throw timeoutErr;
+    },
+  };
+
+  const provider = new MongoSessionStorageProvider({
+    uri: 'mongodb+srv://local-test.invalid/',
+    dbName: 'phantom_test',
+    collectionName: 'session_objects',
+    collectionAdapter: failingAdapter,
+  });
+
+  await assert.rejects(() => provider.getObject('sessions/a/primary/latest.enc.json'), /timed out/i);
+  await assert.rejects(() => provider.getObject('sessions/a/primary/latest.enc.json'), /timed out/i);
+  assert.equal(findCalls, 2);
+
+  // 3rd call must fast-fail from cooldown without hitting the adapter again
+  await assert.rejects(
+    () => provider.getObject('sessions/a/primary/latest.enc.json'),
+    /Cooling down/i
+  );
+  assert.equal(findCalls, 2);
+});
+
+test('canStartFreshPairing returns STORAGE_TIMEOUT instead of SESSION_ALREADY_EXISTS and skipCloudRestore bypasses MongoDB', async () => {
+  const { MultiCustomerSessionManager } = await import('../../server/sessionManager.ts');
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-mongo-timeout-pair-'));
+  const uid = 'cust-timeout-1';
+  let restoreCalls = 0;
+  let metaCalls = 0;
+
+  const mockBackups = {
+    getProviderKind: () => 'mongodb',
+    isProviderConfigured: () => true,
+    acquireWorkerLease: async () => undefined,
+    releaseWorkerLease: async () => undefined,
+    scheduleBackup: () => undefined,
+    markSessionRevoked: async () => undefined,
+    clearSessionRevoked: async () => undefined,
+    getSessionMetadata: async () => {
+      metaCalls += 1;
+      return {
+        uid,
+        provider: 'mongodb',
+        backupVersion: 4,
+        backupStatus: 'verified',
+        sessionRevoked: false,
+      };
+    },
+    listCustomerBackups: async () => {
+      const err = new Error('connection 120 to 65.62.31.51:27017 timed out');
+      err.name = 'MongoNetworkTimeoutError';
+      throw err;
+    },
+    listAllSessionMetadata: async () => [],
+    restoreSessionToDir: async () => {
+      restoreCalls += 1;
+      const err = new Error('connection 120 to 65.62.31.51:27017 timed out');
+      err.name = 'MongoNetworkTimeoutError';
+      throw err;
+    },
+    flushPendingBackups: async () => undefined,
+  } as unknown as SessionBackupService;
+
+  const manager = new MultiCustomerSessionManager({
+    baseRootDir: tempRoot,
+    sessionBackups: mockBackups,
+  });
+
+  try {
+    const blocked = await manager.canStartFreshPairing(uid);
+    assert.equal(blocked.allowed, false);
+    if (!blocked.allowed) {
+      assert.equal(blocked.status, 503);
+      assert.equal(blocked.code, 'STORAGE_TIMEOUT');
+    }
+
+    const allowed = await manager.canStartFreshPairing(uid, {
+      allowOverwriteUnreachableBackup: true,
+    });
+    assert.equal(allowed.allowed, true);
+
+    const metaBefore = metaCalls;
+    await manager.getOrCreateWorker(uid, { skipCloudRestore: true });
+    assert.equal(metaCalls, metaBefore);
+    assert.equal(restoreCalls, 0);
+  } finally {
+    await manager.shutdownAll();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});

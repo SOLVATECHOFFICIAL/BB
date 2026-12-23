@@ -7877,7 +7877,16 @@ export class BaileysManager {
     }
   }
 
+  private liveLicenseSnapshotCache: { data: LiveLicenseCardInput; cachedAtMs: number } | null = null;
+  private static readonly LIVE_LICENSE_CACHE_TTL_MS = 5 * 60_000;
+
   private async getLiveUserLicenseSnapshot(): Promise<LiveLicenseCardInput> {
+    if (
+      this.liveLicenseSnapshotCache &&
+      Date.now() - this.liveLicenseSnapshotCache.cachedAtMs < BaileysManager.LIVE_LICENSE_CACHE_TTL_MS
+    ) {
+      return this.liveLicenseSnapshotCache.data;
+    }
     const toIsoDate = (raw: unknown): string | null => {
       if (!raw) return null;
       if (typeof raw === 'string' && raw.trim()) return raw.trim();
@@ -7927,7 +7936,7 @@ export class BaileysManager {
           : null;
 
       if (isAdminFlag) {
-        return {
+        const adminResult: LiveLicenseCardInput = {
           planName: 'Admin Unlimited',
           status: 'active',
           isAdmin: true,
@@ -7939,6 +7948,8 @@ export class BaileysManager {
           source: 'firestore',
           siteUrl,
         };
+        this.liveLicenseSnapshotCache = { data: adminResult, cachedAtMs: Date.now() };
+        return adminResult;
       }
 
       const rawStatus = typeof subData?.status === 'string' ? subData.status : 'none';
@@ -7961,7 +7972,7 @@ export class BaileysManager {
       const expiresAt = toIsoDate(subData?.expiresAt);
       const trialExpiresAt = toIsoDate(subData?.trialExpiresAt);
 
-      return {
+      const snapResult: LiveLicenseCardInput = {
         planName,
         status,
         isAdmin: false,
@@ -7973,6 +7984,8 @@ export class BaileysManager {
         source: 'firestore',
         siteUrl,
       };
+      this.liveLicenseSnapshotCache = { data: snapResult, cachedAtMs: Date.now() };
+      return snapResult;
     } catch {
       return {
         planName: this.licenseConfig.planName || 'None',
@@ -12094,6 +12107,7 @@ export class BaileysManager {
     patch: Partial<LicenseConfig>
   ): Promise<WhatsAppStateSnapshot> {
     this.licenseConfig = sanitizeLicenseConfig({ ...this.licenseConfig, ...patch });
+    this.liveLicenseSnapshotCache = null;
     await this.persistLicenseConfig();
     if (this.isLicenseExpiredNow() && (this.isSocketLive() || this.status === 'connecting')) {
       return this.pauseForExpiredLicense(

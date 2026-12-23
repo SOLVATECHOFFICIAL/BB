@@ -233,6 +233,28 @@ function toIso(value: unknown): string | null {
  */
 export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   private readonly fallback = new MemorySessionMetadataStore();
+  private readonly metaCache = new Map<
+    string,
+    { data: SessionBackupMetadata | null; cachedAtMs: number }
+  >();
+  private listAllCache: { items: SessionBackupMetadata[]; cachedAtMs: number } | null = null;
+  private static readonly META_CACHE_TTL_MS = 10 * 60_000;
+  private static readonly LIST_ALL_CACHE_TTL_MS = 30 * 60_000;
+
+  private setMetaCache(uid: string, data: SessionBackupMetadata | null): void {
+    if (this.metaCache.size >= 1500) {
+      const oldest = this.metaCache.keys().next().value;
+      if (oldest) this.metaCache.delete(oldest);
+    }
+    this.metaCache.set(uid, { data, cachedAtMs: Date.now() });
+    if (this.listAllCache && data) {
+      const idx = this.listAllCache.items.findIndex((item) => item.uid === uid);
+      if (idx >= 0) this.listAllCache.items[idx] = data;
+      else this.listAllCache.items.push(data);
+    } else if (this.listAllCache && data === null) {
+      this.listAllCache.items = this.listAllCache.items.filter((item) => item.uid !== uid);
+    }
+  }
 
   private mapDoc(uid: string, data: Record<string, unknown>): SessionBackupMetadata {
     const nowIso = new Date().toISOString();
@@ -292,9 +314,14 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
   public async get(uid: string): Promise<SessionBackupMetadata | null> {
     const db = this.requireDbInProduction();
     if (!db) return this.fallback.get(uid);
+    const cached = this.metaCache.get(uid);
+    if (cached && Date.now() - cached.cachedAtMs < FirestoreSessionMetadataStore.META_CACHE_TTL_MS) {
+      return cached.data;
+    }
     const snap = await db.collection('whatsappSessions').doc(uid).get();
-    if (!snap.exists) return null;
-    return this.mapDoc(uid, snap.data() as Record<string, unknown>);
+    const mapped = snap.exists ? this.mapDoc(uid, snap.data() as Record<string, unknown>) : null;
+    this.setMetaCache(uid, mapped);
+    return mapped;
   }
 
   public async save(metadata: SessionBackupMetadata): Promise<void> {
@@ -340,19 +367,34 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
         },
         { merge: true }
       );
+    this.setMetaCache(metadata.uid, { ...metadata });
   }
 
   public async delete(uid: string): Promise<void> {
     const db = this.requireDbInProduction();
     if (!db) return this.fallback.delete(uid);
     await db.collection('whatsappSessions').doc(uid).delete();
+    this.setMetaCache(uid, null);
   }
 
   public async listAll(): Promise<SessionBackupMetadata[]> {
     const db = this.requireDbInProduction();
     if (!db) return this.fallback.listAll();
+    if (
+      this.listAllCache &&
+      Date.now() - this.listAllCache.cachedAtMs < FirestoreSessionMetadataStore.LIST_ALL_CACHE_TTL_MS
+    ) {
+      return this.listAllCache.items;
+    }
     const snap = await db.collection('whatsappSessions').limit(500).get();
-    return snap.docs.map((d) => this.mapDoc(d.id, d.data() as Record<string, unknown>));
+    const items = snap.docs.map((d) => this.mapDoc(d.id, d.data() as Record<string, unknown>));
+    const now = Date.now();
+    this.listAllCache = { items, cachedAtMs: now };
+    for (const item of items) {
+      if (this.metaCache.size >= 1500) break;
+      this.metaCache.set(item.uid, { data: item, cachedAtMs: now });
+    }
+    return items;
   }
 
   public async acquireLease(params: {
@@ -368,7 +410,7 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
     if (!db) return this.fallback.acquireLease(params);
 
     const ref = db.collection('whatsappSessions').doc(params.uid);
-    return db.runTransaction(async (tx) => {
+    const txResult = await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       const nowIso = new Date(params.nowMs).toISOString();
       const existing = snap.exists
@@ -411,12 +453,17 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
       );
       return { acquired: true as const, metadata: existing };
     });
+    if (txResult.acquired) {
+      this.setMetaCache(params.uid, txResult.metadata);
+    }
+    return txResult;
   }
 
   public async releaseLease(uid: string, workerId: string): Promise<void> {
     const db = this.requireDbInProduction();
     if (!db) return this.fallback.releaseLease(uid, workerId);
     const ref = db.collection('whatsappSessions').doc(uid);
+    let released = false;
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists) return;
@@ -426,8 +473,20 @@ export class FirestoreSessionMetadataStore implements SessionMetadataStore {
           leaseExpiresAt: null,
           updatedAt: FieldValue.serverTimestamp(),
         });
+        released = true;
       }
     });
+    if (released) {
+      const cached = this.metaCache.get(uid)?.data;
+      if (cached) {
+        this.setMetaCache(uid, {
+          ...cached,
+          leaseWorkerId: null,
+          leaseExpiresAt: null,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
   }
 }
 
