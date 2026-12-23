@@ -23,6 +23,7 @@ import { AiHelpBanner } from './components/AiHelpBanner';
 import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
+import { LiveSubscriptionBanner } from './components/LiveSubscriptionBanner';
 import { useAuth } from './contexts/AuthContext';
 import { useSeason } from './context/SeasonContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
@@ -831,8 +832,11 @@ export default function App() {
       );
     }
 
+    // Always fetch fresh license from MongoDB immediately on open (MongoDB reads are unlimited & instant)
+    void fetchSubscriptionSummary();
+
     let cancelled = false;
-    const syncIfChanged = async () => {
+    const syncIfChanged = async (forceFreshSub = false) => {
       if (document.hidden) return;
       try {
         const res = await apiFetch('/api/sync-version', { cache: 'no-store' });
@@ -848,6 +852,7 @@ export default function App() {
         const prev = lastSyncVersionsRef.current;
         const nextVersions = { configVersion: remoteConfig, userVersion: remoteUser };
         const needsSub =
+          forceFreshSub ||
           !readLocalCache<CachedSub>(subCacheKey) ||
           remoteUser !== prev.userVersion ||
           remoteConfig !== prev.configVersion;
@@ -864,7 +869,7 @@ export default function App() {
           await Promise.all(tasks);
         }
       } catch {
-        if (!cancelled && !readLocalCache<CachedSub>(subCacheKey)) {
+        if (!cancelled) {
           await fetchSubscriptionSummary();
         }
         if (!cancelled && !readLocalCache<CachedNotif>(notifCacheKey)) {
@@ -873,13 +878,13 @@ export default function App() {
       }
     };
 
-    void syncIfChanged();
+    void syncIfChanged(true);
     const id = window.setInterval(() => {
-      void syncIfChanged();
+      void syncIfChanged(false);
     }, 20_000);
     const onVisibility = () => {
       if (!document.hidden) {
-        void syncIfChanged();
+        void syncIfChanged(true);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -975,8 +980,17 @@ export default function App() {
     const id = window.setInterval(() => {
       const now = Date.now() + serverOffsetMs;
       setServerTickNow(now);
-      if (expiryMs !== null && now >= expiryMs && trialSyncedExpiryRef.current !== expiryMs) {
+      if (
+        expiryMs !== null &&
+        !subscription?.isLifetime &&
+        now >= expiryMs &&
+        trialSyncedExpiryRef.current !== expiryMs
+      ) {
         trialSyncedExpiryRef.current = expiryMs;
+        const nextExpiredStatus =
+          subscriptionStatus === 'trial_active' ? 'trial_expired' : 'expired';
+        setSubscriptionStatus(nextExpiredStatus);
+        setSubscription((prev) => (prev ? { ...prev, status: nextExpiredStatus } : prev));
         void fetchSubscriptionSummary();
       }
     }, 1_000);
@@ -984,11 +998,19 @@ export default function App() {
   }, [
     isVerifiedSession,
     subscriptionStatus,
+    subscription?.isLifetime,
     subscription?.trialExpiresAt,
     subscription?.expiresAt,
     serverOffsetMs,
     fetchSubscriptionSummary,
   ]);
+
+  // Always pull fresh live license when user navigates to Subscription tab
+  useEffect(() => {
+    if (isSignedInSession && activeTab === 'subscription') {
+      void fetchSubscriptionSummary();
+    }
+  }, [isSignedInSession, activeTab, fetchSubscriptionSummary]);
 
   // Redirect back to groups if a non-admin had 'admin' or 'company' persisted from an earlier session
   useEffect(() => {
@@ -1504,6 +1526,7 @@ export default function App() {
             type?: string;
             code?: string;
             error?: string;
+            reason?: string | null;
             payload?: WhatsAppStateSnapshot;
           };
           if (parsed.type === 'auth_ok') {
@@ -1520,6 +1543,14 @@ export default function App() {
             licenseBlocked = true;
             setAccountSuspended(true);
             setSuspensionReason(parsed.error || 'Account suspended by administrator.');
+            void fetchSubscriptionSummary();
+            void fetchNotifications();
+            return;
+          }
+          if (parsed.type === 'license_updated') {
+            if (parsed.reason) {
+              setLicenseNotice(String(parsed.reason));
+            }
             void fetchSubscriptionSummary();
             void fetchNotifications();
             return;
@@ -3092,10 +3123,20 @@ export default function App() {
           serverNowMs={serverTickNow}
           onSignOut={() => void signOutUser()}
           onNavigateTab={handleNavigateTab}
+          onOpenProfileMenu={() => void fetchSubscriptionSummary()}
         />
 
         <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-6 pb-24 lg:pb-10 overflow-x-clip">
           {!emailVerified && <VerifyEmailBanner variant="banner" />}
+          <LiveSubscriptionBanner
+            subscription={subscription}
+            status={subscriptionStatus}
+            accountSuspended={effectivelySuspended}
+            suspensionReason={suspensionReason}
+            serverNowMs={serverTickNow}
+            isAdmin={isAdmin}
+            onOpenSubscription={() => handleNavigateTab('subscription')}
+          />
           <AiHelpBanner />
 
           {isAdmin && adminBroadcastJob && (

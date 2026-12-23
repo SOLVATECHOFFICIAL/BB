@@ -30,6 +30,7 @@ export interface EncryptedSessionEnvelope {
   ciphertext: string;
   plaintextBytes: number;
   plaintextSha256: string;
+  compression?: 'gzip';
   createdAt: string;
 }
 

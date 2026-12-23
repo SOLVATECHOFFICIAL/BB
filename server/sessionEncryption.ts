@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import type { EncryptedSessionEnvelope } from '../src/utils/sessionStorage.ts';
 
 export class SessionEncryptionError extends Error {
@@ -137,13 +138,30 @@ export function encryptSessionPlaintext(params: {
     keyId: params.keyRing.activeKeyId,
   });
 
+  const shouldCompress = params.plaintext.length >= 2048;
+  let dataToEncrypt = params.plaintext;
+  let compression: 'gzip' | undefined;
+  if (shouldCompress) {
+    try {
+      const zipped = zlib.gzipSync(params.plaintext, { level: 6 });
+      if (zipped.length < params.plaintext.length) {
+        dataToEncrypt = zipped;
+        compression = 'gzip';
+      }
+    } catch {
+      // Fallback to uncompressed plaintext if compression fails
+      dataToEncrypt = params.plaintext;
+      compression = undefined;
+    }
+  }
+
   const cipher = crypto.createCipheriv('aes-256-gcm', activeKey, iv);
   cipher.setAAD(aad);
-  const encrypted = Buffer.concat([cipher.update(params.plaintext), cipher.final()]);
+  const encrypted = Buffer.concat([cipher.update(dataToEncrypt), cipher.final()]);
   const authTag = cipher.getAuthTag();
   const plaintextSha256 = crypto
     .createHash('sha256')
-    .update(params.plaintext)
+    .update(dataToEncrypt)
     .digest('hex');
 
   return {
@@ -155,6 +173,7 @@ export function encryptSessionPlaintext(params: {
     ciphertext: encrypted.toString('base64'),
     plaintextBytes: params.plaintext.length,
     plaintextSha256,
+    ...(compression ? { compression } : {}),
     createdAt: params.nowIso ?? new Date().toISOString(),
   };
 }
@@ -237,6 +256,17 @@ export function decryptSessionEnvelope(params: {
       'CHECKSUM_MISMATCH',
       'Decrypted session backup failed integrity checksum verification.'
     );
+  }
+
+  if (env.compression === 'gzip') {
+    try {
+      return zlib.gunzipSync(plaintext);
+    } catch {
+      throw new SessionEncryptionError(
+        'CORRUPTED_ENVELOPE',
+        'Failed to decompress gzip session backup payload.'
+      );
+    }
   }
 
   return plaintext;

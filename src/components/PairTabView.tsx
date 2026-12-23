@@ -310,7 +310,7 @@ export function PairTabView({
           </div>
         )}
 
-        {serverOnline && restoringSessionBackup && (
+        {serverOnline && restoringSessionBackup && licenceActive && (
           <div
             data-testid="restoring-session-panel"
             className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/35 p-4 flex items-center gap-3"

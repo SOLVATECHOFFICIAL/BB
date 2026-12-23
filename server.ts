@@ -376,6 +376,7 @@ async function bootstrap() {
   let connectingQueueRef: ConnectingQueueService | null = null;
   const adminWsClients = new Set<WebSocket>();
   const allWsClients = new Set<WebSocket>();
+  const userWsClients = new Map<string, Set<WebSocket>>();
   const broadcastWsJson = (clients: Set<WebSocket>, payload: Record<string, unknown>) => {
     if (clients.size === 0) return;
     const raw = JSON.stringify(payload);
@@ -388,6 +389,16 @@ async function bootstrap() {
         }
       }
     }
+  };
+  const notifyUserLicenseChanged = (uid: string, reason?: string) => {
+    const clients = userWsClients.get(uid);
+    if (!clients || clients.size === 0) return;
+    broadcastWsJson(clients, {
+      type: 'license_updated',
+      uid,
+      reason: reason || null,
+      at: new Date().toISOString(),
+    });
   };
 
   // Preload one-time swap status into RAM before serving traffic or running queues
@@ -495,11 +506,16 @@ async function bootstrap() {
       sessionManager.ensureCustomerReconnected(uid),
     ensureCustomerReconnected: (uid, licenseConfig) =>
       sessionManager.ensureCustomerReconnected(uid, licenseConfig),
-    onAccessChanged: (uid) => clearAutoReconnectCache(uid),
+    onAccessChanged: (uid) => {
+      clearAutoReconnectCache(uid);
+      notifyUserLicenseChanged(uid);
+    },
     onLicenseExpired: (uid, reason) => {
+      clearAutoReconnectCache(uid);
       connectingQueueRef?.markUserNoLicense(uid, reason);
       invalidateAdminPaymentOrdersCache({ hard: true });
       invalidateAdminOverviewCache({ hard: true });
+      notifyUserLicenseChanged(uid, reason);
     },
   };
 
@@ -4067,6 +4083,12 @@ async function bootstrap() {
           authenticated = true;
           clearTimeout(authTimeout);
           allWsClients.add(ws);
+          let uidBucket = userWsClients.get(decoded.uid);
+          if (!uidBucket) {
+            uidBucket = new Set<WebSocket>();
+            userWsClients.set(decoded.uid, uidBucket);
+          }
+          uidBucket.add(ws);
           const wsIsAdmin = await isUserAdmin(decoded.uid, {
             uid: decoded.uid,
             email: decoded.email ?? null,
@@ -4113,6 +4135,11 @@ async function bootstrap() {
       if (unsubscribe) unsubscribe();
       allWsClients.delete(ws);
       adminWsClients.delete(ws);
+      for (const [uidKey, bucket] of userWsClients.entries()) {
+        if (bucket.delete(ws) && bucket.size === 0) {
+          userWsClients.delete(uidKey);
+        }
+      }
     });
   });
 
@@ -4384,7 +4411,7 @@ async function bootstrap() {
   const cachedExpiryTimer = setInterval(() => {
     void runCachedSubscriptionExpirySweep(sessionHooks);
     void sessionManager.enforceExpiredLicensesOnLoadedWorkers();
-  }, 30_000);
+  }, 5_000);
   if (typeof cachedExpiryTimer.unref === 'function') {
     cachedExpiryTimer.unref();
   }

@@ -37,6 +37,7 @@ interface AppHeaderProps {
   serverNowMs?: number;
   onSignOut: () => void;
   onNavigateTab: (tab: AppTabId) => void;
+  onOpenProfileMenu?: () => void;
 }
 
 export function AppHeader({
@@ -52,6 +53,7 @@ export function AppHeader({
   serverNowMs,
   onSignOut,
   onNavigateTab,
+  onOpenProfileMenu,
 }: AppHeaderProps) {
   const [profileOpen, setProfileOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -196,7 +198,13 @@ export function AppHeader({
             data-testid="profile-menu-trigger"
             aria-expanded={profileOpen}
             aria-haspopup="dialog"
-            onClick={() => setProfileOpen((open) => !open)}
+            onClick={() =>
+              setProfileOpen((open) => {
+                const next = !open;
+                if (next) onOpenProfileMenu?.();
+                return next;
+              })
+            }
             className="flex items-center gap-2.5 pl-1.5 pr-2.5 py-1 min-h-[40px] rounded-full bg-[#12121A] hover:bg-[#181824] border border-zinc-800 hover:border-[#8B5CF6]/45 transition-colors"
           >
             <span className="relative w-7 h-7 rounded-full bg-[#8B5CF6]/20 border border-[#8B5CF6]/40 flex items-center justify-center text-[11px] font-semibold text-[#C4B5FD] shrink-0">

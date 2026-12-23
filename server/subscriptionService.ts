@@ -353,7 +353,7 @@ export async function ensureOneTimeTrialIfEligible(
 }
 
 const CONFIG_CACHE_TTL_MS = 24 * 60 * 60_000;
-const CUSTOMER_DASHBOARD_CACHE_TTL_MS = 24 * 60 * 60_000;
+const CUSTOMER_DASHBOARD_CACHE_TTL_MS = 0; // Always read fresh license state (MongoDB reads are free & instant)
 const CUSTOMER_DASHBOARD_CACHE_MAX = 500;
 
 type PlansResult = {
@@ -782,18 +782,22 @@ export async function getCustomerSubscriptionDashboard(
   }
 
   const nowMs = Date.now();
-  const cached = customerDashboardCache.get(user.uid);
-  if (cached && nowMs - cached.cachedAtMs < CUSTOMER_DASHBOARD_CACHE_TTL_MS) {
-    const expIso =
-      cached.data.subscription.status === 'trial_active'
-        ? cached.data.subscription.trialExpiresAt || cached.data.subscription.expiresAt
-        : cached.data.subscription.status === 'active' && !cached.data.subscription.isLifetime
-        ? cached.data.subscription.expiresAt
-        : null;
-    const expMs = expIso ? Date.parse(expIso) : null;
-    if (expMs === null || nowMs < expMs) {
-      return { ...cached.data, serverTime: new Date(nowMs).toISOString() };
+  if (CUSTOMER_DASHBOARD_CACHE_TTL_MS > 0 && !isMongoAppStateConfigured()) {
+    const cached = customerDashboardCache.get(user.uid);
+    if (cached && nowMs - cached.cachedAtMs < CUSTOMER_DASHBOARD_CACHE_TTL_MS) {
+      const expIso =
+        cached.data.subscription.status === 'trial_active'
+          ? cached.data.subscription.trialExpiresAt || cached.data.subscription.expiresAt
+          : cached.data.subscription.status === 'active' && !cached.data.subscription.isLifetime
+          ? cached.data.subscription.expiresAt
+          : null;
+      const expMs = expIso ? Date.parse(expIso) : null;
+      if (expMs === null || nowMs < expMs) {
+        return { ...cached.data, serverTime: new Date(nowMs).toISOString() };
+      }
+      customerDashboardCache.delete(user.uid);
     }
+  } else {
     customerDashboardCache.delete(user.uid);
   }
 
@@ -1728,6 +1732,7 @@ export async function revokeLicenseCodeByAdmin(
             'Your PHANTOM licence was revoked by an administrator.'
           );
         }
+        invalidateCustomerDashboardCache(outcome.affectedUid);
         invalidateAdminOverviewCache({ hard: true });
         await createNotification({
           recipientUid: outcome.affectedUid,
@@ -2984,6 +2989,7 @@ export async function runCachedSubscriptionExpirySweep(
         hooks.onLicenseExpired?.(uid, expiredMessage);
       }
       await disconnectUidSafely(uid, hooks);
+      invalidateCustomerDashboardCache(uid);
       invalidateAdminOverviewCache({ hard: true });
       expiredCount += 1;
       continue;

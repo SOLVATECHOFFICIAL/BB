@@ -154,7 +154,7 @@ export class MultiCustomerSessionManager {
   private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
   private static readonly METADATA_TIMEOUT_MS = 12_000;
   private static readonly RESTORE_TIMEOUT_MS = 75_000;
-  private static readonly SLOW_RESTORE_TIMEOUT_MS = 120_000;
+  private static readonly SLOW_RESTORE_TIMEOUT_MS = 180_000;
   private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 60_000;
   private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
   // Never permanently drop an active-license, non-revoked customer after 2 transient failures.

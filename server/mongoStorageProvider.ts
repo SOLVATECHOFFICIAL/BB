@@ -205,11 +205,11 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
       const client = new MongoClient(this.uri, {
         maxPoolSize: 10,
         minPoolSize: 0,
-        maxIdleTimeMS: 45_000,
-        waitQueueTimeoutMS: 15_000,
-        serverSelectionTimeoutMS: 18_000,
-        socketTimeoutMS: 45_000,
-        connectTimeoutMS: 15_000,
+        maxIdleTimeMS: 60_000,
+        waitQueueTimeoutMS: 30_000,
+        serverSelectionTimeoutMS: 25_000,
+        socketTimeoutMS: 120_000,
+        connectTimeoutMS: 20_000,
         heartbeatFrequencyMS: 10_000,
         retryWrites: true,
         retryReads: true,
@@ -336,33 +336,42 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
   }
 
   public async getObject(key: string): Promise<StoredObjectData | null> {
-    let activePromise: Promise<MongoClient> | null = null;
-    try {
-      const resolved = await this.getAdapter();
-      activePromise = resolved.activePromise;
-      const doc = await resolved.adapter.findOne({ _id: key });
-      this.recordSuccess();
-      if (!doc || !doc.body) return null;
-      const body = toBuffer(doc.body);
-      const sha256 = doc.sha256 || crypto.createHash('sha256').update(body).digest('hex');
-      this.metrics?.recordDownload();
-      return {
-        body,
-        info: {
-          key: doc._id,
-          size: body.length,
-          etag: doc.etag || '',
-          contentType: doc.contentType || 'application/json',
-          sha256,
-          lastModified: doc.lastModified || new Date().toISOString(),
-          metadata: doc.metadata,
-        },
-      };
-    } catch (err) {
-      this.handleOperationError(err, activePromise);
-      this.metrics?.recordFailure();
-      throw err;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      let activePromise: Promise<MongoClient> | null = null;
+      try {
+        const resolved = await this.getAdapter();
+        activePromise = resolved.activePromise;
+        const doc = await resolved.adapter.findOne({ _id: key });
+        this.recordSuccess();
+        if (!doc || !doc.body) return null;
+        const body = toBuffer(doc.body);
+        const sha256 = doc.sha256 || crypto.createHash('sha256').update(body).digest('hex');
+        this.metrics?.recordDownload();
+        return {
+          body,
+          info: {
+            key: doc._id,
+            size: body.length,
+            etag: doc.etag || '',
+            contentType: doc.contentType || 'application/json',
+            sha256,
+            lastModified: doc.lastModified || new Date().toISOString(),
+            metadata: doc.metadata,
+          },
+        };
+      } catch (err) {
+        lastErr = err;
+        this.handleOperationError(err, activePromise);
+        if (attempt === 1 && isMongoNetworkError(err) && !isMongoCooldownError(err)) {
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        this.metrics?.recordFailure();
+        throw err;
+      }
     }
+    throw lastErr;
   }
 
   public async headObject(key: string): Promise<StoredObjectInfo | null> {

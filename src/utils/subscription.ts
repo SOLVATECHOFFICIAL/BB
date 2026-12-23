@@ -588,10 +588,13 @@ export function formatRemainingTime(expiresAtIso: string | null, nowMs: number):
   const hours = Math.floor((totalSeconds % 86_400) / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
   const seconds = totalSeconds % 60;
-  if (days > 0) return `${days}d ${hours}h ${minutes}m remaining`;
-  if (hours > 0) return `${hours}h ${minutes}m remaining`;
-  if (minutes > 0) return `${minutes}m ${String(seconds).padStart(2, '0')}s remaining`;
-  return `${seconds}s remaining`;
+  const hh = String(hours).padStart(2, '0');
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (days > 0) return `${days}d ${hh}h ${mm}m ${ss}s remaining`;
+  if (hours > 0) return `${hh}h ${mm}m ${ss}s remaining`;
+  if (minutes > 0) return `${mm}m ${ss}s remaining`;
+  return `${ss}s remaining`;
 }
 
 export function formatCountdownMMSS(expiresAtIso: string | null, nowMs: number): string {
