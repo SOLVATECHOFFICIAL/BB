@@ -92,6 +92,14 @@ export class WorkerManagerError extends Error {
   }
 }
 
+export interface LiveConnectedSummary {
+  connected: number;
+  activeWorkers: number;
+  reconnecting: number;
+  maxConcurrentWorkers: number;
+  updatedAt: string;
+}
+
 interface WorkerEntry {
   uid: string;
   worker: ManagedWorkerHandle;
@@ -99,6 +107,7 @@ interface WorkerEntry {
   createdAtMs: number;
   lastActiveAtMs: number;
   leaseHeld: boolean;
+  unsubscribeLive?: () => void;
 }
 
 /**
@@ -135,6 +144,9 @@ export class MultiCustomerSessionManager {
   >();
   private leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
   private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private liveCountTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly liveCountListeners = new Set<(summary: LiveConnectedSummary) => void>();
+  private lastEmittedLiveCountKey = '';
   private shuttingDown = false;
   private storageCapCooldownUntilMs = 0;
   private lastStorageCapAtMs = 0;
@@ -142,18 +154,25 @@ export class MultiCustomerSessionManager {
   private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
   private static readonly METADATA_TIMEOUT_MS = 12_000;
   private static readonly RESTORE_TIMEOUT_MS = 75_000;
+  private static readonly SLOW_RESTORE_TIMEOUT_MS = 120_000;
   private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 60_000;
   private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
   // Never permanently drop an active-license, non-revoked customer after 2 transient failures.
   private static readonly MISSING_BACKUP_DROP_AFTER_ATTEMPTS = Number.POSITIVE_INFINITY;
   private readonly missingBackupAttemptsByUid = new Map<string, number>();
-  // Users whose restore timed out get single-file serialized retries so big bundles never fight for Atlas bandwidth
+  // Users whose restore timed out get single-file serialized retries with extra headroom so big bundles finish cleanly
   private readonly slowRestoreUids = new Set<string>();
   private slowRestoreChain: Promise<void> = Promise.resolve();
   // Notify at most once per server boot/update per user (or when user explicitly taps Reconnect)
   private readonly announcedConnectUids = new Set<string>();
   private readonly pendingManualConnectNotify = new Set<string>();
   private readonly lastRevokedNotifyAtMs = new Map<string, number>();
+
+  private getRestoreTimeoutMs(uid: string): number {
+    return this.slowRestoreUids.has(uid)
+      ? MultiCustomerSessionManager.SLOW_RESTORE_TIMEOUT_MS
+      : MultiCustomerSessionManager.RESTORE_TIMEOUT_MS;
+  }
 
   private async runWithRestoreSlot<T>(uid: string, task: () => Promise<T>): Promise<T> {
     if (!this.slowRestoreUids.has(uid)) {
@@ -216,7 +235,7 @@ export class MultiCustomerSessionManager {
     const envLimit = Number(process.env.MAX_CONCURRENT_WORKERS);
     this.maxConcurrentWorkers = Math.max(
       1,
-      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 50)
+      options.maxConcurrentWorkers ?? (Number.isFinite(envLimit) && envLimit > 0 ? Math.floor(envLimit) : 200)
     );
     this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
     this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 5 * 60_000);
@@ -265,6 +284,57 @@ export class MultiCustomerSessionManager {
       void this.evictIdleWorkers();
     }, 60_000);
     if (typeof this.idleSweepTimer.unref === 'function') this.idleSweepTimer.unref();
+
+    // Lightweight 3s in-memory diff emitter (zero DB reads) so silent socket drops reflect immediately for admins
+    this.liveCountTimer = setInterval(() => {
+      if (this.shuttingDown || this.liveCountListeners.size === 0) return;
+      this.emitLiveCountIfChanged();
+    }, 3_000);
+    if (typeof this.liveCountTimer.unref === 'function') this.liveCountTimer.unref();
+  }
+
+  public getLiveConnectedSummary(): LiveConnectedSummary {
+    let connected = 0;
+    let reconnecting = 0;
+    for (const entry of this.workers.values()) {
+      const snap = entry.worker.getSnapshot();
+      if (snap.socketLive || snap.status === 'connected') {
+        connected += 1;
+      } else if (snap.status === 'connecting' || snap.recoveryInProgress) {
+        reconnecting += 1;
+      }
+    }
+    return {
+      connected,
+      activeWorkers: this.workers.size,
+      reconnecting,
+      maxConcurrentWorkers: this.maxConcurrentWorkers,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  public subscribeLiveCount(listener: (summary: LiveConnectedSummary) => void): () => void {
+    this.liveCountListeners.add(listener);
+    const current = this.getLiveConnectedSummary();
+    this.lastEmittedLiveCountKey = `${current.connected}:${current.activeWorkers}:${current.reconnecting}:${current.maxConcurrentWorkers}`;
+    return () => {
+      this.liveCountListeners.delete(listener);
+    };
+  }
+
+  private emitLiveCountIfChanged(): void {
+    if (this.liveCountListeners.size === 0) return;
+    const summary = this.getLiveConnectedSummary();
+    const key = `${summary.connected}:${summary.activeWorkers}:${summary.reconnecting}:${summary.maxConcurrentWorkers}`;
+    if (key === this.lastEmittedLiveCountKey) return;
+    this.lastEmittedLiveCountKey = key;
+    for (const listener of this.liveCountListeners) {
+      try {
+        listener(summary);
+      } catch {
+        // Never let a WS listener error disrupt worker lifecycle
+      }
+    }
   }
 
   public getCustomerBaseDir(uid: string): string {
@@ -426,10 +496,10 @@ export class MultiCustomerSessionManager {
               targetDir: authDir,
               forceTakeover: true,
             }),
-            MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
-            'Restoring saved session'
-          )
-        );
+              this.getRestoreTimeoutMs(uid),
+              'Restoring saved session'
+            )
+          );
         this.slowRestoreUids.delete(uid);
         if (result.restored) {
           if (meta?.sessionRevoked) {
@@ -675,6 +745,7 @@ export class MultiCustomerSessionManager {
               }).catch(() => undefined);
             }
             this.onWorkerRevokedCb?.(safeUid, reason);
+            this.emitLiveCountIfChanged();
           },
           onConnected: () => {
             this.reconnectionQueue.markSuccess(safeUid);
@@ -682,6 +753,7 @@ export class MultiCustomerSessionManager {
             this.cachedDiscoveredUids.add(safeUid);
             this.lastRevokedNotifyAtMs.delete(safeUid);
             this.onWorkerConnectedCb?.(safeUid);
+            this.emitLiveCountIfChanged();
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
               if (
@@ -721,9 +793,19 @@ export class MultiCustomerSessionManager {
           onExpiredPause: (reason) => {
             this.reconnectionQueue.remove(safeUid);
             this.onWorkerExpiredPauseCb?.(safeUid, reason);
+            this.emitLiveCountIfChanged();
             void this.backupSessionNow(safeUid);
           },
         });
+
+        let unsubscribeLive: (() => void) | undefined;
+        try {
+          unsubscribeLive = worker.subscribe(() => {
+            this.emitLiveCountIfChanged();
+          });
+        } catch {
+          unsubscribeLive = undefined;
+        }
 
         const nowMs = Date.now();
         this.workers.set(safeUid, {
@@ -733,7 +815,9 @@ export class MultiCustomerSessionManager {
           createdAtMs: nowMs,
           lastActiveAtMs: nowMs,
           leaseHeld,
+          unsubscribeLive,
         });
+        this.emitLiveCountIfChanged();
         return worker;
       } catch (err) {
         if (leaseHeld && this.sessionBackups) {
@@ -786,7 +870,12 @@ export class MultiCustomerSessionManager {
     const entry = this.workers.get(safeUid);
     if (!entry) return;
     await entry.worker
-      .updateLicenseConfig({ source: 'firebase', active: false, isLifetime: false })
+      .updateLicenseConfig({
+        source: 'firebase',
+        active: false,
+        isLifetime: false,
+        expiresAt: null,
+      })
       .catch(() => undefined);
     await this.backupSessionNow(safeUid);
     if (typeof entry.worker.pauseForExpiredLicense === 'function') {
@@ -1188,7 +1277,7 @@ export class MultiCustomerSessionManager {
                   targetDir: authDir,
                   forceTakeover: true,
                 }),
-                MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+                this.getRestoreTimeoutMs(safeUid),
                 'Restoring saved session'
               )
             );
@@ -1351,7 +1440,7 @@ export class MultiCustomerSessionManager {
                 targetDir: authDir,
                 forceTakeover: true,
               }),
-              MultiCustomerSessionManager.RESTORE_TIMEOUT_MS,
+              this.getRestoreTimeoutMs(safeUid),
               'Retrying session restore'
             )
           );
@@ -1934,7 +2023,9 @@ export class MultiCustomerSessionManager {
     const entry = this.workers.get(safeUid);
     if (!entry) return;
     this.workers.delete(safeUid);
+    entry.unsubscribeLive?.();
     await entry.worker.shutdown().catch(() => undefined);
+    this.emitLiveCountIfChanged();
     if (entry.leaseHeld && this.sessionBackups) {
       await this.sessionBackups.releaseWorkerLease(safeUid).catch(() => undefined);
     }
@@ -2083,6 +2174,11 @@ export class MultiCustomerSessionManager {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
     }
+    if (this.liveCountTimer) {
+      clearInterval(this.liveCountTimer);
+      this.liveCountTimer = null;
+    }
+    this.liveCountListeners.clear();
     if (this.sessionBackups) {
       await this.sessionBackups.flushPendingBackups(2500).catch(() => undefined);
       if (

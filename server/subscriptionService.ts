@@ -1239,7 +1239,17 @@ export async function approvePaymentByAdmin(params: {
     linkTab: 'subscription',
   });
 
-  invalidatePaidAccessCache(outcome.uid);
+  const expiresAtMs = outcome.expiresAtIso ? Date.parse(outcome.expiresAtIso) : null;
+  setCachedPaidAccess(outcome.uid, {
+    allowed: true,
+    isAdmin: false,
+    suspended: false,
+    expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null,
+    status: 200,
+    code: 'OK',
+    error: '',
+  });
+  invalidateAdminOverviewCache({ hard: true });
   params.hooks?.onAccessChanged?.(outcome.uid);
   const licensePayload = {
     source: 'firebase' as const,
@@ -1671,7 +1681,11 @@ export async function revokeLicenseCodeByAdmin(
     const subSnap = await subRef.get();
     if (subSnap.exists) {
       const subData = subSnap.data() as Record<string, unknown>;
-      if (subData.lastLicenseId === codeHash) {
+      const matchesRevokedKey =
+        subData.lastLicenseId === codeHash ||
+        (!subData.lastLicenseId &&
+          (subData.status === 'active' || subData.status === 'trial_active'));
+      if (matchesRevokedKey) {
         await subRef.set(
           {
             uid: outcome.affectedUid,
@@ -1688,6 +1702,17 @@ export async function revokeLicenseCodeByAdmin(
           { merge: true }
         );
         resetSubscription = true;
+        // Set paidAccessCache to denied BEFORE disconnecting so nothing sees stale allowed: true
+        setCachedPaidAccess(outcome.affectedUid, {
+          allowed: false,
+          isAdmin: false,
+          suspended: false,
+          expiresAtMs: null,
+          status: 402,
+          code: 'SUBSCRIPTION_REQUIRED',
+          error:
+            'Your PHANTOM licence was revoked by an administrator. Purchase or redeem a new licence to resume bot access.',
+        });
         if (hooks) {
           await hooks.updateCustomerLicenseIfLoaded(outcome.affectedUid, {
             source: 'firebase',
@@ -1698,8 +1723,12 @@ export async function revokeLicenseCodeByAdmin(
           });
           await hooks.disconnectCustomerNonDestructive(outcome.affectedUid);
           hooks.onAccessChanged?.(outcome.affectedUid);
+          hooks.onLicenseExpired?.(
+            outcome.affectedUid,
+            'Your PHANTOM licence was revoked by an administrator.'
+          );
         }
-        invalidatePaidAccessCache(outcome.affectedUid);
+        invalidateAdminOverviewCache({ hard: true });
         await createNotification({
           recipientUid: outcome.affectedUid,
           recipientRole: 'customer',
@@ -1897,8 +1926,17 @@ export async function redeemLicenseCode(
       : `Redeemed ${outcome.maskedCode} for ${outcome.planName} (${outcome.durationDays}d).`,
   });
 
-  invalidatePaidAccessCache(user.uid);
-  invalidateAdminOverviewCache();
+  const redeemedExpiresAtMs = outcome.expiresAtIso ? Date.parse(outcome.expiresAtIso) : null;
+  setCachedPaidAccess(user.uid, {
+    allowed: true,
+    isAdmin: false,
+    suspended: false,
+    expiresAtMs: Number.isFinite(redeemedExpiresAtMs) ? redeemedExpiresAtMs : null,
+    status: 200,
+    code: 'OK',
+    error: '',
+  });
+  invalidateAdminOverviewCache({ hard: true });
   hooks?.onAccessChanged?.(user.uid);
   const licensePayload = {
     source: 'firebase' as const,
@@ -2117,9 +2155,19 @@ export async function grantTimeToUserByAdmin(params: {
   });
 
   let reconnected = false;
-  invalidatePaidAccessCache(cleanUid);
-  params.hooks.onAccessChanged?.(cleanUid);
   if (outcome.status === 'active') {
+    const grantedExpiresAtMs = outcome.expiresAtIso ? Date.parse(outcome.expiresAtIso) : null;
+    setCachedPaidAccess(cleanUid, {
+      allowed: true,
+      isAdmin: false,
+      suspended: false,
+      expiresAtMs: Number.isFinite(grantedExpiresAtMs) ? grantedExpiresAtMs : null,
+      status: 200,
+      code: 'OK',
+      error: '',
+    });
+    invalidateAdminOverviewCache({ hard: true });
+    params.hooks.onAccessChanged?.(cleanUid);
     const licensePayload = {
       source: 'firebase',
       active: true,
@@ -2131,6 +2179,10 @@ export async function grantTimeToUserByAdmin(params: {
     reconnected = params.hooks.ensureCustomerReconnected
       ? await params.hooks.ensureCustomerReconnected(cleanUid, licensePayload)
       : await params.hooks.reconnectCustomerIfLoaded(cleanUid);
+  } else {
+    invalidatePaidAccessCache(cleanUid);
+    invalidateAdminOverviewCache({ hard: true });
+    params.hooks.onAccessChanged?.(cleanUid);
   }
 
   return { ...outcome, reconnected };
@@ -2358,9 +2410,12 @@ export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
     await hydrateAdminOverviewCacheOnce();
   }
   const nowMs = Date.now();
+  const effectiveOverviewCooldownMs = isMongoAppStateConfigured()
+    ? 1_000
+    : ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS;
   const isDirtyAndCooledDown =
     adminOverviewDirtyAtMs > 0 &&
-    nowMs - (adminOverviewCache?.cachedAtMs ?? 0) >= ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS;
+    nowMs - (adminOverviewCache?.cachedAtMs ?? 0) >= effectiveOverviewCooldownMs;
   if (
     !options?.forceRefresh &&
     !isDirtyAndCooledDown &&
@@ -2890,15 +2945,46 @@ export async function runCachedSubscriptionExpirySweep(
     if (!entry.allowed || entry.isAdmin || entry.expiresAtMs === null) continue;
     const remainingMs = entry.expiresAtMs - nowMs;
     if (remainingMs <= 0) {
+      const expiredMessage =
+        'Your licence or free trial has expired. Renew or redeem a licence code to reconnect automatically.';
       setCachedPaidAccess(uid, {
         ...entry,
         allowed: false,
+        expiresAtMs: null,
         status: 402,
         code: 'SUBSCRIPTION_REQUIRED',
-        error:
-          'Your licence or free trial has expired. Renew or redeem a licence code once service resets.',
+        error: expiredMessage,
       });
+      // Persist expired status directly in MongoDB so Admin & user dashboard never stay stuck on "active"
+      const db = getAdminFirestore();
+      if (db && isMongoAppStateConfigured()) {
+        void db
+          .collection('subscriptions')
+          .doc(uid)
+          .set(
+            {
+              uid,
+              status: 'expired',
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          )
+          .catch(() => undefined);
+      }
+      if (hooks && 'updateCustomerLicenseIfLoaded' in hooks) {
+        await hooks
+          .updateCustomerLicenseIfLoaded(uid, {
+            source: 'firebase',
+            active: false,
+            isLifetime: false,
+            expiresAt: null,
+          })
+          .catch(() => undefined);
+        hooks.onAccessChanged?.(uid);
+        hooks.onLicenseExpired?.(uid, expiredMessage);
+      }
       await disconnectUidSafely(uid, hooks);
+      invalidateAdminOverviewCache({ hard: true });
       expiredCount += 1;
       continue;
     }

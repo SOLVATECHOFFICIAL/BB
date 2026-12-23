@@ -22,6 +22,7 @@ import {
   invalidatePaidAccessCache,
   recordFirestoreCacheHit,
   recordFirestoreRead,
+  setCachedPaidAccess,
 } from './subscriptionService.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
@@ -58,6 +59,7 @@ export interface CustomerSessionHooks {
   reconnectCustomerIfLoaded(uid: string): Promise<boolean>;
   ensureCustomerReconnected?(uid: string, licenseConfig?: Record<string, unknown>): Promise<boolean>;
   onAccessChanged?(uid: string): void;
+  onLicenseExpired?(uid: string, reason: string): void;
 }
 
 function sha256Hex(value: string): string {
@@ -698,10 +700,22 @@ export async function approvePaymentOrderByAdmin(params: {
 
   invalidatePaidAccessCache(outcome.uid);
   invalidateCustomerOrdersCache(outcome.uid);
-  invalidateAdminPaymentOrdersCache();
+  invalidateAdminPaymentOrdersCache({ hard: true });
   params.hooks.onAccessChanged?.(outcome.uid);
   // Check if customer is currently suspended before reconnecting worker
   const susp = await isAccountSuspended(outcome.uid);
+  if (!susp.suspended) {
+    const approvedExpiresAtMs = outcome.expiresAtIso ? Date.parse(outcome.expiresAtIso) : null;
+    setCachedPaidAccess(outcome.uid, {
+      allowed: true,
+      isAdmin: false,
+      suspended: false,
+      expiresAtMs: Number.isFinite(approvedExpiresAtMs) ? approvedExpiresAtMs : null,
+      status: 200,
+      code: 'OK',
+      error: '',
+    });
+  }
   const licensePayload = {
     source: 'firebase',
     active: !susp.suspended,
@@ -1098,9 +1112,12 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
     await hydrateAdminOrdersCacheOnce();
   }
   const nowMs = Date.now();
+  const effectiveCooldownMs = isMongoAppStateConfigured()
+    ? 1_000
+    : ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS;
   const isDirtyAndCooledDown =
     adminOrdersDirtyAtMs > 0 &&
-    nowMs - (adminOrdersCache?.cachedAtMs ?? 0) >= ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS;
+    nowMs - (adminOrdersCache?.cachedAtMs ?? 0) >= effectiveCooldownMs;
   if (
     !options?.forceRefresh &&
     !isDirtyAndCooledDown &&

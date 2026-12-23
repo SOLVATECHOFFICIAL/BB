@@ -320,14 +320,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(async (email: string, password: string) => {
     setSessionNotice(null);
-    try {
-      const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-      if (mountedRef.current) {
-        setUser(cred.user);
-        setEmailVerified(Boolean(cred.user.emailVerified));
+    const normalizedEmail = email.trim().toLowerCase();
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, normalizedEmail, password);
+        if (mountedRef.current) {
+          setUser(cred.user);
+          setEmailVerified(Boolean(cred.user.emailVerified));
+        }
+        return;
+      } catch (err) {
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: unknown }).code ?? '')
+            : '';
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        const isTransientAuthDbTimeout =
+          code === 'auth/internal-error' || /DB_TIMEOUT|internal-error/i.test(msg);
+        if (attempt === 1 && isTransientAuthDbTimeout) {
+          await new Promise((r) => setTimeout(r, 1200));
+          continue;
+        }
+        throw new Error(mapFirebaseAuthError(err));
       }
-    } catch (err) {
-      throw new Error(mapFirebaseAuthError(err));
     }
   }, []);
 

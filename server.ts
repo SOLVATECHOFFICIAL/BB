@@ -126,6 +126,7 @@ import {
   suspendAccountByAdmin,
   type CustomerSessionHooks,
 } from './server/paymentOrdersService.ts';
+import { bumpAdminSyncVersion } from './server/adminSyncVersion.ts';
 import {
   createGlobalNotification,
   createNotification,
@@ -404,18 +405,21 @@ async function bootstrap() {
     sessionBackups,
     onWorkerConnected: (uid) => {
       connectingQueueRef?.markUserConnected(uid);
+      bumpAdminSyncVersion();
     },
     onWorkerRevoked: (uid, reason) => {
       connectingQueueRef?.markUserLoggedOut(
         uid,
         reason || 'Your WhatsApp session was logged out on your phone.'
       );
+      bumpAdminSyncVersion();
     },
     onWorkerExpiredPause: (uid, reason) => {
       connectingQueueRef?.markUserNoLicense(
         uid,
         reason || 'Licence expired — bot paused.'
       );
+      bumpAdminSyncVersion();
     },
   });
 
@@ -492,6 +496,11 @@ async function bootstrap() {
     ensureCustomerReconnected: (uid, licenseConfig) =>
       sessionManager.ensureCustomerReconnected(uid, licenseConfig),
     onAccessChanged: (uid) => clearAutoReconnectCache(uid),
+    onLicenseExpired: (uid, reason) => {
+      connectingQueueRef?.markUserNoLicense(uid, reason);
+      invalidateAdminPaymentOrdersCache({ hard: true });
+      invalidateAdminOverviewCache({ hard: true });
+    },
   };
 
   // --- Public Readiness, Auth Health, Safe Diagnostics & SEO Crawlers ---
@@ -1058,6 +1067,8 @@ async function bootstrap() {
       }
       const customerBaileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid);
       const result = await redeemLicenseCode(req.authUser!, code, customerBaileys, sessionHooks);
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       triggerSingleUserLiveReconnect(req.authUser!.uid, {
         subscriptionStatus: 'active',
         isLifetime: Boolean(result.isLifetime),
@@ -1334,6 +1345,26 @@ async function bootstrap() {
     res.json(sessionManager.getAdminWorkersOverview());
   });
 
+  app.get('/api/admin/workers/backup-diagnostic/:uid', async (req, res) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!targetUid) {
+        res.status(400).json({ error: 'Customer UID is required.' });
+        return;
+      }
+      const actorUid = (req as { user?: { uid?: string } }).user?.uid || 'admin';
+      const diag = await sessionBackups.getBackupDiagnostic({
+        actorUid,
+        actorIsAdmin: true,
+        targetUid,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(diag);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to inspect customer backup.', 'BACKUP_DIAGNOSTIC_ERROR');
+    }
+  });
+
   app.get('/api/admin/metrics', async (_req, res) => {
     const authHealth = getAuthHealth();
     const storageStatus = getStorageConfigStatus();
@@ -1489,8 +1520,8 @@ async function bootstrap() {
         baileys: targetBaileys,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       if (target?.uid) {
         triggerSingleUserLiveReconnect(target.uid, {
           subscriptionStatus: 'active',
@@ -1539,8 +1570,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       if (result?.uid) {
         triggerSingleUserLiveReconnect(result.uid, {
           subscriptionStatus: 'active',
@@ -1589,8 +1620,8 @@ async function bootstrap() {
         reason,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       connectingQueueRef?.markUserSuspended(req.params.uid, reason || 'Suspended by administrator.');
       res.json({ ok: true });
     } catch (err) {
@@ -1607,8 +1638,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       triggerSingleUserLiveReconnect(req.params.uid, {
         accountStatus: 'active',
         subscriptionStatus: result.restoredStatus,
@@ -2039,8 +2070,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       triggerSingleUserLiveReconnect(req.params.uid, {
         subscriptionStatus: result.status || 'active',
         isLifetime: Boolean(result.isLifetime),
@@ -2080,8 +2111,8 @@ async function bootstrap() {
         note,
         hooks: sessionHooks,
       });
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       connectingQueueRef?.markUserNoLicense(req.params.uid, 'All licences revoked by administrator.');
       res.json({ ok: true, ...result });
     } catch (err) {
@@ -2144,8 +2175,8 @@ async function bootstrap() {
         req.params.codeHash,
         sessionHooks
       );
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
       if (outcome.affectedUid && outcome.resetSubscription) {
         connectingQueueRef?.markUserNoLicense(outcome.affectedUid, 'Licence key revoked by administrator.');
       }
@@ -4046,6 +4077,14 @@ async function bootstrap() {
             adminWsClients.add(ws);
           }
           ws.send(JSON.stringify({ type: 'auth_ok', uid: decoded.uid, isAdmin: wsIsAdmin }));
+          if (wsIsAdmin && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'live_connected_count',
+                payload: sessionManager.getLiveConnectedSummary(),
+              })
+            );
+          }
           void getSeasonUpdateState()
             .then((season) => {
               if (ws.readyState === WebSocket.OPEN) {
@@ -4321,6 +4360,9 @@ async function bootstrap() {
   const unsubSeasonWs = subscribeSeasonUpdates((season) => {
     broadcastWsJson(allWsClients, { type: 'season_update', payload: season });
   });
+  const unsubLiveCountWs = sessionManager.subscribeLiveCount((summary) => {
+    broadcastWsJson(adminWsClients, { type: 'live_connected_count', payload: summary });
+  });
 
   // Background server-side sweeps (Firestore sweep pauses completely once one-time Swap to MongoDB finishes!)
   const sweepTimer = setInterval(() => {
@@ -4400,6 +4442,7 @@ async function bootstrap() {
     unsubQueueWs();
     unsubSwapWs();
     unsubSeasonWs();
+    unsubLiveCountWs();
     connectingQueue.stop();
     stopMongoCleanup();
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);

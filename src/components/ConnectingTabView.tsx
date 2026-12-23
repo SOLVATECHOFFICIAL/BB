@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Database,
   Loader2,
   PauseCircle,
   Play,
@@ -126,6 +127,86 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [diagLoadingUid, setDiagLoadingUid] = useState<string | null>(null);
+  const [diagByUid, setDiagByUid] = useState<
+    Record<
+      string,
+      {
+        ok: boolean;
+        summary: string;
+      }
+    >
+  >({});
+
+  const checkBackupDiagnostic = useCallback(
+    async (uid: string) => {
+      setDiagLoadingUid(uid);
+      try {
+        const res = await authFetch(`/api/admin/workers/backup-diagnostic/${encodeURIComponent(uid)}`);
+        const json = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          provider?: string;
+          objectCount?: number;
+          totalSizeMb?: number;
+          latestSizeMb?: number | null;
+          newestVersion?: number | null;
+          hasLatestObject?: boolean;
+          metadata?: {
+            backupStatus?: string | null;
+            backupVersion?: number;
+            sessionRevoked?: boolean;
+          } | null;
+        };
+        if (!res.ok) {
+          setDiagByUid((prev) => ({
+            ...prev,
+            [uid]: { ok: false, summary: json.error || 'Backup check failed.' },
+          }));
+          return;
+        }
+        const count = Number(json.objectCount ?? 0);
+        if (count === 0) {
+          setDiagByUid((prev) => ({
+            ...prev,
+            [uid]: {
+              ok: false,
+              summary: `No backup files found in ${json.provider || 'storage'}. User needs to pair fresh once.`,
+            },
+          }));
+          return;
+        }
+        const parts = [
+          `${count} file${count === 1 ? '' : 's'}`,
+          `${json.totalSizeMb ?? 0} MB total`,
+        ];
+        if (json.latestSizeMb !== null && json.latestSizeMb !== undefined) {
+          parts.push(`latest ${json.latestSizeMb} MB`);
+        }
+        if (json.newestVersion) {
+          parts.push(`v${json.newestVersion}`);
+        }
+        parts.push(json.hasLatestObject ? 'latest ptr OK' : 'latest ptr missing');
+        if (json.metadata?.sessionRevoked) {
+          parts.push('revoked');
+        }
+        setDiagByUid((prev) => ({
+          ...prev,
+          [uid]: { ok: true, summary: parts.join(' · ') },
+        }));
+      } catch (err) {
+        setDiagByUid((prev) => ({
+          ...prev,
+          [uid]: {
+            ok: false,
+            summary: err instanceof Error ? err.message : 'Backup check failed.',
+          },
+        }));
+      } finally {
+        setDiagLoadingUid((cur) => (cur === uid ? null : cur));
+      }
+    },
+    [authFetch]
+  );
 
   const fetchStatus = useCallback(
     async (silent = false) => {
@@ -497,6 +578,15 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                           {user.lastError}
                         </p>
                       )}
+                    {diagByUid[user.uid] && (
+                      <p
+                        className={`text-[11px] font-mono mt-1 break-words ${
+                          diagByUid[user.uid].ok ? 'text-emerald-300' : 'text-rose-300'
+                        }`}
+                      >
+                        Backup: {diagByUid[user.uid].summary}
+                      </p>
+                    )}
                   </div>
                   <div className="flex flex-col items-end gap-1 shrink-0">
                     <span
@@ -509,6 +599,21 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                       <span className="text-[10.5px] text-zinc-500 font-mono">
                         {user.totalAttempts} {user.totalAttempts === 1 ? 'try' : 'tries'}
                       </span>
+                    )}
+                    {(user.status === 'needs_attention' || user.status === 'paused') && (
+                      <button
+                        type="button"
+                        onClick={() => void checkBackupDiagnostic(user.uid)}
+                        disabled={diagLoadingUid === user.uid}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 px-2 py-0.5 text-[10.5px] font-medium text-zinc-200 disabled:opacity-60 cursor-pointer"
+                      >
+                        {diagLoadingUid === user.uid ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Database className="w-3 h-3 text-[#A78BFA]" />
+                        )}
+                        Check backup
+                      </button>
                     )}
                   </div>
                 </div>

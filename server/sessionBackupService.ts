@@ -1350,15 +1350,20 @@ export class SessionBackupService {
       }
     }
 
-    // Fallback: scan versioned backups newest-first if latest.enc.json was missing or corrupt
+    // Fallback: scan versioned backups newest-first if latest.enc.json was missing or corrupt.
+    // Cap at 3 newest distinct versions so a bloated/corrupt backup history never exhausts the restore timer.
     if (!params.objectKey) {
-      const scanPrefixes = Array.from(
-        new Set([
-          assertKeyOwnedByUid(`sessions/${safeTarget}/${safeSession}/v`, safeTarget),
-          getCustomerNamespacePrefix(safeTarget),
-        ])
+      const MAX_FALLBACK_DOWNLOADS = 3;
+      let fallbackDownloads = 0;
+      const versionPrefix = assertKeyOwnedByUid(
+        `sessions/${safeTarget}/${safeSession}/v`,
+        safeTarget
       );
+      const namespacePrefix = getCustomerNamespacePrefix(safeTarget);
+      const scanPrefixes = Array.from(new Set([versionPrefix, namespacePrefix]));
+
       for (const prefix of scanPrefixes) {
+        if (fallbackDownloads >= MAX_FALLBACK_DOWNLOADS) break;
         const versionObjs = await this.provider.listObjects(prefix).catch((err) => {
           console.warn('[session-backup] fallback listObjects failed:', {
             uid: safeTarget,
@@ -1367,6 +1372,7 @@ export class SessionBackupService {
           });
           return [];
         });
+        if (versionObjs.length === 0) continue;
         const newestFirst = [...versionObjs].sort((a, b) => {
           const aLatest = /\/latest\.enc\.json$/i.test(a.key) ? 1 : 0;
           const bLatest = /\/latest\.enc\.json$/i.test(b.key) ? 1 : 0;
@@ -1376,9 +1382,13 @@ export class SessionBackupService {
           if (bVer !== aVer) return bVer - aVer;
           return b.key.localeCompare(a.key);
         });
+        let foundAnyCandidateInPrefix = false;
         for (const obj of newestFirst) {
           if (seenKeys.has(obj.key)) continue;
+          if (fallbackDownloads >= MAX_FALLBACK_DOWNLOADS) break;
           seenKeys.add(obj.key);
+          foundAnyCandidateInPrefix = true;
+          fallbackDownloads += 1;
           try {
             const safeKey = assertKeyOwnedByUid(obj.key, safeTarget);
             const found = await tryDecryptKey(safeKey);
@@ -1392,6 +1402,10 @@ export class SessionBackupService {
             }
           }
         }
+        // Skip the broader namespace scan if the versioned prefix already had backup candidates to try
+        if (prefix === versionPrefix && foundAnyCandidateInPrefix) {
+          break;
+        }
       }
     }
 
@@ -1399,6 +1413,105 @@ export class SessionBackupService {
       throw lastDecryptError;
     }
     return null;
+  }
+
+  /**
+   * Body-less diagnostic snapshot for one customer's cloud backup.
+   * Reports object count, total/latest size in MB, and metadata status without downloading payloads.
+   */
+  public async getBackupDiagnostic(params: {
+    actorUid: string;
+    actorIsAdmin?: boolean;
+    targetUid: string;
+    sessionId?: string;
+  }): Promise<{
+    uid: string;
+    provider: string;
+    objectCount: number;
+    totalSizeBytes: number;
+    totalSizeMb: number;
+    latestKey: string | null;
+    latestSizeBytes: number | null;
+    latestSizeMb: number | null;
+    newestVersion: number | null;
+    hasLatestObject: boolean;
+    metadata: {
+      backupStatus: string | null;
+      backupVersion: number;
+      sessionRevoked: boolean;
+      revokedReason: string | null;
+      lastBackupAt: string | null;
+      lastRestoreAt: string | null;
+      lastError: string | null;
+      latestObjectKey: string | null;
+    } | null;
+    objects: Array<{ key: string; size: number; sizeMb: number; lastModified: string | null }>;
+  }> {
+    const safeTarget = assertValidUid(params.targetUid);
+    if (params.actorUid !== safeTarget && !params.actorIsAdmin) {
+      throw new SessionStorageHttpError(
+        403,
+        'FORBIDDEN_NAMESPACE',
+        'You are not authorized to inspect another customer session backup.'
+      );
+    }
+    const safeSession = assertValidSessionId(params.sessionId || 'primary');
+    const [meta, items] = await Promise.all([
+      this.metadataStore.get(safeTarget).catch(() => null),
+      this.provider.listObjects(getCustomerNamespacePrefix(safeTarget)),
+    ]);
+
+    const sorted = [...items].sort((a, b) => {
+      const aLatest = /\/latest\.enc\.json$/i.test(a.key) ? 1 : 0;
+      const bLatest = /\/latest\.enc\.json$/i.test(b.key) ? 1 : 0;
+      if (bLatest !== aLatest) return bLatest - aLatest;
+      const aVer = Number(a.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+      const bVer = Number(b.key.match(/\/v(\d+)\.enc\.json$/i)?.[1] || 0);
+      if (bVer !== aVer) return bVer - aVer;
+      return b.key.localeCompare(a.key);
+    });
+
+    const totalSizeBytes = sorted.reduce((sum, item) => sum + (Number(item.size) || 0), 0);
+    const latestKeyExpected = buildLatestObjectKey(safeTarget, safeSession);
+    const latestObj = sorted.find((o) => o.key === latestKeyExpected) || sorted[0] || null;
+    const newestVersion = sorted.reduce<number | null>((max, o) => {
+      const match = o.key.match(/\/v(\d+)\.enc\.json$/i);
+      if (!match) return max;
+      const v = Number(match[1]);
+      return max === null || v > max ? v : max;
+    }, null);
+
+    const toMb = (bytes: number) => Number((bytes / (1024 * 1024)).toFixed(3));
+    return {
+      uid: safeTarget,
+      provider: this.provider.kind,
+      objectCount: sorted.length,
+      totalSizeBytes,
+      totalSizeMb: toMb(totalSizeBytes),
+      latestKey: latestObj ? latestObj.key : null,
+      latestSizeBytes: latestObj ? Number(latestObj.size) || 0 : null,
+      latestSizeMb: latestObj ? toMb(Number(latestObj.size) || 0) : null,
+      newestVersion,
+      hasLatestObject: sorted.some((o) => o.key === latestKeyExpected),
+      metadata: meta
+        ? {
+            backupStatus: meta.backupStatus ?? null,
+            backupVersion: meta.backupVersion ?? 0,
+            sessionRevoked: Boolean(meta.sessionRevoked),
+            revokedReason: meta.revokedReason ?? null,
+            lastBackupAt: meta.lastBackupAt ?? null,
+            lastRestoreAt: meta.lastRestoreAt ?? null,
+            lastError: meta.lastError ?? null,
+            latestObjectKey: meta.latestObjectKey ?? null,
+          }
+        : null,
+      objects: sorted.slice(0, 15).map((item) => ({
+        key: assertKeyOwnedByUid(item.key, safeTarget),
+        size: Number(item.size) || 0,
+        sizeMb: toMb(Number(item.size) || 0),
+        lastModified: item.lastModified ? new Date(item.lastModified).toISOString() : null,
+      })),
+    };
   }
 
   /**

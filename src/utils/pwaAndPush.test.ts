@@ -461,14 +461,14 @@ describe('Railway production reliability safeguards', () => {
     }
   });
 
-  it('defaults MAX_CONCURRENT_WORKERS to 12 for 1 GB RAM safety and guards nixpacks install', () => {
+  it('defaults MAX_CONCURRENT_WORKERS to 200 and guards nixpacks install', () => {
     const prev = process.env.MAX_CONCURRENT_WORKERS;
     delete process.env.MAX_CONCURRENT_WORKERS;
     const manager = new MultiCustomerSessionManager({
       baseRootDir: os.tmpdir(),
     });
     try {
-      assert.equal(manager.getAdminWorkersOverview().maxConcurrentWorkers, 12);
+      assert.equal(manager.getAdminWorkersOverview().maxConcurrentWorkers, 200);
     } finally {
       if (prev === undefined) delete process.env.MAX_CONCURRENT_WORKERS;
       else process.env.MAX_CONCURRENT_WORKERS = prev;

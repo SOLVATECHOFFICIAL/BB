@@ -22,6 +22,7 @@ import { PhantomLogo } from './components/PhantomBrand';
 import { AiHelpBanner } from './components/AiHelpBanner';
 import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
+import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
 import { useAuth } from './contexts/AuthContext';
 import { useSeason } from './context/SeasonContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
@@ -1563,6 +1564,12 @@ export default function App() {
             );
             return;
           }
+          if (parsed.type === 'live_connected_count' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:live-connected', { detail: parsed.payload })
+            );
+            return;
+          }
           if (parsed.type === 'state' && parsed.payload) {
             const incoming = parsed.payload;
             setWhatsappState({
@@ -3050,6 +3057,13 @@ export default function App() {
       className="relative w-full max-w-full min-h-screen flex overflow-x-clip bg-[#0A0A0F] text-zinc-100"
     >
       <SeasonalOverlay enabled={season.enabled} config={season.activeUpdate} />
+      {isAdmin && (
+        <AdminLiveConnectedBar
+          isAdmin={isAdmin}
+          authFetch={apiFetch}
+          onClick={() => handleNavigateTab('admin')}
+        />
+      )}
       {/* Desktop Navigation Sidebar */}
       <DesktopSidebar
         activeTab={activeTab}

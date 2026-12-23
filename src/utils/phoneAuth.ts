@@ -229,6 +229,12 @@ export function mapFirebaseAuthError(error: unknown): string {
   if (code === 'auth/configuration-not-found') {
     return 'Sign-in service is temporarily unavailable. Please try again shortly.';
   }
+  if (
+    code === 'auth/internal-error' ||
+    /DB_TIMEOUT|internal-error/i.test(msg)
+  ) {
+    return 'Sign-in server timed out briefly. Please wait a few seconds and tap Sign In again.';
+  }
   if (msg.includes('Missing or insufficient permissions')) {
     return 'You do not have permission to access this resource.';
   }
