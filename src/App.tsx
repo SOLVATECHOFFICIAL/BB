@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Clock3, Gift, Radio, X } from 'lucide-react';
+import { AlertTriangle, Clock3, Gift, Loader2, Radio, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
 import { BottomTabBar } from './components/BottomTabBar';
@@ -43,6 +43,7 @@ import {
   type SubscriptionStatus,
 } from './utils/subscription';
 import { type AutoReactMode } from './utils/autoReact';
+import { type CustomerQueueStatus } from './utils/connectingQueue';
 import {
   DEFAULT_CHANNEL_AUTO_REACT_CONFIG,
   type ChannelAutoReactConfig,
@@ -477,6 +478,7 @@ export default function App() {
   const [browserVaultRecord, setBrowserVaultRecord] =
     useState<BrowserSessionVaultRecord | null>(null);
   const [restoringSessionBackup, setRestoringSessionBackup] = useState(false);
+  const [customerQueueStatus, setCustomerQueueStatus] = useState<CustomerQueueStatus | null>(null);
   const [autoReconnectPaused, setAutoReconnectPaused] = useState(false);
   const [autoReconnectTick, setAutoReconnectTick] = useState(0);
   const vaultExportInFlightRef = useRef(false);
@@ -1212,7 +1214,13 @@ export default function App() {
       autoReconnectPaused ||
       whatsappState.status === 'connecting' ||
       whatsappState.status === 'qr' ||
-      whatsappState.status === 'pairing'
+      whatsappState.status === 'pairing' ||
+      Boolean(
+        customerQueueStatus?.queueActive &&
+          (customerQueueStatus.status === 'waiting' ||
+            customerQueueStatus.status === 'connecting' ||
+            customerQueueStatus.status === 'paused')
+      )
     ) {
       return;
     }
@@ -1310,9 +1318,16 @@ export default function App() {
       lastAutoReconnectAtRef.current = now;
       void (async () => {
         try {
-          const res = await timedFetch('/api/whatsapp/reconnect', { method: 'POST' }, 18_000);
+          const res = await timedFetch('/api/whatsapp/reconnect', { method: 'POST' }, 62_000);
           if (res.ok) {
-            const next = (await res.json()) as WhatsAppStateSnapshot;
+            const next = (await res.json()) as WhatsAppStateSnapshot & {
+              queued?: boolean;
+              queueStatus?: CustomerQueueStatus;
+            };
+            if (next.queued && next.queueStatus) {
+              setCustomerQueueStatus(next.queueStatus);
+              return;
+            }
             autoReconnectAttemptsRef.current = 0;
             setAutoReconnectPaused(false);
             setWhatsappState(next);
@@ -1360,7 +1375,51 @@ export default function App() {
     whatsappState.status,
     whatsappState.hasSavedSession,
     whatsappState.hasEverConnected,
+    customerQueueStatus?.queueActive,
+    customerQueueStatus?.status,
     browserVaultRecord,
+    apiFetch,
+  ]);
+
+  // Poll lightweight server queue position only while bot is disconnected
+  useEffect(() => {
+    if (
+      !isVerifiedSession ||
+      !serverOnline ||
+      whatsappState.socketLive ||
+      whatsappState.status === 'connected' ||
+      isConfirmedPhoneUnlink
+    ) {
+      setCustomerQueueStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await apiFetch('/api/whatsapp/queue-status', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as CustomerQueueStatus;
+        if (!cancelled) {
+          setCustomerQueueStatus(json);
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    isVerifiedSession,
+    serverOnline,
+    whatsappState.socketLive,
+    whatsappState.status,
+    isConfirmedPhoneUnlink,
     apiFetch,
   ]);
 
@@ -1755,9 +1814,17 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ manual: true }),
         },
-        20_000
+        65_000
       );
       const data = await res.json().catch(() => ({}));
+      if (data && data.queued && data.queueStatus) {
+        setServerOnline(true);
+        setCustomerQueueStatus(data.queueStatus as CustomerQueueStatus);
+        if (data.status) {
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+        return;
+      }
       if (!res.ok) {
         // One fallback attempt via browser vault if reconnect reported missing session
         if (browserVaultRecord?.bundle && user?.uid && browserVaultRecord.uid === user.uid) {
@@ -3281,6 +3348,45 @@ export default function App() {
               )}
             </div>
           )}
+
+          {serverOnline &&
+            !whatsappState.socketLive &&
+            activeTab !== 'admin' &&
+            customerQueueStatus?.queueActive &&
+            (customerQueueStatus.status === 'waiting' ||
+              customerQueueStatus.status === 'connecting' ||
+              customerQueueStatus.status === 'paused') && (
+              <div
+                role="status"
+                data-testid="global-reconnect-queue-banner"
+                className="mb-4 rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/30 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-[#DDD6FE] min-w-0">
+                  <Loader2 className="w-4 h-4 text-[#A78BFA] animate-spin shrink-0" aria-hidden="true" />
+                  <span>
+                    {customerQueueStatus.status === 'connecting'
+                      ? 'Connecting your bot now… please wait a moment.'
+                      : customerQueueStatus.status === 'paused'
+                        ? customerQueueStatus.lastError
+                          ? `Waiting to retry your bot: ${customerQueueStatus.lastError}`
+                          : 'Waiting briefly before retrying your bot automatically.'
+                        : customerQueueStatus.priority
+                          ? `You're prioritized (#${customerQueueStatus.position ?? 1} in line) — connecting your bot next.`
+                          : `Server just restarted — we're reconnecting bots automatically. You're #${customerQueueStatus.position ?? '?'} in line.`}
+                  </span>
+                </div>
+                {customerQueueStatus.status !== 'connecting' && !customerQueueStatus.priority && (
+                  <button
+                    type="button"
+                    disabled={whatsappBusy}
+                    onClick={() => void handleReconnectWhatsApp()}
+                    className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-60 text-xs font-semibold text-white transition-colors shrink-0 cursor-pointer"
+                  >
+                    Reconnect now
+                  </button>
+                )}
+              </div>
+            )}
 
           <fieldset
             disabled={effectivelySuspended && activeTab !== 'admin'}

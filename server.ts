@@ -136,7 +136,10 @@ import {
   MultiCustomerSessionManager,
   WorkerManagerError,
 } from './server/sessionManager.ts';
-import { ConnectingQueueService } from './server/connectingQueueService.ts';
+import {
+  ConnectingQueueService,
+  resolveConnectingQueueConcurrency,
+} from './server/connectingQueueService.ts';
 import {
   SessionStorageHttpError,
   getSessionBackupService,
@@ -2262,6 +2265,11 @@ async function bootstrap() {
     }
   });
 
+  app.get('/api/whatsapp/queue-status', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(connectingQueue.getUserStatus(req.authUser!.uid));
+  });
+
   app.post('/api/whatsapp/connect/qr', async (req, res) => {
     if (!checkPairingRateLimit(req.authUser!.uid)) {
       res.status(429).json({
@@ -2378,16 +2386,96 @@ async function bootstrap() {
 
   app.post('/api/whatsapp/reconnect', async (req, res) => {
     try {
+      const uid = req.authUser!.uid;
       const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
       if (!access.allowed) {
-        await sessionManager.disconnectCustomerNonDestructive(req.authUser!.uid).catch(() => undefined);
+        await sessionManager.disconnectCustomerNonDestructive(uid).catch(() => undefined);
         res.status(access.status).json({ error: access.error, code: access.code });
         return;
       }
-      if (req.body && req.body.manual === true) {
-        sessionManager.markManualReconnectRequested(req.authUser!.uid);
+      const isManual = Boolean(req.body && req.body.manual === true);
+      if (isManual) {
+        sessionManager.markManualReconnectRequested(uid);
       }
-      const state = await sessionManager.reconnectWithR2Restore(req.authUser!.uid);
+
+      // When the post-deploy connecting queue is actively running, coordinate cleanly:
+      // - Never tear down an already in-progress handshake for this user.
+      // - Active manual clicks jump straight to the front of the queue (priority bump).
+      // - Silent browser auto-reconnects yield to the server queue instead of hammering it.
+      if (connectingQueue.isRunning()) {
+        const existingWorker = sessionManager.getExistingWorker(uid);
+        const existingSnap = existingWorker?.getSnapshot() ?? null;
+        if (existingSnap && (existingSnap.socketLive || existingSnap.status === 'connected')) {
+          res.json(existingSnap);
+          return;
+        }
+        if (isManual) {
+          const bump = connectingQueue.prioritizeUser(uid);
+          if (bump.action === 'already_connected' && existingSnap) {
+            res.json(existingSnap);
+            return;
+          }
+          if (bump.action === 'already_connecting') {
+            res.json({
+              ...(existingSnap ?? {
+                status: 'connecting',
+                socketLive: false,
+                hasSavedSession: true,
+                removedFromPhone: false,
+                qrDataUrl: null,
+                pairingCode: null,
+                groups: [],
+                mediaItems: [],
+              }),
+              queued: true,
+              queueStatus: connectingQueue.getUserStatus(uid),
+            });
+            return;
+          }
+          if (bump.action === 'prioritized') {
+            res.status(202).json({
+              ...(existingSnap ?? {
+                status: 'connecting',
+                socketLive: false,
+                hasSavedSession: true,
+                removedFromPhone: false,
+                qrDataUrl: null,
+                pairingCode: null,
+                groups: [],
+                mediaItems: [],
+              }),
+              queued: true,
+              prioritized: true,
+              queueStatus: bump.queueStatus,
+            });
+            return;
+          }
+        } else {
+          const qStatus = connectingQueue.getUserStatus(uid);
+          if (
+            qStatus.queueActive &&
+            (qStatus.status === 'waiting' || qStatus.status === 'connecting')
+          ) {
+            res.status(202).json({
+              ...(existingSnap ?? {
+                status: qStatus.status === 'connecting' ? 'connecting' : 'disconnected',
+                socketLive: false,
+                hasSavedSession: true,
+                removedFromPhone: false,
+                qrDataUrl: null,
+                pairingCode: null,
+                groups: [],
+                mediaItems: [],
+              }),
+              queued: true,
+              queueStatus: qStatus,
+            });
+            return;
+          }
+        }
+      }
+
+      const state = await sessionManager.reconnectWithR2Restore(uid);
       res.json(state);
     } catch (err) {
       sendKnownError(res, err, 'Failed to reconnect WhatsApp session.', 'RECONNECT_FAILED');
@@ -3812,14 +3900,25 @@ async function bootstrap() {
   canAutoReconnectUidRef = canAutoReconnectUid;
 
   const connectingQueue = new ConnectingQueueService({
+    concurrency: resolveConnectingQueueConcurrency(process.env.CONNECTING_QUEUE_CONCURRENCY),
+    staggerMs: 2500,
+    maxAttemptsPerPass: 3,
+    betweenUsersMs: 800,
+    betweenRetriesMs: 3000,
     loadCandidates: async () => {
-      const [customers, metaList] = await Promise.all([
+      const currentProvider = sessionBackups.getProviderKind();
+      const [customers, metaList, storageScan] = await Promise.all([
         getCompanyCustomers(false).catch(() => [] as CompanyCustomerRecord[]),
         sessionBackups.listAllSessionMetadata().catch(() => []),
+        typeof sessionBackups.listBackupUidsFromStorageWithStatus === 'function'
+          ? sessionBackups.listBackupUidsFromStorageWithStatus(10_000).catch(() => ({ uids: [] as string[], ok: false }))
+          : Promise.resolve({ uids: [] as string[], ok: false }),
       ]);
       const workersOverview = sessionManager.getAdminWorkersOverview();
       const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
       const metaByUid = new Map(metaList.map((m) => [m.uid, m]));
+      const storageUidSet = new Set(storageScan.uids || []);
+
       return customers.map((c) => {
         const w = workerByUid.get(c.uid);
         const meta = metaByUid.get(c.uid);
@@ -3827,6 +3926,25 @@ async function bootstrap() {
         const metaHasBackup = Boolean(
           meta && ((meta.backupVersion ?? 0) > 0 || meta.latestObjectKey || meta.objectKey)
         );
+        const storageHasBackup = storageUidSet.has(c.uid);
+        const providerMismatch =
+          metaHasBackup &&
+          meta?.provider &&
+          currentProvider &&
+          meta.provider !== currentProvider &&
+          !storageHasBackup
+            ? `Saved backup (v${meta.backupVersion}) is on ${meta.provider.toUpperCase()}, not ${currentProvider.toUpperCase()}. Pair once to migrate it.`
+            : null;
+
+        const lastActiveCandidates = [
+          w?.lastMessageProcessedAt ? Date.parse(w.lastMessageProcessedAt) : NaN,
+          w?.lastActiveAt ? Date.parse(w.lastActiveAt) : NaN,
+          meta?.lastBackupAt ? Date.parse(meta.lastBackupAt) : NaN,
+          meta?.updatedAt ? Date.parse(meta.updatedAt) : NaN,
+        ].filter((n) => Number.isFinite(n));
+        const lastActiveAtMs =
+          lastActiveCandidates.length > 0 ? Math.max(...lastActiveCandidates) : null;
+
         return {
           uid: c.uid,
           fullName: c.fullName,
@@ -3838,14 +3956,19 @@ async function bootstrap() {
           isLifetime: c.isLifetime,
           expiresAt: c.expiresAt,
           trialExpiresAt: c.trialExpiresAt,
-          hasSavedSession: Boolean(c.hasSavedSession || w?.hasSavedSession || metaHasBackup),
+          hasSavedSession: Boolean(
+            c.hasSavedSession || w?.hasSavedSession || metaHasBackup || storageHasBackup
+          ),
           sessionRevoked: Boolean(c.sessionRevoked || metaRevoked),
           isAlreadyConnected: Boolean(w?.socketLive || w?.status === 'connected'),
+          providerMismatch,
+          lastActiveAtMs,
         };
       });
     },
     reconnectOne: async (uid: string) => {
       const existingBefore = sessionManager.getExistingWorker(uid);
+      let alreadyConnecting = false;
       if (existingBefore) {
         const snapBefore = existingBefore.getSnapshot();
         if (snapBefore.socketLive || snapBefore.status === 'connected') {
@@ -3854,23 +3977,47 @@ async function bootstrap() {
         if (snapBefore.removedFromPhone && snapBefore.failureCategory === 'auth_revoked') {
           return {
             status: 'logged_out',
-            reason: snapBefore.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
+            reason:
+              snapBefore.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
+          };
+        }
+        if (snapBefore.status === 'connecting' && snapBefore.hasSavedSession && !snapBefore.removedFromPhone) {
+          alreadyConnecting = true;
+        }
+      }
+
+      if (!alreadyConnecting) {
+        try {
+          await sessionManager.reconnectWithR2Restore(uid);
+        } catch (err) {
+          if (err instanceof WorkerManagerError) {
+            if (err.code === 'SESSION_REVOKED') {
+              return { status: 'logged_out', reason: err.message };
+            }
+            const permanentInPass =
+              err.code === 'PROVIDER_MISMATCH' ||
+              err.code === 'MISSING_ENCRYPTION_KEY' ||
+              err.code === 'STORAGE_NOT_CONFIGURED' ||
+              err.code === 'DECRYPTION_FAILED' ||
+              err.code === 'CORRUPTED_BACKUP' ||
+              err.code === 'INVALID_SESSION_BUNDLE';
+            return {
+              status: 'retry',
+              reason: err.code ? `${err.code}: ${err.message}` : err.message,
+              skipRetriesInPass: permanentInPass,
+            };
+          }
+          return {
+            status: 'retry',
+            reason: err instanceof Error ? err.message : 'Reconnect failed',
           };
         }
       }
-      try {
-        await sessionManager.reconnectWithR2Restore(uid);
-      } catch (err) {
-        if (err instanceof WorkerManagerError && err.code === 'SESSION_REVOKED') {
-          return { status: 'logged_out', reason: err.message };
-        }
-        return {
-          status: 'retry',
-          reason: err instanceof Error ? err.message : 'Reconnect failed',
-        };
-      }
-      // Wait up to 18s (polling every 1.5s) to confirm real socket connection before advancing to next user
-      for (let i = 0; i < 12; i += 1) {
+
+      // Wait up to 60s (40 × 1.5s) matching Baileys' connectTimeoutMs: 60000
+      // NEVER tear down an active connecting handshake mid-flight!
+      let nonConnectingStreak = 0;
+      for (let i = 0; i < 40; i += 1) {
         if (shuttingDown) return { status: 'retry', reason: 'Server restarting' };
         const worker = sessionManager.getExistingWorker(uid);
         if (worker) {
@@ -3881,13 +4028,35 @@ async function bootstrap() {
           if (snap.removedFromPhone && snap.failureCategory === 'auth_revoked') {
             return {
               status: 'logged_out',
-              reason: snap.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
+              reason:
+                snap.disconnectReason || 'Your WhatsApp session was logged out on your phone.',
             };
+          }
+          if (snap.status === 'connecting') {
+            nonConnectingStreak = 0;
+          } else if (snap.status === 'disconnected' || snap.status === 'error') {
+            nonConnectingStreak += 1;
+            // Allow 2 polls (~3s) in case Baileys is performing a quick 515 stream restart
+            if (nonConnectingStreak >= 2 && i >= 2) {
+              const realReason =
+                (snap.lastError && snap.lastError.trim()) ||
+                (snap.disconnectReason && snap.disconnectReason.trim()) ||
+                `Socket ${snap.status} (${snap.failureCategory || 'unknown'})`;
+              return { status: 'retry', reason: realReason };
+            }
           }
         }
         await new Promise((r) => setTimeout(r, 1500));
       }
-      return { status: 'retry', reason: 'Timed out waiting for WhatsApp connection' };
+
+      const finalSnap = sessionManager.getExistingWorker(uid)?.getSnapshot();
+      const finalReason =
+        (finalSnap?.lastError && finalSnap.lastError.trim()) ||
+        (finalSnap?.disconnectReason && finalSnap.disconnectReason.trim()) ||
+        (finalSnap?.status === 'connecting'
+          ? 'Handshake still pending after 60s (WhatsApp slow to respond)'
+          : `Timed out after 60s (status: ${finalSnap?.status ?? 'unknown'})`);
+      return { status: 'retry', reason: finalReason };
     },
     notifyLoggedOut: async (uid: string, reason: string) => {
       await createNotification({

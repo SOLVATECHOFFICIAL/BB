@@ -27,6 +27,12 @@ export interface ConnectingQueueUser {
   updatedAt: string;
   connectedAt: string | null;
   notifiedLoggedOut: boolean;
+  /** True when user actively tapped "Reconnect now" on the website and jumped to the front. */
+  priority?: boolean;
+  /** Timestamp used to order priority users ahead of standard queue entries. */
+  priorityRequestedAt?: string | null;
+  /** Populated when saved backup metadata points to a different storage provider. */
+  providerMismatch?: string | null;
 }
 
 export interface ConnectingQueueCounts {
@@ -45,6 +51,7 @@ export interface ConnectingQueueSnapshot {
   phase: ConnectingQueuePhase;
   passNumber: number;
   maxAttemptsPerPass: number;
+  concurrency: number;
   startedAt: string;
   updatedAt: string;
   finishedAt: string | null;
@@ -52,8 +59,24 @@ export interface ConnectingQueueSnapshot {
   totalUsers: number;
   processedCount: number;
   currentUid: string | null;
+  activeUids: string[];
   counts: ConnectingQueueCounts;
   users: ConnectingQueueUser[];
+}
+
+export interface CustomerQueueStatus {
+  queueActive: boolean;
+  phase: ConnectingQueuePhase;
+  status: ConnectingEntryStatus | null;
+  /** 1-based position among users currently waiting to connect, or null if not waiting. */
+  position: number | null;
+  waitingTotal: number;
+  concurrency: number;
+  attemptsInPass: number;
+  maxAttemptsPerPass: number;
+  priority: boolean;
+  lastError: string | null;
+  nextPassAt: string | null;
 }
 
 export interface ConnectingCandidateInput {
@@ -70,6 +93,10 @@ export interface ConnectingCandidateInput {
   hasSavedSession?: boolean;
   sessionRevoked?: boolean;
   isAlreadyConnected?: boolean;
+  /** Non-empty description when backup lives on a different storage provider. */
+  providerMismatch?: string | null;
+  /** Optional hint to reconnect active users / group owners ahead of idle accounts. */
+  lastActiveAtMs?: number | null;
 }
 
 export function isCandidateLicenseActive(

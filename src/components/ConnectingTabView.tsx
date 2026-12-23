@@ -167,9 +167,18 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
     }
   };
 
-  const currentUser = useMemo(() => {
-    if (!data?.currentUid) return null;
-    return data.users.find((u) => u.uid === data.currentUid) ?? null;
+  const activeUsers = useMemo(() => {
+    if (!data) return [];
+    const activeIds =
+      Array.isArray(data.activeUids) && data.activeUids.length > 0
+        ? new Set(data.activeUids)
+        : data.currentUid
+          ? new Set([data.currentUid])
+          : null;
+    if (activeIds) {
+      return data.users.filter((u) => activeIds.has(u.uid) || u.status === 'connecting');
+    }
+    return data.users.filter((u) => u.status === 'connecting');
   }, [data]);
 
   const filteredUsers = useMemo(() => {
@@ -196,11 +205,12 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
   const processed = data?.processedCount ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : 0;
 
+  const concurrency = data?.concurrency ?? 3;
   const phaseLabel =
     data?.phase === 'eliminating'
       ? 'Checking licenses & eliminating inactive accounts…'
       : data?.phase === 'connecting'
-      ? `Connecting one by one · Pass ${data.passNumber}`
+      ? `Connecting up to ${concurrency} at a time · Pass ${data.passNumber}`
       : data?.phase === 'cooling_down'
       ? `Waiting briefly before retry Pass ${data.passNumber + 1}`
       : data?.phase === 'completed'
@@ -233,7 +243,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                 <Clock className="w-4 h-4 text-zinc-400 shrink-0" />
               )}
               <h3 className="text-[16px] font-semibold text-zinc-100">
-                Sequential Reconnect Queue
+                Reconnect Queue
               </h3>
             </div>
             <p className="text-[12.5px] text-zinc-400 mt-1">{phaseLabel}</p>
@@ -278,28 +288,37 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
             />
           </div>
           <p className="text-[11.5px] text-zinc-500">
-            Runs strictly one user at a time in the background — even if this page is closed or your phone is off. Progress is saved in MongoDB.
+            Connects up to {concurrency} users at a time with gentle staggered starts — even if this page is closed or your phone is off. Progress is saved in MongoDB.
           </p>
         </div>
 
-        {currentUser && (
-          <div className="rounded-xl border border-[#8B5CF6]/35 bg-[#8B5CF6]/10 px-4 py-3 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-[11px] uppercase tracking-[0.08em] text-[#C4B5FD] font-semibold">
-                Connecting Now
-              </p>
-              <p className="text-[14px] font-semibold text-white truncate mt-0.5">
-                {currentUser.name}
-                {currentUser.phone ? (
-                  <span className="text-zinc-300 font-mono font-normal text-[12px] ml-2">
-                    {currentUser.phone}
+        {activeUsers.length > 0 && (
+          <div className="rounded-xl border border-[#8B5CF6]/35 bg-[#8B5CF6]/10 px-4 py-3 space-y-2">
+            <p className="text-[11px] uppercase tracking-[0.08em] text-[#C4B5FD] font-semibold">
+              Connecting Now ({activeUsers.length})
+            </p>
+            <div className="space-y-1.5">
+              {activeUsers.map((u) => (
+                <div key={u.uid} className="flex items-center justify-between gap-3">
+                  <p className="text-[13.5px] font-semibold text-white truncate min-w-0">
+                    {u.name}
+                    {u.phone ? (
+                      <span className="text-zinc-300 font-mono font-normal text-[12px] ml-2">
+                        {u.phone}
+                      </span>
+                    ) : null}
+                    {u.priority ? (
+                      <span className="ml-2 text-[10.5px] uppercase tracking-wider text-emerald-300 font-semibold">
+                        Priority
+                      </span>
+                    ) : null}
+                  </p>
+                  <span className="text-[12px] font-mono text-[#C4B5FD] shrink-0">
+                    Try {u.attemptsInPass}/{data?.maxAttemptsPerPass ?? 3}
                   </span>
-                ) : null}
-              </p>
+                </div>
+              ))}
             </div>
-            <span className="text-[12px] font-mono text-[#C4B5FD] shrink-0">
-              Try {currentUser.attemptsInPass}/{data?.maxAttemptsPerPass ?? 5}
-            </span>
           </div>
         )}
 
@@ -427,13 +446,21 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                   <div className="min-w-0">
                     <p className="text-[13.5px] font-medium text-zinc-100 truncate">
                       {user.name}
+                      {user.priority && (user.status === 'waiting' || user.status === 'connecting') ? (
+                        <span className="ml-2 text-[10.5px] uppercase tracking-wider text-emerald-300 font-semibold">
+                          Priority
+                        </span>
+                      ) : null}
                     </p>
                     <p className="text-[11.5px] text-zinc-400 truncate font-mono">
                       {user.phone || user.email || user.uid}
                     </p>
                     {user.lastError &&
-                      (user.status === 'paused' || user.status === 'logged_out') && (
-                        <p className="text-[11px] text-amber-300/85 mt-0.5 truncate">
+                      (user.status === 'paused' ||
+                        user.status === 'logged_out' ||
+                        user.status === 'waiting' ||
+                        user.status === 'connecting') && (
+                        <p className="text-[11px] text-amber-300/90 mt-0.5 break-words leading-snug">
                           {user.lastError}
                         </p>
                       )}

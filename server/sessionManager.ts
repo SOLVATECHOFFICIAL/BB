@@ -25,6 +25,8 @@ export interface WorkerFactoryParams {
   uid: string;
   baseDir: string;
   authDir: string;
+  /** When true, worker loads saved state without immediately opening a socket. */
+  skipAutoStartSocket?: boolean;
 }
 
 export interface ManagedWorkerHandle {
@@ -195,8 +197,13 @@ export class MultiCustomerSessionManager {
     this.sessionBackups = options.sessionBackups ?? null;
     this.workerFactory =
       options.workerFactory ??
-      (({ uid, baseDir }) =>
-        new BaileysManager({ ownerUid: uid, baseDir, autoInit: true }) as unknown as ManagedWorkerHandle);
+      (({ uid, baseDir, skipAutoStartSocket }) =>
+        new BaileysManager({
+          ownerUid: uid,
+          baseDir,
+          autoInit: true,
+          autoStartSocket: !skipAutoStartSocket,
+        }) as unknown as ManagedWorkerHandle);
 
     const enableLeaseRenewal =
       Boolean(options.leaseRenewIntervalMs) || process.env.ENABLE_DISTRIBUTED_LEASES === 'true';
@@ -508,7 +515,7 @@ export class MultiCustomerSessionManager {
 
   public async getOrCreateWorker(
     uid: string,
-    options?: { skipCloudRestore?: boolean }
+    options?: { skipCloudRestore?: boolean; skipAutoStartSocket?: boolean }
   ): Promise<ManagedWorkerHandle> {
     if (this.shuttingDown) {
       throw new WorkerManagerError(503, 'SERVER_SHUTTING_DOWN', 'Server is shutting down. Try again shortly.');
@@ -576,7 +583,12 @@ export class MultiCustomerSessionManager {
           this.lastSpawnRestoreByUid.set(safeUid, restoreOutcome);
         }
 
-        const worker = this.workerFactory({ uid: safeUid, baseDir, authDir });
+        const worker = this.workerFactory({
+          uid: safeUid,
+          baseDir,
+          authDir,
+          ...(options?.skipAutoStartSocket ? { skipAutoStartSocket: true } : {}),
+        });
 
         if (restoreOutcome.outcome === 'revoked') {
           worker.markRevokedFromMetadata?.(restoreOutcome.reason);
@@ -1072,7 +1084,17 @@ export class MultiCustomerSessionManager {
     }
 
     const wasWorkerAlreadyLoaded = this.workers.has(safeUid);
-    const worker = await this.getOrCreateWorker(safeUid);
+    if (wasWorkerAlreadyLoaded) {
+      const existingEntry = this.workers.get(safeUid);
+      const existingSnap = existingEntry?.worker.getSnapshot();
+      if (existingSnap && (existingSnap.socketLive || existingSnap.status === 'connected')) {
+        return existingSnap;
+      }
+      if (existingSnap && existingSnap.status === 'connecting' && existingSnap.hasSavedSession && !existingSnap.removedFromPhone) {
+        return existingSnap;
+      }
+    }
+    const worker = await this.getOrCreateWorker(safeUid, { skipAutoStartSocket: true });
     const spawnRestore = !wasWorkerAlreadyLoaded ? this.lastSpawnRestoreByUid.get(safeUid) : undefined;
     this.lastSpawnRestoreByUid.delete(safeUid);
     const authDir = worker.getAuthDir();
@@ -1242,7 +1264,7 @@ export class MultiCustomerSessionManager {
         ) {
           throw new WorkerManagerError(
             503,
-            'NO_BACKUP_FOUND',
+            'PROVIDER_MISMATCH',
             `Your old backup (v${meta.backupVersion}) is on ${meta.provider.toUpperCase()}, not ${currentProvider.toUpperCase()}. Pair once to save your session permanently in ${currentProvider.toUpperCase()}.`
           );
         }

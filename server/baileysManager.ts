@@ -563,6 +563,8 @@ export interface BaileysManagerOptions {
   ownerUid?: string;
   baseDir?: string;
   autoInit?: boolean;
+  /** When false, loads saved config/profile/store without auto-opening a socket on construct. */
+  autoStartSocket?: boolean;
 }
 
 interface BaileysPaths {
@@ -1132,9 +1134,12 @@ export class BaileysManager {
   private msgIdIndex = new Map<string, string>();
   private voVault = new Map<string, WAMessage>();
 
+  private readonly autoStartSocket: boolean;
+
   constructor(options: BaileysManagerOptions = {}) {
     this.ownerUid = options.ownerUid || 'default';
     this.paths = createBaileysPaths(options.baseDir);
+    this.autoStartSocket = options.autoStartSocket !== false;
     if (options.autoInit !== false) {
       void this.initExistingSession();
       this.startStatusScheduler();
@@ -2624,9 +2629,10 @@ export class BaileysManager {
         }
         this.emitState();
         if (parsed.registered) {
-          // Avoid tearing down a socket that reconnectWithR2Restore() / forceReconnectWithAuthOnDisk()
-          // already started while async startup file loads were running.
+          // Avoid double-starting when caller (e.g. reconnectWithR2Restore) opens the socket itself,
+          // and never tear down an already in-progress or connected socket.
           if (
+            !this.autoStartSocket ||
             this.disposed ||
             this.manualDisconnect ||
             this.removedFromPhone ||
@@ -3725,6 +3731,17 @@ export class BaileysManager {
       throw new Error(this.lastError);
     }
 
+    if (
+      this.sock &&
+      this.status === 'connecting' &&
+      !this.manualDisconnect &&
+      !this.removedFromPhone &&
+      this.connectingSinceMs > 0 &&
+      Date.now() - this.connectingSinceMs < 65_000
+    ) {
+      return this.getSnapshot();
+    }
+
     this.manualDisconnect = false;
     this.removedFromPhone = false;
     this.pendingPairingPhone = null;
@@ -3738,6 +3755,16 @@ export class BaileysManager {
     const exists = await fileExists(credsPath);
     if (!exists) {
       throw new Error('WhatsApp session keys are not present on disk.');
+    }
+    if (
+      this.sock &&
+      this.status === 'connecting' &&
+      !this.manualDisconnect &&
+      !this.removedFromPhone &&
+      this.connectingSinceMs > 0 &&
+      Date.now() - this.connectingSinceMs < 65_000
+    ) {
+      return this.getSnapshot();
     }
     this.hasSavedSession = true;
     this.hasEverConnected = true;
@@ -4061,6 +4088,7 @@ export class BaileysManager {
     preservePendingPairing?: boolean;
   }): Promise<void> {
     await this.teardownSocket(!options.preservePendingPairing);
+    this.startStatusScheduler();
     const mySeq = this.sessionSeq;
 
     this.status = 'connecting';
