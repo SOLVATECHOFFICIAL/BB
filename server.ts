@@ -76,6 +76,10 @@ import {
   type CompanyCustomerRecord,
 } from './server/companyRecoveryService.ts';
 import {
+  VALID_RECOVERY_GROUP_IDS,
+  type RecoveryGroupId,
+} from './src/utils/companyRecovery.ts';
+import {
   PaymentOrderHttpError,
   getCachedAdminCustomers,
   approvePaymentOrderByAdmin,
@@ -1571,21 +1575,38 @@ async function bootstrap() {
   });
 
   // --- Admin Company Recovery & Follow-Up Hub (MongoDB single doc / Zero Firestore!) ---
+  const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
+  const EMAIL_VERIFIED_CACHE_TTL_MS = 2 * 60_000;
   const getCompanyCustomers = async (forceRefresh = false): Promise<CompanyCustomerRecord[]> => {
     const cached = !forceRefresh ? getCachedAdminCustomers() : [];
     const baseCustomers =
       cached.length > 0 && !forceRefresh
         ? cached
         : (await getAdminPaymentOrdersAndSuspensions({ forceRefresh })).customers;
-    const verifiedMap = await getEmailVerifiedByUidMap(baseCustomers.map((c) => c.uid)).catch(
-      () => new Map<string, boolean>()
-    );
-    return baseCustomers.map((c) => ({
-      ...c,
-      emailVerified: verifiedMap.has(c.uid)
-        ? Boolean(verifiedMap.get(c.uid))
-        : c.accountStatus !== 'pending_verification',
-    }));
+    const nowMs = Date.now();
+    const uidsToLookup = forceRefresh
+      ? baseCustomers.map((c) => c.uid)
+      : baseCustomers
+          .filter((c) => {
+            const hit = emailVerifiedCache.get(c.uid);
+            return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
+          })
+          .map((c) => c.uid);
+    if (uidsToLookup.length > 0) {
+      const freshMap = await getEmailVerifiedByUidMap(uidsToLookup).catch(
+        () => new Map<string, boolean>()
+      );
+      for (const [uid, verified] of freshMap.entries()) {
+        emailVerifiedCache.set(uid, { verified, atMs: nowMs });
+      }
+    }
+    return baseCustomers.map((c) => {
+      const hit = emailVerifiedCache.get(c.uid);
+      return {
+        ...c,
+        emailVerified: hit ? hit.verified : c.accountStatus !== 'pending_verification',
+      };
+    });
   };
 
   const resolveAdminSender = (adminUid: string) => {
@@ -1656,6 +1677,11 @@ async function bootstrap() {
         typeof req.body?.customMessage === 'string' ? req.body.customMessage : undefined;
       const linkKeyOverride =
         typeof req.body?.linkKey === 'string' ? req.body.linkKey : undefined;
+      const rawGroupId =
+        typeof req.body?.expectedGroupId === 'string' ? req.body.expectedGroupId : '';
+      const expectedGroupId = VALID_RECOVERY_GROUP_IDS.has(rawGroupId as RecoveryGroupId)
+        ? (rawGroupId as RecoveryGroupId)
+        : undefined;
       const queueIfOffline = req.body?.queueIfOffline !== false;
 
       const [customers, workersOverview] = await Promise.all([
@@ -1665,6 +1691,7 @@ async function bootstrap() {
       const { sendTextMessage } = resolveAdminSender(req.authUser!.uid);
       const result = await dispatchCompanyRecoveryMessages({
         uids,
+        expectedGroupId,
         customMessage,
         linkKeyOverride,
         customers,

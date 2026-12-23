@@ -153,3 +153,56 @@ test('offline queue cancels stale reconnect message when user license expires', 
   assert.ok(expGroup?.newItems.some((i) => i.uid === uid));
   await clearCompanyPendingQueue();
 });
+
+test('missing timestamps keep incidentKey stable across minutes', () => {
+  const r1 = classifyRecoveryCandidate({
+    uid: 'u-no-ts',
+    subscriptionStatus: 'expired',
+    emailVerified: true,
+    nowMs: Date.parse('2026-12-23T12:00:00.000Z'),
+  });
+  const r2 = classifyRecoveryCandidate({
+    uid: 'u-no-ts',
+    subscriptionStatus: 'expired',
+    emailVerified: true,
+    nowMs: Date.parse('2026-12-23T12:15:00.000Z'),
+  });
+  assert.equal(r1?.incidentKey, r2?.incidentKey);
+  assert.equal(r1?.incidentKey, 'license_expired:unknown');
+});
+
+test('expectedGroupId prevents sending or moving a user classified in another group', async () => {
+  const uid = `cust-group-iso-${Date.now()}`;
+  let sentCount = 0;
+  const res = await dispatchCompanyRecoveryMessages({
+    uids: [uid],
+    expectedGroupId: 'email_unverified', // Admin thought user was Unverified
+    customers: [
+      {
+        uid,
+        fullName: 'Tolu',
+        email: 'tolu@example.com',
+        phoneNumberNormalized: '2348011112222',
+        role: 'user',
+        accountStatus: 'active',
+        emailVerified: true,
+        subscriptionStatus: 'trial_expired', // Actually Trial Ended!
+        planName: null,
+        isLifetime: false,
+        expiresAt: null,
+        trialExpiresAt: '2026-12-23T00:00:00.000Z',
+        hasSavedSession: false,
+        sessionRevoked: false,
+        createdAt: '2026-12-22T00:00:00.000Z',
+      },
+    ],
+    workers: [],
+    sendTextMessage: async () => {
+      sentCount += 1;
+    },
+  });
+  assert.equal(sentCount, 0);
+  assert.equal(res.sent, 0);
+  assert.equal(res.skipped, 1);
+});
+

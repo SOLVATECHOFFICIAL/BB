@@ -230,12 +230,12 @@ export function classifyRecoveryCandidate(
     subStatus === 'expired' ||
     (subStatus === 'active' && !input.isLifetime && Number.isFinite(paidExpiryMs) && paidExpiryMs <= nowMs);
   if (isPaidExpired) {
-    const startedIso = Number.isFinite(paidExpiryMs)
-      ? new Date(paidExpiryMs).toISOString()
-      : new Date(nowMs).toISOString();
+    const hasTs = Number.isFinite(paidExpiryMs);
+    const startedIso = hasTs ? new Date(paidExpiryMs).toISOString() : (input.createdAt || new Date(nowMs).toISOString());
+    const keyPart = hasTs ? new Date(paidExpiryMs).toISOString().slice(0, 16) : 'unknown';
     return {
       groupId: 'license_expired',
-      incidentKey: `license_expired:${startedIso.slice(0, 16)}`,
+      incidentKey: `license_expired:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: 'Paid license ended',
     };
@@ -246,12 +246,12 @@ export function classifyRecoveryCandidate(
     subStatus === 'trial_expired' ||
     (subStatus === 'trial_active' && Number.isFinite(trialExpiryMs) && trialExpiryMs <= nowMs);
   if (isTrialExpired) {
-    const startedIso = Number.isFinite(trialExpiryMs)
-      ? new Date(trialExpiryMs).toISOString()
-      : new Date(nowMs).toISOString();
+    const hasTs = Number.isFinite(trialExpiryMs);
+    const startedIso = hasTs ? new Date(trialExpiryMs).toISOString() : (input.createdAt || new Date(nowMs).toISOString());
+    const keyPart = hasTs ? new Date(trialExpiryMs).toISOString().slice(0, 16) : 'unknown';
     return {
       groupId: 'trial_expired',
-      incidentKey: `trial_expired:${startedIso.slice(0, 16)}`,
+      incidentKey: `trial_expired:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: '30-minute free trial ended',
     };
@@ -260,9 +260,10 @@ export function classifyRecoveryCandidate(
   // Priority 3: Payment pending
   if (subStatus === 'pending_payment') {
     const startedIso = input.createdAt || new Date(nowMs).toISOString();
+    const keyPart = input.createdAt ? input.createdAt.slice(0, 13) : 'unknown';
     return {
       groupId: 'payment_pending',
-      incidentKey: `payment_pending:${startedIso.slice(0, 13)}`,
+      incidentKey: `payment_pending:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: 'Subscription payment pending verification or completion',
     };
@@ -271,9 +272,10 @@ export function classifyRecoveryCandidate(
   // Priority 4: Email unverified
   if (input.emailVerified === false || accountStatus === 'pending_verification') {
     const startedIso = input.createdAt || new Date(nowMs).toISOString();
+    const keyPart = input.createdAt ? input.createdAt.slice(0, 10) : 'unknown';
     return {
       groupId: 'email_unverified',
-      incidentKey: `email_unverified:${startedIso.slice(0, 10)}`,
+      incidentKey: `email_unverified:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: 'Email address not verified yet',
     };
@@ -290,10 +292,11 @@ export function classifyRecoveryCandidate(
     input.removedFromPhone ||
     input.failureCategory === 'auth_revoked'
   ) {
-    const startedIso = input.lastConnectedAt || new Date(nowMs).toISOString();
+    const startedIso = input.lastConnectedAt || input.createdAt || new Date(nowMs).toISOString();
+    const keyPart = input.lastConnectedAt ? input.lastConnectedAt.slice(0, 13) : 'unknown';
     return {
       groupId: 'whatsapp_unlinked',
-      incidentKey: `whatsapp_unlinked:${startedIso.slice(0, 13)}`,
+      incidentKey: `whatsapp_unlinked:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: input.lastError || 'Unlinked from WhatsApp Linked Devices',
     };
@@ -307,10 +310,11 @@ export function classifyRecoveryCandidate(
     input.workerStatus === 'error' ||
     (retries >= 4 && !input.socketLive);
   if (isActiveAccess && isFailedState) {
-    const startedIso = input.lastConnectedAt || new Date(nowMs).toISOString();
+    const startedIso = input.lastConnectedAt || input.createdAt || new Date(nowMs).toISOString();
+    const keyPart = input.lastConnectedAt ? input.lastConnectedAt.slice(0, 13) : 'unknown';
     return {
       groupId: 'reconnect_failed',
-      incidentKey: `reconnect_failed:${startedIso.slice(0, 13)}`,
+      incidentKey: `reconnect_failed:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail:
         input.lastError ||
@@ -323,9 +327,10 @@ export function classifyRecoveryCandidate(
   // Priority 7: Active license, never paired / no session
   if (isActiveAccess && !input.hasSavedSession && !input.workerStatus) {
     const startedIso = input.createdAt || new Date(nowMs).toISOString();
+    const keyPart = input.createdAt ? input.createdAt.slice(0, 10) : 'unknown';
     return {
       groupId: 'active_not_connected',
-      incidentKey: `active_not_connected:${startedIso.slice(0, 10)}`,
+      incidentKey: `active_not_connected:${keyPart}`,
       incidentStartedAt: startedIso,
       reasonDetail: 'Active license — WhatsApp not linked yet',
     };
@@ -336,10 +341,11 @@ export function classifyRecoveryCandidate(
     const lastSeenMs = parseMs(input.lastConnectedAt);
     const offlineLongEnough = !Number.isFinite(lastSeenMs) || nowMs - lastSeenMs >= 10 * 60_000;
     if (offlineLongEnough) {
-      const startedIso = input.lastConnectedAt || new Date(nowMs).toISOString();
+      const startedIso = input.lastConnectedAt || input.createdAt || new Date(nowMs).toISOString();
+      const keyPart = input.lastConnectedAt ? input.lastConnectedAt.slice(0, 13) : 'unknown';
       return {
         groupId: 'phone_offline',
-        incidentKey: `phone_offline:${startedIso.slice(0, 13)}`,
+        incidentKey: `phone_offline:${keyPart}`,
         incidentStartedAt: startedIso,
         reasonDetail: input.lastError || 'Waiting for phone or WhatsApp signal',
       };

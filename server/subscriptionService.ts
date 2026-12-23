@@ -642,13 +642,21 @@ async function expireSubscriptionIfNeeded(
   return sub;
 }
 
-export type ExpiryWarningWindow = '24h' | '1h' | '5m';
+export type ExpiryWarningWindow = '24h' | '12h' | '30m' | '5m';
 
 export const EXPIRY_WARNING_WINDOWS: ReadonlyArray<{
   key: ExpiryWarningWindow;
   thresholdMs: number;
-  notificationType: 'licence_expiring_5m' | 'licence_expiring_1h' | 'licence_expiring_24h';
-  fieldName: 'notified5mForExpiry' | 'notified1hForExpiry' | 'notified24hForExpiry';
+  notificationType:
+    | 'licence_expiring_5m'
+    | 'licence_expiring_30m'
+    | 'licence_expiring_12h'
+    | 'licence_expiring_24h';
+  fieldName:
+    | 'notified5mForExpiry'
+    | 'notified30mForExpiry'
+    | 'notified12hForExpiry'
+    | 'notified24hForExpiry';
   label: string;
 }> = [
   {
@@ -659,23 +667,30 @@ export const EXPIRY_WARNING_WINDOWS: ReadonlyArray<{
     label: '5 minutes',
   },
   {
-    key: '1h',
-    thresholdMs: 60 * 60 * 1000,
-    notificationType: 'licence_expiring_1h',
-    fieldName: 'notified1hForExpiry',
-    label: '1 hour',
+    key: '30m',
+    thresholdMs: 30 * 60 * 1000,
+    notificationType: 'licence_expiring_30m',
+    fieldName: 'notified30mForExpiry',
+    label: '30 minutes',
+  },
+  {
+    key: '12h',
+    thresholdMs: 12 * 60 * 60 * 1000,
+    notificationType: 'licence_expiring_12h',
+    fieldName: 'notified12hForExpiry',
+    label: '12 hours',
   },
   {
     key: '24h',
     thresholdMs: 24 * 60 * 60 * 1000,
     notificationType: 'licence_expiring_24h',
     fieldName: 'notified24hForExpiry',
-    label: '24 hours',
+    label: '1 day',
   },
 ];
 
 /**
- * Selects the tightest expiry warning window (5m, 1h, or 24h) for remaining time.
+ * Selects the tightest expiry warning window (5m, 30m, 12h, or 24h) for remaining time.
  * For 30-minute free trials, only the 5-minute warning is emitted to avoid noisy alerts at signup.
  */
 export function selectExpiryWarningWindow(
@@ -2620,7 +2635,7 @@ export async function runCachedSubscriptionExpirySweep(
       expiredCount += 1;
       continue;
     }
-    // Tighten 5m / 1h / 24h warning accuracy from the 30s in-memory sweep (zero extra Firestore reads!)
+    // Automatic 1 day / 12h / 30m / 5m expiry warnings from the 30s in-memory sweep (zero extra Firestore reads)
     const windowDef = selectExpiryWarningWindow(remainingMs, false);
     if (windowDef) {
       const dedupeKey = `${uid}:${windowDef.key}:${Math.floor(entry.expiresAtMs / 60_000)}`;

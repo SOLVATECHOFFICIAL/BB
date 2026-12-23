@@ -643,6 +643,7 @@ function recordMessageSent(
  */
 export async function dispatchCompanyRecoveryMessages(params: {
   uids?: string[];
+  expectedGroupId?: RecoveryGroupId;
   fromPendingQueue?: boolean;
   customMessage?: string;
   linkKeyOverride?: string;
@@ -690,6 +691,11 @@ export async function dispatchCompanyRecoveryMessages(params: {
     }
 
     const { customer, result } = live;
+    if (params.expectedGroupId && result.groupId !== params.expectedGroupId) {
+      // Strict category isolation: never send a message or record tracking under a different group!
+      skipped += 1;
+      continue;
+    }
     const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
     if (phoneDigits.length < 7 || phoneDigits.length > 16) {
       skipped += 1;

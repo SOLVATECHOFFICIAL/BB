@@ -159,6 +159,11 @@ export function CompanyHubView({
     }, 4500);
   }, []);
 
+  const hasHubRef = useRef<boolean>(Boolean(hub));
+  useEffect(() => {
+    hasHubRef.current = Boolean(hub);
+  }, [hub]);
+
   const fetchHub = useCallback(
     async (force = false) => {
       if (force) setRefreshing(true);
@@ -183,13 +188,15 @@ export function CompanyHubView({
         }
         prevBotConnectedRef.current = data.adminBotConnected;
       } catch (err) {
-        if (!hub) showToast('error', err instanceof Error ? err.message : 'Failed to load hub.');
+        if (!hasHubRef.current) {
+          showToast('error', err instanceof Error ? err.message : 'Failed to load hub.');
+        }
       } finally {
         setLoading(false);
         setRefreshing(false);
       }
     },
-    [authFetch, hub, onHubStatsChange, showToast]
+    [authFetch, onHubStatsChange, showToast]
   );
 
   const fetchUsers = useCallback(
@@ -309,8 +316,14 @@ export function CompanyHubView({
     }
   };
 
-  const handleSendRecoveryUids = async (uids: string[], customMsg?: string, linkKey?: string) => {
+  const handleSendRecoveryUids = async (
+    uids: string[],
+    customMsg?: string,
+    linkKey?: string
+  ) => {
     if (uids.length === 0) return;
+    const groupId = activeGroup?.meta.id;
+    const groupLabel = activeGroup?.meta.shortLabel || 'group';
     setSendingBulk(true);
     try {
       const res = await authFetch('/api/admin/company/send', {
@@ -318,6 +331,7 @@ export function CompanyHubView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           uids,
+          expectedGroupId: groupId,
           customMessage: customMsg,
           linkKey,
           queueIfOffline: true,
@@ -332,7 +346,7 @@ export function CompanyHubView({
       };
       if (!res.ok) throw new Error(data.error || 'Could not send messages.');
       const parts: string[] = [];
-      if (data.sent) parts.push(`${data.sent} sent`);
+      if (data.sent) parts.push(`${data.sent} sent (${groupLabel})`);
       if (data.queued) parts.push(`${data.queued} added to waiting queue`);
       if (data.skipped) parts.push(`${data.skipped} skipped`);
       if (data.failed) parts.push(`${data.failed} failed`);
@@ -689,10 +703,15 @@ export function CompanyHubView({
             onClick={() =>
               void handleUserAction(item.uid, item.snoozedUntil ? 'unsnooze' : 'snooze')
             }
-            title={item.snoozedUntil ? 'Unsnooze' : 'Snooze 3 days'}
-            className="p-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 transition-colors"
+            title={
+              item.snoozedUntil
+                ? 'Wake up reminders for this user'
+                : 'Snooze — pause reminders for 3 days'
+            }
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 text-[11px] font-medium transition-colors"
           >
             <Clock className="w-3.5 h-3.5" />
+            <span>{item.snoozedUntil ? 'Wake' : 'Snooze'}</span>
           </button>
           <button
             type="button"
@@ -700,19 +719,25 @@ export function CompanyHubView({
             onClick={() =>
               void handleUserAction(item.uid, item.doNotRemind ? 'unmute' : 'mute')
             }
-            title={item.doNotRemind ? 'Allow reminders' : 'Do not remind'}
-            className="p-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 transition-colors"
+            title={
+              item.doNotRemind
+                ? 'Unmute — allow reminders again'
+                : 'Mute — stop reminding this user'
+            }
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 text-[11px] font-medium transition-colors"
           >
             <BellOff className="w-3.5 h-3.5" />
+            <span>{item.doNotRemind ? 'Unmute' : 'Mute'}</span>
           </button>
           <button
             type="button"
             disabled={busyUid === item.uid}
             onClick={() => void handleUserAction(item.uid, 'resolve')}
-            title="Mark resolved"
-            className="p-1.5 rounded-lg bg-zinc-800/80 hover:bg-emerald-500/20 text-zinc-300 hover:text-emerald-300 transition-colors"
+            title="Done — mark this issue as handled"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-zinc-800/80 hover:bg-emerald-500/20 text-zinc-300 hover:text-emerald-300 text-[11px] font-medium transition-colors"
           >
             <CheckCircle2 className="w-3.5 h-3.5" />
+            <span>Done</span>
           </button>
         </div>
       </div>
@@ -997,13 +1022,16 @@ export function CompanyHubView({
               {/* Group Pills */}
               <div className="flex flex-wrap gap-2">
                 {hub.groups.map((g) => {
-                  const total = g.newCount + g.pastCount;
                   const active = selectedGroupId === g.meta.id;
                   return (
                     <button
                       key={g.meta.id}
                       type="button"
-                      onClick={() => setSelectedGroupId(g.meta.id)}
+                      onClick={() => {
+                        setSelectedGroupId(g.meta.id);
+                        setBucketTab('new');
+                        setSelectedRecoveryUids(new Set());
+                      }}
                       className={`inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium border transition-all ${
                         active
                           ? 'bg-[#8B5CF6]/20 text-white border-[#8B5CF6]/55'
@@ -1015,8 +1043,10 @@ export function CompanyHubView({
                         className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono border ${
                           TONE_BADGE_MAP[g.meta.badgeTone] || TONE_BADGE_MAP.zinc
                         }`}
+                        title={`${g.newCount} new, ${g.pastCount} already sent`}
                       >
-                        {total}
+                        {g.newCount}
+                        {g.pastCount > 0 ? ` · ${g.pastCount}✓` : ''}
                       </span>
                       {g.rule.autoSend && (
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="Auto-Send ON" />

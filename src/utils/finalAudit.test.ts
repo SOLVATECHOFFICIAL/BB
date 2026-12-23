@@ -54,16 +54,17 @@ test('Super Admin identity matches official email strictly and rejects unverifie
   );
 });
 
-test('Expiry warning thresholds cover 24h, 1h, and 5m windows accurately', () => {
+test('Expiry warning thresholds cover 24h (1 day), 12h, 30m, and 5m windows accurately', () => {
   assert.deepEqual(
     EXPIRY_WARNING_WINDOWS.map((w) => w.key),
-    ['5m', '1h', '24h']
+    ['5m', '30m', '12h', '24h']
   );
 
   // Paid subscription windows
   assert.equal(selectExpiryWarningWindow(25 * 60 * 60 * 1000, false), null);
   assert.equal(selectExpiryWarningWindow(23 * 60 * 60 * 1000, false)?.key, '24h');
-  assert.equal(selectExpiryWarningWindow(59 * 60 * 1000, false)?.key, '1h');
+  assert.equal(selectExpiryWarningWindow(11 * 60 * 60 * 1000, false)?.key, '12h');
+  assert.equal(selectExpiryWarningWindow(29 * 60 * 1000, false)?.key, '30m');
   assert.equal(selectExpiryWarningWindow(4 * 60 * 1000, false)?.key, '5m');
   assert.equal(selectExpiryWarningWindow(0, false), null);
   assert.equal(selectExpiryWarningWindow(-1000, false), null);
