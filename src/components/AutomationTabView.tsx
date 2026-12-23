@@ -490,6 +490,44 @@ export function AutomationTabView({
   const effectiveAutoReplyEnabled = isDraftMode ? draftEnabled : autoReplyConfig.enabled;
   const effectiveAutoReplyRules = isDraftMode ? draftRules : autoReplyConfig.rules;
 
+  // Restore local unsaved draft once on mount (protects offline/browser-close edits)
+  const didRestoreDraftRef = useRef(false);
+  useEffect(() => {
+    if (!isDraftMode || didRestoreDraftRef.current) return;
+    didRestoreDraftRef.current = true;
+    try {
+      const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        enabled?: unknown;
+        rules?: unknown;
+        updatedAt?: unknown;
+      };
+      if (typeof parsed.enabled !== 'boolean' || !Array.isArray(parsed.rules)) {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+        return;
+      }
+      const restoredRules = parsed.rules
+        .map((r) => sanitizeAutoReplyRule(r))
+        .filter((r): r is AutoReplyRule => Boolean(r));
+      const differsFromLive =
+        parsed.enabled !== autoReplyConfig.enabled ||
+        JSON.stringify(restoredRules) !== JSON.stringify(autoReplyConfig.rules);
+      if (differsFromLive) {
+        setDraftEnabled(parsed.enabled);
+        setDraftRules(restoredRules);
+        setHudNotice({
+          tone: 'ok',
+          text: 'Restored your unsaved Auto-Reply draft from this device. Tap Save to apply.',
+        });
+      } else {
+        localStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore corrupt draft payload
+    }
+  }, [isDraftMode, autoReplyConfig.enabled, autoReplyConfig.rules]);
+
   // Keep draft aligned with server snapshot when there are no unsaved local edits
   useEffect(() => {
     if (!draftDirtyRef.current) {
@@ -811,15 +849,31 @@ export function AutomationTabView({
   return (
     <div className="space-y-4 phantom-view-enter">
       {/* Compact Title + Inner Segmented Switcher */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
-            {section === 'security'
-              ? 'Security & Protections'
-              : section === 'autoreply'
-              ? 'Auto-Reply'
-              : 'Controls'}
-          </h1>
+      <div
+        className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+          section !== 'autoreply'
+            ? 'sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06]'
+            : ''
+        }`}
+      >
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
+              {section === 'security'
+                ? 'Security & Protections'
+                : section === 'autoreply'
+                ? 'Auto-Reply'
+                : 'Controls'}
+            </h1>
+            {section !== 'autoreply' && (
+              <PageRefChip
+                tab={section === 'security' ? 'security' : 'automation'}
+                refTag={section === 'security' ? 'security_page' : 'automation_page'}
+                label="Link"
+                className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]"
+              />
+            )}
+          </div>
           {section === 'security' ? (
             <p className="text-xs text-zinc-400 mt-0.5">
               Anti-Link, Anti-Spam, Anti-Bot, Anti-Status, Anti-Delete, and Anti-Edit overview.
@@ -2461,6 +2515,18 @@ export function AutomationTabView({
                 setHudSnapshot(hud);
                 setDraftEnabled(enabled);
                 setDraftRules(rules);
+                onApplyAutoReplySnapshot?.({
+                  autoReplyConfig: {
+                    enabled,
+                    rules,
+                    updatedAt: new Date().toISOString(),
+                  },
+                });
+                try {
+                  localStorage.removeItem(DRAFT_STORAGE_KEY);
+                } catch {
+                  // Ignore
+                }
                 setHudNotice({
                   tone: 'ok',
                   text: `Imported ${importedCount} rule${importedCount === 1 ? '' : 's'} (${mode}) · Your new unique HUD code: ${hud.current?.code || ''}`,
@@ -2573,7 +2639,7 @@ export function AutomationTabView({
             <form
               onSubmit={handleSubmitRule}
               data-testid="autoreply-rule-form"
-              className="sticky top-[132px] lg:top-[140px] z-10 rounded-xl bg-[#12121A]/98 backdrop-blur-md border border-[#8B5CF6]/40 shadow-xl p-4 space-y-3"
+              className="sticky top-[160px] sm:top-[132px] lg:top-[140px] z-10 max-h-[58vh] overflow-y-auto rounded-xl bg-[#12121A]/98 backdrop-blur-md border border-[#8B5CF6]/40 shadow-xl p-4 space-y-3"
             >
               <div className="flex items-center justify-between">
                 <p className="text-xs font-semibold text-[#A78BFA]">
@@ -2791,7 +2857,15 @@ export function AutomationTabView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteAutoReplyRule(liveConflict.existingRule.id)}
+                      onClick={() => {
+                        if (isDraftMode) {
+                          setDraftRules((prev) =>
+                            prev.filter((r) => r.id !== liveConflict.existingRule.id)
+                          );
+                        } else {
+                          onDeleteAutoReplyRule(liveConflict.existingRule.id);
+                        }
+                      }}
                       className="px-2.5 py-1 text-[11px] font-semibold rounded-md bg-rose-500/20 text-rose-200 border border-rose-500/35 hover:bg-rose-500/30"
                     >
                       Delete Old Rule

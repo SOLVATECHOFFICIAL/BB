@@ -20,6 +20,7 @@ import {
 import type { AppTabId } from '../types/whatsapp';
 import { useNotificationSupport, usePWAInstall } from '../utils/pwa';
 import type { CustomerSubscription } from '../utils/subscription';
+import { PageRefChip } from './PageRefChip';
 
 interface SettingsHubViewProps {
   userName?: string | null;
@@ -155,13 +156,18 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
 
   return (
     <div className="max-w-[1520px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-6">
-      <div>
-        <h2 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-zinc-100">
-          Settings &amp; Bot Tools
-        </h2>
-        <p className="text-[13px] text-zinc-400 mt-0.5">
-          Open your 4 main bot tools quickly, then manage your account, install, and alerts below.
-        </p>
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-zinc-100">
+              Settings &amp; Bot Tools
+            </h2>
+            <PageRefChip tab="settings" refTag="settings_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+          </div>
+          <p className="text-[12.5px] sm:text-[13px] text-zinc-400 mt-0.5">
+            Open your 4 main bot tools quickly, then manage your account, install, and alerts below.
+          </p>
+        </div>
       </div>
 
       {/* Primary Quick-Access 4 Core Tools */}

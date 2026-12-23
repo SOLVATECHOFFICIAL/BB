@@ -39,6 +39,7 @@ import {
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import { AdminMessageComposeModal } from './AdminMessageComposeModal';
 import { ToggleSwitch } from './ToggleSwitch';
+import { PageRefChip } from './PageRefChip';
 
 type CompanySubTab = 'recovery' | 'users' | 'broadcast' | 'templates';
 
@@ -753,48 +754,53 @@ export function CompanyHubView({
   return (
     <section className="space-y-4 pb-8">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#12121C] border border-zinc-800/85 rounded-2xl p-4 sm:p-5">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#8B5CF6]/18 border border-[#8B5CF6]/40 flex items-center justify-center text-[#A78BFA] shrink-0">
-            <Building2 className="w-5 h-5" />
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-1.5 pb-1.5 bg-[#09090F]/95 backdrop-blur-md">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-[#12121C] border border-zinc-800/85 rounded-2xl px-4 py-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/18 border border-[#8B5CF6]/40 flex items-center justify-center text-[#A78BFA] shrink-0">
+              <Building2 className="w-4.5 h-4.5" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="text-base sm:text-lg font-bold text-white tracking-tight">Company</h1>
+                <PageRefChip tab="company" refTag="company_page" label="Link" className="!min-h-[24px] !py-0.5 !px-2 !text-[10px]" />
+              </div>
+              <p className="text-xs text-zinc-400 truncate">
+                Customer recovery, follow-up reminders, user messaging, broadcasts & templates.
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-lg font-bold text-white tracking-tight">Company</h1>
-            <p className="text-xs text-zinc-400">
-              Customer recovery, follow-up reminders, user messaging, broadcasts & templates.
-            </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
+                hub?.adminBotConnected
+                  ? 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/12 text-amber-300 border-amber-500/30'
+              }`}
+            >
+              {hub?.adminBotConnected ? (
+                <>
+                  <Wifi className="w-3.5 h-3.5" /> Sender Online
+                </>
+              ) : (
+                <>
+                  <WifiOff className="w-3.5 h-3.5" /> Sender Offline
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                void fetchHub(true);
+                void fetchUsers(true);
+              }}
+              disabled={refreshing}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              Sync
+            </button>
           </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border ${
-              hub?.adminBotConnected
-                ? 'bg-emerald-500/12 text-emerald-300 border-emerald-500/30'
-                : 'bg-amber-500/12 text-amber-300 border-amber-500/30'
-            }`}
-          >
-            {hub?.adminBotConnected ? (
-              <>
-                <Wifi className="w-3.5 h-3.5" /> Sender Online
-              </>
-            ) : (
-              <>
-                <WifiOff className="w-3.5 h-3.5" /> Sender Offline
-              </>
-            )}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              void fetchHub(true);
-              void fetchUsers(true);
-            }}
-            disabled={refreshing}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition-colors"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            Sync
-          </button>
         </div>
       </div>
 
@@ -959,7 +965,7 @@ export function CompanyHubView({
       )}
 
       {/* Sub-navigation tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-[#12121C] border border-zinc-800/85 rounded-2xl p-1.5">
+      <div className="sticky top-[132px] lg:top-[140px] z-10 grid grid-cols-2 sm:grid-cols-4 gap-2 bg-[#12121C]/95 backdrop-blur-md border border-zinc-800/85 rounded-2xl p-1.5">
         {[
           { id: 'recovery' as const, label: 'Recovery', icon: AlertCircle, count: hub?.stats.totalAttention },
           { id: 'users' as const, label: 'Pick Users', icon: Users, count: users.length || undefined },

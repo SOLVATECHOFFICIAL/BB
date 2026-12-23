@@ -55,7 +55,7 @@ const INTENT_RULES: IntentRule[] = [
     intent: 'warning',
     weight: 9,
     patterns: [
-      /\b(warning|careful|alert|scammer|fraud|beware|urgent|emergency|danger|hacked|phishing|banned|blocked|error|issue|broken|down|not working|help me|please help|sos)\b/i,
+      /\b(warning|careful|scam alert|fraud alert|security alert|red alert|emergency alert|scammer|fraud|beware|urgent|emergency|danger|hacked|phishing|banned|blocked|error|issue|broken|down|not working|help me|please help|sos)\b/i,
       /[⚠️🚨❗‼️🛑⛔]/u,
     ],
     preferredEmojis: ['⚠️', '👀', '🙏', '😮', '😬', '🤝', '✅', '💯', '👍', '📌'],

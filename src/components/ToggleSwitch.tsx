@@ -34,9 +34,20 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
 }) => {
   const [optimisticChecked, setOptimisticChecked] = useState(checked);
   const schedulerRef = useRef(createDebouncedToggleScheduler(debounceMs));
+  const lastDebounceRef = useRef(debounceMs);
   const lastCommittedRef = useRef<boolean | null>(null);
+  const checkedRef = useRef(checked);
+  checkedRef.current = checked;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+
+  useEffect(() => {
+    if (lastDebounceRef.current !== debounceMs) {
+      schedulerRef.current.flush();
+      schedulerRef.current = createDebouncedToggleScheduler(debounceMs);
+      lastDebounceRef.current = debounceMs;
+    }
+  }, [debounceMs]);
 
   // Keep UI synced with server/parent changes when no rapid local tap is pending
   useEffect(() => {
@@ -87,7 +98,7 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
       window.setTimeout(() => {
         lastCommittedRef.current = null;
       }, 2_500);
-      if (finalValue !== checked) {
+      if (finalValue !== checkedRef.current) {
         onChangeRef.current(finalValue);
       } else {
         // User toggled back to original value before settling — zero wasted backend call!

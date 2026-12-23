@@ -19,6 +19,7 @@ import {
   parseChannelInviteCode,
   type ChannelCheckResult,
 } from '../utils/channelCheck';
+import { PageRefChip } from './PageRefChip';
 
 interface ChannelCheckViewProps {
   authFetch: (path: string, init?: RequestInit) => Promise<Response>;
@@ -98,21 +99,24 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
 
   return (
     <div className="max-w-[920px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
-      <div className="flex items-start justify-between gap-3">
-        <div className="space-y-1">
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
+        <div className="space-y-1 min-w-0">
           <button
             type="button"
             onClick={onBack}
-            className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-400 hover:text-[#C4B5FD] transition cursor-pointer mb-1"
+            className="inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-400 hover:text-[#C4B5FD] transition cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Back to Settings
           </button>
-          <h2 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-zinc-100 flex items-center gap-2.5">
-            <Radio className="w-5 h-5 text-[#A78BFA]" />
-            Channel Check
-          </h2>
-          <p className="text-[13px] text-zinc-400">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-[20px] sm:text-[24px] font-semibold tracking-tight text-zinc-100 flex items-center gap-2">
+              <Radio className="w-5 h-5 text-[#A78BFA]" />
+              Channel Check
+            </h2>
+            <PageRefChip tab="channel_check" refTag="channel_check_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+          </div>
+          <p className="text-xs sm:text-[13px] text-zinc-400">
             Paste any WhatsApp Channel link to inspect its live info, follower count, verification,
             creator, and admin availability.
           </p>

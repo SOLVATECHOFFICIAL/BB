@@ -1197,7 +1197,7 @@ export async function approvePaymentByAdmin(params: {
       planName: payment.planName,
       durationMs: Math.max(1, payment.planDurationDays) * DAY_MS,
       previousExpiresAt: currentExpiryIso ? Timestamp.fromDate(new Date(currentExpiryIso)) : null,
-      newExpiresAt: Timestamp.fromMillis(nextExpiryMs),
+      newExpiresAt: nextExpiryMs === null ? null : Timestamp.fromMillis(nextExpiryMs),
       sourceRef: payment.transactionReference || payment.id,
       createdAt: serverNow,
     });
@@ -1205,18 +1205,23 @@ export async function approvePaymentByAdmin(params: {
     return {
       paymentId: payment.id,
       uid: payment.uid,
-      planName: payment.planName,
-      expiresAtIso: new Date(nextExpiryMs).toISOString(),
+      planName: keepLifetime ? LIFETIME_PLAN_NAME : payment.planName,
+      isLifetime: keepLifetime,
+      expiresAtIso: nextExpiryMs === null ? null : new Date(nextExpiryMs).toISOString(),
       noteText,
     };
   });
+
+  recordFirestoreWrite(4);
 
   await appendAuditLog(db, {
     action: 'approved',
     uid: outcome.uid,
     actorUid: params.adminUser.uid,
     paymentId: outcome.paymentId,
-    note: outcome.noteText || `Approved payment for ${outcome.planName}; expires ${outcome.expiresAtIso}.`,
+    note:
+      outcome.noteText ||
+      `Approved payment for ${outcome.planName}; expires ${outcome.expiresAtIso ?? 'never (Lifetime)'}.`,
   });
 
   await createNotification({
@@ -1224,7 +1229,9 @@ export async function approvePaymentByAdmin(params: {
     recipientRole: 'customer',
     type: 'payment_approved',
     title: 'Payment Approved',
-    message: `Your payment for ${outcome.planName} was approved. Your licence is active until ${new Date(outcome.expiresAtIso).toLocaleString()}.`,
+    message: outcome.expiresAtIso
+      ? `Your payment for ${outcome.planName} was approved. Your licence is active until ${new Date(outcome.expiresAtIso).toLocaleString()}.`
+      : `Your payment for ${outcome.planName} was approved. Your Lifetime licence is active.`,
     severity: 'important',
     linkTab: 'subscription',
   });
@@ -1236,6 +1243,7 @@ export async function approvePaymentByAdmin(params: {
     active: true,
     planName: outcome.planName,
     expiresAt: outcome.expiresAtIso,
+    isLifetime: outcome.isLifetime,
   };
   await params.baileys.updateLicenseConfig(licensePayload);
   const reconnected = params.hooks?.ensureCustomerReconnected
@@ -1875,6 +1883,8 @@ export async function redeemLicenseCode(
     };
   });
 
+  recordFirestoreWrite(3);
+
   await appendAuditLog(db, {
     action: 'license_redeemed',
     uid: user.uid,
@@ -2236,6 +2246,8 @@ export async function revokeAllLicensesForUserByAdmin(params: {
     linkTab: 'subscription',
   });
 
+  recordFirestoreWrite(1 + revokedCodes);
+
   await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
     source: 'firebase',
     active: false,
@@ -2245,12 +2257,21 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   });
   await params.hooks.disconnectCustomerNonDestructive(cleanUid);
 
-  invalidatePaidAccessCache(cleanUid);
+  setCachedPaidAccess(cleanUid, {
+    allowed: false,
+    isAdmin: false,
+    suspended: false,
+    expiresAtMs: null,
+    status: 402,
+    code: 'SUBSCRIPTION_REQUIRED',
+    error: 'Your PHANTOM licence was removed. Purchase or redeem a new licence to resume bot access.',
+  });
   params.hooks.onAccessChanged?.(cleanUid);
   return { revokedCodes, previousPlan };
 }
 
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 24 * 60 * 60_000;
+const ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS = 60_000;
 let adminOverviewCache: {
   data: {
     counts: {
@@ -2265,6 +2286,7 @@ let adminOverviewCache: {
   };
   cachedAtMs: number;
 } | null = null;
+let adminOverviewDirtyAtMs = 0;
 let adminOverviewInFlight: Promise<{
   counts: {
     pendingPayments: number;
@@ -2277,18 +2299,28 @@ let adminOverviewInFlight: Promise<{
   auditLogs: PaymentAuditEntry[];
 }> | null = null;
 
-export function invalidateAdminOverviewCache(): void {
-  adminOverviewCache = null;
+export function invalidateAdminOverviewCache(options?: { hard?: boolean }): void {
+  if (options?.hard) {
+    adminOverviewCache = null;
+    adminOverviewDirtyAtMs = 0;
+  } else {
+    adminOverviewDirtyAtMs = Date.now();
+  }
   bumpAdminSyncVersion();
 }
 
 export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
   const nowMs = Date.now();
+  const isDirtyAndCooledDown =
+    adminOverviewDirtyAtMs > 0 &&
+    nowMs - (adminOverviewCache?.cachedAtMs ?? 0) >= ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS;
   if (
     !options?.forceRefresh &&
+    !isDirtyAndCooledDown &&
     adminOverviewCache &&
     nowMs - adminOverviewCache.cachedAtMs < ADMIN_OVERVIEW_CACHE_TTL_MS
   ) {
+    recordFirestoreCacheHit(1);
     return adminOverviewCache.data;
   }
   if (!options?.forceRefresh && adminOverviewInFlight) {
@@ -2307,6 +2339,13 @@ export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
         db.collection('paymentAuditLogs').limit(50).get()
       ),
     ]);
+    recordFirestoreRead(
+      Math.max(1, paymentsSnap.size) +
+      Math.max(1, subsSnap.size) +
+      Math.max(1, licensesSnap.size) +
+      Math.max(1, auditSnap.size)
+    );
+    adminOverviewDirtyAtMs = 0;
 
     const payments = paymentsSnap.docs
       .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
@@ -2531,7 +2570,7 @@ function resolveSubscriptionExpiryMs(sub: CustomerSubscription): number | null {
   return null;
 }
 
-function setCachedPaidAccess(uid: string, entry: Omit<CachedPaidAccessEntry, 'cachedAtMs'>): void {
+export function setCachedPaidAccess(uid: string, entry: Omit<CachedPaidAccessEntry, 'cachedAtMs'>): void {
   paidAccessCache.set(uid, { ...entry, cachedAtMs: Date.now() });
   schedulePersistAccessCache();
 }
@@ -2916,6 +2955,9 @@ export async function runSubscriptionExpirySweep(
           .limit(100)
           .get(),
       ]);
+      recordFirestoreRead(
+        Math.max(1, expiredActiveSnap.size) + Math.max(1, expiredTrialSnap.size)
+      );
       for (const docSnap of [...expiredActiveSnap.docs, ...expiredTrialSnap.docs]) {
         if (seenIds.has(docSnap.id)) continue;
         seenIds.add(docSnap.id);
@@ -2953,6 +2995,7 @@ export async function runSubscriptionExpirySweep(
           query = query.startAfter(lastDoc);
         }
         const snap = await query.get();
+        recordFirestoreRead(Math.max(1, snap.size));
         if (snap.empty) break;
 
         for (const docSnap of snap.docs) {
@@ -3084,6 +3127,7 @@ export async function checkPaidBotAccess(
 
     await ensureOneTimeTrialIfEligible(db, user);
 
+    recordFirestoreRead(1);
     const snap = await db.collection('subscriptions').doc(user.uid).get();
     let sub = mapSubscriptionDoc(
       user.uid,

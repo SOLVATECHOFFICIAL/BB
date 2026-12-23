@@ -187,9 +187,23 @@ function isValidTabId(value: string | null): value is AppTabId {
   );
 }
 
+function loadInitialHudCode(): string | null {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('hud');
+    const clean = (raw ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return clean.length >= 6 && clean.length <= 12 ? clean : null;
+  } catch {
+    return null;
+  }
+}
+
 function loadSavedTab(): AppTabId {
   try {
-    const urlTab = new URLSearchParams(window.location.search).get('tab');
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('hud')) {
+      return 'autoreply';
+    }
+    const urlTab = params.get('tab');
     if (isValidTabId(urlTab)) {
       return urlTab;
     }
@@ -224,6 +238,11 @@ export default function App() {
   );
 
   const [activeTab, setActiveTab] = useState<AppTabId>(loadSavedTab);
+  const [pendingHudCode, setPendingHudCode] = useState<string | null>(loadInitialHudCode);
+  const [pendingLeaveTab, setPendingLeaveTab] = useState<AppTabId | null>(null);
+  const [savingBeforeLeave, setSavingBeforeLeave] = useState(false);
+  const autoReplyDirtyRef = useRef(false);
+  const autoReplySaveFnRef = useRef<(() => Promise<boolean>) | null>(null);
   const [groupsSelectedJid, setGroupsSelectedJid] = useState<string | null>(null);
   const [controlsSubTab, setControlsSubTab] = useState<AutomationSubTab>('controls');
   const activeTabRef = useRef<AppTabId>(activeTab);
@@ -297,7 +316,28 @@ export default function App() {
     [getScrollKey, restoreScrollForKey]
   );
 
-  const handleNavigateTab = useCallback(
+  const handleClearPendingHudCode = useCallback(() => {
+    setPendingHudCode(null);
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('hud')) {
+        url.searchParams.delete('hud');
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+      }
+    } catch {
+      // Ignore history API issues
+    }
+  }, []);
+
+  const handleAutoReplyDirtyChange = useCallback(
+    (isDirty: boolean, saveNow: () => Promise<boolean>) => {
+      autoReplyDirtyRef.current = isDirty;
+      autoReplySaveFnRef.current = saveNow;
+    },
+    []
+  );
+
+  const performNavigateTab = useCallback(
     (target: AppTabId) => {
       const currentTab = activeTabRef.current;
       const currentKey = getScrollKey(
@@ -368,6 +408,21 @@ export default function App() {
       }
     },
     [getScrollKey, restoreScrollForKey]
+  );
+
+  const handleNavigateTab = useCallback(
+    (target: AppTabId) => {
+      if (
+        activeTabRef.current === 'autoreply' &&
+        target !== 'autoreply' &&
+        autoReplyDirtyRef.current
+      ) {
+        setPendingLeaveTab(target);
+        return;
+      }
+      performNavigateTab(target);
+    },
+    [performNavigateTab]
   );
 
   const [whatsappState, setWhatsappState] =
@@ -3136,13 +3191,23 @@ export default function App() {
                     : 'Server is down — waiting to reconnect automatically.'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleReconnectWhatsApp()}
-                className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-[#1F1402] transition-colors shrink-0"
-              >
-                Reconnect
-              </button>
+              {isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleReconnectWhatsApp()}
+                  className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-xs font-semibold text-[#1F1402] transition-colors shrink-0"
+                >
+                  Reconnect
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleNavigateTab('subscription')}
+                  className="min-h-[34px] px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-[#1F1402] transition-colors shrink-0"
+                >
+                  Renew / Get Licence
+                </button>
+              )}
             </div>
           )}
 
@@ -3186,6 +3251,9 @@ export default function App() {
               localVaultSavedAt={browserVaultRecord?.savedAt ?? null}
               restoringSessionBackup={restoringSessionBackup}
               autoReconnectPaused={autoReconnectPaused}
+              licenceActive={
+                isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active'
+              }
               onConnectQr={handleConnectQr}
               onConnectPairing={handleConnectPairing}
               onReconnect={handleReconnectWhatsApp}
@@ -3342,6 +3410,18 @@ export default function App() {
               onCancelScheduledStatus={handleCancelScheduledStatus}
               onDeleteScheduledStatus={handleDeleteScheduledStatus}
               onOpenAutoReplyTab={() => handleNavigateTab('autoreply')}
+              apiFetch={apiFetch}
+              pendingHudCode={pendingHudCode}
+              onClearPendingHudCode={handleClearPendingHudCode}
+              onAutoReplyDirtyChange={handleAutoReplyDirtyChange}
+              onApplyAutoReplySnapshot={(nextState) => {
+                if (nextState && typeof nextState === 'object') {
+                  setWhatsappState((prev) => ({
+                    ...prev,
+                    ...(nextState as Partial<WhatsAppStateSnapshot>),
+                  }));
+                }
+              }}
             />
             ))}
 
@@ -3557,6 +3637,73 @@ export default function App() {
         onRefreshWhatsappState={handleRefreshStatus}
         onRefreshSubscription={fetchSubscriptionSummary}
       />
+
+      {/* Unsaved Auto-Reply Draft Guard Modal */}
+      {pendingLeaveTab && (
+        <ModalPortal>
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Unsaved Auto-Reply Changes"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm"
+          >
+            <div className="w-full max-w-sm rounded-2xl bg-[#12121A] border border-white/[0.12] p-5 space-y-4 shadow-2xl">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-white">Save Auto-Reply changes first?</h2>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  You have unsaved Auto-Reply edits. Save now to update your bot and generate your new HUD code before leaving.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={savingBeforeLeave}
+                  onClick={() => {
+                    const target = pendingLeaveTab;
+                    setSavingBeforeLeave(true);
+                    const saveFn = autoReplySaveFnRef.current;
+                    void (saveFn ? saveFn() : Promise.resolve(true))
+                      .then((ok) => {
+                        if (ok) {
+                          autoReplyDirtyRef.current = false;
+                          setPendingLeaveTab(null);
+                          performNavigateTab(target);
+                        }
+                      })
+                      .finally(() => setSavingBeforeLeave(false));
+                  }}
+                  className="w-full min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-xs font-semibold"
+                >
+                  {savingBeforeLeave ? 'Saving...' : 'Save & Leave'}
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={savingBeforeLeave}
+                    onClick={() => {
+                      const target = pendingLeaveTab;
+                      autoReplyDirtyRef.current = false;
+                      setPendingLeaveTab(null);
+                      performNavigateTab(target);
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#181824] hover:bg-[#232334] border border-white/[0.08] text-rose-300 text-xs font-medium"
+                  >
+                    Leave Without Saving
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingBeforeLeave}
+                    onClick={() => setPendingLeaveTab(null)}
+                    className="min-h-[38px] px-3 rounded-xl bg-[#181824] hover:bg-[#232334] border border-white/[0.08] text-zinc-200 text-xs font-medium"
+                  >
+                    Stay Here
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
 
       {/* Fixed 6-Tab Bottom Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar

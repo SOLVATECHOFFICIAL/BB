@@ -20,6 +20,7 @@ import {
 import { showErrorPopup } from '../utils/errorPopup';
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import { SeasonalBanner } from './SeasonalOverlay';
+import { PageRefChip } from './PageRefChip';
 import { useSeason } from '../context/SeasonContext';
 import { computeSeasonalPrice } from '../config/update';
 import {
@@ -685,12 +686,15 @@ export function SubscriptionTabView({
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="subscription-view">
       {/* Header Row */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-            Subscription & Billing
-          </h1>
-          <p className="text-sm text-zinc-400 mt-0.5">
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
+              Subscription & Billing
+            </h1>
+            <PageRefChip tab="subscription" refTag="subscription_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+          </div>
+          <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
             Tap a plan to start a 5-minute transfer window, message customer care, or redeem a code.
           </p>
         </div>
@@ -698,7 +702,7 @@ export function SubscriptionTabView({
           type="button"
           onClick={() => void loadData(true)}
           disabled={refreshing}
-          className="self-start sm:self-auto inline-flex items-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-[#181824] hover:bg-[#202030] border border-zinc-700/80 text-xs font-medium text-zinc-200 transition-colors disabled:opacity-60"
+          className="self-start sm:self-auto inline-flex items-center gap-2 min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#181824] hover:bg-[#202030] border border-zinc-700/80 text-xs font-medium text-zinc-200 transition-colors disabled:opacity-60 shrink-0"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 text-[#A78BFA] ${refreshing ? 'animate-spin' : ''}`}
@@ -1299,9 +1303,26 @@ export function SubscriptionTabView({
               />
             </label>
 
-            {licenseMessage && licenseMessage.tone === 'ok' && (
-              <div className="rounded-xl p-3 flex items-start gap-2 text-xs border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+            {licenseMessage && (
+              <div
+                className={`rounded-xl p-3 flex items-start gap-2 text-xs border ${
+                  licenseMessage.tone === 'ok'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                    : confirmLifetimeRedeem
+                    ? 'bg-amber-500/12 border-amber-500/40 text-amber-100'
+                    : 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                }`}
+              >
+                {licenseMessage.tone === 'ok' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <AlertCircle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      confirmLifetimeRedeem ? 'text-amber-300' : 'text-rose-300'
+                    }`}
+                    aria-hidden="true"
+                  />
+                )}
                 <span>{licenseMessage.text}</span>
               </div>
             )}
@@ -1309,9 +1330,17 @@ export function SubscriptionTabView({
             <button
               type="submit"
               disabled={redeemingLicense || !adminConfigured || status === 'suspended'}
-              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-50 text-white text-sm font-semibold transition-colors"
+              className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl disabled:opacity-50 text-white text-sm font-semibold transition-colors ${
+                confirmLifetimeRedeem
+                  ? 'bg-amber-600 hover:bg-amber-500'
+                  : 'bg-[#6D28D9] hover:bg-[#5B21B6]'
+              }`}
             >
-              {redeemingLicense ? 'Validating Code...' : 'Redeem Licence'}
+              {redeemingLicense
+                ? 'Validating Code...'
+                : confirmLifetimeRedeem
+                ? 'Yes, Redeem Anyway (Keep Unlimited)'
+                : 'Redeem Licence'}
             </button>
           </form>
         </section>

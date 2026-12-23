@@ -30,6 +30,8 @@ import {
 } from 'lucide-react';
 import { ModalPortal } from './ModalPortal';
 import { AdminMessageComposeModal } from './AdminMessageComposeModal';
+import { PageRefChip } from './PageRefChip';
+import { ToggleSwitch } from './ToggleSwitch';
 import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
@@ -337,6 +339,17 @@ export function AdminPanelView({
     diagnosis: string;
     checkedAt: string;
   } | null>(null);
+  const [firestoreUsage, setFirestoreUsage] = useState<{
+    reads: number;
+    writes: number;
+    cacheHits: number;
+    cacheMisses: number;
+    cachedUsers: number;
+    quotaCooldownActive: boolean;
+    quotaCooldownUntilIso: string | null;
+    hitRatePercent: number;
+    startedAt: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!error) return;
@@ -541,6 +554,7 @@ export function AdminPanelView({
           usersRes,
           broadcastsRes,
           metricsRes,
+          firestoreUsageRes,
         ] = await Promise.all([
           authFetch('/api/admin/sync-version', { cache: 'no-store' }).catch(() => null),
           authFetch(silent ? '/api/admin/overview?force=1' : '/api/admin/overview', {
@@ -557,6 +571,7 @@ export function AdminPanelView({
           }).catch(() => null),
           authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
           authFetch('/api/admin/metrics', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/admin/firestore-usage', { cache: 'no-store' }).catch(() => null),
         ]);
 
         if (!overviewRes.ok) {
@@ -605,6 +620,32 @@ export function AdminPanelView({
         let nextMetrics = cached?.metrics ?? null;
         if (metricsRes && metricsRes.ok) {
           nextMetrics = (await metricsRes.json()) as AdminMetricsSnapshot;
+        }
+        if (firestoreUsageRes && firestoreUsageRes.ok) {
+          const usageData = (await firestoreUsageRes.json()) as {
+            reads?: number;
+            writes?: number;
+            cacheHits?: number;
+            cacheMisses?: number;
+            cachedUsers?: number;
+            quotaCooldownActive?: boolean;
+            quotaCooldownUntilIso?: string | null;
+            hitRatePercent?: number;
+            startedAt?: string;
+          };
+          if (typeof usageData.reads === 'number') {
+            setFirestoreUsage({
+              reads: usageData.reads ?? 0,
+              writes: usageData.writes ?? 0,
+              cacheHits: usageData.cacheHits ?? 0,
+              cacheMisses: usageData.cacheMisses ?? 0,
+              cachedUsers: usageData.cachedUsers ?? 0,
+              quotaCooldownActive: Boolean(usageData.quotaCooldownActive),
+              quotaCooldownUntilIso: usageData.quotaCooldownUntilIso ?? null,
+              hitRatePercent: usageData.hitRatePercent ?? 100,
+              startedAt: usageData.startedAt ?? new Date().toISOString(),
+            });
+          }
         }
 
         const snapshot: CachedAdminSnapshot = {
@@ -1506,16 +1547,19 @@ export function AdminPanelView({
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="admin-panel-view">
       {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+        <div className="flex items-start gap-3 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[#8B5CF6]/15 border border-[#8B5CF6]/35 flex items-center justify-center shrink-0">
             <ShieldCheck className="w-5 h-5 text-[#A78BFA]" aria-hidden="true" />
           </div>
-          <div>
-            <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">
-              Admin Console
-            </h1>
-            <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight">
+                Admin Console
+              </h1>
+              <PageRefChip tab="admin" refTag="admin_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            </div>
+            <p className="text-xs text-zinc-400 mt-0.5 truncate">
               Manage users, live bots, 5-minute orders, pricing plans, and private lifetime codes.
             </p>
           </div>
@@ -1524,7 +1568,7 @@ export function AdminPanelView({
           type="button"
           onClick={() => void loadAdminData(true)}
           disabled={refreshing}
-          className="self-start sm:self-auto inline-flex items-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-[#181824] hover:bg-[#202030] border border-zinc-700/80 text-xs font-medium text-zinc-200"
+          className="self-start sm:self-auto inline-flex items-center gap-2 min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#181824] hover:bg-[#202030] border border-zinc-700/80 text-xs font-medium text-zinc-200 shrink-0"
         >
           <RefreshCw
             className={`w-3.5 h-3.5 text-[#A78BFA] ${refreshing ? 'animate-spin' : ''}`}
@@ -1565,26 +1609,13 @@ export function AdminPanelView({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          role="switch"
-          data-testid="admin-season-update-toggle"
-          aria-checked={season.enabled}
-          aria-label="Toggle Seasonal Update"
+        <ToggleSwitch
+          checked={season.enabled}
           disabled={togglingSeason}
-          onClick={() => void handleToggleSeason(!season.enabled)}
-          className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-            season.enabled
-              ? 'bg-[#8B5CF6] border-[#A78BFA]/60'
-              : 'bg-zinc-800 border-zinc-700'
-          } disabled:opacity-50`}
-        >
-          <span
-            className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-              season.enabled ? 'translate-x-6' : 'translate-x-1'
-            }`}
-          />
-        </button>
+          label="Seasonal Update"
+          testId="admin-season-update-toggle"
+          onChange={(next) => void handleToggleSeason(next)}
+        />
       </section>
 
       {/* KPI Strip */}
@@ -1604,6 +1635,89 @@ export function AdminPanelView({
           </div>
         ))}
       </div>
+
+      {/* Admin-only Live Firestore Usage & Quota Card */}
+      {firestoreUsage && (() => {
+        const readQuota = 50000;
+        const writeQuota = 40000;
+        const readPct = Math.min(100, Math.round((firestoreUsage.reads / readQuota) * 100));
+        const writePct = Math.min(100, Math.round((firestoreUsage.writes / writeQuota) * 100));
+        const readBarColor =
+          readPct >= 85 ? 'bg-rose-500' : readPct >= 70 ? 'bg-amber-400' : 'bg-emerald-400';
+        const writeBarColor =
+          writePct >= 85 ? 'bg-rose-500' : writePct >= 70 ? 'bg-amber-400' : 'bg-[#8B5CF6]';
+        return (
+          <section
+            data-testid="admin-firestore-usage-card"
+            className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
+                  Firestore Quota Usage
+                </h2>
+                {firestoreUsage.quotaCooldownActive && (
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-500/15 border border-rose-500/35 text-rose-300">
+                    Cooldown Active
+                  </span>
+                )}
+              </div>
+              <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                Cache Hit Rate:{' '}
+                <strong className={firestoreUsage.hitRatePercent >= 80 ? 'text-emerald-400' : 'text-amber-300'}>
+                  {firestoreUsage.hitRatePercent}%
+                </strong>{' '}
+                · {firestoreUsage.cachedUsers} cached users
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400 font-medium">Reads vs Daily Free Limit</span>
+                  <span className="font-mono text-zinc-100 tabular-nums">
+                    {firestoreUsage.reads.toLocaleString()} / {readQuota.toLocaleString()} ({readPct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${readBarColor}`}
+                    style={{ width: `${readPct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400 font-medium">Writes vs Safety Target</span>
+                  <span className="font-mono text-zinc-100 tabular-nums">
+                    {firestoreUsage.writes.toLocaleString()} / {writeQuota.toLocaleString()} ({writePct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${writeBarColor}`}
+                    style={{ width: `${writePct}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400 tabular-nums">
+              <span>
+                Cache Hits: <strong className="text-emerald-300">{firestoreUsage.cacheHits.toLocaleString()}</strong> ·
+                Misses: <strong className="text-zinc-200">{firestoreUsage.cacheMisses.toLocaleString()}</strong>
+              </span>
+              {firestoreUsage.quotaCooldownActive && firestoreUsage.quotaCooldownUntilIso && (
+                <span className="text-rose-300">
+                  Resumes {new Date(firestoreUsage.quotaCooldownUntilIso).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+          </section>
+        );
+      })()}
 
       {/* System & Health Metrics (Real Server Telemetry) */}
       {metrics && (
@@ -2003,7 +2117,7 @@ export function AdminPanelView({
       )}
 
       {/* Segmented Section Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-xl bg-[#0D0D14] border border-zinc-800/85">
+      <div className="sticky top-[130px] lg:top-[136px] z-10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-xl bg-[#0D0D14]/95 backdrop-blur-md border border-zinc-800/85">
         {(
           [
             { id: 'users', label: `Users (${users.length})` },

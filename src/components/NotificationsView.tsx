@@ -21,6 +21,7 @@ import {
 import { ToggleSwitch } from './ToggleSwitch';
 import { showErrorPopup } from '../utils/errorPopup';
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
+import { PageRefChip } from './PageRefChip';
 
 interface NotificationsViewProps {
   uid?: string | null;
@@ -496,12 +497,15 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
   return (
     <div className="max-w-[1280px] mx-auto px-1 sm:px-0 py-1 sm:py-2 space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-zinc-100">
-            Notifications
-          </h2>
-          <p className="text-[13px] text-zinc-400 mt-0.5">
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-[20px] sm:text-[22px] font-semibold tracking-tight text-zinc-100">
+              Notifications
+            </h2>
+            <PageRefChip tab="notifications" refTag="notifications_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+          </div>
+          <p className="text-xs sm:text-[13px] text-zinc-400 mt-0.5">
             Alerts, payment updates, and announcements. Swipe any card away to dismiss it.
           </p>
         </div>
@@ -510,7 +514,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           <button
             type="button"
             onClick={onMarkAllRead}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#11111A] hover:bg-[#19142B] text-zinc-100 text-[12px] font-medium px-3 py-2 transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#11111A] hover:bg-[#19142B] text-zinc-100 text-[12px] font-medium px-3 py-1.5 transition cursor-pointer shrink-0"
           >
             <CheckCheck className="w-4 h-4 text-[#A78BFA]" />
             Mark all read

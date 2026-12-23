@@ -14,6 +14,7 @@ import {
   type VivLogEntry,
   formatShortTime,
 } from '../types/whatsapp';
+import { PageRefChip } from './PageRefChip';
 
 interface VaultTabViewProps {
   connected: boolean;
@@ -203,11 +204,14 @@ export function VaultTabView({
   return (
     <div className="space-y-4 phantom-view-enter">
       {/* Header */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-white">
-            View-Once Vault
-          </h1>
+      <div className="sticky top-14 lg:top-16 z-20 -mx-1 px-1 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-center justify-between gap-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl font-semibold tracking-tight text-white">
+              View-Once Vault
+            </h1>
+            <PageRefChip tab="vault" refTag="vault_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+          </div>
           <p className="text-xs font-mono text-zinc-400 tabular-nums">
             {decryptedMedia.length} saved · {vivLogs.length} events
           </p>
@@ -216,7 +220,7 @@ export function VaultTabView({
         <button
           type="button"
           onClick={() => setShowLog((v) => !v)}
-          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-xl phantom-panel text-zinc-200 hover:border-[#8B5CF6]/45 whitespace-nowrap transition-colors"
+          className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-xl phantom-panel text-zinc-200 hover:border-[#8B5CF6]/45 whitespace-nowrap transition-colors shrink-0"
         >
           {showLog ? 'Hide Log' : 'Event Log'}
           <ChevronDown

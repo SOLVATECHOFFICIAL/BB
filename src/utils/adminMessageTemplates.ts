@@ -12,6 +12,8 @@ export type TemplateLinkKey =
   | 'channel_check'
   | 'settings'
   | 'notifications'
+  | 'admin'
+  | 'company'
   | 'none';
 
 export type TemplateCategoryId =
@@ -73,6 +75,8 @@ export const TEMPLATE_LINK_KEYS: readonly TemplateLinkKey[] = [
   'channel_check',
   'settings',
   'notifications',
+  'admin',
+  'company',
   'none',
 ] as const;
 
@@ -164,6 +168,22 @@ export const APP_DEEP_LINKS: Record<TemplateLinkKey, AppDeepLinkMeta> = {
     path: '/?tab=notifications',
     description: 'Announcements, new updates, promo alerts, and account notices.',
     ctaText: 'Check updates here',
+  },
+  admin: {
+    key: 'admin',
+    label: 'Admin Console',
+    shortLabel: 'Admin',
+    path: '/?tab=admin',
+    description: 'Manage users, orders, licences, pricing plans, and system usage.',
+    ctaText: 'Open Admin Console here',
+  },
+  company: {
+    key: 'company',
+    label: 'Company Hub',
+    shortLabel: 'Company',
+    path: '/?tab=company',
+    description: 'Customer recovery, reminders, messaging, broadcasts, and templates.',
+    ctaText: 'Open Company Hub here',
   },
   none: {
     key: 'none',

@@ -154,7 +154,11 @@ import {
   extractMessageTextForReaction,
   pickSmartReactionEmoji,
 } from '../src/utils/smartReaction.ts';
-import { getCachedPaidAccessSummary } from './subscriptionService.ts';
+import {
+  getCachedPaidAccessSummary,
+  recordFirestoreRead,
+  setCachedPaidAccess,
+} from './subscriptionService.ts';
 import {
   DEFAULT_CHANNEL_REACT_EMOJIS,
   MAX_CHANNEL_REACT_LOGS,
@@ -3747,6 +3751,18 @@ export class BaileysManager {
   }
 
   public isLicenseExpiredNow(): boolean {
+    const cachedAccess =
+      this.ownerUid && this.ownerUid !== 'default'
+        ? getCachedPaidAccessSummary(this.ownerUid)
+        : null;
+    if (cachedAccess) {
+      if (cachedAccess.suspended && !cachedAccess.isAdmin) return true;
+      if (cachedAccess.isAdmin) return false;
+      if (!cachedAccess.allowed) return true;
+      if (cachedAccess.expiresAtMs !== null && Date.now() >= cachedAccess.expiresAtMs) {
+        return true;
+      }
+    }
     const cfg = this.licenseConfig;
     if (cfg.isLifetime && cfg.active) return false;
     // Always honor explicit revocation/deactivation and elapsed expiry timestamps,
@@ -6324,15 +6340,6 @@ export class BaileysManager {
     const groupConfig = this.autoReactConfig.groups[chatJid];
     if (!groupConfig?.enabled) return;
 
-    const messageText = extractMessageTextForReaction(msg.message);
-    const emoji =
-      pickSmartReactionEmoji({
-        text: messageText,
-        configuredEmojis: this.autoReactConfig.emojis,
-        seed: msgId,
-      }) ?? pickRandomEmoji(this.autoReactConfig.emojis);
-    if (!emoji) return;
-
     const ownerDmJid = normalizeOwnerDmJid(sock.user?.id);
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
@@ -6353,6 +6360,15 @@ export class BaileysManager {
     });
 
     if (!evaluation.shouldReact || !evaluation.reason) return;
+
+    const messageText = extractMessageTextForReaction(msg.message);
+    const emoji =
+      pickSmartReactionEmoji({
+        text: messageText,
+        configuredEmojis: this.autoReactConfig.emojis,
+        seed: msgId,
+      }) ?? pickRandomEmoji(this.autoReactConfig.emojis);
+    if (!emoji) return;
 
     this.autoReactedMsgIds.add(msgId);
     if (this.autoReactedMsgIds.size > 1500) {
@@ -8094,6 +8110,7 @@ export class BaileysManager {
     }
 
     try {
+      recordFirestoreRead(3);
       const [userSnap, subSnap, adminSnap] = await Promise.all([
         db.collection('users').doc(this.ownerUid).get(),
         db.collection('subscriptions').doc(this.ownerUid).get(),
@@ -8111,6 +8128,15 @@ export class BaileysManager {
           : null;
 
       if (isAdminFlag) {
+        setCachedPaidAccess(this.ownerUid, {
+          allowed: true,
+          isAdmin: true,
+          suspended: false,
+          expiresAtMs: null,
+          status: 200,
+          code: 'OK',
+          error: '',
+        });
         const adminResult: LiveLicenseCardInput = {
           planName: 'Admin Unlimited',
           status: 'active',
@@ -8146,6 +8172,27 @@ export class BaileysManager {
           : 'No active plan';
       const expiresAt = toIsoDate(subData?.expiresAt);
       const trialExpiresAt = toIsoDate(subData?.trialExpiresAt);
+      const activeExpiryIso = status === 'trial_active' ? trialExpiresAt || expiresAt : expiresAt;
+      const activeExpiryMs = isLifetime ? null : activeExpiryIso ? Date.parse(activeExpiryIso) : null;
+      const isAllowed =
+        !accountSuspended &&
+        (status === 'active' || status === 'trial_active') &&
+        (isLifetime || (activeExpiryMs !== null && Number.isFinite(activeExpiryMs) && activeExpiryMs > Date.now()));
+
+      setCachedPaidAccess(this.ownerUid, {
+        allowed: isAllowed,
+        isAdmin: false,
+        suspended: accountSuspended,
+        suspensionReason: suspensionReason ?? undefined,
+        expiresAtMs: Number.isFinite(activeExpiryMs as number) ? activeExpiryMs : null,
+        status: accountSuspended ? 403 : isAllowed ? 200 : 402,
+        code: accountSuspended ? 'ACCOUNT_SUSPENDED' : isAllowed ? 'OK' : 'SUBSCRIPTION_REQUIRED',
+        error: accountSuspended
+          ? suspensionReason || 'Account suspended by administrator.'
+          : isAllowed
+          ? ''
+          : 'An active PHANTOM licence is required.',
+      });
 
       const snapResult: LiveLicenseCardInput = {
         planName,

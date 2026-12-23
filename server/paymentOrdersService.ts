@@ -11,7 +11,11 @@ import {
   bumpAdminSyncVersion,
   bumpUserSyncVersion,
 } from './adminSyncVersion.ts';
-import { invalidatePaidAccessCache } from './subscriptionService.ts';
+import {
+  invalidatePaidAccessCache,
+  recordFirestoreCacheHit,
+  recordFirestoreRead,
+} from './subscriptionService.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
 import {
@@ -577,7 +581,9 @@ export async function approvePaymentOrderByAdmin(params: {
         : toIso(subData?.expiresAt);
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
 
-    const alreadyLifetime = Boolean(subData?.isLifetime) && currentStatus === 'active';
+    const alreadyLifetime =
+      Boolean(subData?.isLifetime || subData?.planId === LIFETIME_PLAN_ID) &&
+      currentStatus === 'active';
     const nextExpiryMs = alreadyLifetime
       ? null
       : calculateNextExpiryMs({
@@ -1048,6 +1054,7 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
     adminOrdersCache &&
     nowMs - adminOrdersCache.cachedAtMs < ADMIN_ORDERS_CACHE_TTL_MS
   ) {
+    recordFirestoreCacheHit(1);
     return adminOrdersCache.data;
   }
   if (!options?.forceRefresh && adminOrdersInFlight) {
@@ -1073,6 +1080,13 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
     db.collection('subscriptions').limit(300).get(),
     db.collection('whatsappSessions').limit(300).get().catch(() => null),
   ]);
+  recordFirestoreRead(
+    Math.max(1, ordersSnap.size) +
+    Math.max(1, suspSnap.size) +
+    Math.max(1, usersSnap.size) +
+    Math.max(1, subsSnap.size) +
+    (sessionsSnap ? Math.max(1, sessionsSnap.size) : 0)
+  );
 
   const paymentOrders = ordersSnap.docs
     .map((d) => {
@@ -1132,7 +1146,9 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
         : typeof sub?.planName === 'string'
         ? sub.planName
         : null,
-      isLifetime: isAdminRow ? true : Boolean(sub?.isLifetime || sub?.planId === 'lifetime'),
+      isLifetime: isAdminRow
+        ? true
+        : Boolean(sub?.isLifetime || sub?.planId === LIFETIME_PLAN_ID),
       expiresAt: isAdminRow ? null : toIso(sub?.expiresAt),
       trialExpiresAt: isAdminRow ? null : toIso(sub?.trialExpiresAt),
       hasSavedSession: Boolean(sess?.lastBackupAt || sess?.latestObjectKey),

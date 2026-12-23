@@ -2313,6 +2313,12 @@ async function bootstrap() {
   app.post('/api/whatsapp/session-vault/import', vaultJsonParser, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
+      const access = await checkPaidBotAccess(req.authUser!, sessionHooks);
+      if (!access.allowed) {
+        await sessionManager.disconnectCustomerNonDestructive(req.authUser!.uid).catch(() => undefined);
+        res.status(access.status).json({ error: access.error, code: access.code });
+        return;
+      }
       const uid = req.authUser!.uid;
       const bundle = req.body?.bundle;
       if (!bundle || typeof bundle !== 'object') {
