@@ -22,6 +22,16 @@ interface PersistedSeasonState {
 
 let cachedState: PersistedSeasonState | null = null;
 let loadedOnce = false;
+const seasonListeners = new Set<(status: SeasonUpdatePublicStatus) => void>();
+
+export function subscribeSeasonUpdates(
+  listener: (status: SeasonUpdatePublicStatus) => void
+): () => void {
+  seasonListeners.add(listener);
+  return () => {
+    seasonListeners.delete(listener);
+  };
+}
 
 async function readLocalSeasonFile(): Promise<PersistedSeasonState | null> {
   try {
@@ -126,9 +136,17 @@ export async function setSeasonUpdateEnabled(
 
   bumpConfigSyncVersion();
 
-  return {
+  const status: SeasonUpdatePublicStatus = {
     enabled: next.enabled,
     updatedAt: next.updatedAt,
     activeUpdate: ACTIVE_SEASON_UPDATE,
   };
+  for (const listener of seasonListeners) {
+    try {
+      listener(status);
+    } catch {
+      // Non-fatal listener error
+    }
+  }
+  return status;
 }

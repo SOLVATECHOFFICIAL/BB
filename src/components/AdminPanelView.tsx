@@ -32,6 +32,7 @@ import { ModalPortal } from './ModalPortal';
 import { AdminMessageComposeModal } from './AdminMessageComposeModal';
 import { PageRefChip } from './PageRefChip';
 import { ToggleSwitch } from './ToggleSwitch';
+import { MongoRecycleBinCard } from './MongoRecycleBinCard';
 import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
@@ -342,17 +343,6 @@ export function AdminPanelView({
     diagnosis: string;
     checkedAt: string;
   } | null>(null);
-  const [firestoreUsage, setFirestoreUsage] = useState<{
-    reads: number;
-    writes: number;
-    cacheHits: number;
-    cacheMisses: number;
-    cachedUsers: number;
-    quotaCooldownActive: boolean;
-    quotaCooldownUntilIso: string | null;
-    hitRatePercent: number;
-    startedAt: string;
-  } | null>(null);
 
   useEffect(() => {
     if (!error) return;
@@ -595,7 +585,6 @@ export function AdminPanelView({
           usersRes,
           broadcastsRes,
           metricsRes,
-          firestoreUsageRes,
         ] = await Promise.all([
           authFetch('/api/admin/sync-version', { cache: 'no-store' }).catch(() => null),
           authFetch(silent ? '/api/admin/overview?force=1' : '/api/admin/overview', {
@@ -612,7 +601,6 @@ export function AdminPanelView({
           }).catch(() => null),
           authFetch('/api/admin/notifications/broadcasts', { cache: 'no-store' }).catch(() => null),
           authFetch('/api/admin/metrics', { cache: 'no-store' }).catch(() => null),
-          authFetch('/api/admin/firestore-usage', { cache: 'no-store' }).catch(() => null),
         ]);
 
         if (!overviewRes.ok) {
@@ -661,32 +649,6 @@ export function AdminPanelView({
         let nextMetrics = cached?.metrics ?? null;
         if (metricsRes && metricsRes.ok) {
           nextMetrics = (await metricsRes.json()) as AdminMetricsSnapshot;
-        }
-        if (firestoreUsageRes && firestoreUsageRes.ok) {
-          const usageData = (await firestoreUsageRes.json()) as {
-            reads?: number;
-            writes?: number;
-            cacheHits?: number;
-            cacheMisses?: number;
-            cachedUsers?: number;
-            quotaCooldownActive?: boolean;
-            quotaCooldownUntilIso?: string | null;
-            hitRatePercent?: number;
-            startedAt?: string;
-          };
-          if (typeof usageData.reads === 'number') {
-            setFirestoreUsage({
-              reads: usageData.reads ?? 0,
-              writes: usageData.writes ?? 0,
-              cacheHits: usageData.cacheHits ?? 0,
-              cacheMisses: usageData.cacheMisses ?? 0,
-              cachedUsers: usageData.cachedUsers ?? 0,
-              quotaCooldownActive: Boolean(usageData.quotaCooldownActive),
-              quotaCooldownUntilIso: usageData.quotaCooldownUntilIso ?? null,
-              hitRatePercent: usageData.hitRatePercent ?? 100,
-              startedAt: usageData.startedAt ?? new Date().toISOString(),
-            });
-          }
         }
 
         const snapshot: CachedAdminSnapshot = {
@@ -1677,88 +1639,8 @@ export function AdminPanelView({
         ))}
       </div>
 
-      {/* Admin-only Live Firestore Usage & Quota Card */}
-      {firestoreUsage && (() => {
-        const readQuota = 50000;
-        const writeQuota = 40000;
-        const readPct = Math.min(100, Math.round((firestoreUsage.reads / readQuota) * 100));
-        const writePct = Math.min(100, Math.round((firestoreUsage.writes / writeQuota) * 100));
-        const readBarColor =
-          readPct >= 85 ? 'bg-rose-500' : readPct >= 70 ? 'bg-amber-400' : 'bg-emerald-400';
-        const writeBarColor =
-          writePct >= 85 ? 'bg-rose-500' : writePct >= 70 ? 'bg-amber-400' : 'bg-[#8B5CF6]';
-        return (
-          <section
-            data-testid="admin-firestore-usage-card"
-            className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-4 space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Activity className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
-                  Firestore Quota Usage
-                </h2>
-                {firestoreUsage.quotaCooldownActive && (
-                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase bg-rose-500/15 border border-rose-500/35 text-rose-300">
-                    Cooldown Active
-                  </span>
-                )}
-              </div>
-              <span className="text-[11px] font-mono text-zinc-400 tabular-nums">
-                Cache Hit Rate:{' '}
-                <strong className={firestoreUsage.hitRatePercent >= 80 ? 'text-emerald-400' : 'text-amber-300'}>
-                  {firestoreUsage.hitRatePercent}%
-                </strong>{' '}
-                · {firestoreUsage.cachedUsers} cached users
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2 min-w-0">
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                  <span className="text-zinc-400 font-medium">Reads vs Daily Free Limit</span>
-                  <span className="font-mono text-zinc-100 tabular-nums">
-                    {firestoreUsage.reads.toLocaleString()} / {readQuota.toLocaleString()} ({readPct}%)
-                  </span>
-                </div>
-                <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${readBarColor}`}
-                    style={{ width: `${readPct}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-2 min-w-0">
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-                  <span className="text-zinc-400 font-medium">Writes vs Safety Target</span>
-                  <span className="font-mono text-zinc-100 tabular-nums">
-                    {firestoreUsage.writes.toLocaleString()} / {writeQuota.toLocaleString()} ({writePct}%)
-                  </span>
-                </div>
-                <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${writeBarColor}`}
-                    style={{ width: `${writePct}%` }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-zinc-400 tabular-nums">
-              <span>
-                Cache Hits: <strong className="text-emerald-300">{firestoreUsage.cacheHits.toLocaleString()}</strong> ·
-                Misses: <strong className="text-zinc-200">{firestoreUsage.cacheMisses.toLocaleString()}</strong>
-              </span>
-              {firestoreUsage.quotaCooldownActive && firestoreUsage.quotaCooldownUntilIso && (
-                <span className="text-rose-300">
-                  Resumes {new Date(firestoreUsage.quotaCooldownUntilIso).toLocaleTimeString()}
-                </span>
-              )}
-            </div>
-          </section>
-        );
-      })()}
+      {/* MongoDB Atlas Storage & Manual Recycle Bin Cleaner */}
+      <MongoRecycleBinCard authFetch={authFetch} />
 
       {/* System & Health Metrics (Real Server Telemetry) */}
       {metrics && (

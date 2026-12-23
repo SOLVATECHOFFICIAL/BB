@@ -23,6 +23,7 @@ import { useNotificationSupport, usePWAInstall } from '../utils/pwa';
 import type { CustomerSubscription } from '../utils/subscription';
 import { PageRefChip } from './PageRefChip';
 import { ConnectingTabView } from './ConnectingTabView';
+import { SwapToMongoCard } from './SwapToMongoCard';
 
 interface SettingsHubViewProps {
   userName?: string | null;
@@ -211,6 +212,8 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
         <ConnectingTabView authFetch={authFetch} />
       ) : (
       <>
+      {isAdmin && authFetch && <SwapToMongoCard authFetch={authFetch} />}
+
       {/* Primary Quick-Access 4 Core Tools */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">

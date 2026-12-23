@@ -1,6 +1,6 @@
-import { MongoClient, type Collection } from 'mongodb';
+import { MongoClient, type Collection, type Db } from 'mongodb';
 import type { ScheduledStatusItem } from '../src/utils/statusScheduler.ts';
-import { isMongoNetworkError } from './mongoStorageProvider.ts';
+import { isMongoCooldownError, isMongoNetworkError } from './mongoStorageProvider.ts';
 
 export const MAX_MONGO_WARNING_HISTORY = 15;
 export const MAX_MONGO_SCHEDULED_STATUSES = 40;
@@ -17,7 +17,9 @@ export interface MongoAppStateDoc {
     | 'autoreply_hud_code'
     | 'offline_review'
     | 'offline_review_done'
-    | 'connecting_queue';
+    | 'connecting_queue'
+    | 'swap_state'
+    | 'user_mirror';
   data: Record<string, unknown>;
   updatedAt: string;
 }
@@ -556,4 +558,131 @@ export async function mongoDeleteAppStateDocsByIds(ids: string[]): Promise<numbe
     return 0;
   }
 }
+
+/**
+ * Exposes the shared MongoDB database handle for dedicated mirrored collections
+ * (e.g. one-time Firebase → Mongo swap and manual Recycle Bin cleaner).
+ */
+export async function getMongoAppDb(): Promise<Db | null> {
+  if (injectedAdapter || !isMongoAppStateConfigured()) return null;
+  if (Date.now() < networkCooldownUntilMs) return null;
+  try {
+    const { promise } = await getMongoCollection();
+    const connected = await promise;
+    handleMongoStateSuccess();
+    return connected.db(getMongoDbName());
+  } catch (err) {
+    handleMongoStateError(err);
+    return null;
+  }
+}
+
+export async function mongoGetDbStorageStats(): Promise<{
+  dbName: string;
+  dataSizeBytes: number;
+  storageSizeBytes: number;
+  indexSizeBytes: number;
+  totalUsedBytes: number;
+  limitBytes: number;
+  collections: Array<{ name: string; count: number; storageBytes: number }>;
+} | null> {
+  const db = await getMongoAppDb();
+  if (!db) return null;
+  try {
+    const stats = await db.stats();
+    const listed = await db.listCollections().toArray();
+    const collections: Array<{ name: string; count: number; storageBytes: number }> = [];
+    for (const info of listed) {
+      const name = String(info.name || '');
+      if (!name || name.startsWith('system.')) continue;
+      try {
+        const col = db.collection(name);
+        const count = await col.estimatedDocumentCount();
+        let storageBytes = 0;
+        try {
+          const cStats = await db.command({ collStats: name });
+          storageBytes = Math.max(0, Number(cStats.storageSize ?? cStats.size ?? 0));
+        } catch {
+          storageBytes = 0;
+        }
+        collections.push({ name, count, storageBytes });
+      } catch {
+        // Ignore single-collection stat failures
+      }
+    }
+    collections.sort((a, b) => b.storageBytes - a.storageBytes || b.count - a.count);
+    const dataSizeBytes = Math.max(0, Number(stats.dataSize ?? 0));
+    const storageSizeBytes = Math.max(0, Number(stats.storageSize ?? 0));
+    const indexSizeBytes = Math.max(0, Number(stats.indexSize ?? 0));
+    return {
+      dbName: getMongoDbName(),
+      dataSizeBytes,
+      storageSizeBytes,
+      indexSizeBytes,
+      totalUsedBytes: Math.max(storageSizeBytes + indexSizeBytes, dataSizeBytes),
+      limitBytes: 512 * 1024 * 1024,
+      collections,
+    };
+  } catch (err) {
+    handleMongoStateError(err);
+    return null;
+  }
+}
+
+export interface MongoMirroredDoc {
+  _id: string;
+  data: Record<string, unknown>;
+  syncedAt: string;
+}
+
+export async function mongoUpsertCollectionDoc(
+  collectionName: string,
+  docId: string,
+  data: Record<string, unknown>
+): Promise<boolean> {
+  const db = await getMongoAppDb();
+  if (!db || !docId) return false;
+  try {
+    await db.collection<MongoMirroredDoc>(collectionName).replaceOne(
+      { _id: docId },
+      { data, syncedAt: new Date().toISOString() },
+      { upsert: true }
+    );
+    return true;
+  } catch (err) {
+    handleMongoStateError(err);
+    return false;
+  }
+}
+
+export async function mongoGetCollectionDoc(
+  collectionName: string,
+  docId: string
+): Promise<Record<string, unknown> | null> {
+  const db = await getMongoAppDb();
+  if (!db || !docId) return null;
+  try {
+    const doc = await db.collection<MongoMirroredDoc>(collectionName).findOne({ _id: docId });
+    return doc?.data ?? null;
+  } catch (err) {
+    handleMongoStateError(err);
+    return null;
+  }
+}
+
+export async function mongoDeleteCollectionDoc(
+  collectionName: string,
+  docId: string
+): Promise<boolean> {
+  const db = await getMongoAppDb();
+  if (!db || !docId) return false;
+  try {
+    const res = await db.collection<MongoMirroredDoc>(collectionName).deleteOne({ _id: docId });
+    return Boolean(res.deletedCount && res.deletedCount > 0);
+  } catch (err) {
+    handleMongoStateError(err);
+    return false;
+  }
+}
+
 

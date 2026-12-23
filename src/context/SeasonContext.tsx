@@ -108,13 +108,22 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
     const onVisibility = () => {
       if (!document.hidden) void checkVersionAndSync();
     };
+    const onSeasonPush = (event: Event) => {
+      const detail = (event as CustomEvent<SeasonUpdatePublicStatus>).detail;
+      if (detail && typeof detail.enabled === 'boolean') {
+        applyServerState(detail);
+        setLoaded(true);
+      }
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('phantom:season-update', onSeasonPush);
     return () => {
       cancelled = true;
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('phantom:season-update', onSeasonPush);
     };
-  }, [refreshSeason]);
+  }, [refreshSeason, applyServerState]);
 
   // Reflect active season on <html data-season="..."> for zero-flicker site-wide theme switch
   useEffect(() => {

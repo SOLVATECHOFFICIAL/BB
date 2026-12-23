@@ -73,11 +73,23 @@ import {
   resolvePageMetaForRoute,
   type PageMetaEntry,
 } from './src/utils/pageMeta.ts';
-import { startMongoCleanupScheduler } from './server/mongoCleanupService.ts';
+import {
+  getMongoRecycleBinPreview,
+  runMongoRecycleBinCleanup,
+  startMongoCleanupScheduler,
+} from './server/mongoCleanupService.ts';
+import {
+  getSwapStatus,
+  isFirebaseToMongoSwapCompleted,
+  loadSwapStateFromMongo,
+  startFirebaseToMongoSwap,
+  subscribeSwapProgress,
+} from './server/firebaseToMongoSwapService.ts';
 import { sanitizePhoneForPairing } from './src/utils/vivParser.ts';
 import {
   getSeasonUpdateState,
   setSeasonUpdateEnabled,
+  subscribeSeasonUpdates,
 } from './server/seasonUpdateService.ts';
 import {
   buildChannelInviteUrl,
@@ -360,10 +372,103 @@ async function bootstrap() {
     defaultJsonParser(req, res, next);
   });
 
+  let connectingQueueRef: ConnectingQueueService | null = null;
+  const adminWsClients = new Set<WebSocket>();
+  const allWsClients = new Set<WebSocket>();
+  const broadcastWsJson = (clients: Set<WebSocket>, payload: Record<string, unknown>) => {
+    if (clients.size === 0) return;
+    const raw = JSON.stringify(payload);
+    for (const client of clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(raw);
+        } catch {
+          // Non-fatal dead socket
+        }
+      }
+    }
+  };
+
+  // Preload one-time swap status into RAM on startup (0 Firestore reads)
+  void loadSwapStateFromMongo().catch(() => undefined);
+
   const sessionBackups = getSessionBackupService();
   const sessionManager = new MultiCustomerSessionManager({
     sessionBackups,
+    onWorkerConnected: (uid) => {
+      connectingQueueRef?.markUserConnected(uid);
+    },
+    onWorkerRevoked: (uid, reason) => {
+      connectingQueueRef?.markUserLoggedOut(
+        uid,
+        reason || 'Your WhatsApp session was logged out on your phone.'
+      );
+    },
+    onWorkerExpiredPause: (uid, reason) => {
+      connectingQueueRef?.markUserNoLicense(
+        uid,
+        reason || 'Licence expired — bot paused.'
+      );
+    },
   });
+
+  const triggerSingleUserLiveReconnect = (
+    uid: string,
+    overrides?: {
+      subscriptionStatus?: string;
+      isLifetime?: boolean;
+      expiresAt?: string | null;
+      trialExpiresAt?: string | null;
+      accountStatus?: string;
+    }
+  ) => {
+    if (!uid || !connectingQueueRef) return;
+    clearAutoReconnectCache(uid);
+    void (async () => {
+      try {
+        const currentSeason = await getSeasonUpdateState().catch(() => null);
+        if (currentSeason) {
+          broadcastWsJson(allWsClients, { type: 'season_update', payload: currentSeason });
+        }
+        const [meta, existingWorker] = await Promise.all([
+          sessionBackups.getSessionMetadata?.(uid).catch(() => null) ?? Promise.resolve(null),
+          Promise.resolve(sessionManager.getExistingWorker(uid)),
+        ]);
+        const snap = existingWorker?.getSnapshot() ?? null;
+        const metaHasBackup = Boolean(
+          meta && ((meta.backupVersion ?? 0) > 0 || meta.latestObjectKey || meta.objectKey)
+        );
+        const metaRevoked = meta ? isSessionEffectivelyRevoked(meta) : false;
+        const cachedCustomers = getCachedAdminCustomers();
+        const found = cachedCustomers.find((c) => c.uid === uid);
+
+        await connectingQueueRef!.enqueueSingleUserReconnect({
+          uid,
+          fullName: found?.fullName ?? null,
+          email: found?.email ?? null,
+          phoneNumberNormalized: found?.phoneNumberNormalized ?? null,
+          role: found?.role ?? 'customer',
+          accountStatus: overrides?.accountStatus ?? 'active',
+          subscriptionStatus: overrides?.subscriptionStatus ?? 'active',
+          isLifetime: overrides?.isLifetime ?? found?.isLifetime ?? false,
+          expiresAt: overrides?.expiresAt ?? found?.expiresAt ?? null,
+          trialExpiresAt: overrides?.trialExpiresAt ?? found?.trialExpiresAt ?? null,
+          hasSavedSession: Boolean(
+            found?.hasSavedSession || snap?.hasSavedSession || metaHasBackup
+          ),
+          sessionRevoked: Boolean(
+            (snap?.removedFromPhone && snap.failureCategory === 'auth_revoked') || metaRevoked
+          ),
+          isAlreadyConnected: Boolean(snap?.socketLive || snap?.status === 'connected'),
+        });
+      } catch (err) {
+        console.warn('[live-reconnect] failed to trigger single-user reconnect:', {
+          uid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+  };
 
   const autoReconnectCache = new Map<string, { allowed: boolean; expiresAtMs: number }>();
   const clearAutoReconnectCache = (uid: string) => {
@@ -946,6 +1051,13 @@ async function bootstrap() {
       }
       const customerBaileys = await sessionManager.getOrCreateBaileys(req.authUser!.uid);
       const result = await redeemLicenseCode(req.authUser!, code, customerBaileys, sessionHooks);
+      triggerSingleUserLiveReconnect(req.authUser!.uid, {
+        subscriptionStatus: 'active',
+        isLifetime: Boolean(result.isLifetime),
+        expiresAt: result.expiresAtIso ?? null,
+        trialExpiresAt: null,
+        accountStatus: 'active',
+      });
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to redeem licence code.', 'SUBSCRIPTION_ERROR');
@@ -1372,6 +1484,14 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      if (target?.uid) {
+        triggerSingleUserLiveReconnect(target.uid, {
+          subscriptionStatus: 'active',
+          isLifetime: Boolean(result.isLifetime),
+          expiresAt: result.expiresAtIso ?? null,
+          accountStatus: 'active',
+        });
+      }
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to approve payment.', 'SUBSCRIPTION_ERROR');
@@ -1414,6 +1534,14 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      if (result?.uid) {
+        triggerSingleUserLiveReconnect(result.uid, {
+          subscriptionStatus: 'active',
+          isLifetime: Boolean(result.isLifetime),
+          expiresAt: result.expiresAtIso ?? null,
+          accountStatus: 'active',
+        });
+      }
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to approve OPay payment order.', 'PAYMENT_ORDER_ERROR');
@@ -1456,6 +1584,7 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      connectingQueueRef?.markUserSuspended(req.params.uid, reason || 'Suspended by administrator.');
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to suspend account.', 'SUSPENSION_ERROR');
@@ -1473,6 +1602,10 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      triggerSingleUserLiveReconnect(req.params.uid, {
+        accountStatus: 'active',
+        subscriptionStatus: result.restoredStatus,
+      });
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to reinstate account.', 'REINSTATE_ERROR');
@@ -1901,6 +2034,12 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      triggerSingleUserLiveReconnect(req.params.uid, {
+        subscriptionStatus: result.status || 'active',
+        isLifetime: Boolean(result.isLifetime),
+        expiresAt: result.expiresAtIso ?? null,
+        accountStatus: 'active',
+      });
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to add time to user account.', 'ADD_TIME_ERROR');
@@ -1936,6 +2075,7 @@ async function bootstrap() {
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      connectingQueueRef?.markUserNoLicense(req.params.uid, 'All licences revoked by administrator.');
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to remove customer licences.', 'LICENSE_REVOKE_ERROR');
@@ -1999,6 +2139,9 @@ async function bootstrap() {
       );
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
+      if (outcome.affectedUid && outcome.resetSubscription) {
+        connectingQueueRef?.markUserNoLicense(outcome.affectedUid, 'Licence key revoked by administrator.');
+      }
       res.json({ ok: true, ...outcome });
     } catch (err) {
       sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
@@ -2170,6 +2313,49 @@ async function bootstrap() {
       res.json(result);
     } catch (err) {
       sendKnownError(res, err, 'Failed to clean unused storage.', 'STORAGE_CLEANUP_ERROR');
+    }
+  });
+
+  // --- One-time lifetime Firebase -> MongoDB Swap & MongoDB Recycle Bin Cleaner ---
+  app.get('/api/admin/storage/swap-status', async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const status = await getSwapStatus();
+      res.json(status);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load swap status.', 'SWAP_STATUS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/storage/swap-to-mongo', async (req, res) => {
+    try {
+      const result = await startFirebaseToMongoSwap(req.authUser!.uid);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Could not start swap.', state: result.state });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to start swap to MongoDB.', 'SWAP_START_ERROR');
+    }
+  });
+
+  app.get('/api/admin/mongo-recycle-bin/preview', async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const preview = await getMongoRecycleBinPreview();
+      res.json(preview);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to scan MongoDB Recycle Bin.', 'RECYCLE_BIN_ERROR');
+    }
+  });
+
+  app.post('/api/admin/mongo-recycle-bin/clean', async (_req, res) => {
+    try {
+      const result = await runMongoRecycleBinCleanup();
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to clean MongoDB Recycle Bin.', 'RECYCLE_BIN_ERROR');
     }
   });
 
@@ -3842,7 +4028,24 @@ async function bootstrap() {
 
           authenticated = true;
           clearTimeout(authTimeout);
-          ws.send(JSON.stringify({ type: 'auth_ok', uid: decoded.uid }));
+          allWsClients.add(ws);
+          const wsIsAdmin = await isUserAdmin(decoded.uid, {
+            uid: decoded.uid,
+            email: decoded.email ?? null,
+            emailVerified: true,
+            name: typeof decoded.name === 'string' ? decoded.name : null,
+          }).catch(() => false);
+          if (wsIsAdmin) {
+            adminWsClients.add(ws);
+          }
+          ws.send(JSON.stringify({ type: 'auth_ok', uid: decoded.uid, isAdmin: wsIsAdmin }));
+          void getSeasonUpdateState()
+            .then((season) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'season_update', payload: season }));
+              }
+            })
+            .catch(() => undefined);
 
           pingInterval = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -3862,6 +4065,8 @@ async function bootstrap() {
       clearTimeout(authTimeout);
       if (pingInterval) clearInterval(pingInterval);
       if (unsubscribe) unsubscribe();
+      allWsClients.delete(ws);
+      adminWsClients.delete(ws);
     });
   });
 
@@ -4099,8 +4304,23 @@ async function bootstrap() {
     },
   });
 
-  // Background server-side sweeps (Firestore sweep every 15m; zero-cost cached & live worker expiry check every 30s)
+  connectingQueueRef = connectingQueue;
+  const unsubQueueWs = connectingQueue.subscribe((snapshot) => {
+    broadcastWsJson(adminWsClients, { type: 'connecting_queue', payload: snapshot });
+  });
+  const unsubSwapWs = subscribeSwapProgress((swapState) => {
+    broadcastWsJson(adminWsClients, { type: 'swap_progress', payload: swapState });
+  });
+  const unsubSeasonWs = subscribeSeasonUpdates((season) => {
+    broadcastWsJson(allWsClients, { type: 'season_update', payload: season });
+  });
+
+  // Background server-side sweeps (Firestore sweep pauses completely once one-time Swap to MongoDB finishes!)
   const sweepTimer = setInterval(() => {
+    if (isFirebaseToMongoSwapCompleted()) {
+      void runCachedSubscriptionExpirySweep(sessionHooks);
+      return;
+    }
     void runSubscriptionExpirySweep(sessionHooks);
     void expireStalePaymentOrders();
   }, 15 * 60_000);
@@ -4165,6 +4385,9 @@ async function bootstrap() {
     clearInterval(sweepTimer);
     clearInterval(cachedExpiryTimer);
     clearInterval(reconnectTimer);
+    unsubQueueWs();
+    unsubSwapWs();
+    unsubSeasonWs();
     connectingQueue.stop();
     stopMongoCleanup();
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);

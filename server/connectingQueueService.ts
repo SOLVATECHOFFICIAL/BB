@@ -85,9 +85,64 @@ export class ConnectingQueueService {
   private cancelledUidsForPairing = new Set<string>();
   private lastLaunchAtMs = 0;
   private loadedFromMongo = false;
+  private singleUserInFlight = new Set<string>();
+  private listeners = new Set<(snapshot: ConnectingQueueSnapshot & { running: boolean }) => void>();
 
   constructor(deps: ConnectingQueueDeps) {
     this.deps = deps;
+  }
+
+  public subscribe(
+    listener: (snapshot: ConnectingQueueSnapshot & { running: boolean }) => void
+  ): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitSnapshot(): void {
+    if (!this.snapshot || this.listeners.size === 0) return;
+    const payload = { ...this.cloneSnapshot(this.snapshot), running: this.running };
+    for (const listener of this.listeners) {
+      try {
+        listener(payload);
+      } catch {
+        // Non-fatal listener error
+      }
+    }
+  }
+
+  private ensureSnapshot(): ConnectingQueueSnapshot {
+    if (!this.snapshot) {
+      const nowIso = new Date().toISOString();
+      this.snapshot = {
+        runId: 'live',
+        phase: 'idle',
+        passNumber: 0,
+        maxPasses: this.getMaxPasses(),
+        maxAttemptsPerPass: this.deps.maxAttemptsPerPass ?? DEFAULT_MAX_ATTEMPTS_PER_PASS,
+        concurrency: this.getConcurrency(),
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        finishedAt: null,
+        nextPassAt: null,
+        totalUsers: 0,
+        processedCount: 0,
+        currentUid: null,
+        activeUids: [],
+        counts: computeConnectingCounts([]),
+        users: [],
+      };
+    }
+    return this.snapshot;
+  }
+
+  private isStorageCooldownReason(reason?: string | null): boolean {
+    if (!reason) return false;
+    return /STORAGE_TIMEOUT|MONGODB_TIMEOUT|cooling down|MongoDB connection recently timed out/i.test(
+      reason
+    );
   }
 
   public getConcurrency(): number {
@@ -265,6 +320,277 @@ export class ConnectingQueueService {
     snap.currentUid = snap.activeUids[0] ?? null;
     this.refreshCounters();
     this.schedulePersist();
+  }
+
+  /**
+   * Immediately moves a user out of connected/waiting into logged_out when WhatsApp
+   * revokes or unlinks the session on the phone itself.
+   */
+  public markUserLoggedOut(uid: string, reason = 'Logged out on WhatsApp.'): void {
+    const snap = this.ensureSnapshot();
+    const u = snap.users.find((item) => item.uid === uid);
+    if (!u) return;
+    if (u.status === 'logged_out' && u.lastError === reason) return;
+    const nowIso = new Date().toISOString();
+    u.status = 'logged_out';
+    u.priority = false;
+    u.priorityRequestedAt = null;
+    u.lastError = reason.slice(0, 240);
+    u.updatedAt = nowIso;
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    snap.currentUid = snap.activeUids[0] ?? null;
+    this.refreshCounters();
+    this.schedulePersist();
+  }
+
+  /**
+   * Immediately moves a user out of connected/waiting into eliminated_no_license when
+   * their licence expires or is revoked.
+   */
+  public markUserNoLicense(uid: string, reason = 'No active licence.'): void {
+    const snap = this.ensureSnapshot();
+    const u = snap.users.find((item) => item.uid === uid);
+    if (!u) return;
+    if (u.status === 'eliminated_no_license') return;
+    const nowIso = new Date().toISOString();
+    u.status = 'eliminated_no_license';
+    u.priority = false;
+    u.priorityRequestedAt = null;
+    u.lastError = reason.slice(0, 240);
+    u.updatedAt = nowIso;
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    snap.currentUid = snap.activeUids[0] ?? null;
+    this.refreshCounters();
+    this.schedulePersist();
+  }
+
+  /**
+   * Immediately moves a user out of connected/waiting into eliminated_suspended when
+   * an administrator suspends their account.
+   */
+  public markUserSuspended(uid: string, reason = 'Account suspended.'): void {
+    const snap = this.ensureSnapshot();
+    const u = snap.users.find((item) => item.uid === uid);
+    if (!u) return;
+    if (u.status === 'eliminated_suspended') return;
+    const nowIso = new Date().toISOString();
+    u.status = 'eliminated_suspended';
+    u.priority = false;
+    u.priorityRequestedAt = null;
+    u.lastError = reason.slice(0, 240);
+    u.updatedAt = nowIso;
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    snap.currentUid = snap.activeUids[0] ?? null;
+    this.refreshCounters();
+    this.schedulePersist();
+  }
+
+  /**
+   * Targeted single-user 3-pass reconnect (used live when someone redeems a key,
+   * gets time granted, payment approved, or unsuspended) — never disturbs the other
+   * connected bots or restarts the full queue!
+   */
+  public async enqueueSingleUserReconnect(candidate: ConnectingCandidateInput): Promise<void> {
+    if (!candidate?.uid || this.stopped) return;
+    const uid = candidate.uid;
+    this.cancelledUidsForPairing.delete(uid);
+
+    const snap = this.ensureSnapshot();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const classified = classifyUserForConnectingQueue(candidate, nowMs);
+
+    let user = snap.users.find((item) => item.uid === uid);
+    if (!user) {
+      user = {
+        uid,
+        name:
+          (candidate.fullName || '').trim() ||
+          (candidate.email || '').split('@')[0] ||
+          uid.slice(0, 8),
+        email: (candidate.email || '').trim(),
+        phone: (candidate.phoneNumberNormalized || '').trim(),
+        status: classified,
+        attemptsInPass: 0,
+        totalAttempts: 0,
+        lastError: null,
+        updatedAt: nowIso,
+        connectedAt: classified === 'connected' ? nowIso : null,
+        notifiedLoggedOut: false,
+        notifiedNeedsAttention: false,
+        priority: true,
+        priorityRequestedAt: nowIso,
+        providerMismatch: candidate.providerMismatch?.trim() || null,
+      };
+      snap.users.unshift(user);
+      snap.totalUsers = snap.users.length;
+    } else {
+      user.status = classified;
+      user.priority = classified === 'waiting';
+      user.priorityRequestedAt = classified === 'waiting' ? nowIso : null;
+      user.attemptsInPass = 0;
+      user.lastError = null;
+      user.updatedAt = nowIso;
+      if (classified === 'connected') {
+        user.connectedAt = nowIso;
+      }
+      if (classified === 'waiting') {
+        user.notifiedNeedsAttention = false;
+      }
+    }
+
+    this.refreshCounters();
+    this.schedulePersist();
+
+    if (classified !== 'waiting') {
+      return;
+    }
+
+    // If the global queue is actively running, just prioritize them in it so there's zero duplicate worker!
+    if (this.running && snap.phase !== 'completed' && snap.phase !== 'idle') {
+      this.prioritizeUser(uid);
+      return;
+    }
+
+    if (this.singleUserInFlight.has(uid)) return;
+    this.singleUserInFlight.add(uid);
+
+    const maxPasses = this.getMaxPasses();
+    const maxAttempts = Math.max(1, this.deps.maxAttemptsPerPass ?? DEFAULT_MAX_ATTEMPTS_PER_PASS);
+    const getCooldownMs = this.deps.passCooldownMs ?? defaultPassCooldownMs;
+    const token = this.runToken;
+
+    void (async () => {
+      try {
+        for (let pass = 1; pass <= maxPasses; pass += 1) {
+          if (this.stopped || this.cancelledUidsForPairing.has(uid)) return;
+          const target = this.snapshot?.users.find((u) => u.uid === uid);
+          if (!target || target.status === 'connected' || target.status === 'logged_out') return;
+          if (target.status === 'eliminated_no_license' || target.status === 'eliminated_suspended') return;
+
+          target.status = 'connecting';
+          target.attemptsInPass = 0;
+          target.updatedAt = new Date().toISOString();
+          if (!this.snapshot!.activeUids.includes(uid)) {
+            this.snapshot!.activeUids.push(uid);
+          }
+          this.snapshot!.currentUid = this.snapshot!.activeUids[0] ?? null;
+          this.refreshCounters();
+          this.schedulePersist();
+
+          const timeoutMs = getAttemptTimeoutMsForPass(pass);
+          let resolved = false;
+          while (
+            !this.stopped &&
+            !this.cancelledUidsForPairing.has(uid) &&
+            target.attemptsInPass < maxAttempts
+          ) {
+            const liveStatus: string = target.status;
+            if (liveStatus === 'connected' || liveStatus === 'logged_out') {
+              resolved = true;
+              break;
+            }
+            target.attemptsInPass += 1;
+            target.totalAttempts += 1;
+            target.updatedAt = new Date().toISOString();
+            this.schedulePersist();
+
+            let outcome: ReconnectOneOutcome;
+            try {
+              outcome = await this.deps.reconnectOne(uid, {
+                passNumber: pass,
+                timeoutMs,
+                isCancelled: () =>
+                  this.stopped ||
+                  this.cancelledUidsForPairing.has(uid) ||
+                  target.status === 'connected',
+              });
+            } catch (err) {
+              outcome = {
+                status: 'retry',
+                reason: err instanceof Error ? err.message : 'Connection error',
+              };
+            }
+
+            if (outcome.status === 'connected') {
+              const doneAt = new Date().toISOString();
+              target.status = 'connected';
+              target.connectedAt = doneAt;
+              target.lastError = null;
+              target.priority = false;
+              target.updatedAt = doneAt;
+              resolved = true;
+              break;
+            }
+            if (outcome.status === 'logged_out') {
+              const doneAt = new Date().toISOString();
+              target.status = 'logged_out';
+              target.lastError = outcome.reason || 'Logged out on WhatsApp.';
+              target.priority = false;
+              target.updatedAt = doneAt;
+              resolved = true;
+              break;
+            }
+            if (outcome.status === 'needs_attention') {
+              target.status = 'needs_attention';
+              target.lastError = outcome.reason || 'Could not reconnect automatically.';
+              target.priority = false;
+              target.updatedAt = new Date().toISOString();
+              resolved = true;
+              break;
+            }
+
+            target.lastError = outcome.reason || 'Temporary connection error';
+            target.updatedAt = new Date().toISOString();
+            if (target.attemptsInPass < maxAttempts) {
+              const waitMs = this.isStorageCooldownReason(target.lastError) ? 12_000 : DEFAULT_BETWEEN_RETRIES_MS;
+              this.schedulePersist();
+              await this.sleep(waitMs, token);
+            }
+          }
+
+          if (this.snapshot) {
+            this.snapshot.activeUids = this.snapshot.activeUids.filter((id) => id !== uid);
+            this.snapshot.currentUid = this.snapshot.activeUids[0] ?? null;
+          }
+          if (resolved) {
+            this.refreshCounters();
+            this.schedulePersist();
+            return;
+          }
+
+          if (pass < maxPasses) {
+            target.status = 'paused';
+            target.updatedAt = new Date().toISOString();
+            this.refreshCounters();
+            this.schedulePersist();
+            const cooldownMs = Math.max(10_000, getCooldownMs(pass + 1));
+            await this.sleep(cooldownMs, token);
+          } else {
+            target.status = 'needs_attention';
+            target.priority = false;
+            target.lastError =
+              target.lastError ||
+              `Could not reconnect after ${maxPasses} passes. Open Pair to reconnect or link a new code.`;
+            target.updatedAt = new Date().toISOString();
+            this.refreshCounters();
+            this.schedulePersist();
+            if (!target.notifiedNeedsAttention && this.deps.notifyNeedsAttention) {
+              target.notifiedNeedsAttention = true;
+              void this.deps.notifyNeedsAttention(uid, target.lastError).catch(() => undefined);
+            }
+          }
+        }
+      } finally {
+        this.singleUserInFlight.delete(uid);
+        if (this.snapshot) {
+          this.snapshot.activeUids = this.snapshot.activeUids.filter((id) => id !== uid);
+          this.snapshot.currentUid = this.snapshot.activeUids[0] ?? null;
+          this.refreshCounters();
+          this.schedulePersist();
+        }
+      }
+    })();
   }
 
   /**
@@ -608,8 +934,11 @@ export class ConnectingQueueService {
             break;
           }
           if (user.attemptsInPass < maxAttempts && betweenRetriesMs > 0) {
+            const delayMs = this.isStorageCooldownReason(user.lastError)
+              ? Math.max(betweenRetriesMs, 12_000)
+              : betweenRetriesMs;
             this.schedulePersist();
-            await this.sleep(betweenRetriesMs, token);
+            await this.sleep(delayMs, token);
           }
         }
 
@@ -752,6 +1081,7 @@ export class ConnectingQueueService {
     this.snapshot.counts = computeConnectingCounts(this.snapshot.users);
     this.snapshot.processedCount = computeProcessedCount(this.snapshot.counts);
     this.snapshot.updatedAt = new Date().toISOString();
+    this.emitSnapshot();
   }
 
   private cloneSnapshot(s: ConnectingQueueSnapshot): ConnectingQueueSnapshot {

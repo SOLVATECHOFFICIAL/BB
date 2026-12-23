@@ -150,10 +150,23 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
 
   useEffect(() => {
     void fetchStatus(Boolean(data));
+    const onLiveQueue = (event: Event) => {
+      const detail = (event as CustomEvent<ConnectingApiResponse>).detail;
+      if (detail && Array.isArray(detail.users)) {
+        setData(detail);
+        writeCached(detail);
+        setError(null);
+        setLoading(false);
+      }
+    };
+    window.addEventListener('phantom:connecting-queue', onLiveQueue);
     const timer = setInterval(() => {
-      void fetchStatus(true);
-    }, 3000);
-    return () => clearInterval(timer);
+      if (!document.hidden) void fetchStatus(true);
+    }, 30_000);
+    return () => {
+      window.removeEventListener('phantom:connecting-queue', onLiveQueue);
+      clearInterval(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

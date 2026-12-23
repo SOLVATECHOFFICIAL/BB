@@ -44,8 +44,16 @@ export interface MongoSessionCollectionAdapter {
 
 const SAMPLE_DB_PATTERN = /^sample_[a-z0-9_]+$/i;
 const PROTECTED_SYSTEM_DBS = new Set(['admin', 'local', 'config']);
-const MONGO_NETWORK_COOLDOWN_MS = 15_000;
+const MONGO_NETWORK_COOLDOWN_MS = 10_000;
 const MONGO_FAILURES_BEFORE_COOLDOWN = 2;
+
+export function isMongoCooldownError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { isCooldownError?: unknown; message?: unknown };
+  if (e.isCooldownError === true) return true;
+  const msg = String(e.message || '');
+  return /^MongoDB connection recently timed out/i.test(msg);
+}
 
 export function isMongoNetworkError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -119,14 +127,28 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
   private assertNotCoolingDown(): void {
     const now = Date.now();
     if (now < this.networkCooldownUntilMs) {
-      const retrySeconds = Math.max(1, Math.ceil((this.networkCooldownUntilMs - now) / 1000));
+      const retryMs = Math.max(500, this.networkCooldownUntilMs - now);
+      const retrySeconds = Math.max(1, Math.ceil(retryMs / 1000));
+      const rootCause = this.lastNetworkErrorMessage || 'network timeout';
       const err = new Error(
-        `MongoDB connection recently timed out (${this.lastNetworkErrorMessage || 'network timeout'}). Cooling down for ${retrySeconds}s before retrying.`
-      ) as Error & { code: string; statusCode: number };
+        `MongoDB connection recently timed out (${rootCause}). Cooling down for ${retrySeconds}s before retrying.`
+      ) as Error & {
+        code: string;
+        statusCode: number;
+        isCooldownError: boolean;
+        retryAfterMs: number;
+      };
       err.name = 'MongoNetworkTimeoutError';
       err.code = 'MONGODB_TIMEOUT';
       err.statusCode = 503;
+      err.isCooldownError = true;
+      err.retryAfterMs = retryMs;
       throw err;
+    }
+    // Cooldown elapsed: allow a fresh connection probe cleanly
+    if (this.networkCooldownUntilMs > 0 && now >= this.networkCooldownUntilMs) {
+      this.networkCooldownUntilMs = 0;
+      this.consecutiveNetworkFailures = 0;
     }
   }
 
@@ -148,20 +170,28 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
   }
 
   private handleOperationError(err: unknown, activePromise?: Promise<MongoClient> | null): void {
+    // CRITICAL: Never let a synthetic cooldown rejection reset the cooldown timer or wrap itself recursively.
+    if (isMongoCooldownError(err)) return;
     if (!isMongoNetworkError(err)) return;
     this.resetClient(activePromise);
     this.consecutiveNetworkFailures += 1;
-    const msg = err instanceof Error ? err.message : String(err);
-    this.lastNetworkErrorMessage = msg;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = rawMsg
+      .replace(/^MongoDB connection recently timed out\s*\(|\)\.\s*Cooling down.*$/gi, '')
+      .trim()
+      .slice(0, 220);
+    if (cleanMsg) {
+      this.lastNetworkErrorMessage = cleanMsg;
+    }
     if (this.consecutiveNetworkFailures >= MONGO_FAILURES_BEFORE_COOLDOWN) {
       this.networkCooldownUntilMs = Date.now() + MONGO_NETWORK_COOLDOWN_MS;
-      console.warn('[mongo-storage] repeated network timeouts — resetting pool and cooling down 15s:', {
+      console.warn('[mongo-storage] repeated network timeouts — resetting pool and cooling down 10s:', {
         failures: this.consecutiveNetworkFailures,
-        error: msg,
+        error: this.lastNetworkErrorMessage || rawMsg,
       });
     } else {
       console.warn('[mongo-storage] network timeout — reset stale MongoClient pool for clean reconnect:', {
-        error: msg,
+        error: this.lastNetworkErrorMessage || rawMsg,
       });
     }
   }
@@ -176,10 +206,10 @@ export class MongoSessionStorageProvider implements SessionStorageProvider {
         maxPoolSize: 10,
         minPoolSize: 0,
         maxIdleTimeMS: 45_000,
-        waitQueueTimeoutMS: 8_000,
-        serverSelectionTimeoutMS: 8_000,
-        socketTimeoutMS: 12_000,
-        connectTimeoutMS: 8_000,
+        waitQueueTimeoutMS: 12_000,
+        serverSelectionTimeoutMS: 15_000,
+        socketTimeoutMS: 20_000,
+        connectTimeoutMS: 12_000,
         heartbeatFrequencyMS: 10_000,
         retryWrites: true,
         retryReads: true,

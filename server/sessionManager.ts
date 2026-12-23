@@ -76,6 +76,9 @@ export interface MultiCustomerSessionManagerOptions {
   leaseRenewIntervalMs?: number;
   sessionBackups?: SessionBackupService;
   workerFactory?: (params: WorkerFactoryParams) => ManagedWorkerHandle;
+  onWorkerConnected?: (uid: string) => void;
+  onWorkerRevoked?: (uid: string, reason: string) => void;
+  onWorkerExpiredPause?: (uid: string, reason: string) => void;
 }
 
 export class WorkerManagerError extends Error {
@@ -114,6 +117,9 @@ export class MultiCustomerSessionManager {
   private readonly leaseRenewIntervalMs: number;
   private readonly sessionBackups: SessionBackupService | null;
   private readonly workerFactory: (params: WorkerFactoryParams) => ManagedWorkerHandle;
+  private readonly onWorkerConnectedCb?: (uid: string) => void;
+  private readonly onWorkerRevokedCb?: (uid: string, reason: string) => void;
+  private readonly onWorkerExpiredPauseCb?: (uid: string, reason: string) => void;
 
   private readonly workers = new Map<string, WorkerEntry>();
   private readonly spawnMutexes = new Map<string, Promise<unknown>>();
@@ -195,6 +201,9 @@ export class MultiCustomerSessionManager {
     this.idleTimeoutMs = Math.max(60_000, options.idleTimeoutMs ?? 30 * 60 * 1000);
     this.leaseRenewIntervalMs = Math.max(10_000, options.leaseRenewIntervalMs ?? 5 * 60_000);
     this.sessionBackups = options.sessionBackups ?? null;
+    this.onWorkerConnectedCb = options.onWorkerConnected;
+    this.onWorkerRevokedCb = options.onWorkerRevoked;
+    this.onWorkerExpiredPauseCb = options.onWorkerExpiredPause;
     this.workerFactory =
       options.workerFactory ??
       (({ uid, baseDir, skipAutoStartSocket }) =>
@@ -638,12 +647,14 @@ export class MultiCustomerSessionManager {
                 persistInApp: true,
               }).catch(() => undefined);
             }
+            this.onWorkerRevokedCb?.(safeUid, reason);
           },
           onConnected: () => {
             this.reconnectionQueue.markSuccess(safeUid);
             this.cachedRevokedUids.delete(safeUid);
             this.cachedDiscoveredUids.add(safeUid);
             this.lastRevokedNotifyAtMs.delete(safeUid);
+            this.onWorkerConnectedCb?.(safeUid);
             if (this.sessionBackups) {
               void this.sessionBackups.clearSessionRevoked(safeUid).catch(() => undefined);
               if (
@@ -680,8 +691,9 @@ export class MultiCustomerSessionManager {
               }).catch(() => undefined);
             }
           },
-          onExpiredPause: () => {
+          onExpiredPause: (reason) => {
             this.reconnectionQueue.remove(safeUid);
+            this.onWorkerExpiredPauseCb?.(safeUid, reason);
             void this.backupSessionNow(safeUid);
           },
         });

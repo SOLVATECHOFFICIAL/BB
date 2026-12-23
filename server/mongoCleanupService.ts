@@ -300,3 +300,296 @@ export function startMongoCleanupScheduler(): () => void {
     clearInterval(periodicTimer);
   };
 }
+
+export interface MongoRecycleBinCategory {
+  key:
+    | 'redeemedOrExpiredKeys'
+    | 'oldNotifications'
+    | 'finishedOrders'
+    | 'orphanHudCodes'
+    | 'staleEmptyGroups'
+    | 'expiredAccessCache'
+    | 'finishedSchedules';
+  label: string;
+  count: number;
+  detail: string;
+}
+
+export interface MongoRecycleBinPreview {
+  checkedAt: string;
+  mongoConfigured: boolean;
+  dbName: string | null;
+  usedBytes: number;
+  limitBytes: number;
+  totalCleanableCount: number;
+  categories: MongoRecycleBinCategory[];
+  collections: Array<{ name: string; count: number; storageBytes: number }>;
+  lastReport: MongoCleanupReport | null;
+}
+
+export interface MongoRecycleBinResult {
+  cleanedAt: string;
+  deletedCount: number;
+  freedByCategory: Record<string, number>;
+  usedBytesAfter: number;
+  limitBytes: number;
+  message: string;
+}
+
+const OLD_NOTIFICATION_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const OLD_ORDER_RETENTION_MS = 30 * 24 * 60 * 60_000;
+const OLD_KEY_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
+function parseAnyDateMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return NaN;
+}
+
+/**
+ * Checks whether a licence key doc is safe to remove in Recycle Bin:
+ * ONLY redeemed/revoked/expired keys older than 7 days.
+ * Unused active keys are ALWAYS 100% protected!
+ */
+function isJunkLicenseKeyDoc(data: Record<string, unknown>, nowMs: number): boolean {
+  const status = String(data.status || '').toLowerCase();
+  const isRedeemedOrDead =
+    status === 'redeemed' ||
+    status === 'revoked' ||
+    status === 'expired' ||
+    Boolean(data.redeemedBy) ||
+    Boolean(data.revokedAt);
+  if (!isRedeemedOrDead) return false;
+  const refMs =
+    parseAnyDateMs(data.revokedAt) ||
+    parseAnyDateMs(data.redeemedAt) ||
+    parseAnyDateMs(data.expiresAt) ||
+    parseAnyDateMs(data.createdAt);
+  if (!Number.isFinite(refMs)) return false;
+  return nowMs - refMs >= OLD_KEY_RETENTION_MS;
+}
+
+function isOldReadOrExpiredNotification(data: Record<string, unknown>, nowMs: number): boolean {
+  const createdMs = parseAnyDateMs(data.createdAt);
+  if (!Number.isFinite(createdMs)) return false;
+  return nowMs - createdMs >= OLD_NOTIFICATION_RETENTION_MS;
+}
+
+function isFinishedOldPaymentOrder(data: Record<string, unknown>, nowMs: number): boolean {
+  const status = String(data.status || '').toLowerCase();
+  if (status !== 'expired' && status !== 'rejected' && status !== 'cancelled') {
+    return false;
+  }
+  const refMs =
+    parseAnyDateMs(data.updatedAt) ||
+    parseAnyDateMs(data.expiresAt) ||
+    parseAnyDateMs(data.createdAt);
+  if (!Number.isFinite(refMs)) return false;
+  return nowMs - refMs >= OLD_ORDER_RETENTION_MS;
+}
+
+export async function getMongoRecycleBinPreview(): Promise<MongoRecycleBinPreview> {
+  const nowMs = Date.now();
+  const { getMongoAppDb, mongoGetDbStorageStats } = await import('./mongoAppStateStore.ts');
+  const configured = isMongoAppStateConfigured();
+  const base: MongoRecycleBinPreview = {
+    checkedAt: new Date(nowMs).toISOString(),
+    mongoConfigured: configured,
+    dbName: null,
+    usedBytes: 0,
+    limitBytes: 512 * 1024 * 1024,
+    totalCleanableCount: 0,
+    categories: [],
+    collections: [],
+    lastReport: lastCleanupReport,
+  };
+  if (!configured) return base;
+
+  const [stats, db] = await Promise.all([
+    mongoGetDbStorageStats().catch(() => null),
+    getMongoAppDb().catch(() => null),
+  ]);
+  if (stats) {
+    base.dbName = stats.dbName;
+    base.usedBytes = stats.totalUsedBytes;
+    base.limitBytes = stats.limitBytes;
+    base.collections = stats.collections;
+  }
+  if (!db) return base;
+
+  let redeemedOrExpiredKeys = 0;
+  let oldNotifications = 0;
+  let finishedOrders = 0;
+  let orphanHudCodes = 0;
+  let staleEmptyGroups = 0;
+  let expiredAccessCache = 0;
+  let finishedSchedules = 0;
+
+  try {
+    const keyDocs = await db
+      .collection<{ _id: string; data: Record<string, unknown> }>('fs_license_codes')
+      .find({})
+      .limit(5000)
+      .toArray();
+    redeemedOrExpiredKeys = keyDocs.filter((d) => isJunkLicenseKeyDoc(d.data || {}, nowMs)).length;
+  } catch { /* collection may not exist yet before swap */ }
+
+  try {
+    const notifDocs = await db
+      .collection<{ _id: string; data: Record<string, unknown> }>('fs_notifications')
+      .find({})
+      .limit(5000)
+      .toArray();
+    oldNotifications = notifDocs.filter((d) => isOldReadOrExpiredNotification(d.data || {}, nowMs)).length;
+  } catch { /* collection may not exist yet before swap */ }
+
+  try {
+    const orderDocs = await db
+      .collection<{ _id: string; data: Record<string, unknown> }>('fs_payment_orders')
+      .find({})
+      .limit(5000)
+      .toArray();
+    finishedOrders = orderDocs.filter((d) => isFinishedOldPaymentOrder(d.data || {}, nowMs)).length;
+  } catch { /* collection may not exist yet before swap */ }
+
+  try {
+    const [hudDocs, codeDocs, botConfigDocs, groupDocs, accessCache] = await Promise.all([
+      mongoFindAppStateDocsByKind('autoreply_hud', 3000),
+      mongoFindAppStateDocsByKind('autoreply_hud_code', 6000),
+      mongoFindAppStateDocsByKind('bot_config', 3000),
+      mongoFindAppStateDocsByKind('group_shared', 4000),
+      mongoLoadAccessCache(),
+    ]);
+    orphanHudCodes = findOrphanedHudCodeDocIds(hudDocs, codeDocs).length;
+    staleEmptyGroups = groupDocs.filter((doc) => isStaleEmptyGroupDoc(doc, nowMs)).length;
+    for (const doc of botConfigDocs) {
+      const rawList = doc.data?.scheduledStatuses;
+      if (Array.isArray(rawList) && rawList.length > 0) {
+        finishedSchedules += pruneStaleScheduledStatusesList(rawList, nowMs).removedCount;
+      }
+    }
+    if (accessCache && typeof accessCache === 'object') {
+      expiredAccessCache = pruneAccessCacheMap(accessCache, nowMs).removedCount;
+    }
+  } catch { /* non-fatal */ }
+
+  const categories: MongoRecycleBinCategory[] = [
+    {
+      key: 'redeemedOrExpiredKeys',
+      label: 'Used / Expired Keys',
+      count: redeemedOrExpiredKeys,
+      detail: 'Redeemed, revoked, or expired keys (>7d). Active unused keys stay safe.',
+    },
+    {
+      key: 'oldNotifications',
+      label: 'Old Notifications',
+      count: oldNotifications,
+      detail: 'In-app alerts older than 30 days.',
+    },
+    {
+      key: 'finishedOrders',
+      label: 'Expired / Rejected Orders',
+      count: finishedOrders,
+      detail: 'Closed unpaid/rejected orders older than 30 days.',
+    },
+    {
+      key: 'orphanHudCodes',
+      label: 'Orphan HUD Codes',
+      count: orphanHudCodes,
+      detail: 'Unreferenced old auto-reply share codes.',
+    },
+    {
+      key: 'staleEmptyGroups',
+      label: 'Idle Empty Groups',
+      count: staleEmptyGroups,
+      detail: 'Groups with no warns, rules, or greetings untouched for >90 days.',
+    },
+    {
+      key: 'expiredAccessCache',
+      label: 'Expired Access Cache',
+      count: expiredAccessCache,
+      detail: 'Cached entries expired more than 30 days ago.',
+    },
+    {
+      key: 'finishedSchedules',
+      label: 'Old Scheduled Statuses',
+      count: finishedSchedules,
+      detail: 'Posted/cancelled/failed status entries older than 14 days.',
+    },
+  ];
+
+  base.categories = categories;
+  base.totalCleanableCount = categories.reduce((sum, c) => sum + c.count, 0);
+  return base;
+}
+
+export async function runMongoRecycleBinCleanup(): Promise<MongoRecycleBinResult> {
+  const nowMs = Date.now();
+  const { getMongoAppDb, mongoGetDbStorageStats } = await import('./mongoAppStateStore.ts');
+  const freedByCategory: Record<string, number> = {
+    redeemedOrExpiredKeys: 0,
+    oldNotifications: 0,
+    finishedOrders: 0,
+    orphanHudCodes: 0,
+    staleEmptyGroups: 0,
+    expiredAccessCache: 0,
+    finishedSchedules: 0,
+  };
+
+  const baseReport = await runMongoAutoCleanup();
+  freedByCategory.orphanHudCodes = baseReport.deletedOrphanHudCodes + baseReport.deletedLocalOrphanHudCodes;
+  freedByCategory.staleEmptyGroups = baseReport.deletedStaleEmptyGroups;
+  freedByCategory.expiredAccessCache = baseReport.prunedAccessCacheEntries;
+  freedByCategory.finishedSchedules = baseReport.prunedBotScheduledStatuses;
+
+  const db = await getMongoAppDb().catch(() => null);
+  if (db) {
+    try {
+      const col = db.collection<{ _id: string; data: Record<string, unknown> }>('fs_license_codes');
+      const docs = await col.find({}).limit(5000).toArray();
+      const ids = docs.filter((d) => isJunkLicenseKeyDoc(d.data || {}, nowMs)).map((d) => d._id);
+      if (ids.length > 0) {
+        const res = await col.deleteMany({ _id: { $in: ids } });
+        freedByCategory.redeemedOrExpiredKeys = Number(res.deletedCount ?? 0);
+      }
+    } catch { /* collection may not exist yet */ }
+
+    try {
+      const col = db.collection<{ _id: string; data: Record<string, unknown> }>('fs_notifications');
+      const docs = await col.find({}).limit(5000).toArray();
+      const ids = docs.filter((d) => isOldReadOrExpiredNotification(d.data || {}, nowMs)).map((d) => d._id);
+      if (ids.length > 0) {
+        const res = await col.deleteMany({ _id: { $in: ids } });
+        freedByCategory.oldNotifications = Number(res.deletedCount ?? 0);
+      }
+    } catch { /* collection may not exist yet */ }
+
+    try {
+      const col = db.collection<{ _id: string; data: Record<string, unknown> }>('fs_payment_orders');
+      const docs = await col.find({}).limit(5000).toArray();
+      const ids = docs.filter((d) => isFinishedOldPaymentOrder(d.data || {}, nowMs)).map((d) => d._id);
+      if (ids.length > 0) {
+        const res = await col.deleteMany({ _id: { $in: ids } });
+        freedByCategory.finishedOrders = Number(res.deletedCount ?? 0);
+      }
+    } catch { /* collection may not exist yet */ }
+  }
+
+  const deletedCount = Object.values(freedByCategory).reduce((sum, n) => sum + n, 0);
+  const statsAfter = await mongoGetDbStorageStats().catch(() => null);
+  return {
+    cleanedAt: new Date().toISOString(),
+    deletedCount,
+    freedByCategory,
+    usedBytesAfter: statsAfter?.totalUsedBytes ?? 0,
+    limitBytes: statsAfter?.limitBytes ?? 512 * 1024 * 1024,
+    message:
+      deletedCount > 0
+        ? `Cleared ${deletedCount} junk item(s) from MongoDB safely. All active users, unused keys, and live bots are protected.`
+        : 'MongoDB Recycle Bin is already clean — nothing unneeded was found.',
+  };
+}
+

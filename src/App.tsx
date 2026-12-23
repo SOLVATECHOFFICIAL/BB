@@ -1545,6 +1545,24 @@ export default function App() {
             }
             return;
           }
+          if (parsed.type === 'connecting_queue' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:connecting-queue', { detail: parsed.payload })
+            );
+            return;
+          }
+          if (parsed.type === 'swap_progress' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:swap-progress', { detail: parsed.payload })
+            );
+            return;
+          }
+          if (parsed.type === 'season_update' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:season-update', { detail: parsed.payload })
+            );
+            return;
+          }
           if (parsed.type === 'state' && parsed.payload) {
             const incoming = parsed.payload;
             setWhatsappState({
