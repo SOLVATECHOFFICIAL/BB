@@ -122,6 +122,12 @@ import {
   runPhantomSupportAssistant,
 } from './server/phantomAiAssistant.ts';
 import { sanitizeNavigateTab } from './src/utils/phantomAi.ts';
+import {
+  deleteSavedAdminTemplate,
+  generateAdminTemplatesWithAi,
+  listSavedAdminTemplates,
+  saveAdminTemplate,
+} from './server/adminMessageTemplatesService.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
@@ -1485,6 +1491,72 @@ async function bootstrap() {
   app.delete('/api/admin/whatsapp-broadcast/:jobId', (req, res) => {
     const ok = dismissAdminBroadcast(req.authUser!.uid, req.params.jobId);
     res.json({ ok });
+  });
+
+  // --- Admin WhatsApp Message Templates & AI Generator ---
+  app.get('/api/admin/message-templates', async (req, res) => {
+    try {
+      const templates = await listSavedAdminTemplates();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        templates,
+        publicSiteUrl: resolvePublicSiteUrl(req),
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load saved message templates.', 'TEMPLATES_ERROR');
+    }
+  });
+
+  app.post('/api/admin/message-templates', async (req, res) => {
+    try {
+      const template = await saveAdminTemplate({
+        title: typeof req.body?.title === 'string' ? req.body.title : '',
+        body: typeof req.body?.body === 'string' ? req.body.body : '',
+        category: req.body?.category,
+        tone: req.body?.tone,
+        linkKey: req.body?.linkKey,
+        linkReason: req.body?.linkReason,
+      });
+      res.status(201).json({ template });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to save message template.', 'TEMPLATES_SAVE_ERROR');
+    }
+  });
+
+  app.delete('/api/admin/message-templates/:id', async (req, res) => {
+    try {
+      const deleted = await deleteSavedAdminTemplate(req.params.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Template not found.', code: 'NOT_FOUND' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to delete message template.', 'TEMPLATES_DELETE_ERROR');
+    }
+  });
+
+  app.post('/api/admin/message-templates/generate', async (req, res) => {
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    const countHint =
+      typeof req.body?.count === 'number' && Number.isFinite(req.body.count)
+        ? req.body.count
+        : undefined;
+    const requestedBaseUrl =
+      typeof req.body?.baseUrl === 'string' && /^https?:\/\//i.test(req.body.baseUrl.trim())
+        ? req.body.baseUrl.trim()
+        : resolvePublicSiteUrl(req);
+    try {
+      const templates = await generateAdminTemplatesWithAi({
+        prompt,
+        countHint,
+        baseUrl: requestedBaseUrl,
+      });
+      res.json({ templates, publicSiteUrl: requestedBaseUrl });
+    } catch (err) {
+      const mapped = formatFriendlyAiError(err);
+      res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
+    }
   });
 
   app.post('/api/admin/users/:uid/add-time', async (req, res) => {

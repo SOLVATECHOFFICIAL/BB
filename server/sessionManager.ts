@@ -1615,7 +1615,19 @@ export class MultiCustomerSessionManager {
         const existing = this.workers.get(uid);
         if (existing) {
           const snap = existing.worker.getSnapshot();
-          if (snap.socketLive || snap.status === 'connected' || snap.status === 'connecting') {
+          const nextRetryMs = snap.nextRetryAt ? Date.parse(snap.nextRetryAt) : NaN;
+          const isStaleConnecting =
+            snap.status === 'connecting' &&
+            !snap.socketLive &&
+            snap.hasSavedSession &&
+            !snap.removedFromPhone &&
+            Number.isFinite(nextRetryMs) &&
+            nowMs - nextRetryMs > 2 * 60_000;
+          if (
+            snap.socketLive ||
+            snap.status === 'connected' ||
+            (snap.status === 'connecting' && !isStaleConnecting)
+          ) {
             if (canReconnectUid) {
               const stillEligible = await canReconnectUid(uid).catch(() => true);
               if (!stillEligible) {

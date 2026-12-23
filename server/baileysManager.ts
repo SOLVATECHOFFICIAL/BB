@@ -1048,6 +1048,7 @@ export class BaileysManager {
   private pendingPairingReject: ((err: Error) => void) | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private keepAliveTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
   private channelRefreshTimer: NodeJS.Timeout | null = null;
   private storePersistTimer: NodeJS.Timeout | null = null;
   private storePersistInFlight = false;
@@ -1062,6 +1063,7 @@ export class BaileysManager {
   private expiryPauseInFlight = false;
   private manualDisconnect = false;
   private reconnectAttempts = 0;
+  private connectingSinceMs = 0;
   private groupFetchAuthFailCount = 0;
   private failedArchiveIds = new Set<string>();
   private sessionSeq = 0;
@@ -2997,6 +2999,99 @@ export class BaileysManager {
       clearInterval(this.communityGroupTimer);
       this.communityGroupTimer = null;
     }
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+  }
+
+  private scheduleSafeReconnect(
+    expectedSeq: number,
+    opts?: {
+      delayMs?: number;
+      mode?: 'qr' | 'pairing';
+      preservePendingPairing?: boolean;
+      slowRetry?: boolean;
+    }
+  ): void {
+    if (this.disposed || this.manualDisconnect || this.removedFromPhone) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const baseMs = opts?.slowRetry ? 20_000 : 1500;
+    const maxMs = opts?.slowRetry ? 60_000 : 45_000;
+    const delayMs =
+      typeof opts?.delayMs === 'number'
+        ? Math.max(500, opts.delayMs)
+        : computeReconnectBackoffMs(this.reconnectAttempts, {
+            baseMs,
+            maxMs,
+            jitterRatio: 0.25,
+          });
+    this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed || this.manualDisconnect || this.removedFromPhone) return;
+      if (expectedSeq !== this.sessionSeq) return;
+      void this.startSocket(
+        opts?.preservePendingPairing
+          ? { mode: 'pairing', preservePendingPairing: true }
+          : { mode: opts?.mode ?? 'qr' }
+      ).catch((err) => {
+        if (this.disposed || this.manualDisconnect || this.removedFromPhone) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.reconnectAttempts += 1;
+        this.status = 'connecting';
+        this.recoveryInProgress = true;
+        this.connectingSinceMs = 0;
+        this.lastError = `Temporary reconnect error (${msg.slice(0, 90)}). Retrying automatically...`;
+        this.emitState();
+        this.scheduleSafeReconnect(this.sessionSeq, { slowRetry: false });
+      });
+    }, delayMs);
+    if (typeof this.reconnectTimer.unref === 'function') {
+      this.reconnectTimer.unref();
+    }
+  }
+
+  private ensureReconnectWatchdog(): void {
+    if (this.watchdogTimer) return;
+    this.watchdogTimer = setInterval(() => {
+      if (
+        this.disposed ||
+        this.manualDisconnect ||
+        this.removedFromPhone ||
+        !this.hasSavedSession ||
+        this.reconnectTimer ||
+        this.isSocketLive() ||
+        this.status === 'qr' ||
+        this.status === 'pairing'
+      ) {
+        return;
+      }
+      const nowMs = Date.now();
+      const stuckConnecting =
+        this.status === 'connecting' &&
+        this.connectingSinceMs > 0 &&
+        nowMs - this.connectingSinceMs >= 90_000;
+      const idleErrorOrDisconnected =
+        (this.status === 'error' || this.status === 'disconnected') &&
+        (!this.nextRetryAt || Date.parse(this.nextRetryAt) <= nowMs);
+      if (stuckConnecting || idleErrorOrDisconnected) {
+        this.reconnectAttempts += 1;
+        this.recoveryInProgress = true;
+        this.connectingSinceMs = 0;
+        this.status = 'connecting';
+        this.lastError =
+          'Waiting for phone or WhatsApp signal. Auto-reconnecting in the background...';
+        this.emitState();
+        this.scheduleSafeReconnect(this.sessionSeq, { delayMs: 2000 });
+      }
+    }, 25_000);
+    if (typeof this.watchdogTimer.unref === 'function') {
+      this.watchdogTimer.unref();
+    }
   }
 
   public skipCommunityGroupJoin(): WhatsAppStateSnapshot {
@@ -3895,8 +3990,10 @@ export class BaileysManager {
     const mySeq = this.sessionSeq;
 
     this.status = 'connecting';
+    this.connectingSinceMs = Date.now();
     this.lastError = null;
     this.emitState();
+    this.ensureReconnectWatchdog();
 
     await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(this.paths.AUTH_DIR);
@@ -4285,6 +4382,7 @@ export class BaileysManager {
         this.hasEverConnected = true;
         this.removedFromPhone = false;
         this.reconnectAttempts = 0;
+        this.connectingSinceMs = 0;
         this.groupFetchAuthFailCount = 0;
         this.failedArchiveIds.clear();
         const nowIso = new Date().toISOString();
@@ -4352,12 +4450,7 @@ export class BaileysManager {
             this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
             this.lastError = 'Connection heartbeat lost. Reconnecting automatically...';
             this.emitState();
-            this.reconnectTimer = setTimeout(() => {
-              this.reconnectTimer = null;
-              if (!this.disposed && mySeq === this.sessionSeq && !this.manualDisconnect) {
-                void this.startSocket({ mode: 'qr' });
-              }
-            }, delayMs);
+            this.scheduleSafeReconnect(mySeq, { delayMs });
           }
         }, 15000);
       } else if (connection === 'close') {
@@ -4423,6 +4516,7 @@ export class BaileysManager {
             this.lastError = classification.userMessage;
             this.emitState();
             this.clearTimers();
+            this.ensureReconnectWatchdog();
             this.reconnectTimer = setTimeout(() => {
               this.reconnectTimer = null;
               if (this.disposed || this.manualDisconnect) return;
@@ -4431,17 +4525,16 @@ export class BaileysManager {
                 if (this.disposed || this.manualDisconnect) return;
                 this.recoveryInProgress = true;
                 this.status = 'connecting';
+                this.connectingSinceMs = 0;
                 this.lastError =
                   'Session kept safely. Retrying connection automatically...';
                 this.emitState();
-                this.reconnectTimer = setTimeout(() => {
-                  this.reconnectTimer = null;
-                  if (!this.disposed && !this.manualDisconnect) {
-                    void this.startSocket({ mode: 'qr' });
-                  }
-                }, 15_000);
+                this.scheduleSafeReconnect(this.sessionSeq, { delayMs: 15_000 });
               });
             }, 1500);
+            if (typeof this.reconnectTimer.unref === 'function') {
+              this.reconnectTimer.unref();
+            }
             return;
           }
         }
@@ -4455,6 +4548,7 @@ export class BaileysManager {
           });
           this.reconnectAttempts += 1;
           this.status = 'connecting';
+          this.connectingSinceMs = 0;
           this.recoveryInProgress = true;
           this.nextRetryAt = new Date(Date.now() + delayMs).toISOString();
           this.lastError =
@@ -4463,20 +4557,16 @@ export class BaileysManager {
               : `${classification.userMessage} Your session keys are safely kept.`;
           this.emitState();
           this.clearTimers();
+          this.ensureReconnectWatchdog();
           const stillWaitingForPairingQr = Boolean(
             options.mode === 'pairing' && this.pendingPairingPhone && this.pendingPairingReject
           );
-          this.reconnectTimer = setTimeout(() => {
-            this.reconnectTimer = null;
-            if (this.disposed) return;
-            if (mySeq === this.sessionSeq && !this.manualDisconnect) {
-              void this.startSocket(
-                stillWaitingForPairingQr
-                  ? { mode: 'pairing', preservePendingPairing: true }
-                  : { mode: 'qr' }
-              );
-            }
-          }, delayMs);
+          this.scheduleSafeReconnect(mySeq, {
+            delayMs,
+            slowRetry: isSlowRetry,
+            preservePendingPairing: stillWaitingForPairingQr,
+            mode: stillWaitingForPairingQr ? 'pairing' : 'qr',
+          });
         } else if (!this.manualDisconnect) {
           this.status = 'disconnected';
           this.recoveryInProgress = false;
