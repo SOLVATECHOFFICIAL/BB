@@ -752,8 +752,10 @@ export class SessionBackupService {
     store.clearListAllCache?.();
   }
 
-  public async listBackupUidsFromStorage(maxObjects = 10_000): Promise<string[]> {
-    if (!this.provider.configured) return [];
+  public async listBackupUidsFromStorageWithStatus(
+    maxObjects = 10_000
+  ): Promise<{ uids: string[]; ok: boolean }> {
+    if (!this.provider.configured) return { uids: [], ok: true };
     try {
       const objects = await this.provider.listObjects('sessions/');
       // Prioritize latest.enc.json pointers first so every customer UID is discovered even when
@@ -778,13 +780,18 @@ export class SessionBackupService {
           // Skip unexpected storage keys
         }
       }
-      return Array.from(uids);
+      return { uids: Array.from(uids), ok: true };
     } catch (err) {
       console.warn('[session-backup] failed to list storage prefixes for discovery:', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return [];
+      return { uids: [], ok: false };
     }
+  }
+
+  public async listBackupUidsFromStorage(maxObjects = 10_000): Promise<string[]> {
+    const res = await this.listBackupUidsFromStorageWithStatus(maxObjects);
+    return res.uids;
   }
 
   /**

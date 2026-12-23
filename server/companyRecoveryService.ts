@@ -17,10 +17,9 @@ import {
   type RecoveryUserItem,
 } from '../src/utils/companyRecovery.ts';
 import { sanitizeTemplateLinkKey } from '../src/utils/adminMessageTemplates.ts';
-import { bumpAdminSyncVersion } from './adminSyncVersion.ts';
 import {
   isMongoAppStateConfigured,
-  mongoGetBotConfigDoc,
+  mongoGetBotConfigDocStrict,
   mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
 
@@ -41,10 +40,12 @@ const MAX_PENDING_QUEUE = 150;
 const RESOLVED_RETENTION_MS = 14 * 24 * 60 * 60_000;
 const LAST_SENT_GROUP_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const MAX_TRACKING_ENTRIES = 800;
+const MAX_PHONE_LEDGER_ENTRIES = 1500;
 
 interface StoredHubState {
   rules: Record<RecoveryGroupId, RecoveryGroupRule>;
   tracking: Record<string, RecoveryTrackingEntry>;
+  sentByPhone: Record<string, string>;
   pendingQueue: PendingQueueItem[];
   recoveredTotal: number;
   updatedAt: string;
@@ -129,6 +130,7 @@ function createInitialState(): StoredHubState {
   return {
     rules: defaultRules(),
     tracking: {},
+    sentByPhone: {},
     pendingQueue: [],
     recoveredTotal: 0,
     updatedAt: new Date().toISOString(),
@@ -170,6 +172,7 @@ function sanitizeStoredState(raw: unknown): StoredHubState {
         incidentStartedAt:
           typeof t.incidentStartedAt === 'string' ? t.incidentStartedAt : new Date().toISOString(),
         lastSentAt: typeof t.lastSentAt === 'string' ? t.lastSentAt : null,
+        lastAnySentAt: typeof t.lastAnySentAt === 'string' ? t.lastAnySentAt : (typeof t.lastSentAt === 'string' ? t.lastSentAt : null),
         lastSentByGroup,
         reminderCount: Number.isFinite(Number(t.reminderCount)) ? Math.max(0, Number(t.reminderCount)) : 0,
         snoozedUntil: typeof t.snoozedUntil === 'string' ? t.snoozedUntil : null,
@@ -177,6 +180,15 @@ function sanitizeStoredState(raw: unknown): StoredHubState {
         resolvedAt: typeof t.resolvedAt === 'string' ? t.resolvedAt : null,
         updatedAt: typeof t.updatedAt === 'string' ? t.updatedAt : new Date().toISOString(),
       };
+    }
+  }
+
+  if (obj.sentByPhone && typeof obj.sentByPhone === 'object') {
+    for (const [phoneKey, ts] of Object.entries(obj.sentByPhone as Record<string, unknown>)) {
+      const digits = cleanPhoneDigits(phoneKey);
+      if (digits.length >= 7 && digits.length <= 16 && typeof ts === 'string' && Number.isFinite(Date.parse(ts))) {
+        base.sentByPhone[digits] = ts;
+      }
     }
   }
 
@@ -202,8 +214,86 @@ function sanitizeStoredState(raw: unknown): StoredHubState {
 
 let cachedState: StoredHubState | null = null;
 let loadedOnce = false;
+let mongoSynced = false;
 let storageMode: 'mongodb' | 'local' = 'local';
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+function latestIso(a?: string | null, b?: string | null): string | null {
+  const aMs = a ? Date.parse(a) : NaN;
+  const bMs = b ? Date.parse(b) : NaN;
+  if (Number.isFinite(aMs) && Number.isFinite(bMs)) return aMs >= bMs ? a! : b!;
+  if (Number.isFinite(aMs)) return a!;
+  if (Number.isFinite(bMs)) return b!;
+  return null;
+}
+
+/**
+ * Safely merges durable MongoDB anti-spam history into an in-memory/local state
+ * so a cold-start timeout or Railway switch NEVER wipes who was already messaged.
+ */
+function mergeHubStates(local: StoredHubState, remote: StoredHubState): StoredHubState {
+  const merged = createInitialState();
+  const localUpdatedMs = Date.parse(local.updatedAt || '');
+  const remoteUpdatedMs = Date.parse(remote.updatedAt || '');
+  const preferRemoteRules = !Number.isFinite(localUpdatedMs) || (Number.isFinite(remoteUpdatedMs) && remoteUpdatedMs >= localUpdatedMs);
+  for (const meta of RECOVERY_GROUPS) {
+    merged.rules[meta.id] = preferRemoteRules ? remote.rules[meta.id] : local.rules[meta.id];
+  }
+
+  const allUids = new Set([...Object.keys(remote.tracking), ...Object.keys(local.tracking)]);
+  for (const uid of allUids) {
+    const r = remote.tracking[uid];
+    const l = local.tracking[uid];
+    if (r && !l) {
+      merged.tracking[uid] = { ...r, lastSentByGroup: { ...(r.lastSentByGroup ?? {}) } };
+      continue;
+    }
+    if (l && !r) {
+      merged.tracking[uid] = { ...l, lastSentByGroup: { ...(l.lastSentByGroup ?? {}) } };
+      continue;
+    }
+    if (!r || !l) continue;
+    const mergedByGroup: Partial<Record<RecoveryGroupId, string>> = {};
+    const groupKeys = new Set([
+      ...Object.keys(r.lastSentByGroup ?? {}),
+      ...Object.keys(l.lastSentByGroup ?? {}),
+    ]) as Set<RecoveryGroupId>;
+    for (const gk of groupKeys) {
+      const winner = latestIso(r.lastSentByGroup?.[gk], l.lastSentByGroup?.[gk]);
+      if (winner) mergedByGroup[gk] = winner;
+    }
+    const rUp = Date.parse(r.updatedAt || '');
+    const lUp = Date.parse(l.updatedAt || '');
+    const base = Number.isFinite(rUp) && (!Number.isFinite(lUp) || rUp >= lUp) ? r : l;
+    const other = base === r ? l : r;
+    const sameGroup = base.groupId === other.groupId && !base.resolvedAt && !other.resolvedAt;
+    merged.tracking[uid] = {
+      ...base,
+      lastSentAt: latestIso(base.lastSentAt, other.lastSentAt),
+      lastAnySentAt: latestIso(base.lastAnySentAt ?? base.lastSentAt, other.lastAnySentAt ?? other.lastSentAt),
+      lastSentByGroup: mergedByGroup,
+      reminderCount: sameGroup ? Math.max(base.reminderCount, other.reminderCount) : Math.max(base.reminderCount, 0),
+      snoozedUntil: latestIso(base.snoozedUntil, other.snoozedUntil),
+      doNotRemind: Boolean(base.doNotRemind || other.doNotRemind),
+      updatedAt: latestIso(base.updatedAt, other.updatedAt) ?? new Date().toISOString(),
+    };
+  }
+
+  const allPhones = new Set([...Object.keys(remote.sentByPhone), ...Object.keys(local.sentByPhone)]);
+  for (const p of allPhones) {
+    const winner = latestIso(remote.sentByPhone[p], local.sentByPhone[p]);
+    if (winner) merged.sentByPhone[p] = winner;
+  }
+
+  const queueMap = new Map<string, PendingQueueItem>();
+  for (const item of [...remote.pendingQueue, ...local.pendingQueue]) {
+    queueMap.set(`${item.uid}:${item.groupId}`, item);
+  }
+  merged.pendingQueue = Array.from(queueMap.values()).slice(-MAX_PENDING_QUEUE);
+  merged.recoveredTotal = Math.max(local.recoveredTotal, remote.recoveredTotal);
+  merged.updatedAt = latestIso(local.updatedAt, remote.updatedAt) ?? new Date().toISOString();
+  return merged;
+}
 
 function pruneState(state: StoredHubState, nowMs = Date.now()): boolean {
   let pruned = false;
@@ -233,6 +323,24 @@ function pruneState(state: StoredHubState, nowMs = Date.now()): boolean {
       .slice(0, remaining.length - MAX_TRACKING_ENTRIES)
       .forEach(([uid]) => {
         delete state.tracking[uid];
+        pruned = true;
+      });
+  }
+  const phoneEntries = Object.entries(state.sentByPhone ?? {});
+  for (const [phone, ts] of phoneEntries) {
+    const ms = typeof ts === 'string' ? Date.parse(ts) : NaN;
+    if (!Number.isFinite(ms) || nowMs - ms > LAST_SENT_GROUP_RETENTION_MS) {
+      delete state.sentByPhone[phone];
+      pruned = true;
+    }
+  }
+  const remainingPhones = Object.entries(state.sentByPhone ?? {});
+  if (remainingPhones.length > MAX_PHONE_LEDGER_ENTRIES) {
+    remainingPhones
+      .sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]))
+      .slice(0, remainingPhones.length - MAX_PHONE_LEDGER_ENTRIES)
+      .forEach(([phone]) => {
+        delete state.sentByPhone[phone];
         pruned = true;
       });
   }
@@ -276,25 +384,43 @@ async function writeLocalHub(state: StoredHubState): Promise<void> {
 }
 
 async function ensureLoaded(): Promise<StoredHubState> {
-  if (loadedOnce && cachedState) return cachedState;
-  let loaded: StoredHubState | null = null;
+  if (loadedOnce && cachedState && (!isMongoAppStateConfigured() || mongoSynced)) {
+    return cachedState;
+  }
+  const localLoaded = await readLocalHub();
   if (isMongoAppStateConfigured()) {
-    try {
-      const doc = await mongoGetBotConfigDoc(HUB_DOC_ID);
-      if (doc) {
-        loaded = sanitizeStoredState(doc);
-        storageMode = 'mongodb';
-      }
-    } catch {
-      // Fall back to local JSON
+    const remoteResult = await mongoGetBotConfigDocStrict(HUB_DOC_ID);
+    if (remoteResult.status === 'found') {
+      const remoteState = sanitizeStoredState(remoteResult.data);
+      const merged = cachedState
+        ? mergeHubStates(cachedState, remoteState)
+        : localLoaded
+          ? mergeHubStates(localLoaded, remoteState)
+          : remoteState;
+      cachedState = merged;
+      loadedOnce = true;
+      mongoSynced = true;
+      storageMode = 'mongodb';
+      return cachedState;
     }
+    if (remoteResult.status === 'missing') {
+      cachedState = cachedState ?? localLoaded ?? createInitialState();
+      loadedOnce = true;
+      mongoSynced = true;
+      storageMode = 'mongodb';
+      return cachedState;
+    }
+    // MongoDB is temporarily unavailable (cold start / timeout): serve local/cached state
+    // WITHOUT locking loadedOnce or setting mongoSynced so we NEVER overwrite MongoDB with empty data!
+    cachedState = cachedState ?? localLoaded ?? createInitialState();
+    mongoSynced = false;
+    storageMode = 'local';
+    return cachedState;
   }
-  if (!loaded) {
-    loaded = await readLocalHub();
-    storageMode = isMongoAppStateConfigured() ? 'mongodb' : 'local';
-  }
-  cachedState = loaded ?? createInitialState();
+  cachedState = cachedState ?? localLoaded ?? createInitialState();
   loadedOnce = true;
+  mongoSynced = true;
+  storageMode = 'local';
   return cachedState;
 }
 
@@ -307,6 +433,26 @@ async function persistStateNow(state: StoredHubState): Promise<void> {
   pruneState(state);
   await writeLocalHub(state);
   if (isMongoAppStateConfigured()) {
+    if (!mongoSynced) {
+      const remoteResult = await mongoGetBotConfigDocStrict(HUB_DOC_ID);
+      if (remoteResult.status === 'unavailable') {
+        // Refuse to overwrite MongoDB when we have not confirmed existing history!
+        return;
+      }
+      if (remoteResult.status === 'found') {
+        const merged = mergeHubStates(state, sanitizeStoredState(remoteResult.data));
+        state.rules = merged.rules;
+        state.tracking = merged.tracking;
+        state.sentByPhone = merged.sentByPhone;
+        state.pendingQueue = merged.pendingQueue;
+        state.recoveredTotal = merged.recoveredTotal;
+        cachedState = state;
+        pruneState(state);
+        await writeLocalHub(state);
+      }
+      loadedOnce = true;
+      mongoSynced = true;
+    }
     const ok = await mongoUpsertBotConfigDoc(
       HUB_DOC_ID,
       state as unknown as Record<string, unknown>
@@ -417,15 +563,17 @@ function reconcileState(
       }
 
       if (groupChanged || wasResolved) {
-        // Priority shift (e.g. active_not_connected -> license_expired) OR returning after being resolved.
-        // Preserve lastSentByGroup so flapping back to the same group NEVER bypasses cooldownHours!
+        // Priority shift (e.g. phone_offline -> reconnect_failed -> active_not_connected) OR returning after being resolved.
+        // Preserve BOTH lastSentByGroup AND lastAnySentAt so category flapping after a restart NEVER triggers spam!
         const priorGroupLastSent = lastSentByGroup[result.groupId] ?? null;
+        const priorAnySentAt = latestIso(existing.lastAnySentAt, existing.lastSentAt);
         state.tracking[customer.uid] = {
           uid: customer.uid,
           groupId: result.groupId,
           incidentKey: result.incidentKey,
           incidentStartedAt: result.incidentStartedAt,
           lastSentAt: groupChanged ? priorGroupLastSent : existing.lastSentAt ?? priorGroupLastSent,
+          lastAnySentAt: priorAnySentAt,
           lastSentByGroup,
           reminderCount: 0,
           snoozedUntil: existing.doNotRemind ? existing.snoozedUntil : null,
@@ -492,19 +640,31 @@ export async function getCompanyHubSnapshot(params: {
   for (const { customer, result } of classifiedByUid.values()) {
     const rule = state.rules[result.groupId];
     const track = state.tracking[customer.uid];
+    const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
     const sameGroupActive =
       track && track.groupId === result.groupId && !track.resolvedAt;
-    const reminderCount = sameGroupActive ? track.reminderCount : 0;
-    const durableGroupLastSent = track?.lastSentByGroup?.[result.groupId] ?? null;
+    const rawReminderCount = sameGroupActive ? track.reminderCount : 0;
+    const effectiveLastSentMs = getEffectiveLastSentMs(
+      track,
+      result.groupId,
+      phoneDigits,
+      state.sentByPhone
+    );
+    const durableAnyLastSent = Number.isFinite(effectiveLastSentMs)
+      ? new Date(effectiveLastSentMs).toISOString()
+      : null;
     const lastSentAt =
-      (sameGroupActive ? track.lastSentAt : null) ?? durableGroupLastSent;
+      (sameGroupActive ? track.lastSentAt : null) ??
+      track?.lastSentByGroup?.[result.groupId] ??
+      durableAnyLastSent;
     const snoozedUntil = track?.snoozedUntil ?? null;
     const snoozedActive = Boolean(snoozedUntil && Date.parse(snoozedUntil) > nowMs);
     const doNotRemind = Boolean(track?.doNotRemind);
 
-    const cooldownMs = rule.cooldownHours * 60 * 60_000;
-    const lastSentMs = lastSentAt ? Date.parse(lastSentAt) : NaN;
-    const elapsedSinceLast = Number.isFinite(lastSentMs) ? nowMs - lastSentMs : Infinity;
+    const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
+    const elapsedSinceLast = Number.isFinite(effectiveLastSentMs) ? nowMs - effectiveLastSentMs : Infinity;
+    const recentlyMessaged = Number.isFinite(effectiveLastSentMs) && elapsedSinceLast < cooldownMs;
+    const reminderCount = rawReminderCount > 0 ? rawReminderCount : recentlyMessaged ? 1 : 0;
     const dueForReminder =
       reminderCount > 0 &&
       reminderCount < rule.maxReminders &&
@@ -512,7 +672,7 @@ export async function getCompanyHubSnapshot(params: {
       !snoozedActive &&
       elapsedSinceLast >= cooldownMs;
     const nextReminderInHours =
-      reminderCount > 0 && reminderCount < rule.maxReminders && elapsedSinceLast < cooldownMs
+      reminderCount > 0 && (reminderCount < rule.maxReminders || recentlyMessaged) && elapsedSinceLast < cooldownMs
         ? Math.max(1, Math.ceil((cooldownMs - elapsedSinceLast) / 3_600_000))
         : null;
 
@@ -598,7 +758,6 @@ export async function updateCompanyGroupRule(
   const updated = normalizeRule(groupId, { ...current, ...patch });
   state.rules[groupId] = updated;
   schedulePersist(state, true);
-  bumpAdminSyncVersion();
   return updated;
 }
 
@@ -615,6 +774,7 @@ export async function applyCompanyUserAction(params: {
     incidentKey: 'manual',
     incidentStartedAt: nowIso,
     lastSentAt: null,
+    lastAnySentAt: null,
     reminderCount: 0,
     snoozedUntil: null,
     doNotRemind: false,
@@ -641,7 +801,6 @@ export async function applyCompanyUserAction(params: {
   existing.updatedAt = nowIso;
   state.tracking[params.uid] = existing;
   schedulePersist(state, true);
-  bumpAdminSyncVersion();
   return existing;
 }
 
@@ -650,7 +809,6 @@ export async function clearCompanyPendingQueue(itemId?: string): Promise<number>
   const before = state.pendingQueue.length;
   state.pendingQueue = itemId ? state.pendingQueue.filter((q) => q.id !== itemId) : [];
   schedulePersist(state, true);
-  bumpAdminSyncVersion();
   return before - state.pendingQueue.length;
 }
 
@@ -675,7 +833,8 @@ function recordMessageSent(
   uid: string,
   groupId: RecoveryGroupId,
   incidentKey: string,
-  incidentStartedAt: string
+  incidentStartedAt: string,
+  phoneDigits?: string
 ): void {
   const nowIso = new Date().toISOString();
   const prev = state.tracking[uid];
@@ -690,6 +849,7 @@ function recordMessageSent(
     incidentKey,
     incidentStartedAt,
     lastSentAt: nowIso,
+    lastAnySentAt: nowIso,
     lastSentByGroup,
     reminderCount: sameGroup ? prev.reminderCount + 1 : 1,
     snoozedUntil: null,
@@ -697,22 +857,38 @@ function recordMessageSent(
     resolvedAt: null,
     updatedAt: nowIso,
   };
+  const cleanDigits = cleanPhoneDigits(phoneDigits || '');
+  if (cleanDigits.length >= 7 && cleanDigits.length <= 16) {
+    state.sentByPhone[cleanDigits] = nowIso;
+  }
   state.pendingQueue = state.pendingQueue.filter((q) => q.uid !== uid);
 }
 
-function getEffectiveLastSentMsForGroup(
+function getEffectiveLastSentMs(
   track: RecoveryTrackingEntry | undefined,
-  groupId: RecoveryGroupId
+  groupId: RecoveryGroupId,
+  phoneDigits: string,
+  sentByPhone: Record<string, string>
 ): number {
-  if (!track) return NaN;
   const candidates: number[] = [];
-  const durableTs = track.lastSentByGroup?.[groupId];
-  if (durableTs) {
-    const ms = Date.parse(durableTs);
-    if (Number.isFinite(ms)) candidates.push(ms);
+  if (track) {
+    const groupTs = track.lastSentByGroup?.[groupId];
+    if (groupTs) {
+      const ms = Date.parse(groupTs);
+      if (Number.isFinite(ms)) candidates.push(ms);
+    }
+    if (track.lastSentAt) {
+      const ms = Date.parse(track.lastSentAt);
+      if (Number.isFinite(ms)) candidates.push(ms);
+    }
+    if (track.lastAnySentAt) {
+      const ms = Date.parse(track.lastAnySentAt);
+      if (Number.isFinite(ms)) candidates.push(ms);
+    }
   }
-  if (track.groupId === groupId && track.lastSentAt) {
-    const ms = Date.parse(track.lastSentAt);
+  const cleanDigits = cleanPhoneDigits(phoneDigits || '');
+  if (cleanDigits && sentByPhone[cleanDigits]) {
+    const ms = Date.parse(sentByPhone[cleanDigits]);
     if (Number.isFinite(ms)) candidates.push(ms);
   }
   return candidates.length > 0 ? Math.max(...candidates) : NaN;
@@ -734,10 +910,12 @@ export async function dispatchCompanyRecoveryMessages(params: {
   siteUrl?: string | null;
   sendTextMessage: ((phoneDigits: string, text: string) => Promise<void>) | null;
   queueIfOffline?: boolean;
+  forceResend?: boolean;
 }): Promise<{
   sent: number;
   queued: number;
   skipped: number;
+  skippedCooldown: number;
   failed: number;
   errors: string[];
 }> {
@@ -753,6 +931,7 @@ export async function dispatchCompanyRecoveryMessages(params: {
   let sent = 0;
   let queued = 0;
   let skipped = 0;
+  let skippedCooldown = 0;
   let failed = 0;
   const errors: string[] = [];
 
@@ -785,6 +964,20 @@ export async function dispatchCompanyRecoveryMessages(params: {
     }
 
     const rule = state.rules[result.groupId];
+    const effectiveLastSentMs = getEffectiveLastSentMs(
+      track,
+      result.groupId,
+      phoneDigits,
+      state.sentByPhone
+    );
+    const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
+    if (!params.forceResend && Number.isFinite(effectiveLastSentMs) && nowMs - effectiveLastSentMs < cooldownMs) {
+      state.pendingQueue = state.pendingQueue.filter((q) => q.uid !== uid);
+      skipped += 1;
+      skippedCooldown += 1;
+      continue;
+    }
+
     const isFollowUp =
       track && track.incidentKey === result.incidentKey && !track.resolvedAt && track.reminderCount > 0;
     const chosenTemplate =
@@ -828,7 +1021,15 @@ export async function dispatchCompanyRecoveryMessages(params: {
 
     try {
       await params.sendTextMessage(phoneDigits, finalText);
-      recordMessageSent(state, uid, result.groupId, result.incidentKey, result.incidentStartedAt);
+      recordMessageSent(
+        state,
+        uid,
+        result.groupId,
+        result.incidentKey,
+        result.incidentStartedAt,
+        phoneDigits
+      );
+      await persistStateNow(state);
       sent += 1;
       if (i < targetUids.length - 1) {
         await new Promise<void>((resolve) => {
@@ -865,8 +1066,7 @@ export async function dispatchCompanyRecoveryMessages(params: {
   }
 
   await persistStateNow(state);
-  bumpAdminSyncVersion();
-  return { sent, queued, skipped, failed, errors };
+  return { sent, queued, skipped, skippedCooldown, failed, errors };
 }
 
 let autoTickInFlight = false;
@@ -908,8 +1108,10 @@ export async function runCompanyAutoSendTick(params: {
 
     // Sort fairly: never-reminded customers FIRST, then oldest last-sent timestamp!
     const candidates = Array.from(classifiedByUid.values()).sort((a, b) => {
-      const aLast = getEffectiveLastSentMsForGroup(state.tracking[a.customer.uid], a.result.groupId);
-      const bLast = getEffectiveLastSentMsForGroup(state.tracking[b.customer.uid], b.result.groupId);
+      const aPhone = cleanPhoneDigits(a.customer.phoneNumberNormalized || '');
+      const bPhone = cleanPhoneDigits(b.customer.phoneNumberNormalized || '');
+      const aLast = getEffectiveLastSentMs(state.tracking[a.customer.uid], a.result.groupId, aPhone, state.sentByPhone);
+      const bLast = getEffectiveLastSentMs(state.tracking[b.customer.uid], b.result.groupId, bPhone, state.sentByPhone);
       const aVal = Number.isFinite(aLast) ? aLast : 0;
       const bVal = Number.isFinite(bLast) ? bLast : 0;
       return aVal - bVal;
@@ -928,13 +1130,13 @@ export async function runCompanyAutoSendTick(params: {
       const reminderCount = sameGroupActive ? track.reminderCount : 0;
       if (reminderCount >= rule.maxReminders) continue;
 
-      // STRICT cooldown check using BOTH active tracking AND durable per-group history!
-      const lastSentMs = getEffectiveLastSentMsForGroup(track, result.groupId);
-      const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
-      if (Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) continue;
-
       const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
       if (phoneDigits.length < 7 || phoneDigits.length > 16) continue;
+
+      // STRICT cross-group + phone-level cooldown check using durable MongoDB history!
+      const lastSentMs = getEffectiveLastSentMs(track, result.groupId, phoneDigits, state.sentByPhone);
+      const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
+      if (Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) continue;
 
       const template = reminderCount > 0 ? rule.followUpMessage : rule.message;
       const finalText = renderRecoveryMessage({
@@ -972,7 +1174,14 @@ export async function runCompanyAutoSendTick(params: {
 
       try {
         await params.sendTextMessage(phoneDigits, finalText);
-        recordMessageSent(state, customer.uid, result.groupId, result.incidentKey, result.incidentStartedAt);
+        recordMessageSent(
+          state,
+          customer.uid,
+          result.groupId,
+          result.incidentKey,
+          result.incidentStartedAt,
+          phoneDigits
+        );
         // Persist immediately after EVERY sent message so restarts can NEVER re-spam!
         await persistStateNow(state);
         sent += 1;
@@ -1008,7 +1217,6 @@ export async function runCompanyAutoSendTick(params: {
 
     if (changed || sent > 0 || queued > 0) {
       await persistStateNow(state);
-      bumpAdminSyncVersion();
     }
   } finally {
     autoTickInFlight = false;

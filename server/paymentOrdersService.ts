@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import {
   getAdminFirestore,
@@ -11,6 +13,11 @@ import {
   bumpAdminSyncVersion,
   bumpUserSyncVersion,
 } from './adminSyncVersion.ts';
+import {
+  isMongoAppStateConfigured,
+  mongoGetBotConfigDocStrict,
+  mongoUpsertBotConfigDoc,
+} from './mongoAppStateStore.ts';
 import {
   invalidatePaidAccessCache,
   recordFirestoreCacheHit,
@@ -991,17 +998,58 @@ type AdminPaymentOrdersOverviewResult = {
 };
 
 const ADMIN_ORDERS_CACHE_TTL_MS = 24 * 60 * 60_000;
-const ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS = 60_000;
+const ADMIN_ORDERS_SOFT_REFRESH_COOLDOWN_MS = 15 * 60_000;
+const ADMIN_ORDERS_DOC_ID = 'system:admin_orders_cache';
+const ADMIN_ORDERS_FILE_PATH = path.resolve(process.cwd(), 'data', 'admin-orders-cache.json');
+let adminOrdersHydrated = false;
 let adminOrdersCache: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number } | null = null;
 let adminOrdersDirtyAtMs = 0;
 let adminOrdersInFlight: Promise<AdminPaymentOrdersOverviewResult> | null = null;
+
+async function hydrateAdminOrdersCacheOnce(): Promise<void> {
+  if (adminOrdersHydrated) return;
+  adminOrdersHydrated = true;
+  if (adminOrdersCache) return;
+  try {
+    if (isMongoAppStateConfigured()) {
+      const res = await mongoGetBotConfigDocStrict(ADMIN_ORDERS_DOC_ID);
+      if (res.status === 'found' && res.data?.data && typeof res.data.cachedAtMs === 'number') {
+        adminOrdersCache = {
+          data: res.data.data as AdminPaymentOrdersOverviewResult,
+          cachedAtMs: res.data.cachedAtMs,
+        };
+        return;
+      }
+    }
+    const raw = await fs.readFile(ADMIN_ORDERS_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { data?: AdminPaymentOrdersOverviewResult; cachedAtMs?: number };
+    if (parsed?.data && typeof parsed.cachedAtMs === 'number') {
+      adminOrdersCache = { data: parsed.data, cachedAtMs: parsed.cachedAtMs };
+    }
+  } catch {
+    // No persisted cache available yet
+  }
+}
+
+function persistAdminOrdersCache(entry: { data: AdminPaymentOrdersOverviewResult; cachedAtMs: number }): void {
+  void fs
+    .mkdir(path.dirname(ADMIN_ORDERS_FILE_PATH), { recursive: true })
+    .then(() => fs.writeFile(ADMIN_ORDERS_FILE_PATH, JSON.stringify(entry), 'utf8'))
+    .catch(() => undefined);
+  if (isMongoAppStateConfigured()) {
+    void mongoUpsertBotConfigDoc(
+      ADMIN_ORDERS_DOC_ID,
+      entry as unknown as Record<string, unknown>
+    ).catch(() => undefined);
+  }
+}
 
 export function invalidateAdminPaymentOrdersCache(options?: { hard?: boolean }): void {
   if (options?.hard) {
     adminOrdersCache = null;
     adminOrdersDirtyAtMs = 0;
   } else {
-    // Coalesce rapid mutations into at most 1 re-scan per minute instead of wiping 5 collections on every click
+    // Coalesce rapid mutations into at most 1 re-scan per 15 minutes instead of wiping 5 collections on every click
     adminOrdersDirtyAtMs = Date.now();
   }
   bumpAdminSyncVersion();
@@ -1019,6 +1067,7 @@ export function patchCachedAdminCustomer(
     ...adminOrdersCache,
     data: { ...adminOrdersCache.data, customers: nextCustomers },
   };
+  persistAdminOrdersCache(adminOrdersCache);
   bumpAdminSyncVersion();
 }
 
@@ -1034,6 +1083,7 @@ export function patchCachedAdminOrder(
     ...adminOrdersCache,
     data: { ...adminOrdersCache.data, paymentOrders: nextOrders },
   };
+  persistAdminOrdersCache(adminOrdersCache);
   bumpAdminSyncVersion();
 }
 
@@ -1044,6 +1094,9 @@ export function getCachedAdminCustomers(): AdminPaymentOrdersOverviewResult['cus
 export async function getAdminPaymentOrdersAndSuspensions(options?: {
   forceRefresh?: boolean;
 }): Promise<AdminPaymentOrdersOverviewResult> {
+  if (!options?.forceRefresh && !adminOrdersCache) {
+    await hydrateAdminOrdersCacheOnce();
+  }
   const nowMs = Date.now();
   const isDirtyAndCooledDown =
     adminOrdersDirtyAtMs > 0 &&
@@ -1160,6 +1213,7 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
     const result = { paymentOrders, suspensionHistory, customers };
     adminOrdersCache = { data: result, cachedAtMs: Date.now() };
     adminOrdersDirtyAtMs = 0;
+    persistAdminOrdersCache(adminOrdersCache);
     return result;
   })();
 

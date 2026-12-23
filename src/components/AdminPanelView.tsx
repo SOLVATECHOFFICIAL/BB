@@ -313,12 +313,15 @@ export function AdminPanelView({
   currentUid,
   initialSection = 'users',
 }: AdminPanelViewProps) {
+  const [initialCache] = useState<CachedAdminSnapshot | null>(() =>
+    readCachedAdminSnapshot(currentUid || 'default')
+  );
   const [section, setSection] = useState<AdminSectionTab>(initialSection);
 
   useEffect(() => {
     setSection(initialSection);
   }, [initialSection]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialCache);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
@@ -362,15 +365,17 @@ export function AdminPanelView({
     setNotice(null);
   }, [notice]);
 
-  const [counts, setCounts] = useState<OverviewCounts>({
-    pendingPayments: 0,
-    activeSubscriptions: 0,
-    expiredSubscriptions: 0,
-    unusedLicenses: 0,
-  });
+  const [counts, setCounts] = useState<OverviewCounts>(() =>
+    initialCache?.counts ?? {
+      pendingPayments: 0,
+      activeSubscriptions: 0,
+      expiredSubscriptions: 0,
+      unusedLicenses: 0,
+    }
+  );
 
   // Users tab state
-  const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [users, setUsers] = useState<AdminUserRow[]>(() => initialCache?.users || []);
   const [userSearch, setUserSearch] = useState('');
   const [userFilter, setUserFilter] = useState<UserFilter>('all');
   const [busyUserUid, setBusyUserUid] = useState<string | null>(null);
@@ -429,14 +434,24 @@ export function AdminPanelView({
   );
 
   // Orders & legacy payments state
-  const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>([]);
-  const [payments, setPayments] = useState<PaymentSubmission[]>([]);
+  const [paymentOrders, setPaymentOrders] = useState<PaymentOrder[]>(
+    () => initialCache?.paymentOrders || []
+  );
+  const [payments, setPayments] = useState<PaymentSubmission[]>(
+    () => initialCache?.payments || []
+  );
   const [orderFilter, setOrderFilter] = useState<'pending' | 'all'>('pending');
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [processingId, setProcessingId] = useState<string | null>(null);
 
   // Plans & Bank state (ultra-simple Naira amount + days with auto naming & description)
-  const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>(() =>
+    sortPlansLowestFirst(
+      Array.isArray(initialCache?.plans) && initialCache.plans.length > 0
+        ? initialCache.plans
+        : PHANTOM_PRICING_PLANS
+    )
+  );
   const [editingPlanId, setEditingPlanId] = useState('');
   const [planPrice, setPlanPrice] = useState('');
   const [planDuration, setPlanDuration] = useState('');
@@ -444,18 +459,36 @@ export function AdminPanelView({
   const [savingPlan, setSavingPlan] = useState(false);
   const [showResetDefaults, setShowResetDefaults] = useState(false);
   const [resettingPlans, setResettingPlans] = useState(false);
-  const [rulerStep, setRulerStep] = useState(0);
+  const [rulerStep, setRulerStep] = useState(() =>
+    typeof initialCache?.rulerStep === 'number'
+      ? clampPricingRulerStep(initialCache.rulerStep)
+      : 0
+  );
   const [rulerSyncState, setRulerSyncState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [rulerError, setRulerError] = useState<string | null>(null);
   const rulerSyncTimerRef = useRef<number | null>(null);
   const rulerSavedFadeRef = useRef<number | null>(null);
 
-  const [bankForm, setBankForm] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
+  const [bankForm, setBankForm] = useState<BankPaymentDetails>(() => ({
+    ...EMPTY_BANK_DETAILS,
+    ...(initialCache?.bankDetails || {}),
+    whatsappSupportNumber:
+      initialCache?.bankDetails?.whatsappSupportNumber?.trim() || OFFICIAL_SUPPORT_WHATSAPP,
+  }));
   const [savingBank, setSavingBank] = useState(false);
 
   // Licences state (includes admin-only Unlimited / Lifetime option)
-  const [licenses, setLicenses] = useState<LicenseCodeRecord[]>([]);
-  const [licensePlanId, setLicensePlanId] = useState('plan_1d');
+  const [licenses, setLicenses] = useState<LicenseCodeRecord[]>(
+    () => initialCache?.licenses || []
+  );
+  const [licensePlanId, setLicensePlanId] = useState(() => {
+    const resolved = sortPlansLowestFirst(
+      Array.isArray(initialCache?.plans) && initialCache.plans.length > 0
+        ? initialCache.plans
+        : PHANTOM_PRICING_PLANS
+    );
+    return resolved[0]?.id || 'plan_1d';
+  });
   const [licenseDurationOverride, setLicenseDurationOverride] = useState('');
   const [generatingLicense, setGeneratingLicense] = useState(false);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
@@ -466,20 +499,28 @@ export function AdminPanelView({
     reason: string | null;
     isAdmin: boolean;
     licenseActive: boolean;
-  } | null>(null);
+  } | null>(() => initialCache?.codeGenStatus ?? null);
 
   // Audit & Suspension history state
-  const [auditLogs, setAuditLogs] = useState<PaymentAuditEntry[]>([]);
-  const [suspensionHistory, setSuspensionHistory] = useState<SuspensionHistoryEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<PaymentAuditEntry[]>(
+    () => initialCache?.auditLogs || []
+  );
+  const [suspensionHistory, setSuspensionHistory] = useState<SuspensionHistoryEntry[]>(
+    () => initialCache?.suspensionHistory || []
+  );
 
   // Global notification broadcast state
-  const [broadcasts, setBroadcasts] = useState<GlobalBroadcastItem[]>([]);
+  const [broadcasts, setBroadcasts] = useState<GlobalBroadcastItem[]>(
+    () => (Array.isArray(initialCache?.broadcasts) ? initialCache.broadcasts : [])
+  );
   const [broadcastTitle, setBroadcastTitle] = useState('');
   const [broadcastMessage, setBroadcastMessage] = useState('');
   const [broadcastSeverity, setBroadcastSeverity] = useState<'info' | 'important'>('important');
   const [broadcastLinkTab, setBroadcastLinkTab] = useState('');
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
-  const [metrics, setMetrics] = useState<AdminMetricsSnapshot | null>(null);
+  const [metrics, setMetrics] = useState<AdminMetricsSnapshot | null>(
+    () => initialCache?.metrics ?? null
+  );
   const [cleanupPreview, setCleanupPreview] = useState<SafeCleanupPreview | null>(null);
   const [cleanupResult, setCleanupResult] = useState<SafeCleanupResult | null>(null);
   const [flushingStorage, setFlushingStorage] = useState(false);

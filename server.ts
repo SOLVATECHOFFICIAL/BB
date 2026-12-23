@@ -1483,6 +1483,9 @@ async function bootstrap() {
     }
   });
 
+  const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
+  const EMAIL_VERIFIED_CACHE_TTL_MS = 5 * 60_000;
+
   app.get('/api/admin/users', async (req, res) => {
     try {
       const forceRefresh = req.query?.force === '1';
@@ -1490,7 +1493,23 @@ async function bootstrap() {
         getAdminPaymentOrdersAndSuspensions({ forceRefresh }),
         Promise.resolve(sessionManager.getAdminWorkersOverview()),
       ]);
-      const verifiedMap = await getEmailVerifiedByUidMap(data.customers.map((c) => c.uid));
+      const nowMs = Date.now();
+      const uidsToLookup = forceRefresh
+        ? data.customers.map((c) => c.uid)
+        : data.customers
+            .filter((c) => {
+              const hit = emailVerifiedCache.get(c.uid);
+              return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
+            })
+            .map((c) => c.uid);
+      if (uidsToLookup.length > 0) {
+        const freshMap = await getEmailVerifiedByUidMap(uidsToLookup).catch(
+          () => new Map<string, boolean>()
+        );
+        for (const [uid, verified] of freshMap.entries()) {
+          emailVerifiedCache.set(uid, { verified, atMs: nowMs });
+        }
+      }
       const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
       const users = data.customers.map((c) => {
         const w = workerByUid.get(c.uid);
@@ -1505,9 +1524,8 @@ async function bootstrap() {
         } else if (w?.hasSavedSession || c.hasSavedSession) {
           botStatus = 'offline';
         }
-        const emailVerified = verifiedMap.has(c.uid)
-          ? Boolean(verifiedMap.get(c.uid))
-          : c.accountStatus !== 'pending_verification';
+        const hit = emailVerifiedCache.get(c.uid);
+        const emailVerified = hit ? hit.verified : c.accountStatus !== 'pending_verification';
         return {
           ...c,
           emailVerified,
@@ -1670,8 +1688,6 @@ async function bootstrap() {
   });
 
   // --- Admin Company Recovery & Follow-Up Hub (MongoDB single doc / Zero Firestore!) ---
-  const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
-  const EMAIL_VERIFIED_CACHE_TTL_MS = 5 * 60_000;
   const getCompanyCustomers = async (forceRefresh = false): Promise<CompanyCustomerRecord[]> => {
     const cached = !forceRefresh ? getCachedAdminCustomers() : [];
     const baseCustomers =
@@ -3786,9 +3802,24 @@ async function bootstrap() {
   if (typeof cachedExpiryTimer.unref === 'function') {
     cachedExpiryTimer.unref();
   }
+  let lastForcedDiscoveryMs = 0;
   const reconnectTimer = setInterval(() => {
-    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
+    const overviewNow = sessionManager.getAdminWorkersOverview();
+    const discoveredNow = sessionManager.getDiscoveredCount();
+    const nowMs = Date.now();
+    const needsForceDiscovery =
+      (discoveredNow > 0 && overviewNow.connectedWorkers < discoveredNow) &&
+      nowMs - lastForcedDiscoveryMs >= 2 * 60_000;
+    if (needsForceDiscovery) {
+      lastForcedDiscoveryMs = nowMs;
+    }
+    void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
+      ...reconnectOptions,
+      forceDiscovery: needsForceDiscovery,
+    });
     // Zero-Firestore-read background check for Company auto-send recovery rules (only runs when admin enabled autoSend!)
+    // Wait 3 minutes after server boot so bots finish reconnecting after a Railway redeploy before firing any messages!
+    if (process.uptime() < 180) return;
     void (async () => {
       try {
         const anyAuto = await hasAnyCompanyAutoSendEnabled();
@@ -3816,7 +3847,7 @@ async function bootstrap() {
         // Non-fatal background check
       }
     })();
-  }, 60_000);
+  }, 30_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
   }
@@ -3827,6 +3858,7 @@ async function bootstrap() {
   let startupReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let startupFinalRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupNinetySecTimer: ReturnType<typeof setTimeout> | null = null;
   const handleShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -3838,6 +3870,7 @@ async function bootstrap() {
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
     if (startupFinalRetryTimer) clearTimeout(startupFinalRetryTimer);
+    if (startupNinetySecTimer) clearTimeout(startupNinetySecTimer);
     try {
       for (const client of wss.clients) {
         if (client.readyState === WebSocket.OPEN) {
@@ -3934,11 +3967,26 @@ async function bootstrap() {
     // Third warm-up sweep at 45s in case MongoDB Atlas / Firestore took longer on a fresh Railway switch
     startupFinalRetryTimer = setTimeout(() => {
       if (!shuttingDown) {
-        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, reconnectOptions);
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
+          ...reconnectOptions,
+          forceDiscovery: true,
+        });
       }
     }, 45_000);
     if (typeof startupFinalRetryTimer.unref === 'function') {
       startupFinalRetryTimer.unref();
+    }
+    // Fourth safety sweep at 90s for any late-waking Atlas M0 or slow customer phone networks
+    startupNinetySecTimer = setTimeout(() => {
+      if (!shuttingDown) {
+        void sessionManager.autoReconnectSavedSessions(canAutoReconnectUid, {
+          ...reconnectOptions,
+          forceDiscovery: true,
+        });
+      }
+    }, 90_000);
+    if (typeof startupNinetySecTimer.unref === 'function') {
+      startupNinetySecTimer.unref();
     }
   });
 }

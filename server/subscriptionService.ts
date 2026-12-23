@@ -18,8 +18,11 @@ import {
 import type { CustomerSessionHooks } from './paymentOrdersService.ts';
 import {
   isFirestoreQuotaLikeError,
+  isMongoAppStateConfigured,
+  mongoGetBotConfigDocStrict,
   mongoLoadAccessCache,
   mongoSaveAccessCache,
+  mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
@@ -2271,7 +2274,10 @@ export async function revokeAllLicensesForUserByAdmin(params: {
 }
 
 const ADMIN_OVERVIEW_CACHE_TTL_MS = 24 * 60 * 60_000;
-const ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS = 60_000;
+const ADMIN_OVERVIEW_SOFT_REFRESH_COOLDOWN_MS = 15 * 60_000;
+const ADMIN_OVERVIEW_DOC_ID = 'system:admin_overview_cache';
+const ADMIN_OVERVIEW_FILE_PATH = path.resolve(process.cwd(), 'data', 'admin-overview-cache.json');
+let adminOverviewHydrated = false;
 let adminOverviewCache: {
   data: {
     counts: {
@@ -2299,6 +2305,44 @@ let adminOverviewInFlight: Promise<{
   auditLogs: PaymentAuditEntry[];
 }> | null = null;
 
+async function hydrateAdminOverviewCacheOnce(): Promise<void> {
+  if (adminOverviewHydrated) return;
+  adminOverviewHydrated = true;
+  if (adminOverviewCache) return;
+  try {
+    if (isMongoAppStateConfigured()) {
+      const res = await mongoGetBotConfigDocStrict(ADMIN_OVERVIEW_DOC_ID);
+      if (res.status === 'found' && res.data?.data && typeof res.data.cachedAtMs === 'number') {
+        adminOverviewCache = {
+          data: res.data.data as NonNullable<typeof adminOverviewCache>['data'],
+          cachedAtMs: res.data.cachedAtMs,
+        };
+        return;
+      }
+    }
+    const raw = await fs.readFile(ADMIN_OVERVIEW_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { data?: NonNullable<typeof adminOverviewCache>['data']; cachedAtMs?: number };
+    if (parsed?.data && typeof parsed.cachedAtMs === 'number') {
+      adminOverviewCache = { data: parsed.data, cachedAtMs: parsed.cachedAtMs };
+    }
+  } catch {
+    // No persisted cache available yet
+  }
+}
+
+function persistAdminOverviewCache(entry: NonNullable<typeof adminOverviewCache>): void {
+  void fs
+    .mkdir(path.dirname(ADMIN_OVERVIEW_FILE_PATH), { recursive: true })
+    .then(() => fs.writeFile(ADMIN_OVERVIEW_FILE_PATH, JSON.stringify(entry), 'utf8'))
+    .catch(() => undefined);
+  if (isMongoAppStateConfigured()) {
+    void mongoUpsertBotConfigDoc(
+      ADMIN_OVERVIEW_DOC_ID,
+      entry as unknown as Record<string, unknown>
+    ).catch(() => undefined);
+  }
+}
+
 export function invalidateAdminOverviewCache(options?: { hard?: boolean }): void {
   if (options?.hard) {
     adminOverviewCache = null;
@@ -2310,6 +2354,9 @@ export function invalidateAdminOverviewCache(options?: { hard?: boolean }): void
 }
 
 export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
+  if (!options?.forceRefresh && !adminOverviewCache) {
+    await hydrateAdminOverviewCacheOnce();
+  }
   const nowMs = Date.now();
   const isDirtyAndCooledDown =
     adminOverviewDirtyAtMs > 0 &&
@@ -2407,6 +2454,7 @@ export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
       auditLogs,
     };
     adminOverviewCache = { data: result, cachedAtMs: Date.now() };
+    persistAdminOverviewCache(adminOverviewCache);
     return result;
   })();
 

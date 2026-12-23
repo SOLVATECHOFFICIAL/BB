@@ -229,9 +229,9 @@ export class ReconnectionQueue {
     maxBackoffMs?: number;
     random?: () => number;
   }) {
-    this.maxAttemptsBeforePause = Math.max(1, opts?.maxAttemptsBeforePause ?? 8);
-    this.baseBackoffMs = Math.max(500, opts?.baseBackoffMs ?? 15_000);
-    this.maxBackoffMs = Math.max(this.baseBackoffMs, opts?.maxBackoffMs ?? 10 * 60 * 1000);
+    this.maxAttemptsBeforePause = Math.max(1, opts?.maxAttemptsBeforePause ?? 10);
+    this.baseBackoffMs = Math.max(500, opts?.baseBackoffMs ?? 8_000);
+    this.maxBackoffMs = Math.max(this.baseBackoffMs, opts?.maxBackoffMs ?? 2 * 60 * 1000);
     this.randomFn = opts?.random ?? Math.random;
   }
 

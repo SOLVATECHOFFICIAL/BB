@@ -406,6 +406,8 @@ export interface RecoveryTrackingEntry {
   incidentKey: string;
   incidentStartedAt: string;
   lastSentAt: string | null;
+  /** Durable cross-group timestamp of the most recent recovery message sent to this user. */
+  lastAnySentAt?: string | null;
   /** Durable per-group last-sent timestamps so a flapping status can never bypass cooldownHours. */
   lastSentByGroup?: Partial<Record<RecoveryGroupId, string>>;
   reminderCount: number;

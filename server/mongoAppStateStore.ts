@@ -350,6 +350,29 @@ export async function mongoGetBotConfigDoc(uid: string): Promise<Record<string, 
   }
 }
 
+export type MongoStrictReadResult =
+  | { status: 'found'; data: Record<string, unknown> }
+  | { status: 'missing' }
+  | { status: 'unavailable' };
+
+/**
+ * Distinguishes a genuinely absent document from a MongoDB cold-start/timeout error.
+ * Critical for anti-spam ledgers and persistent caches so restarts NEVER overwrite
+ * real MongoDB state with an empty default object.
+ */
+export async function mongoGetBotConfigDocStrict(uid: string): Promise<MongoStrictReadResult> {
+  if (!uid || !isMongoAppStateConfigured()) return { status: 'unavailable' };
+  const adapter = await getAdapter();
+  if (!adapter) return { status: 'unavailable' };
+  try {
+    const doc = await adapter.findOne({ _id: botConfigDocId(uid) });
+    if (!doc || !doc.data) return { status: 'missing' };
+    return { status: 'found', data: doc.data };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}
+
 export async function mongoUpsertBotConfigDoc(
   uid: string,
   data: Record<string, unknown>

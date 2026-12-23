@@ -132,11 +132,12 @@ export class MultiCustomerSessionManager {
   private lastStorageCapAtMs = 0;
   private lastStorageCapMessage = '';
   private static readonly STORAGE_CAP_COOLDOWN_MS = 5 * 60_000;
-  private static readonly METADATA_TIMEOUT_MS = 6_000;
-  private static readonly RESTORE_TIMEOUT_MS = 15_000;
-  private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 2 * 60_000;
+  private static readonly METADATA_TIMEOUT_MS = 12_000;
+  private static readonly RESTORE_TIMEOUT_MS = 30_000;
+  private static readonly DISCOVERY_RETRY_COOLDOWN_MS = 60_000;
   private static readonly REVOKED_NOTIFY_COOLDOWN_MS = 30 * 60_000;
-  private static readonly MISSING_BACKUP_DROP_AFTER_ATTEMPTS = 2;
+  // Never permanently drop an active-license, non-revoked customer after 2 transient failures.
+  private static readonly MISSING_BACKUP_DROP_AFTER_ATTEMPTS = Number.POSITIVE_INFINITY;
   private readonly missingBackupAttemptsByUid = new Map<string, number>();
   // Notify at most once per server boot/update per user (or when user explicitly taps Reconnect)
   private readonly announcedConnectUids = new Set<string>();
@@ -378,7 +379,7 @@ export class MultiCustomerSessionManager {
       };
     }
 
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
         const result = await this.withTimeout(
           this.sessionBackups.restoreSessionToDir({
@@ -440,9 +441,9 @@ export class MultiCustomerSessionManager {
               : 'RESTORE_FAILED';
         const isTimeoutOrNetwork =
           isMongoNetworkError(err) || errCode === 'TIMEOUT' || errCode === 'MONGODB_TIMEOUT';
+        // Never treat MongoDB cold-start timeouts or transient network hiccups as permanent!
         const isPermanent =
           isQuota ||
-          isTimeoutOrNetwork ||
           errCode === 'DECRYPTION_FAILED' ||
           errCode === 'CORRUPTED_BACKUP' ||
           errCode === 'INVALID_SESSION_BUNDLE' ||
@@ -450,15 +451,16 @@ export class MultiCustomerSessionManager {
           errCode === 'STORAGE_NOT_CONFIGURED' ||
           errCode === 'FORBIDDEN_NAMESPACE';
         const friendlyMsg = isTimeoutOrNetwork
-          ? `Cloud storage timed out (${msg}). Retry in a moment, or generate a new pairing code to link fresh.`
+          ? `Cloud storage timed out (${msg}). Retrying automatically in the background.`
           : msg;
         console.warn('[session-manager] cloud session restore attempt failed:', {
           uid,
           attempt,
           error: msg,
         });
-        if (attempt === 1 && !isPermanent) {
-          await new Promise((r) => setTimeout(r, 600));
+        if (attempt < 3 && !isPermanent) {
+          const waitMs = attempt === 1 ? 1000 : 2500;
+          await new Promise((r) => setTimeout(r, waitMs));
         } else {
           return {
             outcome: 'none',
@@ -1521,8 +1523,9 @@ export class MultiCustomerSessionManager {
           const store = this.sessionBackups as { invalidateDiscoveryCache?: () => void };
           store.invalidateDiscoveryCache?.();
         }
-        const nextDiscovered = new Set<string>();
-        const nextRevoked = new Set<string>();
+        // Seed from previously discovered non-revoked UIDs so partial scans NEVER drop active customers!
+        const nextDiscovered = new Set<string>(this.cachedDiscoveredUids);
+        const nextRevoked = new Set<string>(this.cachedRevokedUids);
         const nextMetaByUid = new Map<
           string,
           {
@@ -1533,66 +1536,73 @@ export class MultiCustomerSessionManager {
             latestObjectKey?: string | null;
             objectKey?: string | null;
           }
-        >();
+        >(this.cachedMetaByUid);
 
         let firestoreMetaOk = true;
         const allMeta = await this.withTimeout(
           this.sessionBackups.listAllSessionMetadata(),
-          10_000,
+          12_000,
           'Listing session metadata'
         ).catch(() => {
           firestoreMetaOk = false;
           return null;
         });
-        if (!firestoreMetaOk) {
-          // Keep existing cached session lists intact when Firestore is unavailable or out of quota
-          for (const uid of this.cachedDiscoveredUids) {
-            if (!this.cachedRevokedUids.has(uid)) nextDiscovered.add(uid);
-          }
-          for (const uid of this.cachedRevokedUids) {
-            nextRevoked.add(uid);
-          }
-          for (const [uid, meta] of this.cachedMetaByUid.entries()) {
-            nextMetaByUid.set(uid, meta);
-          }
-        } else if (allMeta) {
+        if (firestoreMetaOk && allMeta) {
           for (const meta of allMeta) {
             if (!meta?.uid) continue;
             nextMetaByUid.set(meta.uid, meta);
             if (isSessionEffectivelyRevoked(meta)) {
               nextRevoked.add(meta.uid);
+              nextDiscovered.delete(meta.uid);
               continue;
             }
             if (this.hasRecoverableMeta(meta)) {
+              nextRevoked.delete(meta.uid);
               nextDiscovered.add(meta.uid);
             }
           }
         }
-        // Also scan storage prefixes once per discovery window for any orphaned backups
+
+        // Also scan storage prefixes for any orphaned backups (with explicit status flag!)
+        let storageScanOk = true;
         if (
           this.isCloudBackupReady() &&
           !this.isStorageCapCoolingDown() &&
-          typeof this.sessionBackups.listBackupUidsFromStorage === 'function'
+          (typeof (this.sessionBackups as { listBackupUidsFromStorageWithStatus?: unknown }).listBackupUidsFromStorageWithStatus === 'function' ||
+            typeof this.sessionBackups.listBackupUidsFromStorage === 'function')
         ) {
-          const storageUids = await this.withTimeout(
-            this.sessionBackups.listBackupUidsFromStorage(),
-            12_000,
+          const withStatusFn = (
+            this.sessionBackups as {
+              listBackupUidsFromStorageWithStatus?: (maxObjects?: number) => Promise<{ uids: string[]; ok: boolean }>;
+            }
+          ).listBackupUidsFromStorageWithStatus;
+          const scanResult = await this.withTimeout(
+            typeof withStatusFn === 'function'
+              ? withStatusFn.call(this.sessionBackups)
+              : this.sessionBackups.listBackupUidsFromStorage().then((uids) => ({ uids, ok: true })),
+            15_000,
             'Scanning backup storage'
-          ).catch(() => []);
-          for (const uid of storageUids) {
+          ).catch(() => ({ uids: [] as string[], ok: false }));
+          storageScanOk = scanResult.ok;
+          for (const uid of scanResult.uids) {
             if (!nextRevoked.has(uid)) {
               nextDiscovered.add(uid);
             }
           }
         }
+
         // Union with active subscribers & admins supplied by the server (MongoDB cache / Firestore)
         // so Railway switches with empty local disk find every active user immediately.
+        let extraScanOk = true;
         if (options?.getExtraCandidateUids) {
           const extraUids = await this.withTimeout(
             options.getExtraCandidateUids(),
-            10_000,
+            12_000,
             'Listing active subscriber UIDs'
-          ).catch(() => []);
+          ).catch(() => {
+            extraScanOk = false;
+            return [] as string[];
+          });
           for (const rawUid of extraUids) {
             if (!rawUid || nextRevoked.has(rawUid)) continue;
             try {
@@ -1606,13 +1616,16 @@ export class MultiCustomerSessionManager {
         this.cachedDiscoveredUids = nextDiscovered;
         this.cachedRevokedUids = nextRevoked;
         this.cachedMetaByUid = nextMetaByUid;
-        // Never lock in an empty discovery for 6 hours after a cold Railway boot / warm-up race.
+        // Only lock the 6h discovery cache when EVERY source succeeded AND returned at least one user.
+        // If any source timed out/failed (e.g. cold Atlas M0), retry discovery in 60s instead of losing users!
+        const allSourcesHealthy = firestoreMetaOk && storageScanOk && extraScanOk;
         const hasAnyDiscovery = nextDiscovered.size > 0 || nextRevoked.size > 0;
-        this.lastDiscoveryAtMs = hasAnyDiscovery
-          ? nowMs
-          : nowMs -
-            (MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS -
-              MultiCustomerSessionManager.DISCOVERY_RETRY_COOLDOWN_MS);
+        this.lastDiscoveryAtMs =
+          allSourcesHealthy && hasAnyDiscovery
+            ? nowMs
+            : nowMs -
+              (MultiCustomerSessionManager.DISCOVERY_CACHE_TTL_MS -
+                MultiCustomerSessionManager.DISCOVERY_RETRY_COOLDOWN_MS);
       }
 
       const candidateUids = new Set<string>(this.cachedDiscoveredUids);
@@ -1783,14 +1796,14 @@ export class MultiCustomerSessionManager {
             console.log('[session-manager] dropped revoked session during auto-reconnect:', { uid });
             dropped += 1;
           } else if (isUnrecoverableKey) {
+            // Keep queued on capped backoff instead of permanently abandoning an active-license customer!
             this.reconnectionQueue.markFailure(uid, msg, 'backup_unavailable');
-            await this.stopWorker(uid).catch(() => undefined);
-            console.error('[session-manager] dropped session with unreadable backup:', {
+            console.warn('[session-manager] backup unreadable; keeping active user queued for retry:', {
               uid,
               code: errCode,
               error: msg,
             });
-            dropped += 1;
+            retrying += 1;
           } else if (isConfirmedNoBackup && this.isCloudBackupReady() && !this.isStorageCapCoolingDown()) {
             const misses = (this.missingBackupAttemptsByUid.get(uid) ?? 0) + 1;
             this.missingBackupAttemptsByUid.set(uid, misses);
@@ -1807,14 +1820,14 @@ export class MultiCustomerSessionManager {
               retrying += 1;
             }
           } else {
-            // Transient / phone-dead / network / WhatsApp timeout: keep retrying in background!
+            // Transient / phone-dead / network / WhatsApp timeout: keep retrying in background forever!
             this.reconnectionQueue.markFailure(uid, msg, 'network_interruption');
             retrying += 1;
           }
         }
       };
 
-      const BATCH_SIZE = 6;
+      const BATCH_SIZE = 3;
       for (let i = 0; i < queue.length; i += BATCH_SIZE) {
         if (this.shuttingDown) break;
         const batch = queue.slice(i, i + BATCH_SIZE);
@@ -1868,6 +1881,10 @@ export class MultiCustomerSessionManager {
 
   public getWorkerCount(): number {
     return this.workers.size;
+  }
+
+  public getDiscoveredCount(): number {
+    return this.cachedDiscoveredUids.size;
   }
 
   public getAdminWorkersOverview(): {

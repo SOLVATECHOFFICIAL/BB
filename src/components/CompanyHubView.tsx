@@ -71,6 +71,7 @@ const HUB_CACHE_KEY = 'phantom_company_hub_cache_v1';
 const USERS_CACHE_KEY = 'phantom_company_users_cache_v1';
 const TEMPLATES_CACHE_KEY = 'phantom_company_templates_cache_v1';
 const VERSION_CACHE_KEY = 'phantom_company_sync_version_v1';
+const QUEUE_PROMPT_DISMISSED_KEY = 'phantom_company_queue_prompt_dismissed_v1';
 
 const TONE_BADGE_MAP: Record<string, string> = {
   rose: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
@@ -178,14 +179,26 @@ export function CompanyHubView({
         writeLocalCache(HUB_CACHE_KEY, data);
         onHubStatsChange?.(data.stats.totalAttention, data.stats.pendingQueueCount);
 
+        const queueSig = Array.isArray(data.pendingQueue)
+          ? data.pendingQueue.map((q) => q.id).sort().join(',')
+          : String(data.stats.pendingQueueCount);
+        const dismissedSig = (() => {
+          try {
+            return window.sessionStorage.getItem(QUEUE_PROMPT_DISMISSED_KEY) || '';
+          } catch {
+            return '';
+          }
+        })();
+
         if (
-          prevBotConnectedRef.current === false &&
           data.adminBotConnected &&
-          data.stats.pendingQueueCount > 0
+          data.stats.pendingQueueCount > 0 &&
+          ((prevBotConnectedRef.current === false) ||
+            (prevBotConnectedRef.current === null && dismissedSig !== queueSig))
         ) {
           setShowConnectedQueuePrompt(true);
-        } else if (data.adminBotConnected && data.stats.pendingQueueCount > 0 && prevBotConnectedRef.current === null) {
-          setShowConnectedQueuePrompt(true);
+        } else if (data.stats.pendingQueueCount === 0) {
+          setShowConnectedQueuePrompt(false);
         }
         prevBotConnectedRef.current = data.adminBotConnected;
       } catch (err) {
@@ -342,6 +355,7 @@ export function CompanyHubView({
         sent?: number;
         queued?: number;
         skipped?: number;
+        skippedCooldown?: number;
         failed?: number;
         error?: string;
       };
@@ -349,7 +363,11 @@ export function CompanyHubView({
       const parts: string[] = [];
       if (data.sent) parts.push(`${data.sent} sent (${groupLabel})`);
       if (data.queued) parts.push(`${data.queued} added to waiting queue`);
-      if (data.skipped) parts.push(`${data.skipped} skipped`);
+      if (data.skippedCooldown) {
+        parts.push(`${data.skippedCooldown} skipped (already messaged recently)`);
+      }
+      const otherSkipped = Math.max(0, (data.skipped ?? 0) - (data.skippedCooldown ?? 0));
+      if (otherSkipped) parts.push(`${otherSkipped} skipped`);
       if (data.failed) parts.push(`${data.failed} failed`);
       showToast('ok', parts.join(' · ') || 'Done.');
       setSelectedRecoveryUids(new Set());
@@ -369,13 +387,17 @@ export function CompanyHubView({
         sent?: number;
         queued?: number;
         skipped?: number;
+        skippedCooldown?: number;
         failed?: number;
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || 'Could not send waiting queue.');
+      const cooldownNote = data.skippedCooldown
+        ? `, ${data.skippedCooldown} already messaged recently`
+        : '';
       showToast(
         'ok',
-        `Queue processed: ${data.sent ?? 0} sent, ${data.skipped ?? 0} skipped (already fixed or expired).`
+        `Queue processed: ${data.sent ?? 0} sent, ${data.skipped ?? 0} skipped${cooldownNote}.`
       );
       setShowConnectedQueuePrompt(false);
       await fetchHub(false);
@@ -902,6 +924,22 @@ export function CompanyHubView({
               className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-rose-500/20 text-xs font-medium text-zinc-300 hover:text-rose-200"
             >
               Clear
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss queue prompt"
+              onClick={() => {
+                try {
+                  const sig = hub.pendingQueue.map((q) => q.id).sort().join(',');
+                  window.sessionStorage.setItem(QUEUE_PROMPT_DISMISSED_KEY, sig);
+                } catch {
+                  // Ignore storage errors
+                }
+                setShowConnectedQueuePrompt(false);
+              }}
+              className="p-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
