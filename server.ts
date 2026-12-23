@@ -47,6 +47,7 @@ import {
   redeemLicenseCode,
   rejectPaymentByAdmin,
   resetPlansToDefaultByAdmin,
+  deleteLicenseCodeByAdmin,
   revokeAllLicensesForUserByAdmin,
   revokeLicenseCodeByAdmin,
   runCachedSubscriptionExpirySweep,
@@ -1874,11 +1875,26 @@ async function bootstrap() {
 
   app.post('/api/admin/licenses/:codeHash/revoke', async (req, res) => {
     try {
-      await revokeLicenseCodeByAdmin(req.authUser!, req.params.codeHash);
+      const outcome = await revokeLicenseCodeByAdmin(
+        req.authUser!,
+        req.params.codeHash,
+        sessionHooks
+      );
+      invalidateAdminOverviewCache();
+      invalidateAdminPaymentOrdersCache();
+      res.json({ ok: true, ...outcome });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
+    }
+  });
+
+  app.delete('/api/admin/licenses/:codeHash', async (req, res) => {
+    try {
+      await deleteLicenseCodeByAdmin(req.authUser!, req.params.codeHash);
       invalidateAdminOverviewCache();
       res.json({ ok: true });
     } catch (err) {
-      sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
+      sendKnownError(res, err, 'Failed to delete licence code.', 'SUBSCRIPTION_ERROR');
     }
   });
 

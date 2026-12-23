@@ -1390,10 +1390,34 @@ export function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || 'Could not revoke licence code.' });
         return;
       }
-      setNotice({ tone: 'ok', text: 'Unused licence code revoked.' });
+      setNotice({
+        tone: 'ok',
+        text: data.resetSubscription
+          ? 'Licence revoked and user access reset.'
+          : 'Licence code revoked.',
+      });
       await loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while revoking licence code.' });
+    }
+  };
+
+  const handleDeleteLicense = async (codeHash: string) => {
+    setNotice(null);
+    try {
+      const res = await authFetch(
+        `/api/admin/licenses/${encodeURIComponent(codeHash)}`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        setNotice({ tone: 'error', text: data.error || 'Could not delete licence code.' });
+        return;
+      }
+      setNotice({ tone: 'ok', text: 'Licence record deleted.' });
+      await loadAdminData(true);
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while deleting licence code.' });
     }
   };
 
@@ -2913,15 +2937,24 @@ export function AdminPanelView({
                       {lic.redeemedBy ? ` · Redeemed by ${lic.redeemedBy}` : ''}
                     </p>
                   </div>
-                  {lic.status === 'unused' && (
+                  <div className="flex items-center gap-2 self-start sm:self-auto">
+                    {lic.status !== 'revoked' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeLicense(lic.id)}
+                        className="min-h-[34px] px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-xs font-medium text-amber-200"
+                      >
+                        {lic.status === 'redeemed' ? 'Revoke & Clear' : 'Revoke'}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => void handleRevokeLicense(lic.id)}
-                      className="self-start sm:self-auto min-h-[34px] px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-medium text-rose-300"
+                      onClick={() => void handleDeleteLicense(lic.id)}
+                      className="min-h-[34px] px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-medium text-rose-300"
                     >
-                      Revoke
+                      Delete
                     </button>
-                  )}
+                  </div>
                 </div>
               ))
             )}

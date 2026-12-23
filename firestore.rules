@@ -3,7 +3,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global default-deny safety net
+    // Global default-deny safety net.
+    // All Admin Dashboard powers (removing/revoking/deleting licences, suspending or
+    // deleting users, editing phones, approving payments, broadcasts, pricing ruler,
+    // and backups cleanup) execute through the trusted Express backend using the
+    // Firebase Admin SDK — which bypasses these client rules securely so hackers
+    // can NEVER spoof admin status, steal PII, or grant themselves free licences.
     match /{document=**} {
       allow read, write: if false;
     }
@@ -124,6 +129,12 @@ service cloud.firestore {
 
     // --- Phase 3: Central Bank Transfer Details (Read-Only for Verified Users) ---
     match /appConfig/paymentDetails {
+      allow get: if isEmailVerified();
+      allow list, write: if false;
+    }
+
+    // --- Global Pricing Multiplier Ruler (Read-Only for Verified Users; Admin Backend Writes) ---
+    match /appConfig/pricingRuler {
       allow get: if isEmailVerified();
       allow list, write: if false;
     }

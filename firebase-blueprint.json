@@ -94,12 +94,29 @@
         "trialExpiresAt": { "type": "string", "format": "date-time" },
         "lastPaymentId": { "type": "string" },
         "lastLicenseId": { "type": "string" },
+        "isLifetime": { "type": "boolean" },
+        "notified5mForExpiry": { "type": "string" },
+        "notified30mForExpiry": { "type": "string" },
+        "notified12hForExpiry": { "type": "string" },
+        "notified24hForExpiry": { "type": "string" },
         "suspendedReason": { "type": "string", "maxLength": 500 },
         "suspendedAt": { "type": "string", "format": "date-time" },
         "suspendedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "status", "updatedAt"]
+    },
+    "PricingRulerConfig": {
+      "title": "PricingRulerConfig",
+      "description": "Central global pricing multiplier step managed by administrators via trusted backend.",
+      "type": "object",
+      "properties": {
+        "step": { "type": "integer" },
+        "multiplier": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["step", "multiplier"]
     },
     "PaymentSubmission": {
       "title": "PaymentSubmission",
@@ -387,6 +404,7 @@
     "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminRecord" }, "description": "Trusted administrator anchor records." },
     "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Central subscription plans readable by verified users; writable only by trusted admin backend." },
     "/appConfig/paymentDetails": { "schema": { "$ref": "#/entities/PaymentDetailsConfig" }, "description": "Central manual bank transfer details readable by verified users; writable only by trusted admin backend." },
+    "/appConfig/pricingRuler": { "schema": { "$ref": "#/entities/PricingRulerConfig" }, "description": "Global pricing multiplier step readable by verified users; writable only by trusted admin backend." },
     "/subscriptions/{uid}": { "schema": { "$ref": "#/entities/CustomerSubscription" }, "description": "Customer subscription state readable by owner/admin; writable only by trusted backend." },
     "/paymentSubmissions/{paymentId}": { "schema": { "$ref": "#/entities/PaymentSubmission" }, "description": "Legacy manual bank transfer submissions readable by owner/admin; writable only by trusted backend." },
     "/paymentOrders/{orderId}": { "schema": { "$ref": "#/entities/PaymentOrder" }, "description": "OPay transfer payment orders with 5-minute windows readable by owner/admin; writable only by trusted backend." },

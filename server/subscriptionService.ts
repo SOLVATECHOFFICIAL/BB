@@ -1617,34 +1617,117 @@ export async function generateLicenseCodeByAdmin(
 
 export async function revokeLicenseCodeByAdmin(
   adminUser: VerifiedRequestUser,
-  codeHash: string
-): Promise<void> {
+  codeHash: string,
+  hooks?: CustomerSessionHooks
+): Promise<{ previousStatus: string; affectedUid: string | null; resetSubscription: boolean }> {
   const db = requireDb();
   const codeRef = db.collection('licenseCodes').doc(codeHash);
-  await db.runTransaction(async (tx) => {
+
+  const outcome = await db.runTransaction(async (tx) => {
     const snap = await tx.get(codeRef);
     if (!snap.exists) {
       throw new SubscriptionHttpError(404, 'LICENSE_NOT_FOUND', 'Licence code not found.');
     }
-    const status = snap.data()?.status;
-    if (status !== 'unused') {
-      throw new SubscriptionHttpError(
-        409,
-        'LICENSE_NOT_UNUSED',
-        `Only unused licence codes can be revoked (current status: ${status}).`
-      );
+    const data = snap.data() as Record<string, unknown>;
+    const status = typeof data.status === 'string' ? data.status : 'unused';
+    const redeemedBy = typeof data.redeemedBy === 'string' && data.redeemedBy.trim() ? data.redeemedBy.trim() : null;
+    if (status === 'revoked') {
+      return { previousStatus: 'revoked', affectedUid: redeemedBy, resetSubscription: false };
     }
     tx.update(codeRef, {
       status: 'revoked',
       revokedBy: adminUser.uid,
       revokedAt: FieldValue.serverTimestamp(),
     });
+    return { previousStatus: status, affectedUid: redeemedBy, resetSubscription: false };
   });
+
+  // If the revoked code was already redeemed by a non-admin customer, remove their active licence if it matches
+  let resetSubscription = false;
+  if (
+    outcome.previousStatus === 'redeemed' &&
+    outcome.affectedUid &&
+    outcome.affectedUid !== adminUser.uid &&
+    !(await isUserAdmin(outcome.affectedUid))
+  ) {
+    const subRef = db.collection('subscriptions').doc(outcome.affectedUid);
+    const subSnap = await subRef.get();
+    if (subSnap.exists) {
+      const subData = subSnap.data() as Record<string, unknown>;
+      if (subData.lastLicenseId === codeHash) {
+        await subRef.set(
+          {
+            uid: outcome.affectedUid,
+            planId: null,
+            planName: null,
+            status: 'none',
+            durationDays: 0,
+            isLifetime: false,
+            activatedAt: null,
+            expiresAt: null,
+            lastLicenseId: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        resetSubscription = true;
+        if (hooks) {
+          await hooks.updateCustomerLicenseIfLoaded(outcome.affectedUid, {
+            source: 'firebase',
+            active: false,
+            planName: null,
+            expiresAt: null,
+            isLifetime: false,
+          });
+          await hooks.disconnectCustomerNonDestructive(outcome.affectedUid);
+          hooks.onAccessChanged?.(outcome.affectedUid);
+        }
+        invalidatePaidAccessCache(outcome.affectedUid);
+        await createNotification({
+          recipientUid: outcome.affectedUid,
+          recipientRole: 'customer',
+          type: 'licence_expired',
+          title: 'Licence Revoked',
+          message:
+            'An administrator revoked your redeemed PHANTOM licence code. Purchase or redeem a new licence to resume bot access.',
+          severity: 'important',
+          linkTab: 'subscription',
+        });
+      }
+    }
+  }
 
   await appendAuditLog(db, {
     action: 'license_revoked',
+    uid: outcome.affectedUid || undefined,
     actorUid: adminUser.uid,
-    note: `Revoked unused licence ${codeHash.slice(0, 8)}...`,
+    note: `Revoked ${outcome.previousStatus} licence ${codeHash.slice(0, 8)}...${resetSubscription ? ' (active subscription cleared)' : ''}`,
+  });
+
+  return {
+    previousStatus: outcome.previousStatus,
+    affectedUid: outcome.affectedUid,
+    resetSubscription,
+  };
+}
+
+export async function deleteLicenseCodeByAdmin(
+  adminUser: VerifiedRequestUser,
+  codeHash: string
+): Promise<void> {
+  const db = requireDb();
+  const codeRef = db.collection('licenseCodes').doc(codeHash);
+  const snap = await codeRef.get();
+  if (!snap.exists) {
+    throw new SubscriptionHttpError(404, 'LICENSE_NOT_FOUND', 'Licence code not found.');
+  }
+  const data = snap.data() as Record<string, unknown>;
+  await codeRef.delete();
+  await appendAuditLog(db, {
+    action: 'license_revoked',
+    uid: typeof data.redeemedBy === 'string' ? data.redeemedBy : undefined,
+    actorUid: adminUser.uid,
+    note: `Permanently deleted licence record ${typeof data.maskedCode === 'string' ? data.maskedCode : codeHash.slice(0, 8)}.`,
   });
 }
 
@@ -2157,6 +2240,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
   await params.hooks.disconnectCustomerNonDestructive(cleanUid);
 
   invalidatePaidAccessCache(cleanUid);
+  params.hooks.onAccessChanged?.(cleanUid);
   return { revokedCodes, previousPlan };
 }
 
