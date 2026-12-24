@@ -444,6 +444,7 @@ export interface UserStatusMuteMutationLike {
         firstName?: string | null;
         username?: string | null;
       } | null;
+      statusPrivacy?: unknown;
     } | null;
   } | null;
 }

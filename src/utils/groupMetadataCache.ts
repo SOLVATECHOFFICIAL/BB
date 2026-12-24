@@ -56,6 +56,10 @@ export class GroupMetadataCache<T> {
     this.inFlight.clear();
   }
 
+  public values(): T[] {
+    return Array.from(this.entries.values(), (entry) => entry.data);
+  }
+
   public async getOrFetch(
     groupJid: string,
     fetcher: () => Promise<T>,

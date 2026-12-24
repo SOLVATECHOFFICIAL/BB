@@ -12,6 +12,8 @@ import makeWASocket, {
   type GroupMetadata,
   type MessageRelayOptions,
   S_WHATSAPP_NET,
+  USyncQuery,
+  USyncUser,
   type WAMessage,
   type WAMessageKey,
   WAMessageStatus,
@@ -24,13 +26,16 @@ import makeWASocket, {
   derivePairingCodeKey,
   downloadContentFromMessage,
   downloadMediaMessage,
+  extractDeviceJids,
   extractSyncdPatches,
   fetchLatestBaileysVersion,
   generateMessageIDV2,
   generateWAMessage,
   generateWAMessageFromContent,
   getBinaryNodeChild,
+  jidDecode,
   jidEncode,
+  jidNormalizedUser,
   proto,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -389,12 +394,14 @@ import {
 import {
   DEFAULT_STATUS_FONT,
   DEFAULT_STATUS_PRIVACY_SETTINGS,
+  MAX_STATUS_AUDIENCE,
   MAX_STATUS_MEDIA_SECONDS,
   MAX_STATUS_VOICE_SECONDS,
   type ScheduledStatusItem,
   type ScheduledStatusMediaType,
   type StatusPrivacySettings,
   buildStatusJidList,
+  extractStatusPrivacyFromMutations,
   formatCountdown,
   formatStatusPrivacySummary,
   inferAudioExtension,
@@ -406,6 +413,7 @@ import {
   resolveStatusBackgroundColor,
   sanitizeStatusPrivacySettings,
   validateScheduleTimestamp,
+  verifyAndFilterStatusAudienceByPrivacy,
 } from '../src/utils/statusScheduler.ts';
 import {
   MUTE_LATE_APOLOGY_MS,
@@ -734,7 +742,51 @@ const MAX_STATUS_AUTOMATION_LOGS = 40;
 const MAX_AUTO_REPLY_LOGS = 40;
 const MAX_SEND_STATUS_LOGS = 30;
 const MAX_STICKER_LOGS = 30;
-const MAX_CONTACTS_CACHE = 3000;
+const MAX_CONTACTS_CACHE = 1_000_000;
+const STATUS_SYNC_MAX_APP_STATE_PAGES = 500;
+const STATUS_DEVICE_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours so 300k+ pre-warm stays fresh
+
+function createLongTtlDeviceCache(ttlMs = STATUS_DEVICE_CACHE_TTL_MS) {
+  const store = new Map<string, { value: unknown; expiresAt: number }>();
+  const get = <T>(key: string): T | undefined => {
+    const hit = store.get(key);
+    if (!hit) return undefined;
+    if (hit.expiresAt <= Date.now()) {
+      store.delete(key);
+      return undefined;
+    }
+    return hit.value as T;
+  };
+  const set = (key: string, value: unknown): void => {
+    store.set(key, { value, expiresAt: Date.now() + ttlMs });
+  };
+  return {
+    get,
+    set,
+    del: (key: string) => {
+      store.delete(key);
+    },
+    flushAll: () => {
+      store.clear();
+    },
+    mget: (keys: string[]) => {
+      const out: Record<string, unknown> = {};
+      for (const k of keys) {
+        const val = get(k);
+        if (val !== undefined) out[k] = val;
+      }
+      return out;
+    },
+    mset: (entries: Array<{ key: string; value: unknown }>) => {
+      for (const entry of entries) {
+        if (entry?.key) set(entry.key, entry.value);
+      }
+    },
+    close: () => {
+      store.clear();
+    },
+  };
+}
 const logger = pino({ level: 'silent' });
 
 function browserLabelFor(profile: DeviceProfile): string {
@@ -1231,6 +1283,7 @@ export class BaileysManager {
   private stickerOriginals: StickerOriginalRecord[] = [];
   private contactDirectory = new Map<string, ContactDirectoryEntry>();
   private lidToPn = new Map<string, string>();
+  private userDevicesCache = createLongTtlDeviceCache();
   private statusPrivacyConfig: StatusPrivacySettings = { ...DEFAULT_STATUS_PRIVACY_SETTINGS };
   private groupMutedMembers: Record<string, Record<string, MutedMemberRecord>> = {};
   private groupPendingReAdds: Record<string, Record<string, PendingMuteReAddRecord>> = {};
@@ -4356,6 +4409,7 @@ export class BaileysManager {
       markOnlineOnConnect: false,
       syncFullHistory: false,
       emitOwnEvents: true,
+      userDevicesCache: this.userDevicesCache as never,
       keepAliveIntervalMs: 15000,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
@@ -4433,6 +4487,15 @@ export class BaileysManager {
           if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
             channelsChanged = true;
           }
+          if (
+            typeof chat?.id === 'string' &&
+            (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
+          ) {
+            this.recordContactEntry({
+              id: chat.id,
+              ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+            });
+          }
         }
       }
       for (const m of messages) {
@@ -4490,10 +4553,24 @@ export class BaileysManager {
     sock.ev.on('chats.upsert', (chats) => {
       if (mySeq !== this.sessionSeq) return;
       let changed = false;
+      let contactsAdded = false;
       for (const chat of chats) {
         if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
           changed = true;
         }
+        if (
+          typeof chat?.id === 'string' &&
+          (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
+        ) {
+          this.recordContactEntry({
+            id: chat.id,
+            ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+          });
+          contactsAdded = true;
+        }
+      }
+      if (contactsAdded) {
+        this.schedulePersistContacts();
       }
       if (changed) {
         this.schedulePersistChannels();
@@ -4505,10 +4582,24 @@ export class BaileysManager {
     sock.ev.on('chats.update', (updates) => {
       if (mySeq !== this.sessionSeq) return;
       let changed = false;
+      let contactsAdded = false;
       for (const chat of updates) {
         if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
           changed = true;
         }
+        if (
+          typeof chat?.id === 'string' &&
+          (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
+        ) {
+          this.recordContactEntry({
+            id: chat.id,
+            ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+          });
+          contactsAdded = true;
+        }
+      }
+      if (contactsAdded) {
+        this.schedulePersistContacts();
       }
       if (changed) {
         this.schedulePersistChannels();
@@ -10425,6 +10516,7 @@ export class BaileysManager {
         const collectionErrors: string[] = [];
         let collectionsWithData = 0;
         let syncedContactsCount = 0;
+        let syncedStatusPrivacy: StatusPrivacySettings | null = null;
 
         for (const collectionName of collectionsToScan) {
           try {
@@ -10436,7 +10528,8 @@ export class BaileysManager {
               indexValueMap: {} as Record<string, { valueMac: Uint8Array }>,
             };
 
-            for (let pageIdx = 0; pageIdx < 8; pageIdx++) {
+            for (let pageIdx = 0; pageIdx < STATUS_SYNC_MAX_APP_STATE_PAGES; pageIdx++) {
+              const prevVersion = version;
               const reply = await sock.query({
                 tag: 'iq',
                 attrs: { to: 's.whatsapp.net', xmlns: 'w:sync:app:state', type: 'set' },
@@ -10529,7 +10622,7 @@ export class BaileysManager {
                 }
               }
 
-              if (!page.hasMorePatches) break;
+              if (!page.hasMorePatches || (pageIdx > 0 && version === prevVersion)) break;
             }
 
             // Hydrate exact saved WhatsApp contact names & LID↔PN pairs from contactAction/lidContactAction
@@ -10537,6 +10630,12 @@ export class BaileysManager {
             for (const rec of contactRecords) {
               this.recordContactEntry(rec);
               syncedContactsCount++;
+            }
+
+            // Extract live WhatsApp Status Privacy rule (My contacts / Except / Only share with / Custom list)
+            const privacyFromCol = extractStatusPrivacyFromMutations(collectedMutations);
+            if (privacyFromCol) {
+              syncedStatusPrivacy = privacyFromCol;
             }
 
             if (collectionName !== 'critical_unblock_low') {
@@ -10574,6 +10673,15 @@ export class BaileysManager {
               // Ignore per-LID lookup failures
             }
           }
+        }
+
+        if (syncedStatusPrivacy) {
+          this.statusPrivacyConfig = syncedStatusPrivacy;
+          void saveUserBotConfigPatch(this.ownerUid, { statusPrivacy: syncedStatusPrivacy });
+          console.log(
+            '[status-privacy] synced from app-state:',
+            formatStatusPrivacySummary(syncedStatusPrivacy)
+          );
         }
 
         if (syncedContactsCount > 0) {
@@ -13648,35 +13756,88 @@ export class BaileysManager {
       );
     }
 
-    // Gather LID<->PN mappings from both our cache and Baileys' internal mapping store
-    const mergedLidToPn: Array<[string, string]> = Array.from(this.lidToPn.entries());
-    const contactLids: string[] = [];
-    const contactPns: string[] = [];
-    for (const jid of this.contactDirectory.keys()) {
-      if (jid.endsWith('@lid')) contactLids.push(jid);
-      else if (jid.endsWith('@s.whatsapp.net')) contactPns.push(jid);
-    }
-
-    const lidMapping = (
-      sock as unknown as {
-        signalRepository?: {
-          lidMapping?: {
-            getLIDsForPNs?: (
-              pns: string[],
-              opts?: { useUSync?: boolean }
-            ) => Promise<Array<{ pn: string; lid: string }> | null | undefined>;
-          };
-        };
-      }
-    )?.signalRepository?.lidMapping;
-
     if (this.statusPostInFlight) {
       throw new Error('Another status post is already in progress. Please wait a few seconds and try again.');
     }
     this.statusPostInFlight = true;
     try {
+      // Calmly sync EVERYTHING before posting: NEVER rush with stale partial contacts or stale privacy rules.
+      console.log('[status-post] starting full contact & privacy sync before posting:', { id: logId });
+      await this.scanHiddenStatuses(true).catch((err) => {
+        console.warn('[status-post] app-state privacy/contact sync warning:', err instanceof Error ? err.message : err);
+      });
+      await this.refreshGroups().catch((err) => {
+        console.warn('[status-post] group participant sync warning:', err instanceof Error ? err.message : err);
+      });
+
+      const mergedLidToPn: Array<[string, string]> = Array.from(this.lidToPn.entries());
+      const contactLidsSet = new Set<string>();
+      const contactPnsSet = new Set<string>();
+      const pushContactCandidate = (raw?: string | null) => {
+        const norm = normalizeOwnerDmJid(raw ?? undefined);
+        if (!norm) return;
+        if (norm.endsWith('@lid')) contactLidsSet.add(norm);
+        else if (norm.endsWith('@s.whatsapp.net')) contactPnsSet.add(norm);
+      };
+
+      // 1. Saved & synced contacts directory
+      for (const jid of this.contactDirectory.keys()) pushContactCandidate(jid);
+      // 2. All known LID <-> PN mappings
+      for (const [lid, pn] of this.lidToPn.entries()) {
+        pushContactCandidate(lid);
+        pushContactCandidate(pn);
+      }
+      // 3. All live group members across all participating groups
+      for (const metadata of this.groupMetadataCache.values()) {
+        const participants = Array.isArray(metadata?.participants) ? metadata.participants : [];
+        for (const p of participants) {
+          pushContactCandidate(p?.id);
+          pushContactCandidate(p?.lid);
+          pushContactCandidate(p?.phoneNumber);
+          if (p?.lid && p?.phoneNumber) {
+            this.recordLidPnMapping(p.lid, p.phoneNumber);
+          }
+        }
+      }
+      // 4. Persisted group participant snapshots
+      for (const snapshotJids of Object.values(this.groupParticipantsSnapshot)) {
+        if (!Array.isArray(snapshotJids)) continue;
+        for (const jid of snapshotJids) pushContactCandidate(jid);
+      }
+      // 5. All chatted 1v1 threads & group senders in message store
+      for (const msgEntry of this.msgStore.values()) {
+        const remote = msgEntry?.key?.remoteJid;
+        if (remote && (remote.endsWith('@s.whatsapp.net') || remote.endsWith('@lid'))) {
+          pushContactCandidate(remote);
+        }
+        const participant = msgEntry?.key?.participant;
+        if (participant) pushContactCandidate(participant);
+        const keyExtra = msgEntry?.key as { participantPn?: string; senderPn?: string; remoteJidAlt?: string } | undefined;
+        pushContactCandidate(keyExtra?.participantPn);
+        pushContactCandidate(keyExtra?.senderPn);
+        pushContactCandidate(keyExtra?.remoteJidAlt);
+      }
+
+      const contactLids = Array.from(contactLidsSet);
+      const contactPns = Array.from(contactPnsSet);
+
+      const lidMapping = (
+        sock as unknown as {
+          signalRepository?: {
+            lidMapping?: {
+              getLIDsForPNs?: (
+                pns: string[],
+                opts?: { useUSync?: boolean }
+              ) => Promise<Array<{ pn: string; lid: string }> | null | undefined>;
+              storeLIDPNMappings?: (pairs: Array<{ lid: string; pn: string }>) => Promise<void>;
+            };
+          };
+        }
+      )?.signalRepository?.lidMapping;
+
+      // Resolve LIDs for ALL PN contacts (no 5,000 cap!) in safe batches of 300
       if (ownerLid && lidMapping?.getLIDsForPNs && contactPns.length > 0) {
-        for (let i = 0; i < Math.min(contactPns.length, 5000); i += 300) {
+        for (let i = 0; i < contactPns.length; i += 300) {
           const pnBatch = contactPns.slice(i, i + 300);
           try {
             const mapped = await lidMapping.getLIDsForPNs(pnBatch, { useUSync: false });
@@ -13686,6 +13847,7 @@ export class BaileysManager {
                 const pnNorm = normalizeOwnerDmJid(pair?.pn);
                 if (lidNorm && pnNorm && lidNorm.endsWith('@lid') && pnNorm.endsWith('@s.whatsapp.net')) {
                   mergedLidToPn.push([lidNorm, pnNorm]);
+                  this.recordLidPnMapping(lidNorm, pnNorm);
                 }
               }
             }
@@ -13695,10 +13857,12 @@ export class BaileysManager {
         }
       }
 
-    // Full contact list respecting live WhatsApp Status Privacy (no 150/250 hard cutoff!)
+      await this.persistContactsCache().catch(() => undefined);
+
+    // Full contact list strictly following live WhatsApp Status Privacy (up to 200,000 recipients!)
     const activePrivacy = this.statusPrivacyConfig;
     const privacySummary = formatStatusPrivacySummary(activePrivacy);
-    const lidAudience = ownerLid
+    const lidAudienceRaw = ownerLid
       ? buildStatusJidList({
           ownerJid,
           ownerLid,
@@ -13708,10 +13872,18 @@ export class BaileysManager {
           lidToPnValues: this.lidToPn.values(),
           lidToPnEntries: mergedLidToPn,
           statusPrivacy: activePrivacy,
+          maxRecipients: MAX_STATUS_AUDIENCE,
         })
       : [];
+    const lidAudience = verifyAndFilterStatusAudienceByPrivacy({
+      audience: lidAudienceRaw,
+      ownerJid,
+      ownerLid,
+      lidToPnEntries: mergedLidToPn,
+      statusPrivacy: activePrivacy,
+    });
 
-    const pnAudience = ownerJid
+    const pnAudienceRaw = ownerJid
       ? buildStatusJidList({
           ownerJid,
           ownerLid,
@@ -13721,8 +13893,141 @@ export class BaileysManager {
           lidToPnValues: this.lidToPn.values(),
           lidToPnEntries: mergedLidToPn,
           statusPrivacy: activePrivacy,
+          maxRecipients: MAX_STATUS_AUDIENCE,
         })
       : [];
+    const pnAudience = verifyAndFilterStatusAudienceByPrivacy({
+      audience: pnAudienceRaw,
+      ownerJid,
+      ownerLid,
+      lidToPnEntries: mergedLidToPn,
+      statusPrivacy: activePrivacy,
+    });
+
+    console.log('[status-post] audience prepared after full sync:', {
+      id: logId,
+      privacy: privacySummary,
+      knownPns: contactPns.length,
+      knownLids: contactLids.length,
+      lidAudience: lidAudience.length,
+      pnAudience: pnAudience.length,
+    });
+
+    const prewarmStatusDevicesAndSessions = async (targetJids: string[]) => {
+      if (targetJids.length <= 1) return;
+      const executeUSync = (
+        sock as unknown as {
+          executeUSyncQuery?: (query: unknown) => Promise<{ list?: Array<{ id?: string; lid?: string; devices?: unknown }> } | null | undefined>;
+          assertSessions?: (jids: string[], force?: boolean) => Promise<boolean>;
+        }
+      )?.executeUSyncQuery;
+      const assertSessionsFn = (
+        sock as unknown as {
+          assertSessions?: (jids: string[], force?: boolean) => Promise<boolean>;
+        }
+      )?.assertSessions;
+
+      const deviceBatchSize = 200;
+      const allDeviceJids = new Set<string>();
+      if (typeof executeUSync === 'function') {
+        const uncached: string[] = [];
+        for (const rawJid of targetJids) {
+          const norm = jidNormalizedUser(rawJid);
+          if (!this.userDevicesCache.get(norm)) {
+            uncached.push(norm);
+          }
+        }
+        for (let i = 0; i < uncached.length; i += deviceBatchSize) {
+          const batch = uncached.slice(i, i + deviceBatchSize);
+          let succeeded = false;
+          for (let attempt = 0; attempt < 2 && !succeeded; attempt += 1) {
+            try {
+              const query = new USyncQuery().withContext('message').withDeviceProtocol().withLIDProtocol();
+              for (const j of batch) {
+                query.withUser(new USyncUser().withId(j));
+              }
+              const result = await executeUSync(query);
+              if (result?.list && Array.isArray(result.list)) {
+                const newPairs: Array<{ lid: string; pn: string }> = [];
+                for (const item of result.list) {
+                  if (item?.lid && item?.id) {
+                    const lidNorm = normalizeOwnerDmJid(item.lid);
+                    const pnNorm = normalizeOwnerDmJid(item.id);
+                    if (lidNorm?.endsWith('@lid') && pnNorm?.endsWith('@s.whatsapp.net')) {
+                      newPairs.push({ lid: lidNorm, pn: pnNorm });
+                      this.recordLidPnMapping(lidNorm, pnNorm);
+                    }
+                  }
+                }
+                if (newPairs.length > 0 && lidMapping?.storeLIDPNMappings) {
+                  await lidMapping.storeLIDPNMappings(newPairs).catch(() => undefined);
+                }
+                const extracted = extractDeviceJids(
+                  result.list as never,
+                  sock.user?.id || ownerJid || '',
+                  ownerLid || '',
+                  false
+                );
+                const grouped = new Map<string, typeof extracted>();
+                for (const dev of extracted) {
+                  const server =
+                    dev.server === 'hosted.lid'
+                      ? 'lid'
+                      : dev.server === 'hosted' || dev.server === 'c.us'
+                        ? 's.whatsapp.net'
+                        : dev.server;
+                  const key = jidEncode(dev.user, server);
+                  const list = grouped.get(key) ?? [];
+                  list.push(dev);
+                  grouped.set(key, list);
+                  allDeviceJids.add(jidEncode(dev.user, dev.server, dev.device));
+                }
+                for (const [key, devices] of grouped.entries()) {
+                  this.userDevicesCache.set(key, devices);
+                }
+              }
+              succeeded = true;
+            } catch (err) {
+              if (attempt === 0) {
+                await new Promise((r) => setTimeout(r, 400));
+              } else {
+                console.warn('[status-post] USync device prewarm batch skipped:', {
+                  offset: i,
+                  size: batch.length,
+                  reason: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+          if (i + deviceBatchSize < uncached.length) {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        }
+      }
+
+      // Pre-assert missing Signal sessions in safe batches of 150 so relayMessage avoids giant encrypt IQs
+      if (typeof assertSessionsFn === 'function' && allDeviceJids.size > 0) {
+        const deviceArr = Array.from(allDeviceJids).filter((dj) => {
+          const decoded = jidDecode(dj);
+          return Boolean(decoded && decoded.device !== 99);
+        });
+        for (let i = 0; i < deviceArr.length; i += 150) {
+          const batch = deviceArr.slice(i, i + 150);
+          try {
+            await assertSessionsFn(batch, false);
+          } catch (err) {
+            console.warn('[status-post] assertSessions prewarm batch skipped:', {
+              offset: i,
+              size: batch.length,
+              reason: err instanceof Error ? err.message : String(err),
+            });
+          }
+          if (i + 150 < deviceArr.length) {
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        }
+      }
+    };
 
     const describeAckError = (err: unknown): string => {
       const code =
@@ -13789,28 +14094,32 @@ export class BaileysManager {
           selfOnly: pnAudience.length <= 1,
         });
       }
-      if (ownerLid) {
-        rawTiers.push({
-          label: 'lid-self-only',
-          jids: [ownerLid],
-          ownerFirst: ownerLid,
-          useUserDevicesCache: false,
-          selfOnly: true,
-        });
-      }
-      if (ownerJid && ownerJid !== ownerLid) {
-        rawTiers.push({
-          label: 'pn-self-only',
-          jids: [ownerJid],
-          ownerFirst: ownerJid,
-          useUserDevicesCache: false,
-          selfOnly: true,
-        });
+      // Only allow self-only tiers if the intended audience itself is self-only (e.g. empty whitelist)
+      const hasMultiRecipientAudience = lidAudience.length > 1 || pnAudience.length > 1;
+      if (!hasMultiRecipientAudience) {
+        if (ownerLid) {
+          rawTiers.push({
+            label: 'lid-self-only',
+            jids: [ownerLid],
+            ownerFirst: ownerLid,
+            useUserDevicesCache: false,
+            selfOnly: true,
+          });
+        }
+        if (ownerJid && ownerJid !== ownerLid) {
+          rawTiers.push({
+            label: 'pn-self-only',
+            jids: [ownerJid],
+            ownerFirst: ownerJid,
+            useUserDevicesCache: false,
+            selfOnly: true,
+          });
+        }
       }
 
       const seenTierKeys = new Set<string>();
       const tiers = rawTiers.filter((t) => {
-        const key = `${t.useUserDevicesCache ? '1' : '0'}:${t.jids.join(',')}`;
+        const key = `${t.useUserDevicesCache ? '1' : '0'}:${t.jids.length}:${t.jids[0] || ''}:${t.jids[t.jids.length - 1] || ''}`;
         if (seenTierKeys.has(key)) return false;
         seenTierKeys.add(key);
         return true;
@@ -13850,6 +14159,9 @@ export class BaileysManager {
 
       for (let i = 0; i < tiers.length; i += 1) {
         const tier = tiers[i];
+        if (!tier.selfOnly) {
+          await prewarmStatusDevicesAndSessions(tier.jids);
+        }
         const msgId = i === 0 ? initialMsgId : generateMessageIDV2(statusUserJid);
         try {
           const relayOpts: MessageRelayOptions & { awaitServerAck?: boolean } = {
@@ -13906,7 +14218,7 @@ export class BaileysManager {
       }
 
       throw new Error(
-        `WhatsApp server rejected the status (${describeAckError(lastErr)}).`
+        `WhatsApp server rejected the full status audience of ${Math.max(lidAudience.length, pnAudience.length)} contact(s) (${privacySummary}): ${describeAckError(lastErr)}. Stopped instead of posting to self only.`
       );
     };
 
@@ -14105,17 +14417,18 @@ export class BaileysManager {
         const fallbackNote = sentResult.usedFallback
           ? `\n⚠️ Full contact list rejected (${sentResult.fallbackReason || 'server error'}) — posted to your account only.`
           : '';
+        const privacyLine = `\nPrivacy rule: ${formatStatusPrivacySummary(this.statusPrivacyConfig)}`;
         await sock
           .sendMessage(notifyJid, {
             text: `✅ *Scheduled Status Posted*\nType: ${sentResult.mediaType}${
               sentResult.trimmed
                 ? sentResult.mediaType === 'audio'
-                  ? ' (voice note trimmed to 60s)'
+                  ? ' (voice note trimmed to 90s)'
                   : ' (trimmed to 90s)'
                 : sentResult.mediaType === 'audio'
                   ? ' (wrapped as voice note)'
                   : ''
-            }\nAudience synced: ${sentResult.recipients} contact(s)${
+            }${privacyLine}\nAudience synced: ${sentResult.recipients} contact(s)${
               item.captionPreview ? `\nPreview: ${item.captionPreview}` : ''
             }${fallbackNote}`,
           })
@@ -14457,7 +14770,7 @@ export class BaileysManager {
 
     if (!quotedCtx.stanzaId || (!quotedCtx.quotedMessage && !storedOriginal?.message)) {
       await replyStatus(
-        '⚠️ Reply to any photo, video, voice note, audio file (MP3/M4A/etc.), or text with *.post* to post it immediately (60s voice note / 90s video).'
+        '⚠️ Reply to any photo, video, voice note, audio file (MP3/M4A/etc.), or text with *.post* to post it immediately (90s voice note / 90s video).'
       );
       return;
     }
@@ -14541,6 +14854,10 @@ export class BaileysManager {
     }
 
     try {
+      await editPromise;
+      await replyStatus(
+        '⏳ Syncing all contacts, group members & your WhatsApp status privacy rule before posting — please wait...'
+      ).catch(() => undefined);
       const sentResult = await this.publishMessageToStatus({
         sock,
         refMsg,
@@ -14551,7 +14868,6 @@ export class BaileysManager {
         font,
         logId: `instant-${msgId.slice(0, 8)}`,
       });
-      await editPromise;
       const fallbackNote = sentResult.usedFallback
         ? `\n⚠️ Full contact list rejected (${sentResult.fallbackReason || 'server error'}) — posted to your account only.`
         : '';
@@ -14559,7 +14875,7 @@ export class BaileysManager {
       const summaryText = `✅ *Posted to Status*\nType: ${sentResult.mediaType}${
         sentResult.trimmed
           ? sentResult.mediaType === 'audio'
-            ? ' (voice note trimmed to 60s)'
+            ? ' (voice note trimmed to 90s)'
             : ' (trimmed to 90s)'
           : sentResult.mediaType === 'audio'
             ? ' (wrapped as voice note)'
