@@ -12673,6 +12673,14 @@ export class BaileysManager {
     groupJid: string,
     memberJid?: string
   ): Promise<WhatsAppStateSnapshot> {
+    const group = this.groups.find((g) => g.jid === groupJid);
+    if (!group || !group.isAdmin) {
+      const err = new Error(
+        'Only group admins can clear warnings for this group.'
+      ) as Error & { statusCode?: number };
+      err.statusCode = 403;
+      throw err;
+    }
     const current = { ...(this.groupSecurityConfig.warnings[groupJid] || {}) };
     if (memberJid) {
       const normalized = normalizeOwnerDmJid(memberJid) || memberJid;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -368,16 +368,22 @@ export function GroupsTabView({
     const group = liveDetails && liveDetails.jid === selectedJid ? liveDetails : baseGroup;
     if (!group) {
       return (
-        <div className="space-y-4">
+        <div className="max-w-md mx-auto mt-10 rounded-2xl bg-[#12121A] border border-white/[0.08] p-6 text-center space-y-3" data-testid="group-not-available">
+          <div className="w-11 h-11 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center mx-auto">
+            <Lock className="w-5 h-5 text-rose-300" aria-hidden="true" />
+          </div>
+          <h2 className="text-base font-semibold text-white">This group is not available</h2>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            You don&apos;t have access to this group, or the link is no longer valid.
+          </p>
           <button
             type="button"
             onClick={() => setSelectedJid(null)}
-            className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-200 hover:bg-[#181824]"
+            className="min-h-[40px] inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white transition-colors"
           >
             <ArrowLeft className="w-4 h-4" aria-hidden="true" />
             Back to Groups
           </button>
-          <p className="text-sm text-zinc-400">Group not found.</p>
         </div>
       );
     }
@@ -418,99 +424,96 @@ export function GroupsTabView({
 
   return (
     <div className="space-y-4 phantom-view-enter">
-      {/* Sticky Header + Search + Sort + Filter Toolbar */}
-      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2.5 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
-              Groups
-            </h1>
-            <p className="text-xs font-mono text-zinc-400 tabular-nums truncate">
-              {groups.length} groups · {stats.activeCount} active · Warn limit {policy.maxWarnings}
-              {groupsLastUpdatedAt ? ` · ${formatShortTime(groupsLastUpdatedAt)}` : ''}
-            </p>
+      {/* Compact Single-Row Sticky Header */}
+      <div className="sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 py-1.5 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <h1 className="text-base sm:text-lg font-semibold tracking-tight text-zinc-100 shrink-0">
+            Groups
+          </h1>
+          <span className="text-[11px] font-mono text-zinc-400 tabular-nums truncate">
+            {groups.length} total · {stats.activeCount} active
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <PageRefChip tab="groups" refTag="groups_page" />
+          <button
+            type="button"
+            disabled={!connected || groupsLoading}
+            onClick={onRefreshGroups}
+            className="min-h-[32px] inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw
+              className={`w-3 h-3 ${groupsLoading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            {groupsLoading ? 'Syncing' : 'Sync'}
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Search + Sort + Filter Toolbar (never steals vertical space while scrolling) */}
+      <section className="space-y-2">
+        <div className="flex flex-col min-[380px]:flex-row items-stretch min-[380px]:items-center gap-2 min-w-0">
+          <div className="relative flex-1 min-w-0">
+            <Search
+              className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search groups by name..."
+              aria-label="Search WhatsApp groups"
+              className="w-full min-h-[38px] pl-9 pr-3 py-1.5 text-sm rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#8B5CF6]"
+            />
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <PageRefChip tab="groups" refTag="groups_page" />
-            <button
-              type="button"
-              disabled={!connected || groupsLoading}
-              onClick={onRefreshGroups}
-              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 text-white transition-colors whitespace-nowrap shrink-0"
+          <div className="relative shrink-0">
+            <ArrowUpDown
+              className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <select
+              value={groupSort}
+              onChange={(e) => setGroupSort(e.target.value as GroupSort)}
+              aria-label="Sort groups"
+              className="w-full min-[380px]:w-auto min-h-[38px] pl-8 pr-7 py-1.5 text-xs font-medium rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-200 focus:outline-none focus:border-[#8B5CF6] appearance-none"
             >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${groupsLoading ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {groupsLoading ? 'Syncing' : 'Sync'}
-            </button>
+              <option value="smart">Smart</option>
+              <option value="admin">Admin First</option>
+              <option value="members">Most Members</option>
+              <option value="active">Most Active</option>
+              <option value="name">Name A–Z</option>
+            </select>
           </div>
         </div>
 
-        {/* Search + Sort + Filter Toolbar */}
-        <section className="space-y-2">
-          <div className="flex flex-col min-[380px]:flex-row items-stretch min-[380px]:items-center gap-2 min-w-0">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                className="w-4 h-4 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search groups by name..."
-                aria-label="Search WhatsApp groups"
-                className="w-full min-h-[40px] pl-9 pr-3 py-2 text-sm rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#8B5CF6]"
-              />
-            </div>
-
-            <div className="relative shrink-0">
-              <ArrowUpDown
-                className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                aria-hidden="true"
-              />
-              <select
-                value={groupSort}
-                onChange={(e) => setGroupSort(e.target.value as GroupSort)}
-                aria-label="Sort groups"
-                className="w-full min-[380px]:w-auto min-h-[40px] pl-8 pr-7 py-2 text-xs font-medium rounded-xl bg-[#12121A] border border-white/[0.08] text-zinc-200 focus:outline-none focus:border-[#8B5CF6] appearance-none"
-              >
-                <option value="smart">Smart</option>
-                <option value="admin">Admin First</option>
-                <option value="members">Most Members</option>
-                <option value="active">Most Active</option>
-                <option value="name">Name A–Z</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1.5 max-w-full overflow-x-auto pb-0.5">
-            {(
-              [
-                { id: 'all', label: `All Groups (${groups.length})` },
-                { id: 'admin', label: `Admin (${stats.adminCount})` },
-                { id: 'member', label: `Member (${stats.memberCount})` },
-                { id: 'active', label: `Active (${stats.activeCount})` },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setGroupFilter(tab.id)}
-                className={`min-h-[32px] px-3 py-1 text-xs font-medium rounded-xl transition-colors whitespace-nowrap tabular-nums ${
-                  groupFilter === tab.id
-                    ? 'bg-[#8B5CF6] text-white font-semibold'
-                    : 'bg-[#12121A] text-zinc-400 border border-white/[0.08] hover:text-zinc-200'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </section>
-      </div>
+        <div className="flex items-center gap-1.5 max-w-full overflow-x-auto pb-0.5">
+          {(
+            [
+              { id: 'all', label: `All (${groups.length})` },
+              { id: 'admin', label: `Admin (${stats.adminCount})` },
+              { id: 'member', label: `Member (${stats.memberCount})` },
+              { id: 'active', label: `Active (${stats.activeCount})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setGroupFilter(tab.id)}
+              className={`min-h-[30px] px-2.5 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap tabular-nums ${
+                groupFilter === tab.id
+                  ? 'bg-[#8B5CF6] text-white font-semibold'
+                  : 'bg-[#12121A] text-zinc-400 border border-white/[0.08] hover:text-zinc-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </section>
 
       <p className="text-[11px] text-zinc-500 px-0.5">
         Universal &amp; bulk switches (Auto-React pool, Bulk Anti-Delete, Bulk Anti-Edit) now live in the <span className="text-zinc-300 font-medium">Controls</span> tab. Tap any group below for its individual controls.
@@ -754,9 +757,12 @@ function GroupDetailsPage({
   const allowedDomains = Array.isArray(sec.allowedDomains) ? sec.allowedDomains : [];
 
   const [domainsInput, setDomainsInput] = useState(allowedDomains.join(', '));
-  const [warnLimitDraft, setWarnLimitDraft] = useState(sec.warnLimit ?? 3);
+  const [warnLimitDraft, setWarnLimitDraft] = useState(
+    Math.max(2, Math.min(20, sec.warnLimit ?? 3))
+  );
   const [savingWarnLimit, setSavingWarnLimit] = useState(false);
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
+  const warnSyncTimerRef = useRef<number | null>(null);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
   const [welcomeOnDraft, setWelcomeOnDraft] = useState(
@@ -773,8 +779,16 @@ function GroupDetailsPage({
   }, [sec.allowedDomains]);
 
   useEffect(() => {
-    setWarnLimitDraft(sec.warnLimit ?? 3);
+    setWarnLimitDraft(Math.max(2, Math.min(20, sec.warnLimit ?? 3)));
   }, [group.jid, sec.warnLimit]);
+
+  useEffect(() => {
+    return () => {
+      if (warnSyncTimerRef.current !== null) {
+        window.clearTimeout(warnSyncTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setWelcomeDraft(greetingSettings.welcomeTemplate);
@@ -1287,50 +1301,60 @@ function GroupDetailsPage({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-2 text-xs font-mono text-zinc-300">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto sm:min-w-[260px]">
+            <div className="flex items-center justify-between gap-2 text-xs font-mono text-zinc-300">
               <span>Max Warns</span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                disabled={!group.isAdmin || savingWarnLimit}
-                value={warnLimitDraft}
-                onChange={(e) => {
-                  const n = Math.max(1, Math.min(20, Math.floor(Number(e.target.value) || 3)));
-                  setWarnLimitDraft(n);
-                  setWarnLimitSaved(false);
-                }}
-                className="w-16 px-2 py-1.5 rounded-lg bg-[#0E0E15] border border-white/[0.08] text-zinc-100 tabular-nums disabled:opacity-40 disabled:cursor-not-allowed"
-              />
-            </label>
-            <button
-              type="button"
-              disabled={!group.isAdmin || savingWarnLimit}
-              onClick={async () => {
-                setSavingWarnLimit(true);
+              <span className="inline-flex items-center gap-1.5">
+                <strong className="text-sm text-[#C4B5FD] tabular-nums">{warnLimitDraft}</strong>
+                {savingWarnLimit && (
+                  <span className="text-[10px] text-zinc-400">Syncing…</span>
+                )}
+                {!savingWarnLimit && warnLimitSaved && (
+                  <span className="text-[10px] text-emerald-400">Synced</span>
+                )}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={2}
+              max={20}
+              step={1}
+              aria-label="Max warnings limit (2 to 20)"
+              disabled={!group.isAdmin}
+              value={warnLimitDraft}
+              onChange={(e) => {
+                const next = Math.max(2, Math.min(20, Math.floor(Number(e.target.value) || 3)));
+                setWarnLimitDraft(next);
                 setWarnLimitSaved(false);
-                try {
-                  const ok = await onUpdateSecurity({ warnLimit: warnLimitDraft });
-                  if (ok) {
-                    setWarnLimitSaved(true);
-                    window.setTimeout(() => setWarnLimitSaved(false), 2000);
-                  }
-                } finally {
-                  setSavingWarnLimit(false);
+                if (!group.isAdmin) return;
+                if (warnSyncTimerRef.current !== null) {
+                  window.clearTimeout(warnSyncTimerRef.current);
                 }
+                warnSyncTimerRef.current = window.setTimeout(() => {
+                  setSavingWarnLimit(true);
+                  void onUpdateSecurity({ warnLimit: next })
+                    .then((ok) => {
+                      if (ok) {
+                        setWarnLimitSaved(true);
+                        window.setTimeout(() => setWarnLimitSaved(false), 1800);
+                      }
+                    })
+                    .finally(() => setSavingWarnLimit(false));
+                }, 260);
               }}
-              className="min-h-[34px] px-3.5 py-1 text-xs font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {savingWarnLimit ? 'Saving...' : warnLimitSaved ? 'Saved' : 'Save'}
-            </button>
+              className="w-full sm:w-44 h-2 rounded-full bg-zinc-800 accent-[#8B5CF6] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            />
+            <div className="flex justify-between text-[10px] font-mono text-zinc-500 sm:hidden">
+              <span>2</span>
+              <span>20</span>
+            </div>
           </div>
         </div>
 
         {!group.isAdmin && (
           <p className="text-[11px] text-amber-300/90 flex items-center gap-1.5">
             <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
-            Admin permission is required to set max warnings for this group.
+            Admin permission is required to change max warnings or clear warnings for this group.
           </p>
         )}
 
@@ -1366,13 +1390,20 @@ function GroupDetailsPage({
                     {count} / {sec.warnLimit} warnings
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void onClearWarnings(memberJid)}
-                  className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] hover:bg-[#222233] text-zinc-300 border border-white/[0.12]"
-                >
-                  Clear
-                </button>
+                {group.isAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => void onClearWarnings(memberJid)}
+                    className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] hover:bg-[#222233] text-zinc-300 border border-white/[0.12] cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-500">
+                    <Lock className="w-3 h-3" aria-hidden="true" />
+                    Admin only
+                  </span>
+                )}
               </div>
             ))}
           </div>

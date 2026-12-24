@@ -1012,17 +1012,12 @@ export default function App() {
     }
   }, [isSignedInSession, activeTab, fetchSubscriptionSummary]);
 
-  // Redirect back to groups if a non-admin had 'admin' or 'company' persisted from an earlier session
-  useEffect(() => {
-    if (
-      isVerifiedSession &&
-      adminStatusChecked &&
-      (activeTab === 'admin' || activeTab === 'company') &&
-      !isAdmin
-    ) {
-      setActiveTab('groups');
-    }
-  }, [isVerifiedSession, adminStatusChecked, activeTab, isAdmin]);
+  // Track restricted page access instead of silently hiding it when someone shares an admin link
+  const isRestrictedPage =
+    isVerifiedSession &&
+    adminStatusChecked &&
+    (activeTab === 'admin' || activeTab === 'company') &&
+    !isAdmin;
 
   useEffect(() => {
     if (settingsSubTabsRef.current.has(activeTab)) {
@@ -3108,26 +3103,37 @@ export default function App() {
         companyAttentionCount={companyAttentionCount}
       />
 
-      {/* Right Column: Top Header + Main Viewport */}
-      <div className="relative z-10 flex-1 min-w-0 flex flex-col min-h-screen">
-        <AppHeader
-          activeTab={activeTab}
-          state={whatsappState}
-          serverOnline={serverOnline}
-          customerProfile={profile}
-          customerEmail={user.email}
-          emailVerified={emailVerified}
-          isAdmin={isAdmin}
-          subscription={subscription}
-          subscriptionStatus={subscriptionStatus}
-          serverNowMs={serverTickNow}
-          onSignOut={() => void signOutUser()}
-          onNavigateTab={handleNavigateTab}
-          onOpenProfileMenu={() => void fetchSubscriptionSummary()}
-        />
-
-        <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-6 pb-24 lg:pb-10 overflow-x-clip">
-          {!emailVerified && <VerifyEmailBanner variant="banner" />}
+      {/* Right Column: Pinned Top Header + Live License Bar + Main Viewport */}
+      <div
+        className="relative z-10 flex-1 min-w-0 flex flex-col min-h-screen"
+        style={
+          !isAdmin
+            ? ({
+                '--phantom-sticky-top': '94px',
+                '--phantom-sticky-top-lg': '104px',
+              } as React.CSSProperties)
+            : ({
+                '--phantom-sticky-top': '56px',
+                '--phantom-sticky-top-lg': '64px',
+              } as React.CSSProperties)
+        }
+      >
+        <div className="sticky top-0 z-30 w-full">
+          <AppHeader
+            activeTab={activeTab}
+            state={whatsappState}
+            serverOnline={serverOnline}
+            customerProfile={profile}
+            customerEmail={user.email}
+            emailVerified={emailVerified}
+            isAdmin={isAdmin}
+            subscription={subscription}
+            subscriptionStatus={subscriptionStatus}
+            serverNowMs={serverTickNow}
+            onSignOut={() => void signOutUser()}
+            onNavigateTab={handleNavigateTab}
+            onOpenProfileMenu={() => void fetchSubscriptionSummary()}
+          />
           <LiveSubscriptionBanner
             subscription={subscription}
             status={subscriptionStatus}
@@ -3137,6 +3143,10 @@ export default function App() {
             isAdmin={isAdmin}
             onOpenSubscription={() => handleNavigateTab('subscription')}
           />
+        </div>
+
+        <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-5 pb-24 lg:pb-10 overflow-x-clip">
+          {!emailVerified && <VerifyEmailBanner variant="banner" />}
           <AiHelpBanner />
 
           {isAdmin && adminBroadcastJob && (
@@ -3511,6 +3521,28 @@ export default function App() {
                 : ''
             }`}
           >
+          {isRestrictedPage ? (
+            <div
+              data-testid="page-not-available"
+              className="max-w-md mx-auto mt-12 rounded-2xl bg-[#12121A] border border-white/[0.08] p-6 sm:p-7 text-center space-y-3"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center mx-auto">
+                <AlertTriangle className="w-6 h-6 text-rose-300" aria-hidden="true" />
+              </div>
+              <h1 className="text-lg font-semibold text-white">This page is not available</h1>
+              <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
+                You don&apos;t have permission to open this page, or the link you followed is restricted.
+              </p>
+              <button
+                type="button"
+                onClick={() => handleNavigateTab('dashboard')}
+                className="min-h-[42px] inline-flex items-center justify-center px-5 py-2 text-xs sm:text-sm font-semibold rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-white transition-colors cursor-pointer"
+              >
+                Go to Dashboard
+              </button>
+            </div>
+          ) : (
+          <>
           {activeTab === 'dashboard' && (
             <DashboardView
               state={whatsappState}
@@ -3803,6 +3835,8 @@ export default function App() {
               }}
               onDashboardSync={handleSubscriptionSync}
             />
+          )}
+          </>
           )}
           </fieldset>
 

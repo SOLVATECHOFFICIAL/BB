@@ -162,7 +162,7 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
 
   return (
     <div className="max-w-[1520px] w-full min-w-0 mx-auto py-1 sm:py-2 space-y-6">
-      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
+      <div className="sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-zinc-100">

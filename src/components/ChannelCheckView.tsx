@@ -99,7 +99,7 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
 
   return (
     <div className="max-w-[920px] w-full min-w-0 mx-auto py-1 sm:py-2 space-y-5">
-      <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
+      <div className="sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
         <div className="space-y-1 min-w-0">
           <button
             type="button"

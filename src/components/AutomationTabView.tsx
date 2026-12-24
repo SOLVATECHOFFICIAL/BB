@@ -1036,7 +1036,7 @@ export function AutomationTabView({
       <div
         className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
           section !== 'autoreply'
-            ? 'sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06]'
+            ? 'sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06]'
             : ''
         }`}
       >
@@ -2562,7 +2562,7 @@ export function AutomationTabView({
       {subTab === 'autoreply' && (
         <div className="space-y-3.5">
           {/* Pinned Sticky Master Bar (Switch + Add Rule + Gray/Green Save + Revert) */}
-          <div className="sticky top-14 lg:top-16 z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
+          <div className="sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] space-y-2.5">
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors px-3 sm:px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 min-w-0">
               <div className="flex items-center gap-2 min-w-0">
                 <MessageSquareReply
@@ -2829,25 +2829,35 @@ export function AutomationTabView({
             </section>
           )}
 
-          {/* Add / Edit Rule Form (pinned sticky while scrolling through rules) */}
+          {/* Add / Edit Rule Form (Popup Modal — no scrolling needed) */}
           {showForm && (
-            <form
-              onSubmit={handleSubmitRule}
-              data-testid="autoreply-rule-form"
-              className="sticky top-[160px] sm:top-[132px] lg:top-[140px] z-10 max-h-[58vh] overflow-y-auto rounded-xl bg-[#12121A]/98 backdrop-blur-md border border-[#8B5CF6]/40 shadow-xl p-4 space-y-3"
-            >
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-semibold text-[#A78BFA]">
-                  {editingRuleId ? 'Edit Auto-Reply Rule' : 'New Auto-Reply Rule'}
-                </p>
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="text-[11px] text-zinc-500 hover:text-zinc-300"
+            <ModalPortal>
+              <div
+                className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-label={editingRuleId ? 'Edit Auto-Reply Rule' : 'New Auto-Reply Rule'}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) resetForm();
+                }}
+              >
+                <form
+                  onSubmit={handleSubmitRule}
+                  data-testid="autoreply-rule-form"
+                  className="w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-2xl bg-[#12121A] border border-[#8B5CF6]/45 shadow-2xl p-4 sm:p-5 space-y-3"
                 >
-                  Close
-                </button>
-              </div>
+                  <div className="flex items-center justify-between pb-2 border-b border-white/[0.08]">
+                    <p className="text-sm font-semibold text-[#C4B5FD]">
+                      {editingRuleId ? 'Edit Auto-Reply Rule' : 'New Auto-Reply Rule'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={resetForm}
+                      className="px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-white hover:bg-white/[0.06] cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input
@@ -3104,7 +3114,9 @@ export function AutomationTabView({
                   </button>
                 </div>
               </div>
-            </form>
+                </form>
+              </div>
+            </ModalPortal>
           )}
 
           {/* Master OFF Frozen Notice */}

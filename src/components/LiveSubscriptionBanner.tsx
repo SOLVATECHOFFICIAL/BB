@@ -156,36 +156,40 @@ export function LiveSubscriptionBanner({
       type="button"
       onClick={onOpenSubscription}
       data-testid="live-subscription-banner"
-      className={`w-full mb-3.5 sm:mb-4 rounded-2xl border bg-gradient-to-r px-3.5 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-3 text-left transition-all hover:brightness-110 active:scale-[0.995] cursor-pointer ${containerClass}`}
+      className={`w-full border-b bg-gradient-to-r px-3 sm:px-6 lg:px-8 xl:px-10 py-1.5 sm:py-2 flex items-center justify-between gap-2.5 text-left transition-all hover:brightness-110 active:brightness-95 cursor-pointer backdrop-blur-md ${containerClass}`}
     >
-      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-        <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
-          <span
-            className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${pingClass}`}
-          />
-          <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${dotClass}`} />
-        </span>
-        <span className="hidden sm:inline-flex">{icon}</span>
-        <div className="min-w-0 leading-tight">
-          <p className="text-xs sm:text-sm font-bold truncate">{title}</p>
-          <p className="text-[11px] opacity-85 truncate mt-0.5">{subtitle}</p>
-        </div>
-      </div>
-
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {countdownText && (
-          <span
-            data-testid="live-subscription-countdown"
-            className="font-mono text-xs sm:text-base font-bold tracking-wide tabular-nums px-2.5 py-1 rounded-xl bg-black/30 border border-white/15"
-          >
-            {countdownText}
+      <div className="w-full max-w-[1600px] mx-auto flex items-center justify-between gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+          <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+            <span
+              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${pingClass}`}
+            />
+            <span className={`relative inline-flex rounded-full h-2 w-2 ${dotClass}`} />
           </span>
-        )}
-        <span className="hidden sm:inline-flex items-center gap-1 text-xs font-semibold opacity-95">
-          {rightText}
-          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-        </span>
-        <ChevronRight className="w-4 h-4 sm:hidden opacity-85 shrink-0" aria-hidden="true" />
+          <span className="hidden sm:inline-flex">{icon}</span>
+          <div className="flex items-center gap-2 min-w-0 leading-tight">
+            <p className="text-[11px] sm:text-xs font-bold truncate">{title}</p>
+            <span className="hidden md:inline text-[11px] opacity-80 truncate">
+              · {subtitle}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {countdownText && (
+            <span
+              data-testid="live-subscription-countdown"
+              className="font-mono text-[11px] sm:text-xs font-bold tracking-wide tabular-nums px-2 py-0.5 rounded-lg bg-black/30 border border-white/15"
+            >
+              {countdownText}
+            </span>
+          )}
+          <span className="hidden sm:inline-flex items-center gap-0.5 text-[11px] font-semibold opacity-95">
+            {rightText}
+            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </span>
+          <ChevronRight className="w-3.5 h-3.5 sm:hidden opacity-85 shrink-0" aria-hidden="true" />
+        </div>
       </div>
     </button>
   );

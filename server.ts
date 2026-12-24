@@ -3780,9 +3780,7 @@ async function bootstrap() {
       const state = await baileys.clearGroupWarnings(jid, member);
       res.json(state);
     } catch (err) {
-      res.status(400).json({
-        error: err instanceof Error ? err.message : 'Failed to clear group warnings.',
-      });
+      sendKnownError(res, err, 'Failed to clear group warnings.');
     }
   });
 
