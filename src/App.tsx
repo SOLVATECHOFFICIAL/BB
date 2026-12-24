@@ -3465,15 +3465,32 @@ export default function App() {
               >
                 <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-100 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
-                  <span>
-                    {customerQueueStatus.status === 'logged_out'
-                      ? 'WhatsApp unlinked this device from your phone. Open Pair to link a new code.'
-                      : customerQueueStatus.lastError
-                        ? `We couldn't reconnect your bot automatically: ${customerQueueStatus.lastError}`
-                        : "We couldn't reconnect your bot automatically. Try again or pair a new code."}
-                  </span>
+                  <div className="space-y-0.5 min-w-0">
+                    <p>
+                      {customerQueueStatus.status === 'logged_out'
+                        ? 'WhatsApp unlinked this device from your phone. Open Pair to link a new code.'
+                        : customerQueueStatus.lastError &&
+                            /180s|restoring saved session|timeout/i.test(customerQueueStatus.lastError)
+                          ? 'Your saved backup took too long to restore after 3 tries. Try Reconnect for a quick retry, or re-link WhatsApp for the fastest fix.'
+                          : customerQueueStatus.lastError
+                            ? `We couldn't reconnect your bot automatically: ${customerQueueStatus.lastError}`
+                            : "We couldn't reconnect your bot automatically. Try Reconnect or re-link WhatsApp."}
+                    </p>
+                    {customerQueueStatus.status === 'needs_attention' &&
+                      customerQueueStatus.delayedRetryAt &&
+                      Date.parse(customerQueueStatus.delayedRetryAt) > Date.now() && (
+                        <p className="text-[11px] text-amber-200/80">
+                          One quiet automatic retry is scheduled around{' '}
+                          {new Date(customerQueueStatus.delayedRetryAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          . You can still reconnect or re-link right now.
+                        </p>
+                      )}
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {customerQueueStatus.status === 'needs_attention' && (
                     <button
                       type="button"
@@ -3481,7 +3498,7 @@ export default function App() {
                       onClick={() => void handleReconnectWhatsApp()}
                       className="min-h-[34px] px-3 py-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-60 text-xs font-semibold text-amber-100 transition-colors cursor-pointer"
                     >
-                      Try Reconnect
+                      Try Reconnect Again
                     </button>
                   )}
                   <button
@@ -3489,7 +3506,9 @@ export default function App() {
                     onClick={() => handleNavigateTab('pair')}
                     className="min-h-[34px] px-3 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors cursor-pointer"
                   >
-                    Pair New Code
+                    {customerQueueStatus.status === 'needs_attention'
+                      ? 'Re-link WhatsApp'
+                      : 'Pair New Code'}
                   </button>
                 </div>
               </div>

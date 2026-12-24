@@ -578,6 +578,24 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
                           {user.lastError}
                         </p>
                       )}
+                    {user.status === 'needs_attention' &&
+                      user.delayedRetryAt &&
+                      Date.parse(user.delayedRetryAt) > Date.now() && (
+                        <p className="text-[10.5px] text-sky-300/90 mt-0.5">
+                          1 quiet auto-retry scheduled for{' '}
+                          {new Date(user.delayedRetryAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </p>
+                      )}
+                    {user.status === 'needs_attention' &&
+                      (user.delayedRetryUsed ||
+                        /180s|restoring saved session/i.test(user.lastError || '')) && (
+                        <p className="text-[10.5px] text-rose-300/90 mt-0.5">
+                          Re-link WhatsApp recommended (fresh code/QR).
+                        </p>
+                      )}
                     {diagByUid[user.uid] && (
                       <p
                         className={`text-[11px] font-mono mt-1 break-words ${

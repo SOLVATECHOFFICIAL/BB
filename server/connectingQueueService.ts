@@ -24,6 +24,7 @@ const DEFAULT_MAX_PASSES = 3;
 const DEFAULT_MAX_ATTEMPTS_PER_PASS = 2;
 const DEFAULT_BETWEEN_USERS_MS = 800;
 const DEFAULT_BETWEEN_RETRIES_MS = 3000;
+const DEFAULT_DELAYED_RETRY_MS = 20 * 60_000;
 
 export type ReconnectOneOutcome =
   | { status: 'connected' }
@@ -59,6 +60,8 @@ export interface ConnectingQueueDeps {
   betweenUsersMs?: number;
   betweenRetriesMs?: number;
   passCooldownMs?: (nextPassNumber: number) => number;
+  /** Single quiet safety retry outside the main queue after Pass 3 needs_attention (default 20 min; 0 disables). */
+  delayedRetryDelayMs?: number;
 }
 
 export function resolveConnectingQueueConcurrency(raw?: number | string | null): number {
@@ -86,6 +89,7 @@ export class ConnectingQueueService {
   private lastLaunchAtMs = 0;
   private loadedFromMongo = false;
   private singleUserInFlight = new Set<string>();
+  private delayedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private listeners = new Set<(snapshot: ConnectingQueueSnapshot & { running: boolean }) => void>();
 
   constructor(deps: ConnectingQueueDeps) {
@@ -275,6 +279,7 @@ export class ConnectingQueueService {
       priority: Boolean(user?.priority),
       lastError: user?.lastError ?? null,
       nextPassAt: snap.nextPassAt ?? null,
+      delayedRetryAt: user?.delayedRetryAt ?? null,
     };
   }
 
@@ -283,6 +288,7 @@ export class ConnectingQueueService {
    * pairing code or QR, so the old queue never fights or interrupts their new link.
    */
   public cancelUserForFreshPairing(uid: string): void {
+    this.clearDelayedRetry(uid);
     this.cancelledUidsForPairing.add(uid);
     const snap = this.snapshot;
     if (!snap) return;
@@ -303,6 +309,7 @@ export class ConnectingQueueService {
    * manual reconnect) so both the Connecting tab and Company Hub update instantly.
    */
   public markUserConnected(uid: string): void {
+    this.clearDelayedRetry(uid);
     this.cancelledUidsForPairing.delete(uid);
     const snap = this.snapshot;
     if (!snap) return;
@@ -315,6 +322,7 @@ export class ConnectingQueueService {
     u.priority = false;
     u.priorityRequestedAt = null;
     u.providerMismatch = null;
+    u.delayedRetryAt = null;
     u.updatedAt = nowIso;
     snap.activeUids = snap.activeUids.filter((id) => id !== uid);
     snap.currentUid = snap.activeUids[0] ?? null;
@@ -327,6 +335,7 @@ export class ConnectingQueueService {
    * revokes or unlinks the session on the phone itself.
    */
   public markUserLoggedOut(uid: string, reason = 'Logged out on WhatsApp.'): void {
+    this.clearDelayedRetry(uid);
     const snap = this.ensureSnapshot();
     const u = snap.users.find((item) => item.uid === uid);
     if (!u) return;
@@ -335,6 +344,7 @@ export class ConnectingQueueService {
     u.status = 'logged_out';
     u.priority = false;
     u.priorityRequestedAt = null;
+    u.delayedRetryAt = null;
     u.lastError = reason.slice(0, 240);
     u.updatedAt = nowIso;
     snap.activeUids = snap.activeUids.filter((id) => id !== uid);
@@ -348,6 +358,7 @@ export class ConnectingQueueService {
    * their licence expires or is revoked.
    */
   public markUserNoLicense(uid: string, reason = 'No active licence.'): void {
+    this.clearDelayedRetry(uid);
     const snap = this.ensureSnapshot();
     const u = snap.users.find((item) => item.uid === uid);
     if (!u) return;
@@ -356,6 +367,7 @@ export class ConnectingQueueService {
     u.status = 'eliminated_no_license';
     u.priority = false;
     u.priorityRequestedAt = null;
+    u.delayedRetryAt = null;
     u.lastError = reason.slice(0, 240);
     u.updatedAt = nowIso;
     snap.activeUids = snap.activeUids.filter((id) => id !== uid);
@@ -369,6 +381,7 @@ export class ConnectingQueueService {
    * an administrator suspends their account.
    */
   public markUserSuspended(uid: string, reason = 'Account suspended.'): void {
+    this.clearDelayedRetry(uid);
     const snap = this.ensureSnapshot();
     const u = snap.users.find((item) => item.uid === uid);
     if (!u) return;
@@ -377,6 +390,7 @@ export class ConnectingQueueService {
     u.status = 'eliminated_suspended';
     u.priority = false;
     u.priorityRequestedAt = null;
+    u.delayedRetryAt = null;
     u.lastError = reason.slice(0, 240);
     u.updatedAt = nowIso;
     snap.activeUids = snap.activeUids.filter((id) => id !== uid);
@@ -393,6 +407,7 @@ export class ConnectingQueueService {
   public async enqueueSingleUserReconnect(candidate: ConnectingCandidateInput): Promise<void> {
     if (!candidate?.uid || this.stopped) return;
     const uid = candidate.uid;
+    this.clearDelayedRetry(uid);
     this.cancelledUidsForPairing.delete(uid);
 
     const snap = this.ensureSnapshot();
@@ -436,6 +451,8 @@ export class ConnectingQueueService {
       }
       if (classified === 'waiting') {
         user.notifiedNeedsAttention = false;
+        user.delayedRetryAt = null;
+        user.delayedRetryUsed = false;
       }
     }
 
@@ -573,6 +590,7 @@ export class ConnectingQueueService {
               target.lastError ||
               `Could not reconnect after ${maxPasses} passes. Open Pair to reconnect or link a new code.`;
             target.updatedAt = new Date().toISOString();
+            this.scheduleDelayedRetry(target);
             this.refreshCounters();
             this.schedulePersist();
             if (!target.notifiedNeedsAttention && this.deps.notifyNeedsAttention) {
@@ -623,8 +641,10 @@ export class ConnectingQueueService {
       return { action: 'not_in_queue' };
     }
 
+    this.clearDelayedRetry(uid);
     user.status = 'waiting';
     user.priority = true;
+    user.delayedRetryAt = null;
     user.priorityRequestedAt = new Date().toISOString();
     user.attemptsInPass = 0;
     user.updatedAt = user.priorityRequestedAt;
@@ -695,11 +715,129 @@ export class ConnectingQueueService {
       clearTimeout(timer);
     }
     this.sleepTimers.clear();
+    for (const timer of this.delayedRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.delayedRetryTimers.clear();
     if (this.cooldownResolve) {
       const r = this.cooldownResolve;
       this.cooldownResolve = null;
       r();
     }
+  }
+
+  private clearDelayedRetry(uid: string): void {
+    const existing = this.delayedRetryTimers.get(uid);
+    if (existing) {
+      clearTimeout(existing);
+      this.delayedRetryTimers.delete(uid);
+    }
+    const u = this.snapshot?.users.find((item) => item.uid === uid);
+    if (u && u.delayedRetryAt) {
+      u.delayedRetryAt = null;
+    }
+  }
+
+  private isEligibleForDelayedRetry(user: ConnectingQueueUser): boolean {
+    if (this.stopped || this.cancelledUidsForPairing.has(user.uid)) return false;
+    if (user.delayedRetryUsed) return false;
+    if (user.providerMismatch) return false;
+    const delayMs = this.deps.delayedRetryDelayMs ?? DEFAULT_DELAYED_RETRY_MS;
+    if (!Number.isFinite(delayMs) || delayMs <= 0) return false;
+    const errText = String(user.lastError || '').toLowerCase();
+    if (errText.includes('provider_mismatch') || errText.includes('revoked') || errText.includes('logged out')) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Schedules a single quiet safety retry outside the main queue (default 20 min later).
+   * Cancelled immediately if the user pairs fresh, taps Reconnect, connects, or is suspended.
+   */
+  private scheduleDelayedRetry(user: ConnectingQueueUser): void {
+    if (!this.isEligibleForDelayedRetry(user)) return;
+    if (this.delayedRetryTimers.has(user.uid)) return;
+    const delayMs = this.deps.delayedRetryDelayMs ?? DEFAULT_DELAYED_RETRY_MS;
+    const retryAtIso = new Date(Date.now() + delayMs).toISOString();
+    user.delayedRetryAt = retryAtIso;
+    const uid = user.uid;
+
+    const timer = setTimeout(() => {
+      this.delayedRetryTimers.delete(uid);
+      if (this.stopped || this.cancelledUidsForPairing.has(uid)) return;
+      const snap = this.snapshot;
+      if (!snap) return;
+      const target = snap.users.find((u) => u.uid === uid);
+      if (!target || target.status !== 'needs_attention' || target.delayedRetryUsed) return;
+      if (this.singleUserInFlight.has(uid)) return;
+
+      this.singleUserInFlight.add(uid);
+      target.delayedRetryAt = null;
+      target.delayedRetryUsed = true;
+      target.status = 'connecting';
+      target.totalAttempts += 1;
+      target.updatedAt = new Date().toISOString();
+      if (!snap.activeUids.includes(uid)) {
+        snap.activeUids.push(uid);
+      }
+      snap.currentUid = snap.activeUids[0] ?? null;
+      this.refreshCounters();
+      this.schedulePersist();
+
+      void (async () => {
+        try {
+          const outcome = await this.deps.reconnectOne(uid, {
+            passNumber: this.getMaxPasses() + 1,
+            timeoutMs: getAttemptTimeoutMsForPass(3),
+            isCancelled: () =>
+              this.stopped ||
+              this.cancelledUidsForPairing.has(uid) ||
+              target.status === 'connected',
+          });
+          if (this.stopped || this.cancelledUidsForPairing.has(uid)) return;
+          if (outcome.status === 'connected') {
+            const doneAt = new Date().toISOString();
+            target.status = 'connected';
+            target.connectedAt = doneAt;
+            target.lastError = null;
+            target.priority = false;
+            target.providerMismatch = null;
+            target.updatedAt = doneAt;
+          } else if (outcome.status === 'logged_out') {
+            target.status = 'logged_out';
+            target.lastError =
+              outcome.reason ||
+              'WhatsApp logged out this session. Please re-link in Pair.';
+            target.updatedAt = new Date().toISOString();
+          } else {
+            target.status = 'needs_attention';
+            target.lastError =
+              outcome.reason ||
+              'Automatic retry did not succeed. Please re-link WhatsApp in Pair.';
+            target.updatedAt = new Date().toISOString();
+          }
+        } catch (err) {
+          if (this.stopped || this.cancelledUidsForPairing.has(uid)) return;
+          target.status = 'needs_attention';
+          target.lastError =
+            err instanceof Error
+              ? err.message
+              : 'Automatic retry did not succeed. Please re-link WhatsApp in Pair.';
+          target.updatedAt = new Date().toISOString();
+        } finally {
+          this.singleUserInFlight.delete(uid);
+          if (this.snapshot) {
+            this.snapshot.activeUids = this.snapshot.activeUids.filter((id) => id !== uid);
+            this.snapshot.currentUid = this.snapshot.activeUids[0] ?? null;
+            this.refreshCounters();
+            this.schedulePersist();
+          }
+        }
+      })();
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.delayedRetryTimers.set(uid, timer);
   }
 
   private async runQueueLoop(token: number): Promise<void> {
@@ -945,12 +1083,13 @@ export class ConnectingQueueService {
         if (userCancelled()) return;
         if (!resolved) {
           if (currentPass >= maxPasses) {
-            // Hard stop after final pass (Pass 3) — zero infinite retries!
+            // Hard stop after final pass (Pass 3) — schedule at most 1 quiet delayed safety retry
             markNeedsAttention(
               user,
               user.lastError ||
                 `Could not reconnect after ${maxPasses} passes. Try reconnecting or link a new code in Pair.`
             );
+            this.scheduleDelayedRetry(user);
           } else {
             user.status = 'paused';
             user.priority = false;

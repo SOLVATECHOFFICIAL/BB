@@ -36,6 +36,10 @@ export interface ConnectingQueueUser {
   priorityRequestedAt?: string | null;
   /** Populated when saved backup metadata points to a different storage provider. */
   providerMismatch?: string | null;
+  /** ISO timestamp for the single quiet delayed safety retry outside the main queue. */
+  delayedRetryAt?: string | null;
+  /** True once the single delayed safety retry has already been attempted. */
+  delayedRetryUsed?: boolean;
 }
 
 export interface ConnectingQueueCounts {
@@ -84,6 +88,7 @@ export interface CustomerQueueStatus {
   priority: boolean;
   lastError: string | null;
   nextPassAt: string | null;
+  delayedRetryAt?: string | null;
 }
 
 export interface ConnectingCandidateInput {

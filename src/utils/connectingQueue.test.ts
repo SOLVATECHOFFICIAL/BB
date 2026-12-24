@@ -342,3 +342,53 @@ test('ConnectingQueueService runs up to 3 concurrent slots, prioritizes website 
     setMongoAppStateAdapterForTests(null);
   }
 });
+
+test('ConnectingQueueService runs at most 1 quiet delayed safety retry and cancels it immediately on fresh pairing', async () => {
+  setupMemoryMongo();
+
+  try {
+    const future = new Date(Date.now() + 86_400_000).toISOString();
+    const attempts = new Map<string, number>();
+
+    const svc = new ConnectingQueueService({
+      concurrency: 2,
+      staggerMs: 0,
+      maxPasses: 1,
+      maxAttemptsPerPass: 1,
+      betweenUsersMs: 0,
+      betweenRetriesMs: 0,
+      passCooldownMs: () => 0,
+      delayedRetryDelayMs: 25,
+      loadCandidates: async () => [
+        { uid: 'retry-once', fullName: 'Timeout User', subscriptionStatus: 'active', expiresAt: future, hasSavedSession: true },
+        { uid: 'repair-during-wait', fullName: 'Repair User', subscriptionStatus: 'active', expiresAt: future, hasSavedSession: true },
+      ],
+      reconnectOne: async (uid) => {
+        attempts.set(uid, (attempts.get(uid) ?? 0) + 1);
+        return { status: 'retry', reason: 'TIMEOUT: Restoring saved session timed out after 180s.' };
+      },
+    });
+
+    const snapAfterMain = await svc.runToCompletion();
+    assert.equal(snapAfterMain.counts.needsAttention, 2);
+    assert.ok(svc.getUserStatus('retry-once').delayedRetryAt);
+    assert.ok(svc.getUserStatus('repair-during-wait').delayedRetryAt);
+
+    // User comes back and starts fresh pairing before the delayed retry fires
+    svc.cancelUserForFreshPairing('repair-during-wait');
+
+    // Wait long enough for delayed retry timer to fire (and verify it does NOT loop again)
+    await new Promise((r) => setTimeout(r, 90));
+
+    assert.equal(attempts.get('retry-once'), 2, 'Should run 1 main pass + 1 quiet delayed retry only');
+    assert.equal(attempts.get('repair-during-wait'), 1, 'Fresh pairing must cancel delayed retry');
+    const finalSnap = await svc.getSnapshot();
+    const retryRow = finalSnap.users.find((u) => u.uid === 'retry-once');
+    assert.equal(retryRow?.status, 'needs_attention');
+    assert.equal(retryRow?.delayedRetryUsed, true);
+    assert.equal(retryRow?.delayedRetryAt, null);
+  } finally {
+    setMongoAppStateAdapterForTests(null);
+  }
+});
+
