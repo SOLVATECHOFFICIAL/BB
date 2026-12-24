@@ -71,12 +71,19 @@ export const DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS: VideoGuideChannelSettings = {
   strictChannelOnly: false,
 };
 
+export type VideoGuideShortDetectionSource =
+  | 'url'
+  | 'dimensions'
+  | 'shorts_endpoint'
+  | null;
+
 export interface VideoGuideVerificationResult {
   ok: boolean;
   status: VideoGuideVerificationStatus;
   videoId: string | null;
   normalizedUrl: string;
   isShort: boolean;
+  detectedShortBy: VideoGuideShortDetectionSource;
   title: string | null;
   authorName: string | null;
   authorUrl: string | null;
@@ -480,6 +487,15 @@ export function isYouTubeShortsUrl(rawUrl: string | null | undefined): boolean {
     return false;
   }
   return /^\/shorts\/[A-Za-z0-9_-]{11}(?:[/?#]|$)/.test(parsed.pathname);
+}
+
+export function isPortraitEmbedDimensions(
+  width: unknown,
+  height: unknown
+): boolean {
+  const w = Number(width);
+  const h = Number(height);
+  return Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > w;
 }
 
 export function normalizeYouTubeChannelUrl(rawUrl: string | null | undefined): string {

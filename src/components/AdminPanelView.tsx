@@ -65,13 +65,68 @@ import {
   type SuspensionHistoryEntry,
 } from '../utils/subscription';
 import { AdminVideoGuidesPanel } from './AdminVideoGuidesPanel';
+import { ConnectingTabView } from './ConnectingTabView';
+import { CompanyHubView } from './CompanyHubView';
+import { SwapToMongoCard } from './SwapToMongoCard';
 
-export type AdminSectionTab = 'users' | 'orders' | 'licenses' | 'plans' | 'notify' | 'videos' | 'audit';
+export type AdminSectionTab =
+  | 'users'
+  | 'connecting'
+  | 'company'
+  | 'orders'
+  | 'licenses'
+  | 'plans'
+  | 'videos'
+  | 'notify'
+  | 'promo'
+  | 'system'
+  | 'audit';
+
+type AdminGroupId = 'customers' | 'money' | 'content' | 'system';
+
+const ADMIN_GROUPS: Array<{
+  id: AdminGroupId;
+  label: string;
+  defaultTab: AdminSectionTab;
+  tabs: AdminSectionTab[];
+}> = [
+  {
+    id: 'customers',
+    label: 'Customers',
+    defaultTab: 'users',
+    tabs: ['users', 'connecting', 'company'],
+  },
+  {
+    id: 'money',
+    label: 'Money',
+    defaultTab: 'orders',
+    tabs: ['orders', 'licenses', 'plans'],
+  },
+  {
+    id: 'content',
+    label: 'Content & Promo',
+    defaultTab: 'videos',
+    tabs: ['videos', 'notify', 'promo'],
+  },
+  {
+    id: 'system',
+    label: 'System',
+    defaultTab: 'system',
+    tabs: ['system', 'audit'],
+  },
+];
+
+function getAdminGroupForSection(section: AdminSectionTab): AdminGroupId {
+  return ADMIN_GROUPS.find((g) => g.tabs.includes(section))?.id ?? 'customers';
+}
 
 interface AdminPanelViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   currentUid?: string;
   initialSection?: AdminSectionTab;
+  onNavigatePair?: () => void;
+  onHubStatsChange?: (attentionCount: number, pendingQueueCount: number) => void;
+  onBroadcastStarted?: () => void;
 }
 
 type UserFilter =
@@ -317,6 +372,9 @@ export function AdminPanelView({
   authFetch,
   currentUid,
   initialSection = 'users',
+  onNavigatePair,
+  onHubStatsChange,
+  onBroadcastStarted,
 }: AdminPanelViewProps) {
   const [initialCache] = useState<CachedAdminSnapshot | null>(() =>
     readCachedAdminSnapshot(currentUid || 'default')
@@ -1651,12 +1709,12 @@ export function AdminPanelView({
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight">
-                Admin Console
+                Admin Hub
               </h1>
               <PageRefChip tab="admin" refTag="admin_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
             </div>
             <p className="text-xs text-zinc-400 mt-0.5 leading-snug">
-              Manage users, live bots, 5-minute orders, pricing plans, and private lifetime codes.
+              Customers, money, video guides, promos, and system health — all in one place.
             </p>
           </div>
         </div>
@@ -1674,6 +1732,142 @@ export function AdminPanelView({
         </button>
       </div>
 
+      {/* Clickable KPI Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        {(
+          [
+            {
+              label: 'Registered Users',
+              value: users.length,
+              tone: 'text-white',
+              target: 'users' as AdminSectionTab,
+            },
+            {
+              label: 'Connected Bots',
+              value: connectedBotCount,
+              tone: 'text-emerald-400',
+              target: 'connecting' as AdminSectionTab,
+            },
+            {
+              label: 'Pending Orders',
+              value: pendingOrdersCount,
+              tone: 'text-amber-300',
+              target: 'orders' as AdminSectionTab,
+            },
+            {
+              label: 'Unused Licences',
+              value: counts.unusedLicenses,
+              tone: 'text-[#C4B5FD]',
+              target: 'licenses' as AdminSectionTab,
+            },
+          ] as const
+        ).map((kpi) => (
+          <button
+            key={kpi.label}
+            type="button"
+            onClick={() => setSection(kpi.target)}
+            className={`text-left rounded-2xl bg-[#12121A] hover:bg-[#19142B] border p-3 sm:p-4 min-w-0 transition-colors cursor-pointer ${
+              section === kpi.target
+                ? 'border-[#8B5CF6]/55'
+                : 'border-zinc-800/85 hover:border-[#8B5CF6]/35'
+            }`}
+          >
+            <p className="text-[11px] font-medium text-zinc-400 truncate">{kpi.label}</p>
+            <p className={`text-xl sm:text-2xl font-bold mt-1 tabular-nums ${kpi.tone}`}>
+              {kpi.value}
+            </p>
+          </button>
+        ))}
+      </div>
+
+      {notice && notice.tone === 'ok' && (
+        <div className="rounded-xl p-3.5 flex items-start gap-2.5 text-xs border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{notice.text}</span>
+        </div>
+      )}
+
+      {/* 4 Clear Admin Hub Groups + Sub-Tabs */}
+      <div className="space-y-2 rounded-2xl bg-[#0D0D14]/95 border border-zinc-800/85 p-2">
+        <div
+          role="tablist"
+          aria-label="Admin sections"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-1.5"
+        >
+          {ADMIN_GROUPS.map((group) => {
+            const activeGroup = getAdminGroupForSection(section) === group.id;
+            const showPendingDot = group.id === 'money' && pendingOrdersCount > 0;
+            return (
+              <button
+                key={group.id}
+                type="button"
+                role="tab"
+                aria-selected={activeGroup}
+                data-testid={`admin-group-${group.id}`}
+                onClick={() => setSection(group.defaultTab)}
+                className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs sm:text-[13px] font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer ${
+                  activeGroup
+                    ? 'bg-[#8B5CF6] text-white'
+                    : 'bg-[#141420] text-zinc-300 hover:text-white hover:bg-[#1C1C2B]'
+                }`}
+              >
+                <span className="truncate">{group.label}</span>
+                {showPendingDot && (
+                  <span
+                    className={`min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center tabular-nums ${
+                      activeGroup
+                        ? 'bg-white text-[#6D28D9]'
+                        : 'bg-amber-500 text-zinc-950'
+                    }`}
+                  >
+                    {pendingOrdersCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-zinc-800/75">
+          {ADMIN_GROUPS.find((g) => g.id === getAdminGroupForSection(section))?.tabs.map(
+            (tabId) => {
+              const labelMap: Record<AdminSectionTab, string> = {
+                users: `Users (${users.length})`,
+                connecting: 'Live Queue',
+                company: 'Recovery Hub',
+                orders: `Orders (${pendingOrdersCount})`,
+                licenses: 'Licences',
+                plans: 'Plans & Bank',
+                videos: 'Video Guides',
+                notify: 'Broadcast',
+                promo: 'Promo & Season',
+                system: 'Health & Storage',
+                audit: 'Audit Log',
+              };
+              const active = section === tabId;
+              return (
+                <button
+                  key={tabId}
+                  type="button"
+                  data-testid={`admin-subtab-${tabId}`}
+                  onClick={() => setSection(tabId)}
+                  className={`shrink-0 min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-[#8B5CF6]/22 text-white border border-[#8B5CF6]/55'
+                      : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#181824] border border-transparent'
+                  }`}
+                >
+                  {labelMap[tabId]}
+                </button>
+              );
+            }
+          )}
+        </div>
+      </div>
+
+      {/* PROMO & SEASON TAB */}
+      {section === 'promo' && (
+      <div className="space-y-4">
       {/* Central Seasonal Update Toggle */}
       <section
         data-testid="admin-season-update-card"
@@ -1783,6 +1977,8 @@ export function AdminPanelView({
         }
         onNotice={setNotice}
       />
+      </div>
+      )}
 
       <FreeAccessWizardModal
         open={freeAccessWizardOpen}
@@ -1871,23 +2067,10 @@ export function AdminPanelView({
         </ModalPortal>
       )}
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        {[
-          { label: 'Registered Users', value: users.length, tone: 'text-white' },
-          { label: 'Connected Bots', value: connectedBotCount, tone: 'text-emerald-400' },
-          { label: 'Pending Orders', value: pendingOrdersCount, tone: 'text-amber-300' },
-          { label: 'Unused Licences', value: counts.unusedLicenses, tone: 'text-[#C4B5FD]' },
-        ].map((kpi) => (
-          <div
-            key={kpi.label}
-            className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-3 sm:p-4 min-w-0"
-          >
-            <p className="text-[11px] font-medium text-zinc-400 truncate">{kpi.label}</p>
-            <p className={`text-xl sm:text-2xl font-bold mt-1 tabular-nums ${kpi.tone}`}>{kpi.value}</p>
-          </div>
-        ))}
-      </div>
+      {/* SYSTEM: HEALTH & STORAGE TAB */}
+      {section === 'system' && (
+      <div className="space-y-4">
+      <SwapToMongoCard authFetch={authFetch} />
 
       {/* MongoDB Atlas Storage & Manual Recycle Bin Cleaner */}
       <MongoRecycleBinCard authFetch={authFetch} />
@@ -2281,44 +2464,21 @@ export function AdminPanelView({
           )}
         </section>
       )}
-
-      {notice && notice.tone === 'ok' && (
-        <div className="rounded-xl p-3.5 flex items-start gap-2.5 text-xs border bg-emerald-500/10 border-emerald-500/30 text-emerald-200">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{notice.text}</span>
-        </div>
+      </div>
       )}
 
-      {/* Segmented Section Tabs */}
-      <div className="sticky top-[130px] lg:top-[136px] z-10 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 p-1 rounded-xl bg-[#0D0D14]/95 backdrop-blur-md border border-zinc-800/85">
-        {(
-          [
-            { id: 'users', label: `Users (${users.length})` },
-            { id: 'orders', label: `Orders (${pendingOrdersCount})` },
-            { id: 'licenses', label: 'Licences' },
-            { id: 'notify', label: 'Broadcast' },
-            { id: 'plans', label: 'Plans & Bank' },
-            { id: 'videos', label: 'Video Guides' },
-            { id: 'audit', label: 'Audit' },
-          ] as const
-        ).map((tab) => {
-          const active = section === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSection(tab.id)}
-              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                active
-                  ? 'bg-[#8B5CF6] text-white'
-                  : 'text-zinc-400 hover:text-white hover:bg-[#181824]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
-      </div>
+      {/* LIVE QUEUE (CONNECTING) TAB */}
+      {section === 'connecting' && <ConnectingTabView authFetch={authFetch} />}
+
+      {/* RECOVERY HUB (COMPANY) TAB */}
+      {section === 'company' && (
+        <CompanyHubView
+          authFetch={authFetch}
+          onNavigatePair={onNavigatePair || (() => setSection('users'))}
+          onHubStatsChange={onHubStatsChange}
+          onBroadcastStarted={onBroadcastStarted}
+        />
+      )}
 
       {/* USERS TAB */}
       {section === 'users' && (

@@ -10,6 +10,7 @@ import {
   extractYouTubeChannelKey,
   getAllEnabledGuides,
   getEnabledGuidesForPlacement,
+  isPortraitEmbedDimensions,
   isYouTubeShortsUrl,
   mergeVideoGuideEntries,
   normalizeYouTubeChannelUrl,
@@ -101,6 +102,9 @@ describe('Video Guides catalog & rules', () => {
     assert.equal(isYouTubeShortsUrl('https://youtube.com/shorts/AbCdEfGhIjK'), true);
     assert.equal(isYouTubeShortsUrl('https://www.youtube.com/shorts/AbCdEfGhIjK?feature=share'), true);
     assert.equal(isYouTubeShortsUrl('https://www.youtube.com/watch?v=AbCdEfGhIjK'), false);
+    assert.equal(isPortraitEmbedDimensions(113, 200), true);
+    assert.equal(isPortraitEmbedDimensions(200, 113), false);
+    assert.equal(isPortraitEmbedDimensions(undefined, 200), false);
     assert.equal(buildYouTubeWatchUrl('AbCdEfGhIjK', true), 'https://www.youtube.com/shorts/AbCdEfGhIjK');
     assert.equal(buildYouTubeWatchUrl('AbCdEfGhIjK', false), 'https://www.youtube.com/watch?v=AbCdEfGhIjK');
 

@@ -3,6 +3,7 @@ import {
   VIDEO_GUIDE_IDS,
   doesAuthorMatchOfficialChannel,
   getAllEnabledGuides,
+  isPortraitEmbedDimensions,
   isYouTubeShortsUrl,
   mergeVideoGuideEntries,
   normalizeYouTubeChannelUrl,
@@ -12,6 +13,7 @@ import {
   sanitizeVideoGuidesStateMap,
   type VideoGuideChannelSettings,
   type VideoGuideEntry,
+  type VideoGuideShortDetectionSource,
   type VideoGuideVerificationResult,
   type VideoGuidesSnapshot,
   type VideoGuidesStateMap,
@@ -139,12 +141,41 @@ interface YouTubeOEmbedPayload {
   author_name?: unknown;
   author_url?: unknown;
   thumbnail_url?: unknown;
+  width?: unknown;
+  height?: unknown;
+}
+
+const SHORTS_PROBE_TIMEOUT_MS = 3_500;
+
+/**
+ * Layer 3 Shorts detection: YouTube serves 200 OK on `/shorts/<id>` for real Shorts
+ * and redirects (301/302/303) to `/watch?v=<id>` for regular landscape videos.
+ * Uses fixed host `www.youtube.com` and manual redirects (zero SSRF risk).
+ */
+async function probeYouTubeShortsEndpoint(videoId: string): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SHORTS_PROBE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`https://www.youtube.com/shorts/${videoId}`, {
+      method: 'HEAD',
+      redirect: 'manual',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'PHANTOM-VideoGuide-Verifier/1.0',
+      },
+    });
+    return res.status === 200;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 /**
- * Verifies a YouTube video URL via YouTube's official oEmbed endpoint (no API key needed)
+ * Verifies a YouTube video URL via YouTube's official oEmbed endpoint (no API key needed),
+ * auto-detects vertical 9:16 Shorts via 3 layers (URL, oEmbed dimensions, /shorts/ probe),
  * and checks whether it belongs to the configured official PHANTOM channel.
- * Fixed host (`www.youtube.com`) prevents SSRF.
  */
 export async function verifyYouTubeVideoUrl(
   rawUrl: string,
@@ -153,7 +184,8 @@ export async function verifyYouTubeVideoUrl(
   await ensureVideoGuidesLoaded();
   const trimmed = String(rawUrl || '').trim();
   const videoId = parseYouTubeVideoId(trimmed);
-  const isShort = isYouTubeShortsUrl(trimmed);
+  let isShort = isYouTubeShortsUrl(trimmed);
+  let detectedShortBy: VideoGuideShortDetectionSource = isShort ? 'url' : null;
 
   if (!videoId) {
     return {
@@ -162,6 +194,7 @@ export async function verifyYouTubeVideoUrl(
       videoId: null,
       normalizedUrl: '',
       isShort: false,
+      detectedShortBy: null,
       title: null,
       authorName: null,
       authorUrl: null,
@@ -198,6 +231,7 @@ export async function verifyYouTubeVideoUrl(
         videoId,
         normalizedUrl,
         isShort,
+        detectedShortBy,
         title: null,
         authorName: null,
         authorUrl: null,
@@ -214,6 +248,7 @@ export async function verifyYouTubeVideoUrl(
         videoId,
         normalizedUrl,
         isShort,
+        detectedShortBy,
         title: null,
         authorName: null,
         authorUrl: null,
@@ -231,6 +266,7 @@ export async function verifyYouTubeVideoUrl(
         videoId,
         normalizedUrl,
         isShort,
+        detectedShortBy,
         title: null,
         authorName: null,
         authorUrl: null,
@@ -255,6 +291,22 @@ export async function verifyYouTubeVideoUrl(
         ? data.thumbnail_url.trim()
         : null;
 
+    // Layer 2: oEmbed portrait dimensions check
+    if (!isShort && isPortraitEmbedDimensions(data.width, data.height)) {
+      isShort = true;
+      detectedShortBy = 'dimensions';
+    }
+
+    // Layer 3: Quiet HEAD probe on /shorts/<id> for youtu.be/ or watch?v= Shorts links
+    if (!isShort) {
+      const endpointIsShort = await probeYouTubeShortsEndpoint(videoId);
+      if (endpointIsShort) {
+        isShort = true;
+        detectedShortBy = 'shorts_endpoint';
+      }
+    }
+
+    const shortNote = isShort ? ' · Auto-detected 9:16 Short.' : '';
     const channelMatches = doesAuthorMatchOfficialChannel(authorUrl, authorName, effectiveSettings);
 
     if (channelMatches === false) {
@@ -266,12 +318,13 @@ export async function verifyYouTubeVideoUrl(
         videoId,
         normalizedUrl,
         isShort,
+        detectedShortBy,
         title,
         authorName,
         authorUrl,
         thumbnailUrl,
         channelMatches: false,
-        message: `Video belongs to "${authorName || authorUrl || 'another channel'}", not ${expectedLabel}.`,
+        message: `Video belongs to "${authorName || authorUrl || 'another channel'}", not ${expectedLabel}.${shortNote}`,
       };
     }
 
@@ -281,6 +334,7 @@ export async function verifyYouTubeVideoUrl(
       videoId,
       normalizedUrl,
       isShort,
+      detectedShortBy,
       title,
       authorName,
       authorUrl,
@@ -288,8 +342,8 @@ export async function verifyYouTubeVideoUrl(
       channelMatches,
       message:
         channelMatches === true
-          ? `Verified on your official channel${authorName ? ` (${authorName})` : ''}.`
-          : `Verified playable YouTube video${authorName ? ` by ${authorName}` : ''}.`,
+          ? `Verified on your official channel${authorName ? ` (${authorName})` : ''}.${shortNote}`
+          : `Verified playable YouTube video${authorName ? ` by ${authorName}` : ''}.${shortNote}`,
     };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
@@ -299,6 +353,7 @@ export async function verifyYouTubeVideoUrl(
       videoId,
       normalizedUrl,
       isShort,
+      detectedShortBy,
       title: null,
       authorName: null,
       authorUrl: null,
@@ -429,7 +484,7 @@ export async function updateVideoGuide(
       next.youtubeUrl = normalizeYouTubeUrl(raw);
       if (typeof patch.isShort === 'boolean') {
         next.isShort = patch.isShort;
-      } else if (detectedShort) {
+      } else if (detectedShort || verification.isShort) {
         next.isShort = true;
       } else if (urlChanged) {
         delete next.isShort;

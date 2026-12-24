@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   CalendarClock,
   ChevronDown,
   CreditCard,
   LogOut,
-  PlaySquare,
   ShieldCheck,
   UserRound,
 } from 'lucide-react';
@@ -34,6 +34,7 @@ interface AppHeaderProps {
   emailVerified: boolean;
   isAdmin?: boolean;
   hasPublishedGuides?: boolean;
+  unreadNotificationCount?: number;
   subscription?: CustomerSubscription | null;
   subscriptionStatus?: SubscriptionStatus;
   serverNowMs?: number;
@@ -50,7 +51,7 @@ export function AppHeader({
   customerEmail,
   emailVerified,
   isAdmin = false,
-  hasPublishedGuides = false,
+  unreadNotificationCount = 0,
   subscription = null,
   subscriptionStatus,
   serverNowMs,
@@ -84,17 +85,24 @@ export function AppHeader({
   const connection = getConnectionSummary(state, serverOnline);
   const activeMeta = PHANTOM_NAV_ITEMS.find((item) => item.id === activeTab);
   const headerTitle =
-    activeTab === 'admin'
-      ? 'Admin Console'
+    activeTab === 'admin' || activeTab === 'company'
+      ? 'Admin Hub'
       : activeTab === 'notifications'
-      ? 'Notifications'
+      ? 'Notifications & Sounds'
       : activeTab === 'settings'
-      ? 'Settings'
+      ? 'Account'
+      : activeTab === 'subscription'
+      ? 'My Plan & Payments'
       : activeTab === 'guides'
-      ? 'Video Guides'
+      ? 'Guides'
       : activeTab === 'channel_check'
       ? 'Channel Check'
-      : activeMeta?.label ?? 'Pair';
+      : activeTab === 'automation' ||
+        activeTab === 'autoreply' ||
+        activeTab === 'security' ||
+        activeTab === 'vault'
+      ? 'Bot'
+      : activeMeta?.label ?? 'Home';
   const customerName =
     customerProfile?.fullName ||
     state.connectedUser?.name ||
@@ -194,26 +202,37 @@ export function AppHeader({
             </span>
           </div>
 
-          {hasPublishedGuides && (
-            <button
-              type="button"
-              data-testid="header-guides-button"
-              aria-current={activeTab === 'guides' ? 'page' : undefined}
-              onClick={() => onNavigateTab('guides')}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold transition-colors shrink-0 cursor-pointer ${
-                activeTab === 'guides'
-                  ? 'border-[#8B5CF6]/60 bg-[#8B5CF6]/25 text-white'
-                  : 'border-[#8B5CF6]/35 bg-[#8B5CF6]/12 hover:bg-[#8B5CF6]/22 text-[#C4B5FD]'
-              }`}
-            >
-              <PlaySquare className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
-              <span className="whitespace-nowrap">Guides</span>
-            </button>
-          )}
         </div>
 
-        {/* Right: Account Profile Trigger */}
+        {/* Right: Notifications Bell + Account Profile Trigger */}
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="header-notifications-button"
+            aria-label={
+              unreadNotificationCount > 0
+                ? `Notifications and sounds (${unreadNotificationCount} unread)`
+                : 'Notifications and sounds'
+            }
+            aria-current={activeTab === 'notifications' ? 'page' : undefined}
+            onClick={() => onNavigateTab('notifications')}
+            className={`relative w-10 h-10 rounded-full flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
+              activeTab === 'notifications'
+                ? 'bg-[#8B5CF6]/22 border-[#8B5CF6]/55 text-[#C4B5FD]'
+                : 'bg-[#12121A] hover:bg-[#181824] border-zinc-800 hover:border-[#8B5CF6]/45 text-zinc-200'
+            }`}
+          >
+            <Bell className="w-[18px] h-[18px]" aria-hidden="true" />
+            {unreadNotificationCount > 0 && (
+              <span
+                aria-hidden="true"
+                className="absolute -top-0.5 -right-0.5 min-w-[17px] h-[17px] px-1 rounded-full bg-[#8B5CF6] text-[9px] font-bold text-white flex items-center justify-center tabular-nums ring-2 ring-[#0D0D14]"
+              >
+                {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+              </span>
+            )}
+          </button>
+
           <div className="relative shrink-0" ref={menuRef}>
           <button
             type="button"
@@ -373,7 +392,7 @@ export function AppHeader({
                     className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
-                    Open Admin Console
+                    Open Admin Hub
                   </button>
                 )}
 

@@ -131,9 +131,9 @@ export const VideoGuidesView: React.FC = () => {
       ) : guides.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-zinc-800 bg-[#11111A] px-6 py-14 text-center space-y-2">
           <PlaySquare className="w-9 h-9 text-zinc-600 mx-auto" />
-          <p className="text-sm font-medium text-zinc-200">No guides are published right now</p>
+          <p className="text-sm font-medium text-zinc-200">No videos or guides right now</p>
           <p className="text-xs text-zinc-500">
-            New tutorial videos will appear here automatically as soon as they are switched on.
+            Tutorial videos will appear here automatically as soon as they are turned on.
           </p>
         </div>
       ) : filtered.length === 0 ? (

@@ -3369,6 +3369,7 @@ export default function App() {
             emailVerified={emailVerified}
             isAdmin={isAdmin}
             hasPublishedGuides={hasPublishedGuides}
+            unreadNotificationCount={unreadNotificationCount}
             subscription={subscription}
             subscriptionStatus={subscriptionStatus}
             serverNowMs={serverTickNow}
@@ -3859,6 +3860,79 @@ export default function App() {
             />
             ))}
 
+          {emailVerified &&
+            (activeTab === 'automation' ||
+              activeTab === 'autoreply' ||
+              activeTab === 'security' ||
+              activeTab === 'vault') && (
+              <div
+                role="tablist"
+                aria-label="Bot tools"
+                data-testid="bot-hub-tabs"
+                className="mb-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar rounded-xl border border-zinc-800/85 bg-[#101018] p-1"
+              >
+                {(
+                  [
+                    {
+                      id: 'status',
+                      label: 'Status & Auto',
+                      active: activeTab === 'automation' && controlsSubTab !== 'logs',
+                      onClick: () => {
+                        handleControlsSubTabChange('controls');
+                        handleNavigateTab('automation');
+                      },
+                    },
+                    {
+                      id: 'autoreply',
+                      label: 'Auto-Reply',
+                      active: activeTab === 'autoreply',
+                      onClick: () => handleNavigateTab('autoreply'),
+                    },
+                    {
+                      id: 'security',
+                      label: 'Security',
+                      active: activeTab === 'security',
+                      onClick: () => handleNavigateTab('security'),
+                    },
+                    {
+                      id: 'vault',
+                      label:
+                        whatsappState.decryptedMedia.length > 0
+                          ? `Vault (${whatsappState.decryptedMedia.length})`
+                          : 'Vault',
+                      active: activeTab === 'vault',
+                      onClick: () => handleNavigateTab('vault'),
+                    },
+                    {
+                      id: 'logs',
+                      label: 'Logs',
+                      active: activeTab === 'automation' && controlsSubTab === 'logs',
+                      onClick: () => {
+                        handleControlsSubTabChange('logs');
+                        handleNavigateTab('automation');
+                      },
+                    },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={item.active}
+                    data-testid={`bot-hub-tab-${item.id}`}
+                    onClick={item.onClick}
+                    className={`shrink-0 min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                      item.active
+                        ? 'bg-[#8B5CF6] text-white'
+                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#191926]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
           {(activeTab === 'automation' ||
             activeTab === 'security' ||
             activeTab === 'autoreply') &&
@@ -4079,6 +4153,9 @@ export default function App() {
               authFetch={apiFetch}
               currentUid={user.uid}
               initialSection={adminInitialSection}
+              onNavigatePair={() => handleNavigateTab('pair')}
+              onHubStatsChange={(attention) => setCompanyAttentionCount(attention)}
+              onBroadcastStarted={() => void fetchAdminBroadcastStatus()}
             />
           )}
 
@@ -4283,7 +4360,7 @@ export default function App() {
         </ModalPortal>
       )}
 
-      {/* Fixed 6-Tab Bottom Navigation Bar (Mobile & Tablet) */}
+      {/* Fixed 5-Tab Bottom Navigation Bar (Mobile & Tablet) */}
       <BottomTabBar
         activeTab={activeTab}
         onChangeTab={handleNavigateTab}

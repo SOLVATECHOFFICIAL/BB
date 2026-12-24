@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BellPlus,
   CheckCircle2,
+  ChevronDown,
   Eye,
   Loader2,
   PlaySquare,
@@ -92,6 +93,8 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
   const [savingChannel, setSavingChannel] = useState(false);
 
   const [drafts, setDrafts] = useState<Record<string, DraftValues>>({});
+  const [manualShortIds, setManualShortIds] = useState<Record<string, boolean>>({});
+  const [checklistOpen, setChecklistOpen] = useState(false);
   const [verifyResults, setVerifyResults] = useState<
     Record<string, VideoGuideVerificationResult | null>
   >({});
@@ -130,6 +133,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
       if (!res.ok) throw new Error(data.error || 'Failed to load video guides.');
       hydrateFromSnapshot(data);
       setVerifyResults({});
+      setManualShortIds({});
     } catch (err) {
       setFeedback({
         tone: 'error',
@@ -270,12 +274,15 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
     setSavingId(guide.id);
     setFeedback(null);
     try {
+      const urlChanged = draft.youtubeUrl.trim() !== (guide.youtubeUrl || '').trim();
+      const shouldSendExplicitShort = Boolean(manualShortIds[guide.id]) || !urlChanged;
+
       const res = await authFetch(`/api/admin/video-guides/${encodeURIComponent(guide.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           youtubeUrl: draft.youtubeUrl.trim(),
-          isShort: draft.isShort,
+          ...(shouldSendExplicitShort ? { isShort: draft.isShort } : {}),
           title: draft.title.trim(),
           durationHint: draft.durationHint.trim(),
         }),
@@ -289,6 +296,11 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
         throw new Error(data.error || 'Failed to save video guide.');
       }
       hydrateFromSnapshot(data.snapshot);
+      setManualShortIds((prev) => {
+        const next = { ...prev };
+        delete next[guide.id];
+        return next;
+      });
       setVerifyResults((prev) => ({
         ...prev,
         [guide.id]: data.verification ?? null,
@@ -297,6 +309,8 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
         tone: 'ok',
         text: data.verification?.status === 'different_channel'
           ? `Saved "${guide.shortTitle}" (warning: video belongs to ${data.verification.authorName || 'another channel'}).`
+          : data.verification?.isShort && urlChanged
+          ? `Saved "${guide.shortTitle}" — auto-detected as 9:16 Short and synced live.`
           : `Saved "${guide.shortTitle}" to MongoDB and synced live to all connected users.`,
       });
     } catch (err) {
@@ -487,6 +501,59 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
         </p>
       </div>
 
+      {/* Collapsible Mobile-Friendly Recording & Upload Checklist */}
+      <div className="rounded-2xl border border-zinc-800 bg-[#11111A] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setChecklistOpen((v) => !v)}
+          aria-expanded={checklistOpen}
+          className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#161622] transition cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Smartphone className="w-4 h-4 text-[#A78BFA] shrink-0" />
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-zinc-100">
+                Mobile-Friendly Recording &amp; Upload Checklist
+              </p>
+              <p className="text-[11px] text-zinc-400">
+                Quick best practices before recording or pasting a YouTube tutorial.
+              </p>
+            </div>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${
+              checklistOpen ? 'rotate-180' : ''
+            }`}
+            aria-hidden="true"
+          />
+        </button>
+
+        {checklistOpen && (
+          <div className="border-t border-zinc-800 px-4 sm:px-5 py-3.5 bg-[#0D0D15] space-y-2 text-[11px] text-zinc-300 leading-relaxed">
+            <ul className="space-y-1.5 list-disc pl-4 marker:text-[#8B5CF6]">
+              <li>
+                <strong>Export at 720p</strong> so users on slower mobile data load videos smoothly.
+              </li>
+              <li>
+                <strong>Keep clips under 60–90 seconds</strong> with short bold captions (many users watch on mute first).
+              </li>
+              <li>
+                <strong>Blur private numbers or codes</strong> (pairing codes, phone numbers, email addresses) before uploading.
+              </li>
+              <li>
+                <strong>Upload as Public or Unlisted</strong> with <em>Allow embedding</em> turned ON — <strong>Private</strong> videos cannot play inside PHANTOM.
+              </li>
+              <li>
+                <strong>9:16 Vertical Shorts auto-detect automatically</strong> via 3 checks (URL, YouTube frame size, and Shorts redirect check). Use the toggle on a card only if a video ever looks sideways or cropped.
+              </li>
+              <li>
+                <strong>Duration (e.g. 0:45):</strong> YouTube&apos;s free check doesn&apos;t return exact seconds, so edit the tiny time box if you want an exact match.
+              </li>
+            </ul>
+          </div>
+        )}
+      </div>
+
       {feedback && (
         <div
           role="status"
@@ -611,12 +678,17 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                               const nextUrl = e.target.value;
                               const autoShort = isYouTubeShortsUrl(nextUrl);
                               setVerifyResults((prev) => ({ ...prev, [guide.id]: null }));
+                              setManualShortIds((prev) => {
+                                const next = { ...prev };
+                                delete next[guide.id];
+                                return next;
+                              });
                               setDrafts((prev) => ({
                                 ...prev,
                                 [guide.id]: {
                                   ...draft,
                                   youtubeUrl: nextUrl,
-                                  isShort: autoShort ? true : draft.isShort,
+                                  isShort: autoShort,
                                 },
                               }));
                             }}
@@ -716,12 +788,13 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                           label={`Vertical frame for ${guide.shortTitle}`}
                           size="sm"
                           testId={`admin-video-short-${guide.id}`}
-                          onChange={(next) =>
+                          onChange={(next) => {
+                            setManualShortIds((prev) => ({ ...prev, [guide.id]: true }));
                             setDrafts((prev) => ({
                               ...prev,
                               [guide.id]: { ...draft, isShort: next },
-                            }))
-                          }
+                            }));
+                          }}
                         />
                       </div>
                     </div>
