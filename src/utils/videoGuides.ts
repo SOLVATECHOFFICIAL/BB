@@ -51,10 +51,50 @@ export interface VideoGuideDefinition {
   accentTo: string;
 }
 
+export type VideoGuideVerificationStatus =
+  | 'unverified'
+  | 'verified'
+  | 'different_channel'
+  | 'unavailable'
+  | 'invalid_url'
+  | 'network_error';
+
+export interface VideoGuideChannelSettings {
+  channelUrl: string;
+  channelName: string;
+  strictChannelOnly: boolean;
+}
+
+export const DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS: VideoGuideChannelSettings = {
+  channelUrl: '',
+  channelName: '',
+  strictChannelOnly: false,
+};
+
+export interface VideoGuideVerificationResult {
+  ok: boolean;
+  status: VideoGuideVerificationStatus;
+  videoId: string | null;
+  normalizedUrl: string;
+  isShort: boolean;
+  title: string | null;
+  authorName: string | null;
+  authorUrl: string | null;
+  thumbnailUrl: string | null;
+  channelMatches: boolean | null;
+  message: string;
+}
+
 export interface VideoGuideEntry extends VideoGuideDefinition {
   enabled: boolean;
   youtubeUrl: string;
   youtubeId: string | null;
+  isShort: boolean;
+  verifiedStatus: VideoGuideVerificationStatus;
+  verifiedTitle: string | null;
+  verifiedAuthorName: string | null;
+  verifiedAuthorUrl: string | null;
+  verifiedAt: string | null;
   updatedAt: string | null;
 }
 
@@ -62,6 +102,12 @@ export interface VideoGuidesStateMap {
   [id: string]: {
     enabled: boolean;
     youtubeUrl: string;
+    isShort?: boolean;
+    verifiedStatus?: VideoGuideVerificationStatus;
+    verifiedTitle?: string;
+    verifiedAuthorName?: string;
+    verifiedAuthorUrl?: string;
+    verifiedAt?: string;
     title?: string;
     description?: string;
     durationHint?: string;
@@ -73,6 +119,7 @@ export interface VideoGuidesSnapshot {
   version: number;
   updatedAt: string;
   guides: VideoGuideEntry[];
+  channelSettings: VideoGuideChannelSettings;
 }
 
 export const VIDEO_CATEGORY_LABELS: Record<'all' | VideoGuideCategory, string> = {
@@ -419,6 +466,132 @@ export function parseYouTubeVideoId(rawUrl: string | null | undefined): string |
   return candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
 }
 
+export function isYouTubeShortsUrl(rawUrl: string | null | undefined): boolean {
+  const value = String(rawUrl || '').trim();
+  if (!value) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+  } catch {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^www\.|^m\./, '');
+  if (host !== 'youtube.com' && host !== 'youtube-nocookie.com' && host !== 'music.youtube.com') {
+    return false;
+  }
+  return /^\/shorts\/[A-Za-z0-9_-]{11}(?:[/?#]|$)/.test(parsed.pathname);
+}
+
+export function normalizeYouTubeChannelUrl(rawUrl: string | null | undefined): string {
+  const value = String(rawUrl || '').trim();
+  if (!value) return '';
+
+  // Support bare @handle input cleanly
+  if (/^@[A-Za-z0-9._-]{3,40}$/.test(value)) {
+    return `https://www.youtube.com/${value}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
+  } catch {
+    return '';
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\.|^m\./, '');
+  if (host !== 'youtube.com') return '';
+
+  const path = parsed.pathname.replace(/\/+$/, '');
+  const handleMatch = path.match(/^\/(@[A-Za-z0-9._-]{3,40})(?:\/.*)?$/);
+  if (handleMatch) {
+    return `https://www.youtube.com/${handleMatch[1]}`;
+  }
+  const channelMatch = path.match(/^\/(channel\/UC[A-Za-z0-9_-]{18,30})(?:\/.*)?$/);
+  if (channelMatch) {
+    return `https://www.youtube.com/${channelMatch[1]}`;
+  }
+  const customMatch = path.match(/^\/((?:c|user)\/[A-Za-z0-9._-]{2,60})(?:\/.*)?$/);
+  if (customMatch) {
+    return `https://www.youtube.com/${customMatch[1]}`;
+  }
+
+  return '';
+}
+
+export function extractYouTubeChannelKey(rawUrl: string | null | undefined): string | null {
+  const normalized = normalizeYouTubeChannelUrl(rawUrl);
+  if (!normalized) return null;
+  try {
+    const parsed = new URL(normalized);
+    const path = parsed.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
+    return path || null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildYouTubeSubscribeUrl(channelUrl: string | null | undefined): string | null {
+  const normalized = normalizeYouTubeChannelUrl(channelUrl);
+  if (!normalized) return null;
+  return `${normalized}?sub_confirmation=1`;
+}
+
+export function doesAuthorMatchOfficialChannel(
+  authorUrl: string | null | undefined,
+  authorName: string | null | undefined,
+  settings: VideoGuideChannelSettings | null | undefined
+): boolean | null {
+  const officialUrl = settings?.channelUrl?.trim() || '';
+  const officialName = settings?.channelName?.trim() || '';
+  if (!officialUrl && !officialName) return null;
+
+  const officialKey = extractYouTubeChannelKey(officialUrl);
+  const authorKey = extractYouTubeChannelKey(authorUrl);
+
+  if (officialKey && authorKey && officialKey === authorKey) {
+    return true;
+  }
+
+  // Handle legacy /channel/UC... vs @handle mismatch by comparing normalized display name only if both keys exist or only name is set
+  const cleanAuthorName = (authorName || '').trim().toLowerCase();
+  const cleanOfficialName = officialName.toLowerCase();
+  if (cleanOfficialName && cleanAuthorName && cleanAuthorName === cleanOfficialName) {
+    return true;
+  }
+
+  if (officialKey && authorKey) {
+    return false;
+  }
+
+  if (cleanOfficialName && cleanAuthorName) {
+    return false;
+  }
+
+  return null;
+}
+
+export function sanitizeVideoGuideChannelSettings(raw: unknown): VideoGuideChannelSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS };
+  }
+  const obj = raw as Record<string, unknown>;
+  const channelUrl =
+    typeof obj.channelUrl === 'string' ? normalizeYouTubeChannelUrl(obj.channelUrl) : '';
+  const channelName =
+    typeof obj.channelName === 'string' ? obj.channelName.trim().slice(0, 80) : '';
+  const strictChannelOnly = obj.strictChannelOnly === true;
+  return { channelUrl, channelName, strictChannelOnly };
+}
+
+const VALID_VERIFIED_STATUSES = new Set<VideoGuideVerificationStatus>([
+  'unverified',
+  'verified',
+  'different_channel',
+  'unavailable',
+  'invalid_url',
+  'network_error',
+]);
+
 export function normalizeYouTubeUrl(rawUrl: string | null | undefined): string {
   const value = String(rawUrl || '').trim();
   if (!value) return '';
@@ -439,10 +612,12 @@ export function buildYouTubeThumbnailUrl(videoId: string | null | undefined): st
   return `https://i.ytimg.com/vi/${clean}/hqdefault.jpg`;
 }
 
-export function buildYouTubeWatchUrl(videoId: string | null | undefined): string | null {
+export function buildYouTubeWatchUrl(videoId: string | null | undefined, isShort = false): string | null {
   const clean = String(videoId || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(clean)) return null;
-  return `https://www.youtube.com/watch?v=${clean}`;
+  return isShort
+    ? `https://www.youtube.com/shorts/${clean}`
+    : `https://www.youtube.com/watch?v=${clean}`;
 }
 
 export function mergeVideoGuideEntries(stateMap: VideoGuidesStateMap | null | undefined): VideoGuideEntry[] {
@@ -450,8 +625,30 @@ export function mergeVideoGuideEntries(stateMap: VideoGuidesStateMap | null | un
   return VIDEO_GUIDE_CATALOG.map((def) => {
     const saved = map[def.id];
     const enabled = Boolean(saved?.enabled === true);
-    const youtubeUrl = typeof saved?.youtubeUrl === 'string' ? normalizeYouTubeUrl(saved.youtubeUrl) : '';
+    const rawSavedUrl = typeof saved?.youtubeUrl === 'string' ? saved.youtubeUrl : '';
+    const youtubeUrl = normalizeYouTubeUrl(rawSavedUrl);
     const youtubeId = parseYouTubeVideoId(youtubeUrl);
+    const isShort = Boolean(youtubeId && (saved?.isShort === true || isYouTubeShortsUrl(rawSavedUrl)));
+    const verifiedStatus: VideoGuideVerificationStatus =
+      youtubeId && saved?.verifiedStatus && VALID_VERIFIED_STATUSES.has(saved.verifiedStatus)
+        ? saved.verifiedStatus
+        : 'unverified';
+    const verifiedTitle =
+      youtubeId && typeof saved?.verifiedTitle === 'string' && saved.verifiedTitle.trim()
+        ? saved.verifiedTitle.trim().slice(0, 140)
+        : null;
+    const verifiedAuthorName =
+      youtubeId && typeof saved?.verifiedAuthorName === 'string' && saved.verifiedAuthorName.trim()
+        ? saved.verifiedAuthorName.trim().slice(0, 80)
+        : null;
+    const verifiedAuthorUrl =
+      youtubeId && typeof saved?.verifiedAuthorUrl === 'string' && saved.verifiedAuthorUrl.trim()
+        ? normalizeYouTubeChannelUrl(saved.verifiedAuthorUrl) || null
+        : null;
+    const verifiedAt =
+      youtubeId && typeof saved?.verifiedAt === 'string' && saved.verifiedAt.trim()
+        ? saved.verifiedAt.trim()
+        : null;
     const title =
       typeof saved?.title === 'string' && saved.title.trim().length > 0
         ? saved.title.trim().slice(0, 120)
@@ -474,6 +671,12 @@ export function mergeVideoGuideEntries(stateMap: VideoGuidesStateMap | null | un
       enabled,
       youtubeUrl,
       youtubeId,
+      isShort,
+      verifiedStatus,
+      verifiedTitle,
+      verifiedAuthorName,
+      verifiedAuthorUrl,
+      verifiedAt,
       updatedAt,
     };
   });
@@ -498,11 +701,35 @@ export function sanitizeVideoGuidesStateMap(raw: unknown): VideoGuidesStateMap {
   for (const [id, entry] of Object.entries(raw as Record<string, unknown>)) {
     if (!VIDEO_GUIDE_IDS.has(id) || !entry || typeof entry !== 'object') continue;
     const obj = entry as Record<string, unknown>;
-    const normalizedUrl = normalizeYouTubeUrl(typeof obj.youtubeUrl === 'string' ? obj.youtubeUrl : '');
+    const rawUrl = typeof obj.youtubeUrl === 'string' ? obj.youtubeUrl : '';
+    const normalizedUrl = normalizeYouTubeUrl(rawUrl);
     const record: VideoGuidesStateMap[string] = {
       enabled: obj.enabled === true,
       youtubeUrl: normalizedUrl,
     };
+    if (normalizedUrl && (obj.isShort === true || isYouTubeShortsUrl(rawUrl))) {
+      record.isShort = true;
+    }
+    if (
+      normalizedUrl &&
+      typeof obj.verifiedStatus === 'string' &&
+      VALID_VERIFIED_STATUSES.has(obj.verifiedStatus as VideoGuideVerificationStatus)
+    ) {
+      record.verifiedStatus = obj.verifiedStatus as VideoGuideVerificationStatus;
+    }
+    if (normalizedUrl && typeof obj.verifiedTitle === 'string' && obj.verifiedTitle.trim()) {
+      record.verifiedTitle = obj.verifiedTitle.trim().slice(0, 140);
+    }
+    if (normalizedUrl && typeof obj.verifiedAuthorName === 'string' && obj.verifiedAuthorName.trim()) {
+      record.verifiedAuthorName = obj.verifiedAuthorName.trim().slice(0, 80);
+    }
+    if (normalizedUrl && typeof obj.verifiedAuthorUrl === 'string' && obj.verifiedAuthorUrl.trim()) {
+      const ch = normalizeYouTubeChannelUrl(obj.verifiedAuthorUrl);
+      if (ch) record.verifiedAuthorUrl = ch;
+    }
+    if (normalizedUrl && typeof obj.verifiedAt === 'string' && obj.verifiedAt.trim()) {
+      record.verifiedAt = obj.verifiedAt.trim();
+    }
     if (typeof obj.title === 'string' && obj.title.trim()) {
       record.title = obj.title.trim().slice(0, 120);
     }

@@ -106,6 +106,8 @@ import {
   getPublicVideoGuides,
   subscribeVideoGuidesUpdates,
   updateVideoGuide,
+  updateVideoGuideChannelSettings,
+  verifyYouTubeVideoUrl,
 } from './server/videoGuidesService.ts';
 import {
   FreeAccessScheduleError,
@@ -1986,6 +1988,34 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/admin/video-guides/channel', requireAdminUser, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await updateVideoGuideChannelSettings({
+        channelUrl: typeof body.channelUrl === 'string' ? body.channelUrl : undefined,
+        channelName: typeof body.channelName === 'string' ? body.channelName : undefined,
+        strictChannelOnly:
+          typeof body.strictChannelOnly === 'boolean' ? body.strictChannelOnly : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to update channel settings.';
+      res.status(400).json({ error: message, code: 'VIDEO_GUIDE_CHANNEL_ERROR' });
+    }
+  });
+
+  app.post('/api/admin/video-guides/verify', requireAdminUser, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const url = typeof body.youtubeUrl === 'string' ? body.youtubeUrl : '';
+      const result = await verifyYouTubeVideoUrl(url);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to verify YouTube video.';
+      res.status(400).json({ error: message, code: 'VIDEO_GUIDE_VERIFY_ERROR' });
+    }
+  });
+
   app.put('/api/admin/video-guides/:id', requireAdminUser, async (req, res) => {
     try {
       const id = String(req.params.id || '').trim();
@@ -1993,6 +2023,7 @@ async function bootstrap() {
       const result = await updateVideoGuide(id, {
         enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
         youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl : undefined,
+        isShort: typeof body.isShort === 'boolean' ? body.isShort : undefined,
         title: typeof body.title === 'string' ? body.title : undefined,
         description: typeof body.description === 'string' ? body.description : undefined,
         durationHint: typeof body.durationHint === 'string' ? body.durationHint : undefined,

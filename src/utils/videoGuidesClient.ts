@@ -1,7 +1,11 @@
 import { useEffect, useState } from 'react';
 import {
+  DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS,
+  buildYouTubeSubscribeUrl,
   getAllEnabledGuides,
   getEnabledGuidesForPlacement,
+  sanitizeVideoGuideChannelSettings,
+  type VideoGuideChannelSettings,
   type VideoGuideEntry,
   type VideoGuidePlacement,
   type VideoGuidesSnapshot,
@@ -14,6 +18,7 @@ interface ClientVideoGuidesState {
   version: number;
   updatedAt: string;
   guides: VideoGuideEntry[];
+  channelSettings: VideoGuideChannelSettings;
   activeModalGuide: VideoGuideEntry | null;
   activeModalQueue: VideoGuideEntry[];
   watchedIds: Set<string>;
@@ -46,6 +51,7 @@ const state: ClientVideoGuidesState = {
   version: 0,
   updatedAt: '',
   guides: [],
+  channelSettings: { ...DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS },
   activeModalGuide: null,
   activeModalQueue: [],
   watchedIds: readWatchedIds(),
@@ -85,6 +91,9 @@ export function applyVideoGuidesUpdate(payload: Partial<VideoGuidesSnapshot> | n
   state.version = incomingVersion;
   state.updatedAt = typeof payload.updatedAt === 'string' ? payload.updatedAt : state.updatedAt;
   state.guides = enabledOnly;
+  if (payload.channelSettings && typeof payload.channelSettings === 'object') {
+    state.channelSettings = sanitizeVideoGuideChannelSettings(payload.channelSettings);
+  }
 
   // If the admin switches OFF a guide that is currently open, close it live.
   if (state.activeModalGuide) {
@@ -146,6 +155,8 @@ export function toggleGuideWatched(id: string, forceWatched?: boolean): void {
 export function useVideoGuides(): {
   loaded: boolean;
   guides: VideoGuideEntry[];
+  channelSettings: VideoGuideChannelSettings;
+  subscribeUrl: string | null;
   hasPublishedGuides: boolean;
   watchedIds: Set<string>;
   getForPlacement: (placement: VideoGuidePlacement) => VideoGuideEntry[];
@@ -159,6 +170,8 @@ export function useVideoGuides(): {
   return {
     loaded: state.loaded,
     guides: state.guides,
+    channelSettings: state.channelSettings,
+    subscribeUrl: buildYouTubeSubscribeUrl(state.channelSettings.channelUrl),
     hasPublishedGuides: state.guides.length > 0,
     watchedIds: state.watchedIds,
     getForPlacement: (placement: VideoGuidePlacement) =>
@@ -169,6 +182,8 @@ export function useVideoGuides(): {
 export function useActiveVideoGuideModal(): {
   guide: VideoGuideEntry | null;
   queue: VideoGuideEntry[];
+  channelSettings: VideoGuideChannelSettings;
+  subscribeUrl: string | null;
   watchedIds: Set<string>;
 } {
   const [, setTick] = useState(0);
@@ -177,6 +192,8 @@ export function useActiveVideoGuideModal(): {
   return {
     guide: state.activeModalGuide,
     queue: state.activeModalQueue,
+    channelSettings: state.channelSettings,
+    subscribeUrl: buildYouTubeSubscribeUrl(state.channelSettings.channelUrl),
     watchedIds: state.watchedIds,
   };
 }

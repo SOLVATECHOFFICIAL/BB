@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Play, PlaySquare, Search } from 'lucide-react';
+import { BellPlus, CheckCircle2, Play, PlaySquare, Search } from 'lucide-react';
 import {
   VIDEO_CATEGORY_LABELS,
   VIDEO_PLACEMENT_LABELS,
@@ -18,7 +18,7 @@ const CATEGORIES: Array<'all' | VideoGuideCategory> = [
 ];
 
 export const VideoGuidesView: React.FC = () => {
-  const { loaded, guides, watchedIds } = useVideoGuides();
+  const { loaded, guides, channelSettings, subscribeUrl, watchedIds } = useVideoGuides();
   const [category, setCategory] = useState<'all' | VideoGuideCategory>('all');
   const [query, setQuery] = useState('');
 
@@ -61,14 +61,29 @@ export const VideoGuidesView: React.FC = () => {
             </p>
           </div>
 
-          {guides.length > 0 && (
-            <div className="shrink-0 rounded-xl border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 px-4 py-2.5 text-center sm:text-right">
-              <p className="text-[11px] text-zinc-400">Progress</p>
-              <p className="text-base font-bold text-white font-mono tabular-nums">
-                {watchedCount} / {guides.length} watched
-              </p>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {subscribeUrl && (
+              <a
+                href={subscribeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition"
+              >
+                <BellPlus className="w-4 h-4 shrink-0" />
+                <span>
+                  Subscribe{channelSettings.channelName ? ` · ${channelSettings.channelName}` : ''}
+                </span>
+              </a>
+            )}
+            {guides.length > 0 && (
+              <div className="shrink-0 rounded-xl border border-[#8B5CF6]/30 bg-[#8B5CF6]/10 px-4 py-2 text-center sm:text-right">
+                <p className="text-[10px] text-zinc-400">Progress</p>
+                <p className="text-sm font-bold text-white font-mono tabular-nums">
+                  {watchedCount} / {guides.length} watched
+                </p>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Filters & search */}

@@ -18,10 +18,12 @@ import { ToggleSwitch } from './ToggleSwitch';
 
 interface SoundSettingsSectionProps {
   isAdmin: boolean;
+  hideHeader?: boolean;
 }
 
 export const SoundSettingsSection: React.FC<SoundSettingsSectionProps> = ({
   isAdmin,
+  hideHeader = false,
 }) => {
   const [prefs, setPrefs] = useState<SoundPreferences>(() => loadSoundPrefs());
   const [notice, setNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
@@ -135,22 +137,38 @@ export const SoundSettingsSection: React.FC<SoundSettingsSectionProps> = ({
 
   return (
     <section className="space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h3 className="text-[13px] font-semibold text-zinc-300">Sounds &amp; Alerts</h3>
-          <p className="text-[12px] text-zinc-500 mt-0.5">
+      {hideHeader ? (
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[11px] text-zinc-400">
             Instant custom tones while the site is open. When closed, Web Push uses your device tone and custom vibration pattern.
           </p>
+          <button
+            type="button"
+            onClick={handleResetAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/40 text-zinc-300 text-[12px] font-medium px-2.5 py-1.5 transition cursor-pointer shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={handleResetAll}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/40 text-zinc-300 text-[12px] font-medium px-2.5 py-1.5 transition cursor-pointer shrink-0"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset
-        </button>
-      </div>
+      ) : (
+        <div className="flex items-center justify-between gap-3">
+          <div>
+            <h3 className="text-[13px] font-semibold text-zinc-300">Sounds &amp; Alerts</h3>
+            <p className="text-[12px] text-zinc-500 mt-0.5">
+              Instant custom tones while the site is open. When closed, Web Push uses your device tone and custom vibration pattern.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleResetAll}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/40 text-zinc-300 text-[12px] font-medium px-2.5 py-1.5 transition cursor-pointer shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset
+          </button>
+        </div>
+      )}
 
       <div className="rounded-xl border border-zinc-800 bg-[#11111A] divide-y divide-zinc-800/80 overflow-hidden">
         {/* Master switch + volume */}

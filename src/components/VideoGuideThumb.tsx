@@ -69,6 +69,7 @@ interface VideoGuideThumbProps {
   guide: VideoGuideEntry;
   showPlayOverlay?: boolean;
   compact?: boolean;
+  aspectClassName?: string;
   className?: string;
 }
 
@@ -76,6 +77,7 @@ export const VideoGuideThumb: React.FC<VideoGuideThumbProps> = ({
   guide,
   showPlayOverlay = true,
   compact = false,
+  aspectClassName = 'aspect-video',
   className = '',
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
@@ -84,7 +86,7 @@ export const VideoGuideThumb: React.FC<VideoGuideThumbProps> = ({
 
   return (
     <div
-      className={`relative aspect-video w-full overflow-hidden bg-[#0D0D16] ${className}`}
+      className={`relative ${aspectClassName} w-full overflow-hidden bg-[#0D0D16] ${className}`}
     >
       {hasRealThumb ? (
         <img
@@ -167,12 +169,16 @@ export const VideoGuideThumb: React.FC<VideoGuideThumbProps> = ({
         #{String(guide.order).padStart(2, '0')}
       </span>
 
-      {/* Top-right status badge when enabled without a link */}
-      {!guide.youtubeId && (
+      {/* Top-right status badge */}
+      {!guide.youtubeId ? (
         <span className="absolute top-2 right-2 rounded-md bg-amber-500/20 border border-amber-400/35 px-2 py-0.5 text-[10px] font-semibold text-amber-200 backdrop-blur-sm">
           No video yet
         </span>
-      )}
+      ) : guide.isShort ? (
+        <span className="absolute top-2 right-2 rounded-md bg-[#8B5CF6]/30 border border-[#A78BFA]/45 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-violet-100 backdrop-blur-sm">
+          9:16 Short
+        </span>
+      ) : null}
 
       {/* Duration badge */}
       {guide.durationHint && (

@@ -3,12 +3,19 @@ import { describe, it } from 'node:test';
 import {
   VIDEO_GUIDE_CATALOG,
   buildYouTubeEmbedUrl,
+  buildYouTubeSubscribeUrl,
   buildYouTubeThumbnailUrl,
+  buildYouTubeWatchUrl,
+  doesAuthorMatchOfficialChannel,
+  extractYouTubeChannelKey,
   getAllEnabledGuides,
   getEnabledGuidesForPlacement,
+  isYouTubeShortsUrl,
   mergeVideoGuideEntries,
+  normalizeYouTubeChannelUrl,
   normalizeYouTubeUrl,
   parseYouTubeVideoId,
+  sanitizeVideoGuideChannelSettings,
   sanitizeVideoGuidesStateMap,
 } from './videoGuides.ts';
 
@@ -88,5 +95,72 @@ describe('Video Guides catalog & rules', () => {
     assert.equal(clean.pair_whatsapp.enabled, true);
     assert.equal(clean.pair_whatsapp.youtubeUrl, '');
     assert.equal(clean.pair_whatsapp.title, 'Link Now');
+  });
+
+  it('detects Shorts URLs and builds watch URLs accurately', () => {
+    assert.equal(isYouTubeShortsUrl('https://youtube.com/shorts/AbCdEfGhIjK'), true);
+    assert.equal(isYouTubeShortsUrl('https://www.youtube.com/shorts/AbCdEfGhIjK?feature=share'), true);
+    assert.equal(isYouTubeShortsUrl('https://www.youtube.com/watch?v=AbCdEfGhIjK'), false);
+    assert.equal(buildYouTubeWatchUrl('AbCdEfGhIjK', true), 'https://www.youtube.com/shorts/AbCdEfGhIjK');
+    assert.equal(buildYouTubeWatchUrl('AbCdEfGhIjK', false), 'https://www.youtube.com/watch?v=AbCdEfGhIjK');
+
+    const merged = mergeVideoGuideEntries({
+      pair_whatsapp: {
+        enabled: true,
+        youtubeUrl: 'https://www.youtube.com/shorts/AbCdEfGhIjK',
+        verifiedStatus: 'verified',
+        verifiedAuthorName: 'PSYCHO Labs',
+      },
+    });
+    const pair = merged.find((g) => g.id === 'pair_whatsapp')!;
+    assert.equal(pair.isShort, true);
+    assert.equal(pair.verifiedStatus, 'verified');
+    assert.equal(pair.verifiedAuthorName, 'PSYCHO Labs');
+  });
+
+  it('normalizes official YouTube channel URLs, builds subscribe links, and matches authors', () => {
+    assert.equal(normalizeYouTubeChannelUrl('@PSYCHOLabs'), 'https://www.youtube.com/@PSYCHOLabs');
+    assert.equal(
+      normalizeYouTubeChannelUrl('https://youtube.com/@PSYCHOLabs/videos'),
+      'https://www.youtube.com/@PSYCHOLabs'
+    );
+    assert.equal(
+      normalizeYouTubeChannelUrl('https://www.youtube.com/channel/UC1234567890abcdefghij'),
+      'https://www.youtube.com/channel/UC1234567890abcdefghij'
+    );
+    assert.equal(normalizeYouTubeChannelUrl('https://evil.example/@PSYCHOLabs'), '');
+    assert.equal(extractYouTubeChannelKey('https://www.youtube.com/@PSYCHOLabs'), '@psycholabs');
+    assert.equal(
+      buildYouTubeSubscribeUrl('@PSYCHOLabs'),
+      'https://www.youtube.com/@PSYCHOLabs?sub_confirmation=1'
+    );
+
+    const settings = sanitizeVideoGuideChannelSettings({
+      channelUrl: '@PSYCHOLabs',
+      channelName: 'PSYCHO Labs',
+      strictChannelOnly: true,
+    });
+    assert.equal(settings.channelUrl, 'https://www.youtube.com/@PSYCHOLabs');
+    assert.equal(settings.strictChannelOnly, true);
+    assert.equal(
+      doesAuthorMatchOfficialChannel('https://www.youtube.com/@psycholabs', 'Other', settings),
+      true
+    );
+    assert.equal(
+      doesAuthorMatchOfficialChannel('https://www.youtube.com/channel/UC99999999999999999999', 'PSYCHO Labs', settings),
+      true
+    );
+    assert.equal(
+      doesAuthorMatchOfficialChannel('https://www.youtube.com/@randomchannel', 'Random Channel', settings),
+      false
+    );
+    assert.equal(
+      doesAuthorMatchOfficialChannel('https://www.youtube.com/@randomchannel', 'Random Channel', {
+        channelUrl: '',
+        channelName: '',
+        strictChannelOnly: false,
+      }),
+      null
+    );
   });
 });

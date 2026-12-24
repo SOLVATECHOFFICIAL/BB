@@ -279,6 +279,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     fcmConfigured: false,
   });
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [soundsOpen, setSoundsOpen] = useState(false);
   const [prefs, setPrefs] = useState<NotificationPrefsState>(DEFAULT_PREFS);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [savingPrefKey, setSavingPrefKey] = useState<string | null>(null);
@@ -710,8 +711,35 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         )}
       </section>
 
-      {/* Custom Notification Sounds */}
-      <SoundSettingsSection isAdmin={isAdmin} />
+      {/* Collapsible Custom Notification Sounds */}
+      <section className="rounded-xl border border-zinc-800 bg-[#11111A] overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setSoundsOpen((v) => !v)}
+          aria-expanded={soundsOpen}
+          className="w-full px-4 sm:px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#161622] transition cursor-pointer"
+        >
+          <div>
+            <h3 className="text-[13px] font-semibold text-zinc-100">
+              Sounds &amp; Alerts
+            </h3>
+            <p className="text-[11px] text-zinc-400">
+              Switch tones, upload custom audio, adjust volume, or preview alert sounds.
+            </p>
+          </div>
+          <ChevronDown
+            className={`w-4 h-4 text-zinc-400 shrink-0 transition-transform ${
+              soundsOpen ? 'rotate-180' : ''
+            }`}
+            aria-hidden="true"
+          />
+        </button>
+        {soundsOpen && (
+          <div className="border-t border-zinc-800 p-4 sm:p-5 bg-[#0D0D15]">
+            <SoundSettingsSection isAdmin={isAdmin} hideHeader />
+          </div>
+        )}
+      </section>
 
       {/* Filter Bar */}
       <div className="flex items-center gap-2 border-b border-zinc-800 pb-2">
