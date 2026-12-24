@@ -316,4 +316,21 @@ test('auto-send strictly enforces 24h cooldown across changing timestamps and se
   await updateCompanyGroupRule('reconnect_failed', { autoSend: false });
 });
 
+test('classifyRecoveryCandidate treats expired users as active_not_connected during Global Free Access', () => {
+  const res = classifyRecoveryCandidate({
+    uid: 'free-unpaired-1',
+    role: 'user',
+    accountStatus: 'active',
+    emailVerified: true,
+    subscriptionStatus: 'expired',
+    expiresAt: '2026-12-20T00:00:00.000Z',
+    hasSavedSession: false,
+    freeAccessActive: true,
+    freeAccessTitle: 'Christmas Eve Free Access',
+    nowMs: Date.parse('2026-12-24T12:00:00.000Z'),
+  });
+  assert.equal(res?.groupId, 'active_not_connected');
+  assert.match(res?.reasonDetail || '', /Christmas Eve Free Access/);
+});
+
 

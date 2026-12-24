@@ -392,3 +392,42 @@ test('ConnectingQueueService runs at most 1 quiet delayed safety retry and cance
   }
 });
 
+test('classifyUserForConnectingQueue treats expired/no-license users as waiting during Global Free Access', () => {
+  const now = Date.parse('2026-12-24T12:00:00.000Z');
+  const expiredWithBackup = {
+    uid: 'exp-1',
+    accountStatus: 'active',
+    subscriptionStatus: 'expired',
+    expiresAt: '2026-12-20T00:00:00.000Z',
+    hasSavedSession: true,
+    sessionRevoked: false,
+    isAlreadyConnected: false,
+  };
+  assert.equal(classifyUserForConnectingQueue(expiredWithBackup, now), 'eliminated_no_license');
+  assert.equal(
+    classifyUserForConnectingQueue({ ...expiredWithBackup, freeAccessActive: true }, now),
+    'waiting'
+  );
+  assert.equal(
+    classifyUserForConnectingQueue(
+      { ...expiredWithBackup, subscriptionStatus: 'none', expiresAt: null, freeAccessActive: true },
+      now
+    ),
+    'waiting'
+  );
+  assert.equal(
+    classifyUserForConnectingQueue(
+      { ...expiredWithBackup, accountStatus: 'suspended', freeAccessActive: true },
+      now
+    ),
+    'eliminated_suspended'
+  );
+  assert.equal(
+    classifyUserForConnectingQueue(
+      { ...expiredWithBackup, isAlreadyConnected: true, freeAccessActive: true },
+      now
+    ),
+    'connected'
+  );
+});
+

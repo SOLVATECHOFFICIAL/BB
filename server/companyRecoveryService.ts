@@ -23,6 +23,7 @@ import {
   mongoGetBotConfigDocStrict,
   mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
+import { getFreeAccessStateSync } from './freeAccessService.ts';
 
 /**
  * Company Recovery Hub persistent store.
@@ -517,6 +518,7 @@ function classifyCustomerWithWorker(
       queueState = 'active';
     }
   }
+  const freeAccess = getFreeAccessStateSync();
   return classifyRecoveryCandidate({
     uid: customer.uid,
     role: customer.role,
@@ -538,6 +540,8 @@ function classifyCustomerWithWorker(
     lastConnectedAt: worker?.lastRecoveryAt ?? worker?.lastMessageProcessedAt ?? null,
     queueState,
     queueReason,
+    freeAccessActive: freeAccess.active,
+    freeAccessTitle: freeAccess.active ? freeAccess.currentEvent?.title ?? 'Free Access' : null,
     nowMs,
   });
 }
@@ -780,6 +784,7 @@ export async function getCompanyHubSnapshot(params: {
     };
   });
 
+  const freeAccess = getFreeAccessStateSync();
   return {
     serverTime: new Date(nowMs).toISOString(),
     adminBotConnected: params.adminBotConnected,
@@ -794,6 +799,8 @@ export async function getCompanyHubSnapshot(params: {
     },
     groups,
     pendingQueue: [...state.pendingQueue].reverse(),
+    freeAccessActive: freeAccess.active,
+    freeAccessTitle: freeAccess.active ? freeAccess.currentEvent?.title ?? 'Free Access' : null,
   };
 }
 
@@ -1054,10 +1061,23 @@ export async function dispatchCompanyRecoveryMessages(params: {
       continue;
     }
 
+    const freeAccessNow = getFreeAccessStateSync();
     const isFollowUp =
       track && track.incidentKey === result.incidentKey && !track.resolvedAt && track.reminderCount > 0;
+    const freeAccessDefault =
+      freeAccessNow.active && result.groupId === 'active_not_connected'
+        ? `Hi {name}, you currently have an active free license (${freeAccessNow.currentEvent?.title || 'Free Access'}), but your WhatsApp bot is not paired yet. Link your number below so your bot starts working for you right away!`
+        : null;
+    const groupMeta = RECOVERY_GROUPS.find((m) => m.id === result.groupId);
+    const usingStockDefault =
+      !isFollowUp && groupMeta && rule.message.trim() === groupMeta.defaultMessage.trim();
     const chosenTemplate =
-      params.customMessage?.trim() || (isFollowUp ? rule.followUpMessage : rule.message);
+      params.customMessage?.trim() ||
+      (freeAccessDefault && usingStockDefault
+        ? freeAccessDefault
+        : isFollowUp
+          ? rule.followUpMessage
+          : rule.message);
     const chosenLinkKey = sanitizeTemplateLinkKey(params.linkKeyOverride ?? rule.linkKey);
     const finalText = renderRecoveryMessage({
       template: chosenTemplate,
@@ -1066,7 +1086,9 @@ export async function dispatchCompanyRecoveryMessages(params: {
       name: customer.fullName,
       email: customer.email,
       phone: phoneDigits,
-      planName: customer.planName,
+      planName: freeAccessNow.active
+        ? `${freeAccessNow.currentEvent?.title || 'Free Access'} (Free)`
+        : customer.planName,
       incidentStartedAt: result.incidentStartedAt,
       nowMs,
     });

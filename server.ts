@@ -1508,6 +1508,7 @@ async function bootstrap() {
       });
 
       invalidatePaidAccessCache();
+      autoReconnectCache.clear();
       broadcastWsJson(allWsClients, { type: 'free_access_update', payload: status });
 
       let inAppNotificationSent = false;
@@ -1574,26 +1575,25 @@ async function bootstrap() {
         }
       }
 
-      // Queue reconnect for unrevoked expired/no-license users with saved sessions (non-blocking)
+      // Immediately start the Connecting Queue so EVERY disconnected non-suspended user
+      // with a saved session (including previously expired / no-license users) is packed
+      // and reconnected through the exact normal 75s / 120s passes while already-connected
+      // users stay untouched!
       let queuedReconnects = 0;
       try {
         const overview = await getAdminPaymentOrdersAndSuspensions({ forceRefresh: false });
         for (const u of overview.customers) {
           if (u.accountStatus === 'suspended') continue;
-          const statusNow = u.subscriptionStatus || 'none';
-          if (statusNow === 'active' || statusNow === 'trial_active') continue;
           if (!u.hasSavedSession || u.sessionRevoked) continue;
+          const workerNow = sessionManager.getExistingWorker(u.uid)?.getSnapshot();
+          if (workerNow?.socketLive || workerNow?.status === 'connected') continue;
           queuedReconnects += 1;
-          triggerSingleUserLiveReconnect(u.uid, {
-            subscriptionStatus: 'active',
-            isLifetime: false,
-            expiresAt: null,
-            trialExpiresAt: null,
-            accountStatus: u.accountStatus,
-          });
         }
       } catch {
-        // Non-fatal background enqueue
+        // Non-fatal count preview
+      }
+      if (connectingQueueRef) {
+        connectingQueueRef.start({ force: true });
       }
 
       res.json({
@@ -1604,6 +1604,7 @@ async function bootstrap() {
         whatsappJobId,
         whatsappError,
         queuedReconnects,
+        queueStarted: Boolean(connectingQueueRef),
       });
     } catch (err) {
       sendKnownError(res, err, 'Failed to activate Global Free Access.', 'FREE_ACCESS_ERROR');
@@ -1615,9 +1616,11 @@ async function bootstrap() {
       const nowMs = Date.now();
       const { state, status, closedWindow } = await deactivateFreeAccess(nowMs);
       invalidatePaidAccessCache();
+      autoReconnectCache.clear();
       broadcastWsJson(allWsClients, { type: 'free_access_update', payload: status });
 
-      // Disconnect any loaded non-admin, non-lifetime worker whose pause-adjusted license is not active
+      // Immediately drop any non-admin, non-lifetime user whose pause-adjusted license is not active
+      // (both disconnecting their live bot socket non-destructively AND marking them No License in the queue).
       let disconnectedCount = 0;
       void (async () => {
         try {
@@ -1626,6 +1629,7 @@ async function bootstrap() {
             if (u.role === 'admin') continue;
             if (u.accountStatus === 'suspended') {
               await sessionManager.disconnectCustomerNonDestructive(u.uid).catch(() => undefined);
+              connectingQueueRef?.markUserSuspended(u.uid, 'Account suspended.');
               disconnectedCount += 1;
               continue;
             }
@@ -1645,9 +1649,15 @@ async function bootstrap() {
               pauseInfo.effectiveExpiresAtMs > nowMs;
             if (!hasRemaining) {
               await sessionManager.disconnectCustomerNonDestructive(u.uid).catch(() => undefined);
+              connectingQueueRef?.markUserNoLicense(
+                u.uid,
+                'Free access event ended. Renew or redeem a licence to reconnect.'
+              );
               disconnectedCount += 1;
             }
           }
+          await sessionManager.enforceExpiredLicensesOnLoadedWorkers().catch(() => undefined);
+          await runCachedSubscriptionExpirySweep(sessionHooks).catch(() => undefined);
         } catch {
           // Sweep will also reconcile within seconds
         }
@@ -2706,7 +2716,15 @@ async function bootstrap() {
     try {
       res.setHeader('Cache-Control', 'no-store');
       const snapshot = await connectingQueue.getSnapshot();
-      res.json({ ...snapshot, running: connectingQueue.isRunning() });
+      const freeStateNow = await getFreeAccessState();
+      res.json({
+        ...snapshot,
+        running: connectingQueue.isRunning(),
+        freeAccessActive: freeStateNow.active,
+        freeAccessTitle: freeStateNow.active
+          ? freeStateNow.currentEvent?.title ?? 'Free Access'
+          : null,
+      });
     } catch (err) {
       sendKnownError(res, err, 'Failed to load connecting queue status.', 'CONNECTING_STATUS_ERROR');
     }
@@ -4611,6 +4629,7 @@ async function bootstrap() {
       const metaByUid = new Map(metaList.map((m) => [m.uid, m]));
       const storageUidSet = new Set(storageScan.uids || []);
 
+      const freeAccessActive = (await getFreeAccessState()).active;
       return customers.map((c) => {
         const w = workerByUid.get(c.uid);
         const meta = metaByUid.get(c.uid);
@@ -4654,6 +4673,7 @@ async function bootstrap() {
           sessionRevoked: Boolean(c.sessionRevoked || metaRevoked),
           isAlreadyConnected: Boolean(w?.socketLive || w?.status === 'connected'),
           providerMismatch,
+          freeAccessActive,
           lastActiveAtMs,
         };
       });

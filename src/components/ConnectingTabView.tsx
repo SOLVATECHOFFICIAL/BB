@@ -20,6 +20,8 @@ import type {
 
 interface ConnectingApiResponse extends ConnectingQueueSnapshot {
   running?: boolean;
+  freeAccessActive?: boolean;
+  freeAccessTitle?: string | null;
 }
 
 interface ConnectingTabViewProps {
@@ -378,6 +380,15 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
             </button>
           </div>
         </div>
+
+        {data?.freeAccessActive && (
+          <div className="rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-3.5 py-2.5 text-[12px] text-emerald-100">
+            <strong className="font-semibold text-emerald-300">
+              Free Access Active ({data.freeAccessTitle || 'Live'}):
+            </strong>{' '}
+            All non-suspended users are treated as license active and queued to reconnect automatically — turning Free Access OFF will drop unlicensed users right away.
+          </div>
+        )}
 
         {/* Progress bar */}
         <div className="space-y-2">

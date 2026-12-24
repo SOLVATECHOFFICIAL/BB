@@ -90,7 +90,10 @@ const TONE_BADGE_MAP: Record<string, string> = {
   zinc: 'bg-zinc-800 text-zinc-300 border-zinc-700',
 };
 
-function classifyRowAccess(u: CompanyUserRow) {
+function classifyRowAccess(u: CompanyUserRow, freeAccessActive = false) {
+  if (freeAccessActive && u.accountStatus !== 'suspended') {
+    return { isActive: true, isExpired: false };
+  }
   const nowMs = Date.now();
   const expMs = u.expiresAt ? Date.parse(u.expiresAt) : NaN;
   const isExpiredByClock =
@@ -278,6 +281,12 @@ export function CompanyHubView({
     void fetchHub(false);
     void fetchUsers(false);
     void fetchTemplates();
+    const onFreeAccessChange = () => {
+      void fetchHub(true);
+      void fetchUsers(true);
+    };
+    window.addEventListener('phantom:free-access-update', onFreeAccessChange);
+    return () => window.removeEventListener('phantom:free-access-update', onFreeAccessChange);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -539,9 +548,10 @@ export function CompanyHubView({
 
   const filteredBroadcastUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
+    const freeActive = Boolean(hub?.freeAccessActive);
     return users.filter((u) => {
       if (u.role === 'admin' || u.role === 'super_admin') return false;
-      const { isActive, isExpired } = classifyRowAccess(u);
+      const { isActive, isExpired } = classifyRowAccess(u, freeActive);
       if (broadcastSegment === 'active_not_connected' && !(isActive && u.botStatus !== 'connected')) {
         return false;
       }
@@ -558,7 +568,7 @@ export function CompanyHubView({
         u.phoneNumberNormalized.toLowerCase().includes(q)
       );
     });
-  }, [users, broadcastSegment, userSearch]);
+  }, [users, broadcastSegment, userSearch, hub?.freeAccessActive]);
 
   const effectiveBroadcastTargets = useMemo(() => {
     const base =
@@ -855,6 +865,34 @@ export function CompanyHubView({
           </button>
         </div>
       </div>
+
+      {/* Live Global Free Access banner */}
+      {hub?.freeAccessActive && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 rounded-xl border border-emerald-400/40 bg-emerald-500/10 text-xs text-emerald-100">
+          <span>
+            <strong className="font-semibold text-emerald-300">
+              Free Access Active ({hub.freeAccessTitle || 'Live'}):
+            </strong>{' '}
+            Every non-suspended user is currently treated as <strong>license active</strong> — unpaired users appear under Active · Not Connected so you can message them anytime.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const title = hub.freeAccessTitle || 'Free Access';
+              setSubTab('broadcast');
+              setBroadcastSegment('active_not_connected');
+              setSelectedUserUids(new Set());
+              setBroadcastLinkKey('pair');
+              setBroadcastMessage(
+                `Hi {name}, you currently have an active free license (${title}), but your WhatsApp bot is not paired yet. Link your number below so your bot starts working for you right away!`
+              );
+            }}
+            className="shrink-0 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-medium transition-colors"
+          >
+            Draft Unpaired Message
+          </button>
+        </div>
+      )}
 
       {/* Inline Toast */}
       {banner && (
@@ -1481,8 +1519,11 @@ export function CompanyHubView({
                           {u.fullName || u.email}
                         </p>
                         <p className="text-[11px] text-zinc-400 truncate">
-                          {u.phoneNumberNormalized || 'No phone'} · {u.subscriptionStatus} · Bot:{' '}
-                          {u.botStatus}
+                          {u.phoneNumberNormalized || 'No phone'} ·{' '}
+                          {hub?.freeAccessActive && u.accountStatus !== 'suspended'
+                            ? `active (${hub.freeAccessTitle || 'Free Access'})`
+                            : u.subscriptionStatus}{' '}
+                          · Bot: {u.botStatus}
                         </p>
                       </div>
                     </label>
@@ -1514,6 +1555,22 @@ export function CompanyHubView({
             </div>
 
             <div className="grid grid-cols-1 gap-2.5">
+              {hub?.freeAccessActive && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const title = hub.freeAccessTitle || 'Free Access';
+                    setBroadcastSegment('active_not_connected');
+                    setBroadcastLinkKey('pair');
+                    setBroadcastMessage(
+                      `Hi {name}, you currently have an active free license (${title}), but your WhatsApp bot is not paired yet. Link your number below so your bot starts working for you right away!`
+                    );
+                  }}
+                  className="w-full text-left rounded-xl bg-emerald-500/10 hover:bg-emerald-500/18 border border-emerald-400/35 px-3 py-2 text-[11.5px] font-medium text-emerald-200 transition-colors"
+                >
+                  Use Free Access ({hub.freeAccessTitle || 'Live'}) unpaired reminder
+                </button>
+              )}
               <label className="space-y-1">
                 <span className="text-[11px] text-zinc-400">Quick Pick Template</span>
                 <select

@@ -107,6 +107,8 @@ export interface ConnectingCandidateInput {
   isAlreadyConnected?: boolean;
   /** Non-empty description when backup lives on a different storage provider. */
   providerMismatch?: string | null;
+  /** True while Admin Global Free Access is switched ON (treats every non-suspended user as active). */
+  freeAccessActive?: boolean;
   /** Optional hint to reconnect active users / group owners ahead of idle accounts. */
   lastActiveAtMs?: number | null;
 }
@@ -135,6 +137,7 @@ export function isCandidateLicenseActive(
   c: ConnectingCandidateInput,
   nowMs = Date.now()
 ): boolean {
+  if (c.freeAccessActive) return true;
   if (c.role === 'admin' || c.role === 'super_admin') return true;
   if (c.isLifetime) return true;
   const status = String(c.subscriptionStatus || '').toLowerCase();

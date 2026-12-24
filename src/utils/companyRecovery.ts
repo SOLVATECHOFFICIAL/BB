@@ -194,6 +194,9 @@ export interface RecoveryClassificationInput {
   /** Optional Connecting Queue state so solved/connecting users never appear as Company problems. */
   queueState?: 'active' | 'connected' | 'needs_attention' | 'logged_out' | null;
   queueReason?: string | null;
+  /** True while Admin Global Free Access is switched ON. */
+  freeAccessActive?: boolean;
+  freeAccessTitle?: string | null;
   nowMs?: number;
 }
 
@@ -228,10 +231,14 @@ export function classifyRecoveryCandidate(
   const paidExpiryMs = parseMs(input.expiresAt);
   const trialExpiryMs = parseMs(input.trialExpiresAt);
 
-  // Priority 1: Paid license expired (either explicit status or real clock elapsed)
+  const freeAccessActive = Boolean(input.freeAccessActive);
+  const freeAccessTitle = (input.freeAccessTitle || 'Free Access').trim();
+
+  // Priority 1: Paid license expired (skipped while Global Free Access is ON)
   const isPaidExpired =
-    subStatus === 'expired' ||
-    (subStatus === 'active' && !input.isLifetime && Number.isFinite(paidExpiryMs) && paidExpiryMs <= nowMs);
+    !freeAccessActive &&
+    (subStatus === 'expired' ||
+      (subStatus === 'active' && !input.isLifetime && Number.isFinite(paidExpiryMs) && paidExpiryMs <= nowMs));
   if (isPaidExpired) {
     const hasTs = Number.isFinite(paidExpiryMs);
     const startedIso = hasTs ? new Date(paidExpiryMs).toISOString() : (input.createdAt || new Date(nowMs).toISOString());
@@ -244,10 +251,11 @@ export function classifyRecoveryCandidate(
     };
   }
 
-  // Priority 2: Trial expired (either explicit status or real clock elapsed)
+  // Priority 2: Trial expired (skipped while Global Free Access is ON)
   const isTrialExpired =
-    subStatus === 'trial_expired' ||
-    (subStatus === 'trial_active' && Number.isFinite(trialExpiryMs) && trialExpiryMs <= nowMs);
+    !freeAccessActive &&
+    (subStatus === 'trial_expired' ||
+      (subStatus === 'trial_active' && Number.isFinite(trialExpiryMs) && trialExpiryMs <= nowMs));
   if (isTrialExpired) {
     const hasTs = Number.isFinite(trialExpiryMs);
     const startedIso = hasTs ? new Date(trialExpiryMs).toISOString() : (input.createdAt || new Date(nowMs).toISOString());
@@ -260,8 +268,8 @@ export function classifyRecoveryCandidate(
     };
   }
 
-  // Priority 3: Payment pending
-  if (subStatus === 'pending_payment') {
+  // Priority 3: Payment pending (skipped while Global Free Access is ON)
+  if (!freeAccessActive && subStatus === 'pending_payment') {
     const startedIso = input.createdAt || new Date(nowMs).toISOString();
     return {
       groupId: 'payment_pending',
@@ -283,7 +291,10 @@ export function classifyRecoveryCandidate(
   }
 
   const isActiveAccess =
-    subStatus === 'active' || subStatus === 'trial_active' || Boolean(input.isLifetime);
+    freeAccessActive ||
+    subStatus === 'active' ||
+    subStatus === 'trial_active' ||
+    Boolean(input.isLifetime);
   const isConnected = Boolean(
     input.socketLive || input.workerStatus === 'connected' || input.queueState === 'connected'
   );
@@ -338,9 +349,13 @@ export function classifyRecoveryCandidate(
     const startedIso = input.createdAt || new Date(nowMs).toISOString();
     return {
       groupId: 'active_not_connected',
-      incidentKey: 'active_not_connected:active',
+      incidentKey: freeAccessActive
+        ? `active_not_connected:free:${freeAccessTitle.toLowerCase().replace(/\s+/g, '_')}`
+        : 'active_not_connected:active',
       incidentStartedAt: startedIso,
-      reasonDetail: 'Active license — WhatsApp not linked yet',
+      reasonDetail: freeAccessActive
+        ? `Active license (${freeAccessTitle}) — WhatsApp not paired yet`
+        : 'Active license — WhatsApp not linked yet',
     };
   }
 
@@ -498,4 +513,6 @@ export interface CompanyHubSnapshot {
   };
   groups: CompanyGroupSummary[];
   pendingQueue: PendingQueueItem[];
+  freeAccessActive?: boolean;
+  freeAccessTitle?: string | null;
 }

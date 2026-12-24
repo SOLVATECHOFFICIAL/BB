@@ -449,7 +449,7 @@ export function AdminPanelView({
       );
       setNotice({
         tone: 'ok',
-        text: 'Global Free Access turned OFF. Paused plans resumed from the exact second they stopped, and the AI wizard context was cleared.',
+        text: 'Global Free Access turned OFF. Users without an active plan are being dropped from live bots & the queue, paused plans resumed to the exact second, and the AI wizard context was cleared.',
       });
     } catch {
       setNotice({ tone: 'error', text: 'Network error while turning off Global Free Access.' });
@@ -804,11 +804,15 @@ export function AdminPanelView({
   const isUserUnverified = (u: AdminUserRow): boolean =>
     u.emailVerified === false || (u.emailVerified === undefined && u.accountStatus === 'pending_verification');
 
-  const isUserExpired = (u: AdminUserRow): boolean =>
-    u.subscriptionStatus === 'expired' || u.subscriptionStatus === 'trial_expired';
+  const isUserExpired = (u: AdminUserRow): boolean => {
+    if (freeAccess?.active && u.accountStatus !== 'suspended') return false;
+    return u.subscriptionStatus === 'expired' || u.subscriptionStatus === 'trial_expired';
+  };
 
-  const isUserActiveSub = (u: AdminUserRow): boolean =>
-    u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active';
+  const isUserActiveSub = (u: AdminUserRow): boolean => {
+    if (freeAccess?.active && u.accountStatus !== 'suspended') return true;
+    return u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active';
+  };
 
   const isUserActiveNotConnected = (u: AdminUserRow): boolean =>
     isUserActiveSub(u) && u.botStatus !== 'connected';
@@ -837,7 +841,7 @@ export function AdminPanelView({
       expired,
       suspended,
     };
-  }, [users]);
+  }, [users, freeAccess?.active]);
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -856,7 +860,7 @@ export function AdminPanelView({
         u.uid.toLowerCase().includes(q)
       );
     });
-  }, [users, userSearch, userFilter]);
+  }, [users, userSearch, userFilter, freeAccess?.active]);
 
   const selectableUsersMap = useMemo(() => {
     const map = new Map<string, AdminUserRow>();
@@ -1761,8 +1765,11 @@ export function AdminPanelView({
           const extras: string[] = [];
           if (payload.inAppNotificationSent) extras.push('app notification sent');
           if (payload.whatsappJobId) extras.push('WhatsApp broadcast started');
-          if (payload.queuedReconnects > 0)
-            extras.push(`${payload.queuedReconnects} saved bot(s) queued to reconnect`);
+          extras.push(
+            payload.queuedReconnects > 0
+              ? `queue started (${payload.queuedReconnects} saved bot(s) packing & reconnecting)`
+              : 'reconnect queue started'
+          );
           if (payload.whatsappError) extras.push(payload.whatsappError);
           if (payload.inAppNotificationError) extras.push(payload.inAppNotificationError);
           setNotice({
@@ -2414,10 +2421,17 @@ export function AdminPanelView({
                 const isProtectedAdmin = u.role === 'admin' || (Boolean(currentUid) && u.uid === currentUid);
                 const isSuspended = !isProtectedAdmin && u.accountStatus === 'suspended';
                 const busy = busyUserUid === u.uid;
+                const freeLabel = freeAccess?.active ? freeAccess.title || 'Free Access' : null;
                 const licenceSummary = isProtectedAdmin
                   ? '∞ Admin Unlimited'
+                  : isSuspended
+                  ? 'Paused (Suspended)'
                   : u.isLifetime && u.subscriptionStatus === 'active'
                   ? '∞ Lifetime'
+                  : freeLabel
+                  ? u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active'
+                    ? `Free Access (${freeLabel}) · Plan paused`
+                    : `Free Access (${freeLabel}) · Active now`
                   : u.subscriptionStatus === 'active'
                   ? `${u.planName || 'Active'} · exp ${formatDateTime(u.expiresAt)}`
                   : u.subscriptionStatus === 'trial_active'
