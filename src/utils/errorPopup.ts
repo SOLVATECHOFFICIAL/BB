@@ -61,6 +61,9 @@ export function showErrorPopup(message: unknown, title?: string): ErrorPopupPayl
     title: normalized.title,
     message: normalized.message,
   };
+  if (typeof window !== 'undefined') {
+    void import('./soundEngine').then((m) => m.playSound('error')).catch(() => undefined);
+  }
   emit();
   return currentPopup;
 }

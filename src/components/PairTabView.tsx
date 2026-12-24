@@ -23,6 +23,7 @@ import {
 } from '../types/whatsapp';
 import { formatFailureCategoryLabel } from '../utils/connectionRecovery';
 import { showErrorPopup } from '../utils/errorPopup';
+import { playSound } from '../utils/soundEngine';
 import { CommunityGroupBanner } from './CommunityGroupBanner';
 import { PageRefChip } from './PageRefChip';
 
@@ -128,6 +129,7 @@ export function PairTabView({
   const handlePairingSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (controlsDisabled || !serverOnline) return;
+    playSound('connecting');
     // Universal Chrome companion profile works on WhatsApp Business, regular WhatsApp, Android, and iPhone.
     // Browsers.android('Chrome') sends PlatformType.ANDROID_PHONE which WhatsApp Business rejects with
     // "Use the same app on both devices".
@@ -142,6 +144,7 @@ export function PairTabView({
     if (!state.pairingCode) return;
     try {
       await navigator.clipboard.writeText(state.pairingCode);
+      playSound('connecting');
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 1500);
     } catch {

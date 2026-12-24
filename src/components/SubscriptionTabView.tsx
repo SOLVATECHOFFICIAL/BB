@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { showErrorPopup } from '../utils/errorPopup';
+import { playSound } from '../utils/soundEngine';
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import { SeasonalBanner } from './SeasonalOverlay';
 import { PageRefChip } from './PageRefChip';
@@ -536,10 +537,12 @@ export function SubscriptionTabView({
       );
       const data = await res.json();
       if (!res.ok) {
+        playSound('error');
         setOrderError(data.error || 'Could not submit transfer details.');
         return;
       }
 
+      playSound('success');
       setSubmittedOrder(data.order as PaymentOrder);
       setActiveOrder(null);
       setSenderAccountName('');
@@ -547,6 +550,7 @@ export function SubscriptionTabView({
       setTransactionReference('');
       await loadData(true);
     } catch {
+      playSound('error');
       setOrderError('Network error while submitting your transfer details.');
     } finally {
       setSubmittingOrder(false);
@@ -590,12 +594,14 @@ export function SubscriptionTabView({
       });
       const data = await res.json();
       if (!res.ok) {
+        playSound('error');
         setLicenseMessage({
           tone: 'error',
           text: data.error || 'Licence code could not be redeemed.',
         });
         return;
       }
+      playSound('success');
       setLicenseInput('');
       setLicenseMessage({
         tone: 'ok',
@@ -611,6 +617,7 @@ export function SubscriptionTabView({
       });
       await loadData(true);
     } catch {
+      playSound('error');
       setLicenseMessage({
         tone: 'error',
         text: 'Network error while redeeming licence code.',

@@ -84,6 +84,12 @@ import {
 } from './utils/licenseConfig';
 import { showErrorPopup } from './utils/errorPopup';
 import {
+  installSoundAutoUnlock,
+  isValidSoundEventId,
+  playSound,
+  resolveSoundForNotificationType,
+} from './utils/soundEngine';
+import {
   clearBrowserSessionVault,
   loadBrowserSessionVault,
   saveBrowserSessionVault,
@@ -734,6 +740,9 @@ export default function App() {
           seen.add(item.id);
           changed = true;
           if (!isFirstHydration && !item.read) {
+            playSound(resolveSoundForNotificationType(item.type, item.severity), {
+              dedupeKey: `notif:${item.id}`,
+            });
             void showDeviceNotification(item.title, item.message, {
               tag: `phantom-${item.id}`,
               url: '/',
@@ -993,6 +1002,10 @@ export default function App() {
         payload.notification?.body || payload.data?.body || payload.data?.message;
       const url = payload.data?.url || '/n';
       if (title && body) {
+        playSound(
+          resolveSoundForNotificationType(payload.data?.type, payload.data?.severity),
+          { dedupeKey: `fcm:${payload.data?.type || 'push'}:${title}` }
+        );
         void showDeviceNotification(title, body, {
           tag: payload.data?.type || 'phantom-push',
           url,
@@ -1010,6 +1023,48 @@ export default function App() {
       unsubscribe?.();
     };
   }, [isVerifiedSession, user?.uid, apiFetch, fetchNotifications]);
+
+  // Global sound auto-unlock, Web Push deep-link sound playback, & Service Worker open-tab sound relay
+  const prevWaStatusRef = useRef<string | null>(null);
+  const prevWaRemovedRef = useRef<boolean>(false);
+  const prevFreeAccessActiveRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    installSoundAutoUnlock();
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const pendingSound = params.get('phantom_sound');
+      if (pendingSound && isValidSoundEventId(pendingSound)) {
+        params.delete('phantom_sound');
+        const nextQuery = params.toString();
+        const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', nextUrl);
+        playSound(pendingSound, { dedupeKey: `deeplink:${pendingSound}` });
+        const playOnceOnGesture = () => {
+          playSound(pendingSound, { dedupeKey: `deeplink-gesture:${pendingSound}` });
+          window.removeEventListener('pointerdown', playOnceOnGesture);
+          window.removeEventListener('touchstart', playOnceOnGesture);
+        };
+        window.addEventListener('pointerdown', playOnceOnGesture, { once: true, passive: true });
+        window.addEventListener('touchstart', playOnceOnGesture, { once: true, passive: true });
+      }
+    } catch {
+      // Ignore URL parsing issues
+    }
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    if (!sw) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const msg = event.data as { type?: string; eventId?: string; notifType?: string } | null;
+      if (!msg || msg.type !== 'PHANTOM_PUSH_SOUND') return;
+      const targetId = isValidSoundEventId(msg.eventId)
+        ? msg.eventId
+        : resolveSoundForNotificationType(msg.notifType);
+      playSound(targetId, { dedupeKey: `sw:${msg.notifType || targetId}` });
+    };
+    sw.addEventListener('message', onSwMessage);
+    return () => {
+      sw.removeEventListener('message', onSwMessage);
+    };
+  }, []);
 
   // Tick a 1-second server-authoritative clock for trial and active licences (never pauses on disconnect)
   const trialSyncedExpiryRef = useRef<number | null>(null);
@@ -1584,6 +1639,7 @@ export default function App() {
           }
           if (parsed.type === 'account_suspended') {
             licenseBlocked = true;
+            playSound('license_expired', { dedupeKey: 'ws:suspended' });
             setAccountSuspended(true);
             setSuspensionReason(parsed.error || 'Account suspended by administrator.');
             void fetchSubscriptionSummary();
@@ -1594,12 +1650,19 @@ export default function App() {
             if (parsed.reason) {
               setLicenseNotice(String(parsed.reason));
             }
+            const reasonText = String(parsed.reason || '').toLowerCase();
+            if (/expir|revok|remov|suspend|no licence|no license/.test(reasonText)) {
+              playSound('license_expired', { dedupeKey: 'ws:license_expired' });
+            } else {
+              playSound('success', { dedupeKey: 'ws:license_updated' });
+            }
             void fetchSubscriptionSummary();
             void fetchNotifications();
             return;
           }
           if (parsed.type === 'license_required') {
             licenseBlocked = true;
+            playSound('license_expired', { dedupeKey: 'ws:license_required' });
             setLicenseNotice(
               parsed.error ||
                 'A valid PHANTOM licence or active free trial is required to continue.'
@@ -1639,6 +1702,18 @@ export default function App() {
             return;
           }
           if (parsed.type === 'free_access_update' && parsed.payload) {
+            const nextFreeActive = Boolean(
+              (parsed.payload as { active?: boolean }).active
+            );
+            if (
+              prevFreeAccessActiveRef.current !== null &&
+              prevFreeAccessActiveRef.current !== nextFreeActive
+            ) {
+              playSound(nextFreeActive ? 'success' : 'notification', {
+                dedupeKey: `ws:free:${nextFreeActive}`,
+              });
+            }
+            prevFreeAccessActiveRef.current = nextFreeActive;
             window.dispatchEvent(
               new CustomEvent('phantom:free-access-update', { detail: parsed.payload })
             );
@@ -1659,6 +1734,25 @@ export default function App() {
           }
           if (parsed.type === 'state' && parsed.payload) {
             const incoming = parsed.payload;
+            const nextStatus = incoming.status;
+            const nextRemoved = Boolean(incoming.removedFromPhone);
+            if (prevWaStatusRef.current !== null) {
+              if (nextStatus === 'connected' && prevWaStatusRef.current !== 'connected') {
+                playSound('connected', { dedupeKey: 'wa:connected' });
+              } else if (
+                (nextStatus === 'disconnected' && prevWaStatusRef.current === 'connected') ||
+                (nextRemoved && !prevWaRemovedRef.current)
+              ) {
+                playSound('disconnected', { dedupeKey: 'wa:disconnected' });
+              } else if (
+                nextStatus === 'connecting' &&
+                prevWaStatusRef.current === 'disconnected'
+              ) {
+                playSound('connecting', { dedupeKey: 'wa:connecting' });
+              }
+            }
+            prevWaStatusRef.current = nextStatus;
+            prevWaRemovedRef.current = nextRemoved;
             setWhatsappState({
               ...incoming,
               groupSecurityConfig: incoming.groupSecurityConfig

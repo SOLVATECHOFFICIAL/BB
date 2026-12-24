@@ -24,6 +24,7 @@ import type { CustomerSubscription } from '../utils/subscription';
 import { PageRefChip } from './PageRefChip';
 import { ConnectingTabView } from './ConnectingTabView';
 import { SwapToMongoCard } from './SwapToMongoCard';
+import { SoundSettingsSection } from './SoundSettingsSection';
 
 interface SettingsHubViewProps {
   userName?: string | null;
@@ -402,6 +403,9 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
           <p className="text-[12px] text-[#C4B5FD] px-1">{installNotice}</p>
         )}
       </section>
+
+      {/* Sounds & Alerts */}
+      <SoundSettingsSection isAdmin={isAdmin} />
 
       {/* Sign Out */}
       <section className="pt-2 border-t border-zinc-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
