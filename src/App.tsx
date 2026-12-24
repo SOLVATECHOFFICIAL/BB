@@ -2812,6 +2812,39 @@ export default function App() {
     []
   );
 
+  const handleTestGroupGreeting = useCallback(
+    async (
+      jid: string,
+      action: 'join' | 'leave'
+    ): Promise<{ ok: boolean; error?: string }> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/greetings/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jid, action }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const msg = data.error || 'Failed to send test greeting.';
+          setWhatsappActionError(msg);
+          return { ok: false, error: msg };
+        }
+        setServerOnline(true);
+        if (data.state) {
+          setWhatsappState(data.state as WhatsAppStateSnapshot);
+        }
+        return { ok: true };
+      } catch {
+        setServerOnline(false);
+        const msg = 'Network error while sending test greeting.';
+        setWhatsappActionError(msg);
+        return { ok: false, error: msg };
+      }
+    },
+    []
+  );
+
   const handleUpdateOfflineBackupEnabled = useCallback(async (enabled: boolean) => {
     setWhatsappActionError(null);
     try {
@@ -3696,7 +3729,9 @@ export default function App() {
               onBulkUpdateAntiDeleteGroups={handleBulkUpdateAntiDeleteGroups}
               onUpdateAntiEditGroup={handleUpdateAntiEditGroup}
               onBulkUpdateAntiEditGroups={handleBulkUpdateAntiEditGroups}
+              greetingLogs={whatsappState.greetingLogs}
               onUpdateGroupGreeting={handleUpdateGroupGreeting}
+              onTestGroupGreeting={handleTestGroupGreeting}
               onUpdateGroupSecurity={handleUpdateGroupSecurity}
               onUpdateModerationPolicy={handleUpdateModerationPolicy}
               onClearGroupWarnings={handleClearGroupWarnings}

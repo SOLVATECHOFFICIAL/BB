@@ -73,6 +73,8 @@ export interface GreetingSyncLedgerEntry {
 }
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_GREETING_EVENT_BUCKET_MS = 60 * 1000;
+export const DEFAULT_GREETING_DEDUPE_COOLDOWN_MS = 90 * 1000;
 export const DEFAULT_BATCH_WINDOW_SECONDS = 10;
 export const MIN_BATCH_WINDOW_SECONDS = 5;
 export const MAX_BATCH_WINDOW_SECONDS = 600;
@@ -242,14 +244,28 @@ export function electGroupGreetingAdmin(
   return sorted[0] ?? null;
 }
 
+export function isGroupGreetingFullyEnabled(params: {
+  masterEnabled: boolean;
+  isAdmin: boolean;
+  settings?: Partial<GroupGreetingSettings> | null;
+  action?: GreetingAction;
+}): boolean {
+  if (!params.masterEnabled || !params.isAdmin) return false;
+  if (!params.settings?.enabled) return false;
+  if (params.action === 'join') return Boolean(params.settings.welcomeEnabled);
+  if (params.action === 'leave') return Boolean(params.settings.goodbyeEnabled);
+  return Boolean(params.settings.welcomeEnabled || params.settings.goodbyeEnabled);
+}
+
 export function buildGreetingEventKey(params: {
   groupJid: string;
   action: GreetingAction;
   participantJid: string;
   bucketMs?: number;
 }): string {
-  // Bucket to 5-minute windows so repeated reconnects never double-greet the same join/leave
-  const bucket = Math.floor((params.bucketMs ?? Date.now()) / (5 * 60 * 1000));
+  // Bucket to 1-minute windows tied to the actual event timestamp so fast rejoins/leaves
+  // are never silently suppressed for 15 minutes while reconnect duplicates stay blocked.
+  const bucket = Math.floor((params.bucketMs ?? Date.now()) / DEFAULT_GREETING_EVENT_BUCKET_MS);
   return `${params.groupJid}::${params.action}::${normalizeAdminJid(params.participantJid)}::${bucket}`;
 }
 
@@ -262,10 +278,13 @@ export function isParticipantRecentlyGreeted(params: {
   cooldownMs?: number;
 }): boolean {
   const now = params.nowMs ?? Date.now();
-  const windowMs = params.cooldownMs ?? 15 * 60 * 1000;
+  const windowMs = params.cooldownMs ?? DEFAULT_GREETING_DEDUPE_COOLDOWN_MS;
   const prefix = `${params.groupJid}::${params.action}::${normalizeAdminJid(params.participantJid)}::`;
   return params.ledger.some(
-    (entry) => entry.key.startsWith(prefix) && now - entry.timestampMs < windowMs
+    (entry) =>
+      entry.key.startsWith(prefix) &&
+      now >= entry.timestampMs &&
+      now - entry.timestampMs < windowMs
   );
 }
 
@@ -283,8 +302,9 @@ function formatMentionToken(jid: string, displayName: string): string {
   if (numPart && jid.endsWith('@s.whatsapp.net')) {
     return `@${numPart}`;
   }
-  const clean = displayName.trim().replace(/^@+/, '');
-  return clean ? `@${clean}` : '@member';
+  const clean = displayName.trim().replace(/^@+/, '').replace(/\s+/g, '_');
+  if (clean) return `@${clean}`;
+  return numPart ? `@${numPart}` : '@member';
 }
 
 function joinFormattedNames(tokens: string[]): string {

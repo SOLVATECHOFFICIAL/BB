@@ -1097,6 +1097,41 @@ export async function claimRandomGroupAction(params: {
   }
 }
 
+/**
+ * Releases a previously won group action claim so a transient send failure can retry immediately
+ * instead of staying silently locked for 10 minutes.
+ */
+export async function releaseRandomGroupAction(params: {
+  groupJid: string;
+  kind: SharedEventKind;
+  eventKey: string;
+  ownerUid: string;
+}): Promise<void> {
+  const { groupJid, kind, eventKey, ownerUid } = params;
+  if (!groupJid || !eventKey || !ownerUid) return;
+  const id = claimDocId(groupJid, kind, eventKey);
+  const existing = memoryEventClaims.get(id);
+  if (!existing || existing.ownerUid === ownerUid) {
+    memoryEventClaims.delete(id);
+  }
+  if (process.env.ENABLE_DISTRIBUTED_GROUP_CLAIMS !== 'true') return;
+  const db = getAdminFirestore();
+  if (!db) return;
+  try {
+    const ref = db.collection('groupEventClaims').doc(id);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const data = snap.data() as { ownerUid?: string };
+      if (data.ownerUid === ownerUid) {
+        tx.delete(ref);
+      }
+    });
+  } catch {
+    // Best-effort release
+  }
+}
+
 // ==================== Connected PHANTOM Bot Registry & Offline Review ====================
 
 interface ConnectedPhantomBotInfo {

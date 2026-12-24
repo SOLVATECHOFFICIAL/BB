@@ -29,8 +29,6 @@ export interface GroupSecuritySettings {
   antiStatusEnabled: boolean;
   /** Toggle enforcing group member mutes (keeps saved muted list intact when paused) */
   muteEnabled?: boolean;
-  /** Separate mute warning limit (2..20) before 10s removal countdown */
-  muteWarnLimit?: number;
   /** Kept in sync with unified policy maxWarnings for backwards compatibility */
   warnLimit: number;
   allowedDomains: string[];
@@ -112,7 +110,6 @@ export const DEFAULT_GROUP_SECURITY_SETTINGS: GroupSecuritySettings = {
   antiBotEnabled: false,
   antiStatusEnabled: false,
   muteEnabled: true,
-  muteWarnLimit: 3,
   warnLimit: 3,
   allowedDomains: [],
 };
@@ -175,18 +172,12 @@ export function sanitizeGroupSecuritySettings(
         )
       ).slice(0, 30)
     : [];
-  const muteWarnRaw = Number(raw?.muteWarnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.muteWarnLimit ?? 3);
-  const muteWarnLimit =
-    Number.isFinite(muteWarnRaw) && muteWarnRaw >= 2 && muteWarnRaw <= 20
-      ? Math.floor(muteWarnRaw)
-      : 3;
   return {
     antiLinkEnabled: Boolean(raw?.antiLinkEnabled),
     antiSpamEnabled: Boolean(raw?.antiSpamEnabled),
     antiBotEnabled: Boolean(raw?.antiBotEnabled),
     antiStatusEnabled: Boolean(raw?.antiStatusEnabled),
     muteEnabled: raw?.muteEnabled === undefined ? true : Boolean(raw.muteEnabled),
-    muteWarnLimit,
     warnLimit,
     allowedDomains,
   };

@@ -399,8 +399,8 @@ const SCHEDULE_ONLY_RE = /^\.?schedule(?:\s+([\s\S]+))?$/i;
  * Date/time is no longer accepted from WhatsApp — it is set exclusively on the website.
  */
 export const MAX_STATUS_MEDIA_SECONDS = 90;
-/** WhatsApp native voice-note status (PTT) limit is 60 seconds (video status is 90s). */
-export const MAX_STATUS_VOICE_SECONDS = 60;
+/** WhatsApp voice-note and video status maximum duration (90 seconds). */
+export const MAX_STATUS_VOICE_SECONDS = 90;
 
 const AUDIO_DOCUMENT_MIMES = new Set([
   'application/ogg',
@@ -412,15 +412,17 @@ const AUDIO_DOCUMENT_MIMES = new Set([
   'application/x-wav',
   'application/x-flac',
   'application/x-aac',
+  'application/x-aiff',
+  'application/x-matroska',
   'application/opus',
 ]);
 
 const AUDIO_EXT_RE =
-  /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|amr|wma|m4r|mpga|mp2|3gp|webm)$/i;
+  /\.(mp3|m4a|m4b|m4p|aac|wav|ogg|oga|opus|flac|amr|awb|wma|m4r|mpga|mp2|mp1|3gp|3gpp|3g2|3ga|webm|aiff|aif|caf|mka|alac|ac3|eac3|au|spx|wv|ape|tta)$/i;
 
 /**
  * Recognizes ANY audio file sent as a WhatsApp document (`documentMessage`),
- * including MP3s that arrive with `application/octet-stream` or empty mimetype.
+ * including MP3s, M4As, FLAC, WMA, AMR, AIFF, CAF, etc., even with `application/octet-stream` or empty mimetype.
  */
 export function isAudioDocumentMeta(
   docMeta?: { mimetype?: string | null; fileName?: string | null } | null
@@ -462,13 +464,18 @@ export function inferAudioExtension(
     return 'wav';
   }
   if (mime === 'audio/flac' || mime === 'application/x-flac') return 'flac';
-  if (mime === 'audio/amr') return 'amr';
+  if (mime === 'audio/amr' || mime === 'audio/amr-wb') return mime === 'audio/amr-wb' ? 'awb' : 'amr';
   if (mime === 'audio/ogg' || mime === 'audio/opus' || mime === 'application/ogg' || mime === 'application/x-ogg' || mime === 'application/opus') {
     return 'ogg';
   }
   if (mime === 'audio/webm') return 'webm';
-  if (mime === 'audio/3gpp') return '3gp';
-  if (mime === 'audio/x-ms-wma') return 'wma';
+  if (mime === 'audio/3gpp' || mime === 'audio/3gpp2') return mime === 'audio/3gpp2' ? '3g2' : '3gp';
+  if (mime === 'audio/x-ms-wma' || mime === 'audio/x-ms-asf') return 'wma';
+  if (mime === 'audio/aiff' || mime === 'audio/x-aiff' || mime === 'application/x-aiff') return 'aiff';
+  if (mime === 'audio/x-caf') return 'caf';
+  if (mime === 'audio/x-matroska' || mime === 'application/x-matroska') return 'mka';
+  if (mime === 'audio/ac3') return 'ac3';
+  if (mime === 'audio/basic') return 'au';
   return fallback;
 }
 

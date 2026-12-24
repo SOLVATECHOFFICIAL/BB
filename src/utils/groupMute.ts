@@ -2,8 +2,6 @@ export const MIN_MUTE_MINUTES = 1;
 export const MAX_MUTE_MINUTES = 1000;
 export const MIN_MUTE_WARN_LIMIT = 2;
 export const MAX_MUTE_WARN_LIMIT = 20;
-export const DEFAULT_MUTE_WARN_LIMIT = 3;
-export const MUTE_REMOVAL_DELAY_MS = 10_000;
 export const MUTE_LATE_APOLOGY_MS = 2 * 60_000;
 export const MUTE_SNAPSHOT_TTL_MS = 10 * 60_000;
 export const MUTE_READD_BATCH_SIZE = 20;
@@ -165,12 +163,6 @@ export function buildMuteCanonicalKey(params: {
     return `lid_${lid.split('@')[0]}`;
   }
   return '';
-}
-
-export function clampMuteWarnLimit(raw: unknown, fallback = DEFAULT_MUTE_WARN_LIMIT): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.max(MIN_MUTE_WARN_LIMIT, Math.min(MAX_MUTE_WARN_LIMIT, Math.floor(n)));
 }
 
 export function sanitizeMutedMemberRecord(raw: unknown): MutedMemberRecord | null {
@@ -866,61 +858,6 @@ export function buildMuteAppliedMessage(params: {
     lines.push('🛡️ Skipped connected bot owner account.');
   }
   return { text: lines.join('\n'), mentions };
-}
-
-export function buildMuteFirstWarnMessage(params: {
-  mentionJid: string;
-  durationMinutes: number | null;
-  remainingMs: number | null;
-  warnings: number;
-  limit: number;
-}): { text: string; mentions: string[] } {
-  const tag = formatMentionTag(params.mentionJid);
-  const durLine =
-    params.durationMinutes === null
-      ? 'indefinitely until an admin unmutes you'
-      : `for *${params.remainingMs !== null ? formatMuteRemainingMs(params.remainingMs) : formatMuteDurationMinutes(params.durationMinutes)}*`;
-  return {
-    text: `🔇 ${tag}, you are muted ${durLine}. Your message was deleted (warn *${params.warnings}/${params.limit}*).`,
-    mentions: [params.mentionJid],
-  };
-}
-
-export function buildMuteCountdownMessage(params: {
-  mentionJid: string;
-  durationMinutes: number | null;
-  warnings: number;
-  limit: number;
-  delaySeconds?: number;
-}): { text: string; mentions: string[] } {
-  const tag = formatMentionTag(params.mentionJid);
-  const secs = Math.max(1, Math.round(params.delaySeconds ?? MUTE_REMOVAL_DELAY_MS / 1000));
-  const after =
-    params.durationMinutes !== null
-      ? 'and will be added back automatically once your mute time is up'
-      : 'until an admin unmutes you';
-  return {
-    text: `🚫 ${tag}, you reached mute warning *${params.warnings}/${params.limit}*. You will be removed in *${secs} seconds* ${after}.`,
-    mentions: [params.mentionJid],
-  };
-}
-
-export function buildMuteReAddCountdownMessages(params: {
-  memberJids: string[];
-  countdownSeconds?: number;
-  wasLateSleep?: boolean;
-}): Array<{ text: string; mentions: string[] }> {
-  const unique = Array.from(new Set(params.memberJids.filter(Boolean)));
-  if (unique.length === 0) return [];
-  const secs = Math.max(1, Math.round(params.countdownSeconds ?? MUTE_READD_COUNTDOWN_SECONDS));
-  const chunks = chunkMuteReAddBatch(unique, MUTE_TAG_CHUNK_SIZE);
-  return chunks.map((chunk) => {
-    const tags = chunk.map(formatMentionTag).join(' ');
-    const text = params.wasLateSleep
-      ? `😴😅 Oops! I fell asleep and missed unmuting ${tags} on time — adding ${chunk.length === 1 ? 'them' : 'them'} back in *${secs} seconds* first, then I will greet ${chunk.length === 1 ? 'them' : 'them'}!`
-      : `⏳ Unmuted! ${tags} ${chunk.length === 1 ? 'is' : 'are'} outside the group — adding ${chunk.length === 1 ? 'them' : 'them'} back in *${secs} seconds* first, then I will greet ${chunk.length === 1 ? 'them' : 'them'}.`;
-    return { text, mentions: chunk };
-  });
 }
 
 export function buildMuteInGroupGreetingMessages(params: {

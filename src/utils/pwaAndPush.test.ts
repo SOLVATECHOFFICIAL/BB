@@ -59,11 +59,11 @@ describe('PHANTOM permanent production URL & SEO metadata', () => {
       delete process.env.PUBLIC_SITE_URL;
       assert.equal(buildPushClickUrl(null), `${EXPECTED_URL}/`);
       assert.equal(buildPushClickUrl('notifications'), `${EXPECTED_URL}/n`);
-      assert.equal(buildPushClickUrl('pair'), `${EXPECTED_URL}/pair`);
+      assert.equal(buildPushClickUrl('pair'), `${EXPECTED_URL}/p`);
       assert.equal(buildPushClickUrl('subscription'), `${EXPECTED_URL}/s`);
 
       process.env.PUBLIC_SITE_URL = 'https://custom-host.example.com/';
-      assert.equal(buildPushClickUrl('admin'), 'https://custom-host.example.com/a');
+      assert.equal(buildPushClickUrl('admin'), 'https://custom-host.example.com/adm');
     } finally {
       if (prevApp === undefined) delete process.env.APP_URL;
       else process.env.APP_URL = prevApp;

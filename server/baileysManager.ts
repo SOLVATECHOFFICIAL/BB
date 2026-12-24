@@ -97,12 +97,18 @@ import {
   recordOfflineDmEvent,
   recordOfflineGroupViolation,
   registerConnectedPhantomBot,
+  releaseRandomGroupAction,
   saveSharedGroupPatch,
   saveSharedGroupPatchDetailed,
   saveUserBotConfigPatch,
   subscribeSharedGroupUpdates,
   unregisterConnectedPhantomBot,
 } from './groupSharedStateService.ts';
+import {
+  isMongoAppStateConfigured,
+  mongoGetAppStateDoc,
+  mongoUpsertAppStateDoc,
+} from './mongoAppStateStore.ts';
 import { getUserAutoReplyHud } from './autoReplyHudService.ts';
 import { areAutoReplyConfigsEqual, getActiveHudVersion } from '../src/utils/autoReplyHud.ts';
 import {
@@ -318,6 +324,7 @@ import {
   createDefaultGroupGreetingSettings,
   diffGroupParticipants,
   evaluateGreetingAdminAccess,
+  isGroupGreetingFullyEnabled,
   isParticipantRecentlyGreeted,
   normalizeAdminJid,
   pruneGreetingLedger,
@@ -1210,6 +1217,8 @@ export class BaileysManager {
   private greetingFlushTimers = new Map<string, NodeJS.Timeout>();
   private greetingFlushingKeys = new Set<string>();
   private greetingSentIds = new Set<string>();
+  private greetingRetryCounts = new Map<string, number>();
+  private greetingStatePersistTimer: ReturnType<typeof setTimeout> | null = null;
   private offlineBackupConfig: OfflineBackupConfig = {
     ...DEFAULT_OFFLINE_BACKUP_CONFIG,
     deliveredViewOnceIds: [],
@@ -6619,6 +6628,10 @@ export class BaileysManager {
         this.lastError = null;
       }
       void this.persistGroupParticipantsSnapshot();
+      // Flush any greeting events that arrived while group metadata was still loading
+      if (this.pendingGreetingEvents.length > 0 && this.isSocketLive()) {
+        void this.flushPendingGreetings();
+      }
     } catch (err) {
       const errStatusCode = (err as { output?: { statusCode?: number }; data?: number } | undefined)
         ?.output?.statusCode;
@@ -9395,6 +9408,52 @@ export class BaileysManager {
       // Ignore corrupt greeting logs
     }
 
+    // Hydrate greeting queue, ledger & logs from MongoDB when configured so restarts never lose them
+    if (isMongoAppStateConfigured() && this.ownerUid) {
+      try {
+        const remote = await mongoGetAppStateDoc(`greetings_state:${this.ownerUid}`);
+        if (remote) {
+          if (Array.isArray(remote.ledger)) {
+            const merged = new Map<string, GreetingSyncLedgerEntry>();
+            for (const item of [...this.greetingLedger, ...(remote.ledger as GreetingSyncLedgerEntry[])]) {
+              if (!item || typeof item.key !== 'string' || typeof item.timestampMs !== 'number') continue;
+              const prev = merged.get(item.key);
+              if (!prev || item.timestampMs > prev.timestampMs) merged.set(item.key, item);
+            }
+            this.greetingLedger = pruneGreetingLedger(Array.from(merged.values()));
+          }
+          if (Array.isArray(remote.logs)) {
+            const seenIds = new Set<string>();
+            const combinedLogs: GreetingLogEntry[] = [];
+            for (const item of [...this.greetingLogs, ...(remote.logs as GreetingLogEntry[])]) {
+              if (!item || typeof item.id !== 'string' || seenIds.has(item.id)) continue;
+              seenIds.add(item.id);
+              combinedLogs.push(item);
+            }
+            combinedLogs.sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''));
+            this.greetingLogs = combinedLogs.slice(0, MAX_GREETING_LOGS);
+          }
+          if (Array.isArray(remote.pending)) {
+            const nowMs = Date.now();
+            const maxPendingAgeMs = 60 * 60 * 1000;
+            for (const rawEvt of remote.pending as PendingGreetingEvent[]) {
+              if (!rawEvt || !rawEvt.groupJid || !rawEvt.participantJid) continue;
+              if (nowMs - Number(rawEvt.timestampMs || 0) > maxPendingAgeMs) continue;
+              const exists = this.pendingGreetingEvents.some(
+                (e) =>
+                  e.groupJid === rawEvt.groupJid &&
+                  e.action === rawEvt.action &&
+                  normalizeAdminJid(e.participantJid) === normalizeAdminJid(rawEvt.participantJid)
+              );
+              if (!exists) this.pendingGreetingEvents.push(rawEvt);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: continue with local greeting cache
+      }
+    }
+
     try {
       if (await fileExists(this.paths.OFFLINE_BACKUP_CONFIG_PATH)) {
         const rawBk = await fs.readFile(this.paths.OFFLINE_BACKUP_CONFIG_PATH, 'utf8');
@@ -10779,6 +10838,24 @@ export class BaileysManager {
     }
   }
 
+  private schedulePersistGreetingStateToMongo(): void {
+    if (!isMongoAppStateConfigured() || !this.ownerUid) return;
+    if (this.greetingStatePersistTimer) return;
+    this.greetingStatePersistTimer = setTimeout(() => {
+      this.greetingStatePersistTimer = null;
+      if (!this.ownerUid) return;
+      void mongoUpsertAppStateDoc(`greetings_state:${this.ownerUid}`, 'greetings_state', {
+        ledger: pruneGreetingLedger(this.greetingLedger).slice(-600),
+        logs: this.greetingLogs.slice(0, MAX_GREETING_LOGS),
+        pending: this.pendingGreetingEvents.slice(-100),
+        updatedAt: new Date().toISOString(),
+      }).catch(() => undefined);
+    }, 500);
+    if (typeof this.greetingStatePersistTimer.unref === 'function') {
+      this.greetingStatePersistTimer.unref();
+    }
+  }
+
   private async persistGreetingLedger(): Promise<void> {
     try {
       await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
@@ -10791,6 +10868,7 @@ export class BaileysManager {
     } catch {
       // Ignore disk write issues
     }
+    this.schedulePersistGreetingStateToMongo();
   }
 
   private async persistGreetingLogs(): Promise<void> {
@@ -10804,6 +10882,7 @@ export class BaileysManager {
     } catch {
       // Ignore disk write issues
     }
+    this.schedulePersistGreetingStateToMongo();
   }
 
   private pushGreetingLog(entry: Omit<GreetingLogEntry, 'id' | 'timestamp'>): void {
@@ -10823,22 +10902,37 @@ export class BaileysManager {
     return { jid, name };
   }
 
-  private isGreetingActiveForMyAdmin(groupJid: string): boolean {
-    if (!this.groupGreetingsConfig.masterEnabled) return false;
-    const settings = this.groupGreetingsConfig.groups[groupJid];
-    if (!settings?.enabled) return false;
+  private resolveGreetingParticipantJid(rawJid: string): string {
+    const cleaned = rawJid.trim();
+    if (!cleaned) return '';
+    if (cleaned.endsWith('@lid')) {
+      const normalizedLid = normalizeAdminJid(cleaned);
+      const mapped = this.lidToPn.get(normalizedLid) || this.lidToPn.get(cleaned);
+      if (mapped && mapped.endsWith('@s.whatsapp.net')) {
+        return normalizeAdminJid(mapped);
+      }
+    }
+    return cleaned;
+  }
+
+  private isGreetingActiveForMyAdmin(groupJid: string, action?: GreetingAction): boolean {
     const group = this.groups.find((g) => g.jid === groupJid);
-    if (!group?.isAdmin) return false;
-    return true;
+    return isGroupGreetingFullyEnabled({
+      masterEnabled: this.groupGreetingsConfig.masterEnabled,
+      isAdmin: Boolean(group?.isAdmin),
+      settings: this.groupGreetingsConfig.groups[groupJid],
+      action,
+    });
   }
 
   private resolveGreetingDisplayName(participantJid: string): string {
-    const contact = this.lookupContactForSender(participantJid);
+    const resolvedJid = this.resolveGreetingParticipantJid(participantJid);
+    const contact = this.lookupContactForSender(resolvedJid) || this.lookupContactForSender(participantJid);
     const info = resolveSenderDisplay({
       contact,
-      senderJid: participantJid,
+      senderJid: resolvedJid,
     });
-    return info.displayName || participantJid.split('@')[0] || 'member';
+    return info.displayName || resolvedJid.split('@')[0] || 'member';
   }
 
   private handleLiveGroupParticipantEvent(
@@ -10847,15 +10941,85 @@ export class BaileysManager {
     action: GreetingAction,
     participantJids: string[]
   ): void {
-    if (!this.isGreetingActiveForMyAdmin(groupJid)) return;
-    const settings = this.groupGreetingsConfig.groups[groupJid];
-    if (!settings) return;
-    if (action === 'join' && !settings.welcomeEnabled) return;
-    if (action === 'leave' && !settings.goodbyeEnabled) return;
-
     const nowMs = Date.now();
-    for (const jid of participantJids) {
-      if (!jid) continue;
+    const resolvedParticipants = participantJids
+      .map((raw) => this.resolveGreetingParticipantJid(raw))
+      .filter(Boolean);
+    if (resolvedParticipants.length === 0) return;
+
+    const group = this.groups.find((g) => g.jid === groupJid);
+    const settings = this.groupGreetingsConfig.groups[groupJid];
+
+    // If master switch is explicitly OFF, skip and log once cleanly.
+    if (!this.groupGreetingsConfig.masterEnabled) {
+      return;
+    }
+
+    // If group metadata or shared settings haven't finished loading yet, defer the event
+    // instead of silently dropping it — refreshGroups() will flush it immediately once ready!
+    if (!group || !settings) {
+      for (const jid of resolvedParticipants) {
+        const exists = this.pendingGreetingEvents.some(
+          (e) =>
+            e.groupJid === groupJid &&
+            e.action === action &&
+            normalizeAdminJid(e.participantJid) === normalizeAdminJid(jid)
+        );
+        if (!exists) {
+          this.pendingGreetingEvents.push({
+            groupJid,
+            action,
+            participantJid: jid,
+            displayName: this.resolveGreetingDisplayName(jid),
+            timestampMs: nowMs,
+            source: 'live',
+          });
+        }
+      }
+      this.schedulePersistGreetingStateToMongo();
+      this.pushGreetingLog({
+        groupJid,
+        groupName: this.groupNames.get(groupJid) || groupJid,
+        action,
+        mode: resolvedParticipants.length > 1 ? 'bulk' : 'single',
+        source: 'live',
+        participants: resolvedParticipants.map((jid) => ({
+          jid,
+          displayName: this.resolveGreetingDisplayName(jid),
+        })),
+        messagePreview: '',
+        status: 'skipped',
+        detail: !group
+          ? 'Deferred: waiting for group admin list to sync.'
+          : 'Deferred: waiting for group greeting settings to sync.',
+      });
+      if (this.isSocketLive()) {
+        void this.refreshGroups().catch(() => undefined);
+      }
+      return;
+    }
+
+    if (!this.isGreetingActiveForMyAdmin(groupJid, action)) {
+      if (settings.enabled && !group.isAdmin) {
+        this.pushGreetingLog({
+          groupJid,
+          groupName: this.groupNames.get(groupJid) || groupJid,
+          action,
+          mode: resolvedParticipants.length > 1 ? 'bulk' : 'single',
+          source: 'live',
+          participants: resolvedParticipants.map((jid) => ({
+            jid,
+            displayName: this.resolveGreetingDisplayName(jid),
+          })),
+          messagePreview: '',
+          status: 'skipped',
+          detail: 'Skipped: connected account is not an admin in this group.',
+        });
+      }
+      return;
+    }
+
+    for (const jid of resolvedParticipants) {
       this.queueGreetingEvent({
         groupJid,
         action,
@@ -10868,34 +11032,54 @@ export class BaileysManager {
   }
 
   private queueGreetingEvent(event: PendingGreetingEvent): void {
-    const settings = this.groupGreetingsConfig.groups[event.groupJid];
+    const resolvedJid = this.resolveGreetingParticipantJid(event.participantJid);
+    const normalizedEvent: PendingGreetingEvent = {
+      ...event,
+      participantJid: resolvedJid,
+      displayName: event.displayName || this.resolveGreetingDisplayName(resolvedJid),
+    };
+    const settings = this.groupGreetingsConfig.groups[normalizedEvent.groupJid];
     if (!settings?.enabled) return;
-    if (event.action === 'join' && !settings.welcomeEnabled) return;
-    if (event.action === 'leave' && !settings.goodbyeEnabled) return;
+    if (normalizedEvent.action === 'join' && !settings.welcomeEnabled) return;
+    if (normalizedEvent.action === 'leave' && !settings.goodbyeEnabled) return;
 
     if (
       isParticipantRecentlyGreeted({
         ledger: this.greetingLedger,
-        groupJid: event.groupJid,
-        action: event.action,
-        participantJid: event.participantJid,
-        nowMs: event.timestampMs,
+        groupJid: normalizedEvent.groupJid,
+        action: normalizedEvent.action,
+        participantJid: normalizedEvent.participantJid,
+        nowMs: normalizedEvent.timestampMs,
       })
     ) {
+      this.pushGreetingLog({
+        groupJid: normalizedEvent.groupJid,
+        groupName: this.groupNames.get(normalizedEvent.groupJid) || normalizedEvent.groupJid,
+        action: normalizedEvent.action,
+        mode: 'single',
+        source: normalizedEvent.source,
+        participants: [
+          { jid: normalizedEvent.participantJid, displayName: normalizedEvent.displayName },
+        ],
+        messagePreview: '',
+        status: 'skipped',
+        detail: 'Skipped: recently greeted within the last 90 seconds.',
+      });
       return;
     }
 
     const alreadyQueued = this.pendingGreetingEvents.some(
       (e) =>
-        e.groupJid === event.groupJid &&
-        e.action === event.action &&
-        normalizeAdminJid(e.participantJid) === normalizeAdminJid(event.participantJid)
+        e.groupJid === normalizedEvent.groupJid &&
+        e.action === normalizedEvent.action &&
+        normalizeAdminJid(e.participantJid) === normalizeAdminJid(normalizedEvent.participantJid)
     );
     if (alreadyQueued) return;
 
-    this.pendingGreetingEvents.push(event);
+    this.pendingGreetingEvents.push(normalizedEvent);
+    this.schedulePersistGreetingStateToMongo();
 
-    const batchKey = `${event.groupJid}::${event.action}`;
+    const batchKey = `${normalizedEvent.groupJid}::${normalizedEvent.action}`;
     // If this group+action is currently sending, keep the new person queued;
     // when the active send finishes it will automatically start a fresh full wait.
     if (this.greetingFlushingKeys.has(batchKey)) {
@@ -10905,7 +11089,7 @@ export class BaileysManager {
     // Sliding full-window reset: every new join/leave restarts the full countdown
     // (default 10s) so everyone arriving/leaving close together combines into ONE message.
     const flushDelayMs =
-      event.source === 'catchup_24h'
+      normalizedEvent.source === 'catchup_24h'
         ? 2000
         : clampBatchWindowSeconds(settings.batchWindowSeconds) * 1000;
     const prevTimer = this.greetingFlushTimers.get(batchKey);
@@ -10949,6 +11133,7 @@ export class BaileysManager {
       }
     }
     this.pendingGreetingEvents = remaining;
+    this.schedulePersistGreetingStateToMongo();
     if (batch.length === 0) return;
 
     for (const k of activeKeys) {
@@ -10968,93 +11153,161 @@ export class BaileysManager {
       });
 
       for (const plan of plans) {
-      // Final admin gate + random single-admin election across all PHANTOM admins in the group
-      if (!this.isGreetingActiveForMyAdmin(plan.groupJid)) {
-        this.pushGreetingLog({
-          groupJid: plan.groupJid,
-          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
-          action: plan.action,
-          mode: plan.mode,
-          source: plan.source,
-          participants: plan.participants,
-          messagePreview: plan.text.slice(0, 120),
-          status: 'skipped',
-          detail: 'Skipped: not active admin.',
-        });
-        continue;
-      }
+        // Final admin gate + random single-admin election across all PHANTOM admins in the group
+        if (!this.isGreetingActiveForMyAdmin(plan.groupJid, plan.action)) {
+          const hasGroup = this.groups.some((g) => g.jid === plan.groupJid);
+          const hasSettings = Boolean(this.groupGreetingsConfig.groups[plan.groupJid]);
+          if ((!hasGroup || !hasSettings) && this.groupGreetingsConfig.masterEnabled) {
+            // Keep deferred until group metadata & settings finish syncing
+            for (const p of plan.participants) {
+              this.pendingGreetingEvents.push({
+                groupJid: plan.groupJid,
+                action: plan.action,
+                participantJid: p.jid,
+                displayName: p.displayName,
+                timestampMs: Date.now(),
+                source: plan.source,
+              });
+            }
+            this.schedulePersistGreetingStateToMongo();
+          } else {
+            this.pushGreetingLog({
+              groupJid: plan.groupJid,
+              groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+              action: plan.action,
+              mode: plan.mode,
+              source: plan.source,
+              participants: plan.participants,
+              messagePreview: plan.text.slice(0, 120),
+              status: 'skipped',
+              detail: !hasGroup
+                ? 'Skipped: group metadata not loaded.'
+                : 'Skipped: greeting disabled or not active admin.',
+            });
+          }
+          continue;
+        }
 
-      const elected = await claimRandomGroupAction({
-        groupJid: plan.groupJid,
-        kind: plan.action === 'join' ? 'welcome' : 'goodbye',
-        eventKey: plan.eventKeys.join('|') || `${plan.action}:${plan.participants.join(',')}`,
-        ownerUid: this.ownerUid,
-      });
-      if (!elected) {
-        this.pushGreetingLog({
+        const eventKey = plan.eventKeys.join('|') || `${plan.action}:${plan.participants.map((p) => p.jid).join(',')}`;
+        const claimKind = plan.action === 'join' ? 'welcome' : 'goodbye';
+        const elected = await claimRandomGroupAction({
           groupJid: plan.groupJid,
-          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
-          action: plan.action,
-          mode: plan.mode,
-          source: plan.source,
-          participants: plan.participants,
-          messagePreview: plan.text.slice(0, 120),
-          status: 'skipped',
-          detail: 'Skipped: another admin was randomly selected to send.',
+          kind: claimKind,
+          eventKey,
+          ownerUid: this.ownerUid,
         });
-        continue;
-      }
+        if (!elected) {
+          this.pushGreetingLog({
+            groupJid: plan.groupJid,
+            groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+            action: plan.action,
+            mode: plan.mode,
+            source: plan.source,
+            participants: plan.participants,
+            messagePreview: plan.text.slice(0, 120),
+            status: 'skipped',
+            detail: 'Skipped: another admin was randomly selected to send.',
+          });
+          continue;
+        }
 
-      try {
-        const sent = await sock.sendMessage(plan.groupJid, {
-          text: plan.text,
-          mentions: plan.mentions,
-        });
-        const sentId = sent?.key?.id;
-        if (sentId) {
-          this.greetingSentIds.add(sentId);
-          if (this.greetingSentIds.size > 500) {
-            const oldest = this.greetingSentIds.values().next().value;
-            if (oldest) this.greetingSentIds.delete(oldest);
+        try {
+          const sent = await sock.sendMessage(plan.groupJid, {
+            text: plan.text,
+            mentions: plan.mentions,
+          });
+          this.greetingRetryCounts.delete(eventKey);
+          const sentId = sent?.key?.id;
+          if (sentId) {
+            this.greetingSentIds.add(sentId);
+            if (this.greetingSentIds.size > 500) {
+              const oldest = this.greetingSentIds.values().next().value;
+              if (oldest) this.greetingSentIds.delete(oldest);
+            }
+          }
+          const nowMs = Date.now();
+          for (const key of plan.eventKeys) {
+            this.greetingLedger.push({ key, timestampMs: nowMs });
+          }
+          void this.persistGreetingLedger();
+
+          if (plan.source === 'catchup_24h') {
+            this.offlineBackupConfig.stats.missedGreetings += plan.participants.length;
+            this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
+              this.offlineBackupConfig.stats
+            );
+            void this.persistOfflineBackupConfig();
+          }
+
+          this.pushGreetingLog({
+            groupJid: plan.groupJid,
+            groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+            action: plan.action,
+            mode: plan.mode,
+            source: plan.source,
+            participants: plan.participants,
+            messagePreview: plan.text.slice(0, 140),
+            status: 'sent',
+          });
+        } catch (err) {
+          // Always release the claim immediately on transient send failure so we never lock out for 10 min
+          await releaseRandomGroupAction({
+            groupJid: plan.groupJid,
+            kind: claimKind,
+            eventKey,
+            ownerUid: this.ownerUid,
+          });
+
+          const attempts = this.greetingRetryCounts.get(eventKey) ?? 0;
+          if (attempts < 1) {
+            this.greetingRetryCounts.set(eventKey, attempts + 1);
+            const retryKey = `${plan.groupJid}::${plan.action}`;
+            for (const p of plan.participants) {
+              this.pendingGreetingEvents.push({
+                groupJid: plan.groupJid,
+                action: plan.action,
+                participantJid: p.jid,
+                displayName: p.displayName,
+                timestampMs: Date.now(),
+                source: plan.source,
+              });
+            }
+            this.schedulePersistGreetingStateToMongo();
+            const prevTimer = this.greetingFlushTimers.get(retryKey);
+            if (prevTimer) clearTimeout(prevTimer);
+            this.greetingFlushTimers.set(
+              retryKey,
+              setTimeout(() => {
+                this.greetingFlushTimers.delete(retryKey);
+                void this.flushPendingGreetings(retryKey);
+              }, 3000)
+            );
+            this.pushGreetingLog({
+              groupJid: plan.groupJid,
+              groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+              action: plan.action,
+              mode: plan.mode,
+              source: plan.source,
+              participants: plan.participants,
+              messagePreview: plan.text.slice(0, 120),
+              status: 'error',
+              detail: `Retrying once in 3s after send error: ${err instanceof Error ? err.message : 'Failed to send'}`,
+            });
+          } else {
+            this.greetingRetryCounts.delete(eventKey);
+            this.pushGreetingLog({
+              groupJid: plan.groupJid,
+              groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
+              action: plan.action,
+              mode: plan.mode,
+              source: plan.source,
+              participants: plan.participants,
+              messagePreview: plan.text.slice(0, 120),
+              status: 'error',
+              detail: err instanceof Error ? err.message : 'Failed to send greeting',
+            });
           }
         }
-        const nowMs = Date.now();
-        for (const key of plan.eventKeys) {
-          this.greetingLedger.push({ key, timestampMs: nowMs });
-        }
-        void this.persistGreetingLedger();
-
-        if (plan.source === 'catchup_24h') {
-          this.offlineBackupConfig.stats.missedGreetings += plan.participants.length;
-          this.offlineBackupConfig.lastSummary = buildBackupSummaryText(
-            this.offlineBackupConfig.stats
-          );
-          void this.persistOfflineBackupConfig();
-        }
-
-        this.pushGreetingLog({
-          groupJid: plan.groupJid,
-          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
-          action: plan.action,
-          mode: plan.mode,
-          source: plan.source,
-          participants: plan.participants,
-          messagePreview: plan.text.slice(0, 140),
-          status: 'sent',
-        });
-      } catch (err) {
-        this.pushGreetingLog({
-          groupJid: plan.groupJid,
-          groupName: groupNamesMap[plan.groupJid] || plan.groupJid,
-          action: plan.action,
-          mode: plan.mode,
-          source: plan.source,
-          participants: plan.participants,
-          messagePreview: plan.text.slice(0, 120),
-          status: 'error',
-          detail: err instanceof Error ? err.message : 'Failed to send greeting',
-        });
-      }
       }
     } finally {
       for (const k of activeKeys) {
@@ -11079,6 +11332,68 @@ export class BaileysManager {
         }
       }
     }
+  }
+
+  public async sendTestGroupGreeting(
+    groupJid: string,
+    action: GreetingAction
+  ): Promise<{ ok: boolean; text: string; state: WhatsAppStateSnapshot }> {
+    const cleanJid = groupJid.trim();
+    if (!cleanJid.endsWith('@g.us')) {
+      throw new Error('Valid group JID ending in @g.us is required.');
+    }
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive() || this.status !== 'connected') {
+      throw new Error('Connect your WhatsApp bot before sending a test greeting.');
+    }
+    const group = this.groups.find((g) => g.jid === cleanJid);
+    if (!group?.isAdmin) {
+      const err = new Error('Only group admins can test Welcome/Goodbye messages.') as Error & {
+        statusCode?: number;
+      };
+      err.statusCode = 403;
+      throw err;
+    }
+    const me = this.getConnectedAdminIdentity();
+    const targetJid = this.resolveGreetingParticipantJid(me.jid);
+    const groupName = this.groupNames.get(cleanJid) || group.subject || cleanJid;
+    const settings =
+      this.groupGreetingsConfig.groups[cleanJid] ?? createDefaultGroupGreetingSettings();
+    const plans = buildGreetingBatchPlans({
+      events: [
+        {
+          groupJid: cleanJid,
+          action,
+          participantJid: targetJid,
+          displayName: me.name || 'Admin',
+          timestampMs: Date.now(),
+          source: 'live',
+        },
+      ],
+      settingsByGroup: { [cleanJid]: settings },
+      groupNames: { [cleanJid]: groupName },
+    });
+    const plan = plans[0];
+    if (!plan) {
+      throw new Error('Unable to build test greeting message.');
+    }
+    const text = `[TEST] ${plan.text}`;
+    await sock.sendMessage(cleanJid, {
+      text,
+      mentions: plan.mentions,
+    });
+    this.pushGreetingLog({
+      groupJid: cleanJid,
+      groupName,
+      action,
+      mode: 'single',
+      source: 'live',
+      participants: plan.participants,
+      messagePreview: text.slice(0, 140),
+      status: 'sent',
+      detail: `Manual test ${action === 'join' ? 'Welcome' : 'Goodbye'} sent from dashboard.`,
+    });
+    return { ok: true, text, state: this.getSnapshot() };
   }
 
   public async updateGroupGreetingsMaster(enabled: boolean): Promise<WhatsAppStateSnapshot> {
@@ -17570,17 +17885,7 @@ export class BaileysManager {
         }
       }
 
-      // 2) Tick MongoDB pending re-add queue EVERY SECOND (countdown logs + spaced 1-by-1 add + greet after)
-      for (const groupJid of Object.keys(this.groupPendingReAdds)) {
-        try {
-          await this.processPendingMuteReAddsForGroup(sock, groupJid, nowMs);
-        } catch (err) {
-          console.error('[PHANTOM][re-add] tick failed for group:', {
-            groupJid,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
+      // Legacy pendingReAdds 1-second loop removed: timer-only mute no longer kicks/re-adds members.
     } finally {
       this.muteExpiryBusy = false;
     }

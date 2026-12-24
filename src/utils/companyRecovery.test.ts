@@ -265,12 +265,14 @@ test('auto-send strictly enforces 24h cooldown across changing timestamps and se
     maxReminders: 2,
   });
 
-  const prefix = `antispam-${Date.now()}`;
+  const stamp = Date.now();
+  const prefix = `antispam-${stamp}`;
+  const phonePrefix = `234802${String(stamp).slice(-6)}`;
   const customers = [0, 1, 2, 3, 4].map((idx) => ({
     uid: `${prefix}-${idx}`,
     fullName: `Buyer ${idx + 1}`,
     email: `buyer${idx + 1}@example.com`,
-    phoneNumberNormalized: `234802000000${idx}`,
+    phoneNumberNormalized: `${phonePrefix}${idx}`,
     role: 'user',
     accountStatus: 'active',
     emailVerified: true,

@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_BATCH_WINDOW_SECONDS,
+  DEFAULT_GREETING_DEDUPE_COOLDOWN_MS,
   MIN_BATCH_WINDOW_SECONDS,
   buildGreetingBatchPlans,
   createDefaultGroupGreetingSettings,
   diffGroupParticipants,
   electGroupGreetingAdmin,
   evaluateGreetingAdminAccess,
+  isGroupGreetingFullyEnabled,
   isParticipantRecentlyGreeted,
   buildGreetingEventKey,
 } from './groupGreetings';
@@ -249,9 +251,78 @@ test('recent greeting ledger prevents double-greeting same participant', () => {
   );
 });
 
-test('default group greeting batch window is 10s with 5s minimum', () => {
+test('default group greeting batch window is 10s with 5s minimum and 90s dedupe cooldown', () => {
   assert.equal(DEFAULT_BATCH_WINDOW_SECONDS, 10);
   assert.equal(MIN_BATCH_WINDOW_SECONDS, 5);
+  assert.equal(DEFAULT_GREETING_DEDUPE_COOLDOWN_MS, 90 * 1000);
   const defaults = createDefaultGroupGreetingSettings();
   assert.equal(defaults.batchWindowSeconds, 10);
+});
+
+test('isGroupGreetingFullyEnabled enforces master, admin, group enabled, and action flags identically', () => {
+  const settings = createDefaultGroupGreetingSettings({
+    enabled: false,
+    welcomeEnabled: true,
+    goodbyeEnabled: false,
+  });
+  assert.equal(
+    isGroupGreetingFullyEnabled({ masterEnabled: true, isAdmin: true, settings, action: 'join' }),
+    false
+  );
+  assert.equal(
+    isGroupGreetingFullyEnabled({
+      masterEnabled: true,
+      isAdmin: true,
+      settings: { ...settings, enabled: true },
+      action: 'join',
+    }),
+    true
+  );
+  assert.equal(
+    isGroupGreetingFullyEnabled({
+      masterEnabled: true,
+      isAdmin: true,
+      settings: { ...settings, enabled: true },
+      action: 'leave',
+    }),
+    false
+  );
+  assert.equal(
+    isGroupGreetingFullyEnabled({
+      masterEnabled: false,
+      isAdmin: true,
+      settings: { ...settings, enabled: true },
+      action: 'join',
+    }),
+    false
+  );
+  assert.equal(
+    isGroupGreetingFullyEnabled({
+      masterEnabled: true,
+      isAdmin: false,
+      settings: { ...settings, enabled: true },
+      action: 'join',
+    }),
+    false
+  );
+});
+
+test('whitespace in @lid display name is sanitized so mention token stays intact', () => {
+  const settings = createDefaultGroupGreetingSettings({ enabled: true });
+  const plans = buildGreetingBatchPlans({
+    events: [
+      {
+        groupJid: '123@g.us',
+        action: 'join',
+        participantJid: '998877665544@lid',
+        displayName: 'John Doe',
+        timestampMs: 5_000_000,
+        source: 'live',
+      },
+    ],
+    settingsByGroup: { '123@g.us': settings },
+    groupNames: { '123@g.us': 'Builders' },
+  });
+  assert.equal(plans.length, 1);
+  assert.match(plans[0].text, /@John_Doe/);
 });

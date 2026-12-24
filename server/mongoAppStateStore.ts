@@ -21,7 +21,8 @@ export interface MongoAppStateDoc {
     | 'connecting_queue'
     | 'swap_state'
     | 'user_mirror'
-    | 'email_verified_cache';
+    | 'email_verified_cache'
+    | 'greetings_state';
   data: Record<string, unknown>;
   updatedAt: string;
 }

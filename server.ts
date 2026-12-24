@@ -4399,6 +4399,25 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/whatsapp/greetings/test', async (req, res) => {
+    const jid = typeof req.body?.jid === 'string' ? req.body.jid.trim() : '';
+    const action = req.body?.action === 'leave' ? 'leave' : 'join';
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const result = await baileys.sendTestGroupGreeting(jid, action);
+      res.json(result);
+    } catch (err) {
+      const e = err as Error & { statusCode?: number };
+      res.status(e.statusCode === 403 ? 403 : 400).json({
+        error: err instanceof Error ? err.message : 'Failed to send test greeting.',
+      });
+    }
+  });
+
   app.put('/api/whatsapp/backup/enabled', async (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') {
       res.status(400).json({ error: 'Provide a boolean enabled flag.' });

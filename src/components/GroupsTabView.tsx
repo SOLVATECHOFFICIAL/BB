@@ -33,9 +33,12 @@ import {
 import { type AntiDeleteConfig } from '../utils/antiDelete';
 import { type AntiEditConfig } from '../utils/antiEdit';
 import {
+  type GreetingAction,
+  type GreetingLogEntry,
   type GroupGreetingSettings,
   type GroupGreetingsConfig,
   createDefaultGroupGreetingSettings,
+  isGroupGreetingFullyEnabled,
   normalizeAdminJid,
 } from '../utils/groupGreetings';
 import {
@@ -80,6 +83,7 @@ interface GroupsTabViewProps {
   antiDeleteConfig: AntiDeleteConfig;
   antiEditConfig: AntiEditConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
+  greetingLogs?: GreetingLogEntry[];
   groupSecurityConfig: GroupSecurityConfig;
   groupMutedMembers?: Record<string, MutedMemberRecord[]>;
   autoReplyEnabled?: boolean;
@@ -105,6 +109,10 @@ interface GroupsTabViewProps {
     enabled: boolean;
   }) => Promise<BulkGroupUpdateOutcome> | void;
   onUpdateGroupGreeting: (jid: string, patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
+  onTestGroupGreeting?: (
+    jid: string,
+    action: GreetingAction
+  ) => Promise<{ ok: boolean; error?: string }>;
   onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
@@ -189,6 +197,7 @@ export function GroupsTabView({
   antiDeleteConfig,
   antiEditConfig,
   groupGreetingsConfig,
+  greetingLogs = [],
   groupSecurityConfig,
   groupMutedMembers,
   autoReplyEnabled = false,
@@ -200,6 +209,7 @@ export function GroupsTabView({
   onUpdateAntiDeleteGroup,
   onUpdateAntiEditGroup,
   onUpdateGroupGreeting,
+  onTestGroupGreeting,
   onUpdateGroupSecurity,
   onUpdateModerationPolicy,
   onClearGroupWarnings,
@@ -290,15 +300,16 @@ export function GroupsTabView({
 
   const isGroupActive = (jid: string) => {
     const sec = groupSecurityConfig.groups[jid];
+    const grp = groups.find((g) => g.jid === jid);
     return (
       Boolean(config.groups[jid]?.enabled) ||
       Boolean(antiDeleteConfig.groups[jid]) ||
       Boolean(antiEditConfig.groups[jid]) ||
-      Boolean(
-        groupGreetingsConfig.groups[jid]?.enabled &&
-          (groupGreetingsConfig.groups[jid]?.welcomeEnabled !== false ||
-            groupGreetingsConfig.groups[jid]?.goodbyeEnabled !== false)
-      ) ||
+      isGroupGreetingFullyEnabled({
+        masterEnabled: groupGreetingsConfig.masterEnabled,
+        isAdmin: Boolean(grp?.isAdmin),
+        settings: groupGreetingsConfig.groups[jid],
+      }) ||
       Boolean(sec?.antiLinkEnabled) ||
       Boolean(sec?.antiSpamEnabled) ||
       Boolean(sec?.antiBotEnabled) ||
@@ -409,6 +420,7 @@ export function GroupsTabView({
         antiDeleteOn={Boolean(antiDeleteConfig.groups[group.jid])}
         antiEditOn={Boolean(antiEditConfig.groups[group.jid])}
         groupGreetingsConfig={groupGreetingsConfig}
+        greetingLogs={greetingLogs}
         groupSecurityConfig={groupSecurityConfig}
         mutedMembers={groupMutedMembers?.[group.jid] ?? []}
         actionError={actionError}
@@ -426,6 +438,11 @@ export function GroupsTabView({
         onUpdateAntiDelete={(enabled) => onUpdateAntiDeleteGroup(group.jid, enabled)}
         onUpdateAntiEdit={(enabled) => onUpdateAntiEditGroup(group.jid, enabled)}
         onUpdateGreeting={(patch) => onUpdateGroupGreeting(group.jid, patch)}
+        onTestGreeting={
+          onTestGroupGreeting
+            ? (action) => onTestGroupGreeting(group.jid, action)
+            : undefined
+        }
         onUpdateSecurity={(patch) => onUpdateGroupSecurity(group.jid, patch)}
         onUpdateModerationPolicy={onUpdateModerationPolicy}
         onClearWarnings={(member) => onClearGroupWarnings(group.jid, member)}
@@ -574,16 +591,18 @@ export function GroupsTabView({
             const editOn = Boolean(antiEditConfig.groups[group.jid]);
             const greetCfg = groupGreetingsConfig.groups[group.jid];
             const greetUniversalOff = !groupGreetingsConfig.masterEnabled;
-            const welcomeSavedOn = Boolean(
-              group.isAdmin &&
-                greetCfg?.enabled &&
-                greetCfg?.welcomeEnabled !== false
-            );
-            const goodbyeSavedOn = Boolean(
-              group.isAdmin &&
-                greetCfg?.enabled &&
-                greetCfg?.goodbyeEnabled !== false
-            );
+            const welcomeSavedOn = isGroupGreetingFullyEnabled({
+              masterEnabled: true,
+              isAdmin: group.isAdmin,
+              settings: greetCfg,
+              action: 'join',
+            });
+            const goodbyeSavedOn = isGroupGreetingFullyEnabled({
+              masterEnabled: true,
+              isAdmin: group.isAdmin,
+              settings: greetCfg,
+              action: 'leave',
+            });
             const welcomeOn = welcomeSavedOn && !greetUniversalOff;
             const goodbyeOn = goodbyeSavedOn && !greetUniversalOff;
             const autoReplyOn = Boolean(autoReplyEnabled && autoReplyRuleCount > 0);
@@ -717,6 +736,7 @@ interface GroupDetailsPageProps {
   antiDeleteOn: boolean;
   antiEditOn: boolean;
   groupGreetingsConfig: GroupGreetingsConfig;
+  greetingLogs: GreetingLogEntry[];
   groupSecurityConfig: GroupSecurityConfig;
   mutedMembers: MutedMemberRecord[];
   actionError: string | null;
@@ -726,6 +746,7 @@ interface GroupDetailsPageProps {
   onUpdateAntiDelete: (enabled: boolean) => void;
   onUpdateAntiEdit: (enabled: boolean) => void;
   onUpdateGreeting: (patch: Partial<GroupGreetingSettings>) => Promise<boolean>;
+  onTestGreeting?: (action: GreetingAction) => Promise<{ ok: boolean; error?: string }>;
   onUpdateSecurity: (patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearWarnings: (member?: string) => Promise<void>;
@@ -742,6 +763,7 @@ function GroupDetailsPage({
   antiDeleteOn,
   antiEditOn,
   groupGreetingsConfig,
+  greetingLogs,
   groupSecurityConfig,
   mutedMembers,
   actionError,
@@ -751,6 +773,7 @@ function GroupDetailsPage({
   onUpdateAntiDelete,
   onUpdateAntiEdit,
   onUpdateGreeting,
+  onTestGreeting,
   onUpdateSecurity,
   onUpdateModerationPolicy,
   onClearWarnings,
@@ -792,6 +815,15 @@ function GroupDetailsPage({
   );
   const [batchDraft, setBatchDraft] = useState(greetingSettings.batchWindowSeconds);
   const [savingGreeting, setSavingGreeting] = useState(false);
+  const [testingGreeting, setTestingGreeting] = useState<GreetingAction | null>(null);
+  const [greetingTestStatus, setGreetingTestStatus] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const latestGroupGreetingLog = useMemo(
+    () => greetingLogs.find((entry) => entry.groupJid === group.jid) ?? null,
+    [greetingLogs, group.jid]
+  );
 
   useEffect(() => {
     setDomainsInput((Array.isArray(sec.allowedDomains) ? sec.allowedDomains : []).join(', '));
@@ -1138,7 +1170,55 @@ function GroupDetailsPage({
                   />
                 </label>
               </div>
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {onTestGreeting && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={!connected || testingGreeting !== null}
+                        onClick={async () => {
+                          setTestingGreeting('join');
+                          setGreetingTestStatus(null);
+                          try {
+                            const res = await onTestGreeting('join');
+                            setGreetingTestStatus(
+                              res.ok
+                                ? { ok: true, message: 'Test Welcome sent to group.' }
+                                : { ok: false, message: res.error || 'Test Welcome failed.' }
+                            );
+                          } finally {
+                            setTestingGreeting(null);
+                          }
+                        }}
+                        className="min-h-[34px] px-3 py-1 text-[11px] font-medium rounded-lg bg-[#181824] hover:bg-[#232336] border border-white/[0.10] disabled:opacity-45 text-zinc-200 transition-colors"
+                      >
+                        {testingGreeting === 'join' ? 'Sending...' : 'Test Welcome'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!connected || testingGreeting !== null}
+                        onClick={async () => {
+                          setTestingGreeting('leave');
+                          setGreetingTestStatus(null);
+                          try {
+                            const res = await onTestGreeting('leave');
+                            setGreetingTestStatus(
+                              res.ok
+                                ? { ok: true, message: 'Test Goodbye sent to group.' }
+                                : { ok: false, message: res.error || 'Test Goodbye failed.' }
+                            );
+                          } finally {
+                            setTestingGreeting(null);
+                          }
+                        }}
+                        className="min-h-[34px] px-3 py-1 text-[11px] font-medium rounded-lg bg-[#181824] hover:bg-[#232336] border border-white/[0.10] disabled:opacity-45 text-zinc-200 transition-colors"
+                      >
+                        {testingGreeting === 'leave' ? 'Sending...' : 'Test Goodbye'}
+                      </button>
+                    </>
+                  )}
+                </div>
                 <button
                   type="button"
                   disabled={savingGreeting || !groupGreetingsConfig.masterEnabled}
@@ -1162,6 +1242,37 @@ function GroupDetailsPage({
                   {savingGreeting ? 'Saving...' : 'Save Templates'}
                 </button>
               </div>
+              {greetingTestStatus && (
+                <p
+                  className={`text-[11px] font-mono ${
+                    greetingTestStatus.ok ? 'text-emerald-400' : 'text-rose-400'
+                  }`}
+                >
+                  {greetingTestStatus.message}
+                </p>
+              )}
+              {latestGroupGreetingLog && (
+                <div className="rounded-lg bg-[#0E0E15] border border-white/[0.06] px-2.5 py-1.5 text-[11px] text-zinc-400 flex items-center justify-between gap-2">
+                  <span className="truncate">
+                    Last {latestGroupGreetingLog.action === 'join' ? 'Welcome' : 'Goodbye'}:{' '}
+                    <span
+                      className={
+                        latestGroupGreetingLog.status === 'sent'
+                          ? 'text-emerald-400'
+                          : latestGroupGreetingLog.status === 'error'
+                          ? 'text-rose-400'
+                          : 'text-amber-300'
+                      }
+                    >
+                      {latestGroupGreetingLog.status}
+                    </span>
+                    {latestGroupGreetingLog.detail ? ` — ${latestGroupGreetingLog.detail}` : ''}
+                  </span>
+                  <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                    {formatShortTime(latestGroupGreetingLog.timestamp)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>

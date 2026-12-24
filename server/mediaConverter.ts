@@ -1193,8 +1193,8 @@ export async function convertStickerToMedia(
 }
 
 export const MAX_STATUS_MEDIA_DURATION_SEC = 90;
-/** WhatsApp native voice-note status (PTT) limit is 60 seconds. */
-export const MAX_STATUS_VOICE_DURATION_SEC = 60;
+/** WhatsApp voice-note and video status maximum duration (90 seconds). */
+export const MAX_STATUS_VOICE_DURATION_SEC = 90;
 
 /**
  * Computes a WhatsApp-compatible 64-bar voice-note waveform (0..100 Uint8Array)
@@ -1250,10 +1250,34 @@ async function extractWaveformFromOgg(oggPath: string, pcmPath: string): Promise
 }
 
 /**
- * Converts ANY audio message, voice note, or music file (MP3, M4A, WAV, AAC, OGG, etc.)
- * into a native WhatsApp voice-note status (`audio/ogg; codecs=opus`, mono 48kHz, <= 60s)
- * complete with a real 64-byte waveform so WhatsApp mobile renders and plays it reliably.
+ * Converts ANY audio message, voice note, or music file (MP3, M4A, WAV, AAC, FLAC, WMA, AMR,
+ * 3GP, CAF, AIFF, OGG, OPUS, WEBM, MKV/MP4 audio-only, etc.) into a native WhatsApp voice-note
+ * status (`audio/ogg; codecs=opus`, mono 48kHz, <= 90s) complete with a real 64-byte waveform
+ * so WhatsApp mobile renders and plays it reliably.
  */
+async function probeFirstAudioStreamIndex(filePath: string): Promise<string | null> {
+  try {
+    const { stdout } = await runFfprobe([
+      '-v',
+      'error',
+      '-select_streams',
+      'a',
+      '-show_entries',
+      'stream=index',
+      '-of',
+      'csv=p=0',
+      filePath,
+    ]);
+    const firstLine = stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => /^\d+$/.test(s));
+    return firstLine ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function convertAudioForStatusVoiceNote(
   inputBuffer: Buffer,
   ext = 'audio',
@@ -1276,19 +1300,30 @@ export async function convertAudioForStatusVoiceNote(
   const outputPath = path.join(dir, 'out.ogg');
   const pcmPath = path.join(dir, 'wave.pcm');
 
-  const encodeToVoiceOgg = async (srcPath: string, durationLimit: number) => {
-    // Keep 0.35s headroom when capping at 60s so Opus packet framing never crosses 60.0s
+  const encodeToVoiceOgg = async (
+    srcPath: string,
+    durationLimit: number,
+    options?: { streamSpec?: string; deepProbe?: boolean }
+  ) => {
+    // Keep 0.35s headroom when capping at 90s so Opus packet framing never crosses 90.0s
     const encodeDur =
       durationLimit >= safeMax ? Math.max(0.5, safeMax - 0.35) : Math.max(0.5, durationLimit);
+    const probeArgs = options?.deepProbe
+      ? ['-ignore_unknown', '-analyzeduration', '20M', '-probesize', '20M', '-fflags', '+genpts+discardcorrupt']
+      : ['-fflags', '+genpts'];
+    const mapSpec = options?.streamSpec ?? '0:a:0';
     await runFfmpeg([
       '-y',
+      ...probeArgs,
       '-i',
       srcPath,
       '-map',
-      '0:a:0',
+      mapSpec,
       '-map_metadata',
       '-1',
       '-vn',
+      '-sn',
+      '-dn',
       '-t',
       encodeDur.toFixed(3),
       '-c:a',
@@ -1298,7 +1333,7 @@ export async function convertAudioForStatusVoiceNote(
       '-vbr',
       'on',
       '-compression_level',
-      '10',
+      '5',
       '-frame_duration',
       '20',
       '-ac',
@@ -1326,12 +1361,21 @@ export async function convertAudioForStatusVoiceNote(
       const targetSec = sourceDuration ? Math.max(0.5, Math.min(safeMax, sourceDuration)) : safeMax;
       await encodeToVoiceOgg(sourcePath, targetSec);
     } catch {
-      // Retry without a potentially misleading extension (e.g. MP3 sent as .ogg or .bin)
+      // Retry 1: without a potentially misleading extension (e.g. MP3/M4A/WMA/AMR sent as .ogg or .bin)
       await fs.writeFile(fallbackInputPath, inputBuffer);
       sourcePath = fallbackInputPath;
       sourceDuration = await probeDurationSec(sourcePath);
       const targetSec = sourceDuration ? Math.max(0.5, Math.min(safeMax, sourceDuration)) : safeMax;
-      await encodeToVoiceOgg(sourcePath, targetSec);
+      try {
+        await encodeToVoiceOgg(sourcePath, targetSec, { deepProbe: true });
+      } catch {
+        // Retry 2: probe exact audio stream index (handles unusual containers, video-with-audio, or multi-track files)
+        const streamIdx = await probeFirstAudioStreamIndex(sourcePath);
+        await encodeToVoiceOgg(sourcePath, targetSec, {
+          streamSpec: streamIdx ? `0:${streamIdx}` : '0:a?',
+          deepProbe: true,
+        });
+      }
     }
 
     const trimmed = Boolean(sourceDuration && sourceDuration > safeMax + 0.25);

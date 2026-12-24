@@ -216,7 +216,7 @@ test('all photo, silent video, sound video (including 32s -> <=30s), repack, and
   }
 });
 
-test('convertAudioForStatusVoiceNote wraps MP3s into <=60s PTT Ogg Opus with 64-bar waveform', async () => {
+test('convertAudioForStatusVoiceNote wraps MP3 and WAV into <=90s PTT Ogg Opus with 64-bar waveform', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-voice-status-'));
   try {
     const ffmpegBin = await getFfmpegBinary();
@@ -243,13 +243,27 @@ test('convertAudioForStatusVoiceNote wraps MP3s into <=60s PTT Ogg Opus with 64-
     assert.ok(shortRes.waveform.every((v) => v >= 0 && v <= 100));
     assert.ok(shortRes.seconds >= 1 && shortRes.seconds <= 3);
 
-    const longMp3 = path.join(tmpDir, 'long65.mp3');
+    const shortWav = path.join(tmpDir, 'sample.wav');
     await execFileAsync(ffmpegBin, [
       '-y',
       '-f',
       'lavfi',
       '-i',
-      'sine=frequency=330:duration=65',
+      'sine=frequency=520:duration=2',
+      shortWav,
+    ]);
+    const wavRes = await convertAudioForStatusVoiceNote(await fs.readFile(shortWav), 'wav');
+    assert.equal(wavRes.mimetype, 'audio/ogg; codecs=opus');
+    assert.equal(wavRes.trimmed, false);
+    assert.equal(wavRes.buffer.subarray(0, 4).toString('ascii'), 'OggS');
+
+    const longMp3 = path.join(tmpDir, 'long95.mp3');
+    await execFileAsync(ffmpegBin, [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=330:duration=95',
       '-c:a',
       'libmp3lame',
       '-b:a',
@@ -275,7 +289,7 @@ test('convertAudioForStatusVoiceNote wraps MP3s into <=60s PTT Ogg Opus with 64-
       outPath,
     ]);
     const dur = Number(durRaw.trim());
-    assert.ok(dur > 58 && dur <= 60.0, `Expected 58..60s Ogg Opus voice note, got ${dur}s`);
+    assert.ok(dur > 88 && dur <= 90.0, `Expected 88..90s Ogg Opus voice note, got ${dur}s`);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

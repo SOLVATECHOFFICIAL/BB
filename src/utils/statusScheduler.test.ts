@@ -196,11 +196,14 @@ test('buildStatusJidList enforces blacklist/whitelist with PN↔LID aliases and 
 });
 
 test('isAudioDocumentMeta and inferAudioExtension detect MP3/audio documents even with octet-stream mime', () => {
-  assert.equal(MAX_STATUS_VOICE_SECONDS, 60);
+  assert.equal(MAX_STATUS_VOICE_SECONDS, 90);
   assert.equal(isAudioDocumentMeta({ mimetype: 'audio/mpeg', fileName: 'song.mp3' }), true);
   assert.equal(isAudioDocumentMeta({ mimetype: 'application/octet-stream', fileName: 'MySong.MP3' }), true);
   assert.equal(isAudioDocumentMeta({ mimetype: 'application/x-mp3', fileName: 'track' }), true);
   assert.equal(isAudioDocumentMeta({ mimetype: '', fileName: 'beat.m4a' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/octet-stream', fileName: 'voice.caf' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/octet-stream', fileName: 'studio.aiff' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/octet-stream', fileName: 'track.mka' }), true);
   assert.equal(isAudioDocumentMeta({ mimetype: 'application/pdf', fileName: 'doc.pdf' }), false);
   assert.equal(isAudioDocumentMeta(null), false);
 
@@ -208,6 +211,9 @@ test('isAudioDocumentMeta and inferAudioExtension detect MP3/audio documents eve
   assert.equal(inferAudioExtension('audio/mpeg', undefined), 'mp3');
   assert.equal(inferAudioExtension('audio/mp4', undefined), 'm4a');
   assert.equal(inferAudioExtension('audio/ogg; codecs=opus', undefined), 'ogg');
+  assert.equal(inferAudioExtension('audio/x-aiff', undefined), 'aiff');
+  assert.equal(inferAudioExtension('audio/x-caf', undefined), 'caf');
+  assert.equal(inferAudioExtension('audio/x-matroska', undefined), 'mka');
   assert.equal(inferAudioExtension('application/octet-stream', 'noext'), 'audio');
 });
 
