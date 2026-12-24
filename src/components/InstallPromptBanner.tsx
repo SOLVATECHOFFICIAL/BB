@@ -5,6 +5,7 @@ import {
   markInstallPromptDismissed,
   usePWAInstall,
 } from '../utils/pwa';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface InstallPromptBannerProps {
   /** Force open from Settings → Install PHANTOM button */
@@ -126,9 +127,12 @@ export const InstallPromptBanner: React.FC<InstallPromptBannerProps> = ({
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-start justify-between gap-2">
-              <p className="text-[13px] font-semibold text-zinc-100 leading-tight">
-                Install PHANTOM
-              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-[13px] font-semibold text-zinc-100 leading-tight">
+                  Install PHANTOM
+                </p>
+                <VideoGuideChip placement="install" className="!py-0.5 !px-2 !text-[10px]" />
+              </div>
               <button
                 type="button"
                 onClick={dismiss}

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   CreditCard,
   LogOut,
+  PlaySquare,
   ShieldCheck,
   UserRound,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ interface AppHeaderProps {
   customerEmail: string | null;
   emailVerified: boolean;
   isAdmin?: boolean;
+  hasPublishedGuides?: boolean;
   subscription?: CustomerSubscription | null;
   subscriptionStatus?: SubscriptionStatus;
   serverNowMs?: number;
@@ -48,6 +50,7 @@ export function AppHeader({
   customerEmail,
   emailVerified,
   isAdmin = false,
+  hasPublishedGuides = false,
   subscription = null,
   subscriptionStatus,
   serverNowMs,
@@ -87,6 +90,8 @@ export function AppHeader({
       ? 'Notifications'
       : activeTab === 'settings'
       ? 'Settings'
+      : activeTab === 'guides'
+      ? 'Video Guides'
       : activeTab === 'channel_check'
       ? 'Channel Check'
       : activeMeta?.label ?? 'Pair';
@@ -188,6 +193,23 @@ export function AppHeader({
               {headerTitle}
             </span>
           </div>
+
+          {hasPublishedGuides && (
+            <button
+              type="button"
+              data-testid="header-guides-button"
+              aria-current={activeTab === 'guides' ? 'page' : undefined}
+              onClick={() => onNavigateTab('guides')}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold transition-colors shrink-0 cursor-pointer ${
+                activeTab === 'guides'
+                  ? 'border-[#8B5CF6]/60 bg-[#8B5CF6]/25 text-white'
+                  : 'border-[#8B5CF6]/35 bg-[#8B5CF6]/12 hover:bg-[#8B5CF6]/22 text-[#C4B5FD]'
+              }`}
+            >
+              <PlaySquare className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
+              <span className="whitespace-nowrap">Guides</span>
+            </button>
+          )}
         </div>
 
         {/* Right: Account Profile Trigger */}

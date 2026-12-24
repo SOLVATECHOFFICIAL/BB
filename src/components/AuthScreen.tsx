@@ -14,6 +14,7 @@ import {
 import { PhantomLogo } from './PhantomBrand';
 import { PhantomAiFloat } from './PhantomAiFloat';
 import { SeasonalBanner, SeasonalOverlay } from './SeasonalOverlay';
+import { VideoGuideChip } from './VideoGuideChip';
 import { useAuth } from '../contexts/AuthContext';
 import { useSeason } from '../context/SeasonContext';
 import { ALL_COUNTRIES } from '../utils/countries';
@@ -335,9 +336,12 @@ export function AuthScreen() {
             )}
 
             <div className="space-y-1.5">
-              <h2 className="text-xl font-semibold tracking-tight text-white">
-                {heading}
-              </h2>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h2 className="text-xl font-semibold tracking-tight text-white">
+                  {heading}
+                </h2>
+                <VideoGuideChip placement="auth" />
+              </div>
               <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
                 {subtitle}
               </p>

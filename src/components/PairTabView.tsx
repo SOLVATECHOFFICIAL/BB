@@ -26,6 +26,7 @@ import { showErrorPopup } from '../utils/errorPopup';
 import { playSound } from '../utils/soundEngine';
 import { CommunityGroupBanner } from './CommunityGroupBanner';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface PairTabViewProps {
   state: WhatsAppStateSnapshot;
@@ -231,6 +232,7 @@ export function PairTabView({
               {showPairMode ? 'Pair & Quick Controls' : 'Connection & Quick Controls'}
             </h1>
             <PageRefChip tab="pair" refTag="pair_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="pair" />
           </div>
           <p className={`text-xs sm:text-[13px] font-mono ${statusColor} truncate mt-0.5`}>
             {connection.label}

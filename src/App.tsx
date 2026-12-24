@@ -23,6 +23,13 @@ import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
 import { LiveSubscriptionBanner } from './components/LiveSubscriptionBanner';
+import { VideoGuidesView } from './components/VideoGuidesView';
+import { VideoGuideModal } from './components/VideoGuideModal';
+import {
+  applyVideoGuidesUpdate,
+  initVideoGuides,
+  useVideoGuides,
+} from './utils/videoGuidesClient';
 import type { FreeAccessPublicStatus } from './utils/freeAccess';
 import { useAuth } from './contexts/AuthContext';
 import { useSeason } from './context/SeasonContext';
@@ -201,6 +208,7 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'vault' ||
     value === 'channel_check' ||
     value === 'subscription' ||
+    value === 'guides' ||
     value === 'admin' ||
     value === 'company'
   );
@@ -245,6 +253,10 @@ export default function App() {
     authFetch,
   } = useAuth();
   const season = useSeason();
+  const { hasPublishedGuides } = useVideoGuides();
+  useEffect(() => {
+    initVideoGuides();
+  }, []);
   const isSignedInSession = Boolean(authReady && user);
   const isVerifiedSession = Boolean(authReady && user && emailVerified);
   const authFetchRef = useRef(authFetch);
@@ -1699,6 +1711,10 @@ export default function App() {
             window.dispatchEvent(
               new CustomEvent('phantom:season-update', { detail: parsed.payload })
             );
+            return;
+          }
+          if (parsed.type === 'video_guides_update' && parsed.payload) {
+            applyVideoGuidesUpdate(parsed.payload as Parameters<typeof applyVideoGuidesUpdate>[0]);
             return;
           }
           if (parsed.type === 'free_access_update' && parsed.payload) {
@@ -3293,7 +3309,12 @@ export default function App() {
   }
 
   if (!user) {
-    return <AuthScreen />;
+    return (
+      <>
+        <AuthScreen />
+        <VideoGuideModal />
+      </>
+    );
   }
 
   return (
@@ -3319,6 +3340,7 @@ export default function App() {
         pendingCount={whatsappState.pendingStatuses.length}
         unreadNotificationCount={unreadNotificationCount}
         isAdmin={isAdmin}
+        hasPublishedGuides={hasPublishedGuides}
         companyAttentionCount={companyAttentionCount}
       />
 
@@ -3346,6 +3368,7 @@ export default function App() {
             customerEmail={user.email}
             emailVerified={emailVerified}
             isAdmin={isAdmin}
+            hasPublishedGuides={hasPublishedGuides}
             subscription={subscription}
             subscriptionStatus={subscriptionStatus}
             serverNowMs={serverTickNow}
@@ -3990,6 +4013,7 @@ export default function App() {
           {activeTab === 'notifications' && (
             <NotificationsView
               uid={user.uid}
+              isAdmin={isAdmin}
               notifications={notifications}
               unreadCount={unreadNotificationCount}
               authFetch={apiFetch}
@@ -4047,6 +4071,8 @@ export default function App() {
           </>
           )}
           </fieldset>
+
+          {activeTab === 'guides' && <VideoGuidesView />}
 
           {activeTab === 'admin' && isAdmin && (
             <AdminPanelView
@@ -4267,6 +4293,7 @@ export default function App() {
         isAdmin={isAdmin}
         companyAttentionCount={companyAttentionCount}
       />
+      <VideoGuideModal />
     </div>
   );
 }

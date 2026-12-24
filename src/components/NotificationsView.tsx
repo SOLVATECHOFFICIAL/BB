@@ -22,9 +22,12 @@ import { ToggleSwitch } from './ToggleSwitch';
 import { showErrorPopup } from '../utils/errorPopup';
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import { PageRefChip } from './PageRefChip';
+import { SoundSettingsSection } from './SoundSettingsSection';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface NotificationsViewProps {
   uid?: string | null;
+  isAdmin?: boolean;
   notifications: CustomerNotification[];
   unreadCount: number;
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -253,6 +256,7 @@ const PREF_ITEMS: Array<{
 
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   uid,
+  isAdmin = false,
   notifications,
   unreadCount,
   authFetch,
@@ -504,9 +508,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               Notifications
             </h2>
             <PageRefChip tab="notifications" refTag="notifications_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="notifications" />
           </div>
           <p className="text-xs sm:text-[13px] text-zinc-400 mt-0.5">
-            Alerts, payment updates, and announcements. Swipe any card away to dismiss it.
+            Alerts, custom sounds, payment updates, and announcements. Swipe any card away to dismiss it.
           </p>
         </div>
 
@@ -704,6 +709,9 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
           </div>
         )}
       </section>
+
+      {/* Custom Notification Sounds */}
+      <SoundSettingsSection isAdmin={isAdmin} />
 
       {/* Filter Bar */}
       <div className="flex items-center gap-2 border-b border-zinc-800 pb-2">

@@ -229,6 +229,21 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     secondaryHex: '#0EA5E9',
     iconKey: 'admin',
   },
+  guides: {
+    key: 'guides',
+    tab: 'guides',
+    shortPath: '/guides',
+    badgeLabel: 'GUIDES',
+    headline: 'Video Tutorials & Guides',
+    subtitle: 'Short step-by-step guides for pairing, commands & automation',
+    title: 'Video Tutorials & Setup Guides · PHANTOM',
+    description:
+      'Watch short step-by-step PHANTOM video tutorials covering pairing WhatsApp, commands, status scheduling, group security, payments, and custom sounds.',
+    ogImage: '/og/guides.png',
+    accentHex: '#8B5CF6',
+    secondaryHex: '#06B6D4',
+    iconKey: 'guides',
+  },
   company: {
     key: 'company',
     tab: 'company',
@@ -277,6 +292,10 @@ const SHORT_PATH_TO_KEY: Record<string, PageMetaKey> = {
   '/updates': 'notifications',
   '/adm': 'admin',
   '/admin': 'admin',
+  '/guides': 'guides',
+  '/guide': 'guides',
+  '/videos': 'guides',
+  '/vid': 'guides',
   '/co': 'company',
   '/company': 'company',
 };
@@ -291,6 +310,7 @@ const VALID_TAB_SET = new Set<AppTabId>([
   'vault',
   'channel_check',
   'subscription',
+  'guides',
   'settings',
   'notifications',
   'admin',
@@ -441,4 +461,4 @@ export function syncDocumentMeta(meta: PageMetaEntry, fullUrl?: string): void {
 }
 
 export const SHORT_LINK_PATHS_REGEX_FRAGMENT =
-  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';
+  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';

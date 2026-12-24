@@ -20,6 +20,7 @@ import { PhantomLogo } from './PhantomBrand';
 import { SeasonalBanner } from './SeasonalOverlay';
 import { CommunityGroupBanner } from './CommunityGroupBanner';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 import { useSeason } from '../context/SeasonContext';
 
 interface DashboardViewProps {
@@ -159,6 +160,7 @@ export function DashboardView({
                   Dashboard
                 </h1>
                 <PageRefChip tab="dashboard" refTag="dashboard_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+                <VideoGuideChip placement="dashboard" />
               </div>
               <p className="text-sm text-zinc-400 max-w-xl leading-relaxed">
                 Manage WhatsApp pairing, groups, status automation, anti-protections, and View-Once media recovery from one clean console.

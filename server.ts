@@ -101,6 +101,13 @@ import {
   subscribeSeasonUpdates,
 } from './server/seasonUpdateService.ts';
 import {
+  disableAllVideoGuides,
+  getAllAdminVideoGuides,
+  getPublicVideoGuides,
+  subscribeVideoGuidesUpdates,
+  updateVideoGuide,
+} from './server/videoGuidesService.ts';
+import {
   FreeAccessScheduleError,
   activateFreeAccess,
   addFreeAccessSchedule,
@@ -1034,6 +1041,17 @@ async function bootstrap() {
     }
   });
 
+  // --- Public Video Guides (strictly returns ONLY switched-ON guides) ---
+  app.get('/api/video-guides', async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const snapshot = await getPublicVideoGuides();
+      res.json(snapshot);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load video guides.', 'VIDEO_GUIDES_ERROR');
+    }
+  });
+
   // --- Global Free Access Status (public so banner updates immediately across all tabs) ---
   app.get('/api/free-access/status', async (_req, res) => {
     try {
@@ -1955,6 +1973,43 @@ async function bootstrap() {
       });
     } catch (err) {
       sendKnownError(res, err, 'Failed to turn off Global Free Access.', 'FREE_ACCESS_ERROR');
+    }
+  });
+
+  app.get('/api/admin/video-guides', requireAdminUser, async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const snapshot = await getAllAdminVideoGuides();
+      res.json(snapshot);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load video guides.', 'VIDEO_GUIDES_ADMIN_ERROR');
+    }
+  });
+
+  app.put('/api/admin/video-guides/:id', requireAdminUser, async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await updateVideoGuide(id, {
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl : undefined,
+        title: typeof body.title === 'string' ? body.title : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        durationHint: typeof body.durationHint === 'string' ? body.durationHint : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to update video guide.';
+      res.status(400).json({ error: message, code: 'VIDEO_GUIDE_UPDATE_ERROR' });
+    }
+  });
+
+  app.post('/api/admin/video-guides/disable-all', requireAdminUser, async (_req, res) => {
+    try {
+      const result = await disableAllVideoGuides();
+      res.json(result);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to disable all video guides.', 'VIDEO_GUIDES_DISABLE_ERROR');
     }
   });
 
@@ -4917,6 +4972,13 @@ async function bootstrap() {
               }
             })
             .catch(() => undefined);
+          void getPublicVideoGuides()
+            .then((videoGuides) => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'video_guides_update', payload: videoGuides }));
+              }
+            })
+            .catch(() => undefined);
 
           pingInterval = setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
@@ -5195,6 +5257,10 @@ async function bootstrap() {
   const unsubSeasonWs = subscribeSeasonUpdates((season) => {
     broadcastWsJson(allWsClients, { type: 'season_update', payload: season });
   });
+  void getPublicVideoGuides().catch(() => undefined);
+  const unsubVideoGuidesWs = subscribeVideoGuidesUpdates((videoGuides) => {
+    broadcastWsJson(allWsClients, { type: 'video_guides_update', payload: videoGuides });
+  });
   void getFreeAccessState().catch(() => undefined);
   const unsubFreeAccessWs = subscribeFreeAccessUpdates((freeAccess) => {
     broadcastWsJson(allWsClients, { type: 'free_access_update', payload: freeAccess });
@@ -5370,6 +5436,7 @@ async function bootstrap() {
     unsubQueueWs();
     unsubSwapWs();
     unsubSeasonWs();
+    unsubVideoGuidesWs();
     unsubFreeAccessWs();
     unsubLiveCountWs();
     connectingQueue.stop();

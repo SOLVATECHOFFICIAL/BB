@@ -106,6 +106,7 @@ import { formatShortTime } from '../types/whatsapp';
 import { ModalPortal } from './ModalPortal';
 import { ToggleSwitch } from './ToggleSwitch';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 import { AutoReplyHudPanel } from './AutoReplyHudPanel';
 import {
   areAutoReplyConfigsEqual,
@@ -1050,12 +1051,20 @@ export function AutomationTabView({
                 : 'Controls'}
             </h1>
             {section !== 'autoreply' && (
-              <PageRefChip
-                tab={section === 'security' ? 'security' : 'automation'}
-                refTag={section === 'security' ? 'security_page' : 'automation_page'}
-                label="Link"
-                className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]"
-              />
+              <>
+                <PageRefChip
+                  tab={section === 'security' ? 'security' : 'automation'}
+                  refTag={section === 'security' ? 'security_page' : 'automation_page'}
+                  label="Link"
+                  className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]"
+                />
+                {section !== 'security' && (
+                  <>
+                    <VideoGuideChip placement="controls" />
+                    <VideoGuideChip placement="automation" />
+                  </>
+                )}
+              </>
             )}
           </div>
           {section === 'security' ? (
@@ -2570,9 +2579,10 @@ export function AutomationTabView({
                   aria-hidden="true"
                 />
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-zinc-100 flex items-center gap-2">
+                  <p className="text-sm font-semibold text-zinc-100 flex items-center gap-2 flex-wrap">
                     Auto-Reply
                     <PageRefChip tab="autoreply" refTag="autoreply_page" label="Link" className="!min-h-[24px] !py-0.5 !px-2 !text-[10px]" />
+                    <VideoGuideChip placement="autoreply" />
                   </p>
                   <p className="text-[11px] font-mono text-zinc-500 tabular-nums">
                     {activeRuleCount}/{effectiveAutoReplyRules.length} active

@@ -22,7 +22,8 @@ export interface MongoAppStateDoc {
     | 'swap_state'
     | 'user_mirror'
     | 'email_verified_cache'
-    | 'greetings_state';
+    | 'greetings_state'
+    | 'video_guides';
   data: Record<string, unknown>;
   updatedAt: string;
 }

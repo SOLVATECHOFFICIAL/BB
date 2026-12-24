@@ -64,8 +64,9 @@ import {
   type SubscriptionPlan,
   type SuspensionHistoryEntry,
 } from '../utils/subscription';
+import { AdminVideoGuidesPanel } from './AdminVideoGuidesPanel';
 
-export type AdminSectionTab = 'users' | 'orders' | 'licenses' | 'plans' | 'notify' | 'audit';
+export type AdminSectionTab = 'users' | 'orders' | 'licenses' | 'plans' | 'notify' | 'videos' | 'audit';
 
 interface AdminPanelViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -2289,7 +2290,7 @@ export function AdminPanelView({
       )}
 
       {/* Segmented Section Tabs */}
-      <div className="sticky top-[130px] lg:top-[136px] z-10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 p-1 rounded-xl bg-[#0D0D14]/95 backdrop-blur-md border border-zinc-800/85">
+      <div className="sticky top-[130px] lg:top-[136px] z-10 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 p-1 rounded-xl bg-[#0D0D14]/95 backdrop-blur-md border border-zinc-800/85">
         {(
           [
             { id: 'users', label: `Users (${users.length})` },
@@ -2297,6 +2298,7 @@ export function AdminPanelView({
             { id: 'licenses', label: 'Licences' },
             { id: 'notify', label: 'Broadcast' },
             { id: 'plans', label: 'Plans & Bank' },
+            { id: 'videos', label: 'Video Guides' },
             { id: 'audit', label: 'Audit' },
           ] as const
         ).map((tab) => {
@@ -3733,6 +3735,9 @@ export function AdminPanelView({
           </section>
         </div>
       )}
+
+      {/* VIDEO GUIDES TAB */}
+      {section === 'videos' && <AdminVideoGuidesPanel authFetch={authFetch} />}
 
       {/* AUDIT TAB */}
       {section === 'audit' && (

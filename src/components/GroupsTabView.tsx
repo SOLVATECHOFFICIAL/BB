@@ -58,6 +58,7 @@ import {
 import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
 import { ToggleSwitch } from './ToggleSwitch';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 
 
 type GroupFilter = 'all' | 'admin' | 'member' | 'active';
@@ -467,6 +468,7 @@ export function GroupsTabView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <VideoGuideChip placement="groups" />
           <PageRefChip tab="groups" refTag="groups_page" />
           <button
             type="button"

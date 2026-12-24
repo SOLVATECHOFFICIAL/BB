@@ -8,6 +8,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface VerifyEmailBannerProps {
   variant?: 'banner' | 'card';
@@ -91,6 +92,9 @@ export function VerifyEmailBanner({
           <h2 className="text-lg sm:text-xl font-bold text-white">
             Verify your email to unlock {featureLabel || 'this feature'}
           </h2>
+          <div className="flex justify-center pt-0.5">
+            <VideoGuideChip placement="verify_email" />
+          </div>
           <p className="text-xs sm:text-sm text-zinc-400 leading-relaxed">
             You can browse the dashboard, check plans &amp; prices, read notifications, and chat
             with Support AI right now. Confirm the link sent to{' '}

@@ -67,6 +67,7 @@ const TAB_LABELS: Record<AppTabId, string> = {
   vault: 'View-Once Vault',
   channel_check: 'Channel Check',
   subscription: 'Subscription & Licence',
+  guides: 'Video Guides',
   admin: 'Admin Panel',
   company: 'Company',
 };

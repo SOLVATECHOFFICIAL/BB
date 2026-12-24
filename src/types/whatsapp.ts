@@ -64,6 +64,7 @@ export type AppTabId =
   | 'vault'
   | 'channel_check'
   | 'subscription'
+  | 'guides'
   | 'admin'
   | 'company';
 

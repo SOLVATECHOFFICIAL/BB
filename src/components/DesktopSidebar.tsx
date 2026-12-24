@@ -5,6 +5,7 @@ import {
   FolderLock,
   Link2,
   MessageSquareReply,
+  PlaySquare,
   Settings,
   Shield,
   ShieldCheck,
@@ -107,6 +108,7 @@ interface DesktopSidebarProps {
   pendingCount: number;
   unreadNotificationCount?: number;
   isAdmin?: boolean;
+  hasPublishedGuides?: boolean;
   companyAttentionCount?: number;
 }
 
@@ -119,6 +121,7 @@ export function DesktopSidebar({
   pendingCount,
   unreadNotificationCount = 0,
   isAdmin = false,
+  hasPublishedGuides = false,
   companyAttentionCount = 0,
 }: DesktopSidebarProps) {
   const getCounter = (id: AppTabId): string | null => {
@@ -234,7 +237,34 @@ export function DesktopSidebar({
       {/* 4 Compulsory Primary Tabs */}
       <nav className="flex-1 overflow-y-auto terminal-scroll px-3 py-4 space-y-5">
         <div className="space-y-1">
-          {PHANTOM_PRIMARY_TABS.map((item) => renderItem(item, false))}
+          {PHANTOM_PRIMARY_TABS.map((item) => (
+            <div key={item.id} className="space-y-1">
+              {renderItem(item, false)}
+              {item.id === 'pair' && hasPublishedGuides && (
+                <button
+                  type="button"
+                  data-testid="sidebar-tab-guides"
+                  aria-current={activeTab === 'guides' ? 'page' : undefined}
+                  onClick={() => onChangeTab('guides')}
+                  className={`w-full min-h-[42px] py-2 text-[13px] flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all ${
+                    activeTab === 'guides'
+                      ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+                      : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <PlaySquare
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'guides' ? 'text-[#A78BFA]' : 'text-[#A78BFA]/85'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate whitespace-nowrap">Guides</span>
+                  </span>
+                </button>
+              )}
+            </div>
+          ))}
           {isAdmin && (
             <button
               type="button"

@@ -15,6 +15,7 @@ import {
   formatShortTime,
 } from '../types/whatsapp';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface VaultTabViewProps {
   connected: boolean;
@@ -211,6 +212,7 @@ export function VaultTabView({
               View-Once Vault
             </h1>
             <PageRefChip tab="vault" refTag="vault_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="vault" />
           </div>
           <p className="text-xs font-mono text-zinc-400 tabular-nums">
             {decryptedMedia.length} saved · {vivLogs.length} events

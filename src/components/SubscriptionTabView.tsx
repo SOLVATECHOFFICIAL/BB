@@ -22,6 +22,7 @@ import { playSound } from '../utils/soundEngine';
 import { readLocalCache, writeLocalCache } from '../utils/localSyncCache';
 import { SeasonalBanner } from './SeasonalOverlay';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 import { useSeason } from '../context/SeasonContext';
 import { computeSeasonalPrice } from '../config/update';
 import {
@@ -700,6 +701,7 @@ export function SubscriptionTabView({
               Subscription & Billing
             </h1>
             <PageRefChip tab="subscription" refTag="subscription_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="subscription" />
           </div>
           <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
             Tap a plan to start a 5-minute transfer window, message customer care, or redeem a code.
