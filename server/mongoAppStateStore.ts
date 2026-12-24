@@ -3,6 +3,7 @@ import type { ScheduledStatusItem } from '../src/utils/statusScheduler.ts';
 import { isMongoCooldownError, isMongoNetworkError } from './mongoStorageProvider.ts';
 
 export const MAX_MONGO_WARNING_HISTORY = 15;
+export const MAX_MONGO_MUTE_HISTORY = 100;
 export const MAX_MONGO_SCHEDULED_STATUSES = 40;
 const MAX_CAPTION_PREVIEW_LEN = 300;
 const MAX_ERROR_LEN = 240;
@@ -226,6 +227,14 @@ export function pruneZeroWarnings(raw: unknown): Record<string, number> {
 export function capWarningHistoryForMongo<T>(entries: T[]): T[] {
   if (!Array.isArray(entries)) return [];
   return entries.slice(0, MAX_MONGO_WARNING_HISTORY);
+}
+
+/**
+ * Keeps mute/removal/re-add audit history capped per group to protect MongoDB M0 512 MB.
+ */
+export function capMuteAuditHistoryForMongo<T>(entries: T[]): T[] {
+  if (!Array.isArray(entries)) return [];
+  return entries.slice(0, MAX_MONGO_MUTE_HISTORY);
 }
 
 /**

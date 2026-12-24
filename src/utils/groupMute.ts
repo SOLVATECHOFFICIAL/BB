@@ -6,6 +6,68 @@ export const DEFAULT_MUTE_WARN_LIMIT = 3;
 export const MUTE_REMOVAL_DELAY_MS = 10_000;
 export const MUTE_LATE_APOLOGY_MS = 2 * 60_000;
 export const MUTE_SNAPSHOT_TTL_MS = 10 * 60_000;
+export const MUTE_READD_BATCH_SIZE = 20;
+export const MUTE_READD_COUNTDOWN_SECONDS = 10;
+export const MUTE_READD_SPACE_MS = 1_500;
+export const MUTE_TAG_CHUNK_SIZE = 20;
+export const MUTE_READD_MAX_ATTEMPTS = 3;
+export const MAX_MUTE_AUDIT_HISTORY = 100;
+
+export type MuteAuditAction =
+  | 'muted'
+  | 'removed'
+  | 'unmuted'
+  | 're_added'
+  | 're_add_invite_sent'
+  | 're_add_failed'
+  | 'informed';
+
+export type MuteAuditReason =
+  | 'manual_mute'
+  | 'mute_warn_limit'
+  | 'external_remove'
+  | 'time_expired'
+  | 'admin_unmute'
+  | 'admin_clearwarns'
+  | 'admin_resetwarns'
+  | 'mute_disabled';
+
+export type MuteReAddStatus =
+  | 'pending'
+  | 'added'
+  | 'already_in_group'
+  | 'invite_sent'
+  | 'failed';
+
+export interface MuteAuditEntry {
+  id: string;
+  groupJid: string;
+  canonicalKey: string;
+  memberJid: string;
+  displayName: string;
+  action: MuteAuditAction;
+  reason: MuteAuditReason;
+  actorJid: string;
+  inGroupBefore?: boolean;
+  timestamp: string;
+  detail?: string;
+}
+
+export interface PendingMuteReAddRecord {
+  canonicalKey: string;
+  memberJid: string;
+  displayName: string;
+  reason: MuteAuditReason;
+  actorJid: string;
+  queuedAt: string;
+  /** Epoch ms when the 10-second countdown reaches 0 and spaced adding starts */
+  executeAtMs: number;
+  /** Last logged countdown second to prevent duplicate console lines */
+  lastLoggedSecond?: number;
+  attempts: number;
+  countdownNoticeSent?: boolean;
+  wasLateSleep?: boolean;
+}
 
 export interface MutedMemberRecord {
   canonicalKey: string;
@@ -26,8 +88,12 @@ export interface MutedMemberRecord {
   /** Single-countdown lock to prevent duplicate 10s removal timers */
   kickScheduledAt: string | null;
   removedAt: string | null;
+  removedBy?: string | null;
   reAddPending: boolean;
   reAddBlocked: boolean;
+  reAddedAt?: string | null;
+  reAddedBy?: string | null;
+  reAddStatus?: MuteReAddStatus | null;
   lastNoticeAt: string | null;
 }
 
@@ -164,13 +230,273 @@ export function sanitizeMutedMemberRecord(raw: unknown): MutedMemberRecord | nul
         : null,
     removedAt:
       typeof e.removedAt === 'string' && e.removedAt.trim() ? e.removedAt.trim() : null,
+    ...(typeof e.removedBy === 'string' && e.removedBy.trim()
+      ? { removedBy: e.removedBy.trim().slice(0, 100) }
+      : {}),
     reAddPending: Boolean(e.reAddPending),
     reAddBlocked: Boolean(e.reAddBlocked),
+    ...(typeof e.reAddedAt === 'string' && e.reAddedAt.trim()
+      ? { reAddedAt: e.reAddedAt.trim() }
+      : {}),
+    ...(typeof e.reAddedBy === 'string' && e.reAddedBy.trim()
+      ? { reAddedBy: e.reAddedBy.trim().slice(0, 100) }
+      : {}),
+    ...(e.reAddStatus === 'pending' ||
+    e.reAddStatus === 'added' ||
+    e.reAddStatus === 'already_in_group' ||
+    e.reAddStatus === 'invite_sent' ||
+    e.reAddStatus === 'failed'
+      ? { reAddStatus: e.reAddStatus }
+      : {}),
     lastNoticeAt:
       typeof e.lastNoticeAt === 'string' && e.lastNoticeAt.trim()
         ? e.lastNoticeAt.trim()
         : null,
   };
+}
+
+const VALID_MUTE_AUDIT_ACTIONS = new Set<MuteAuditAction>([
+  'muted',
+  'removed',
+  'unmuted',
+  're_added',
+  're_add_invite_sent',
+  're_add_failed',
+  'informed',
+]);
+
+const VALID_MUTE_AUDIT_REASONS = new Set<MuteAuditReason>([
+  'manual_mute',
+  'mute_warn_limit',
+  'external_remove',
+  'time_expired',
+  'admin_unmute',
+  'admin_clearwarns',
+  'admin_resetwarns',
+  'mute_disabled',
+]);
+
+export function sanitizeMuteAuditEntry(
+  raw: unknown,
+  fallbackGroupJid = ''
+): MuteAuditEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  const action = String(e.action || '') as MuteAuditAction;
+  const reason = String(e.reason || '') as MuteAuditReason;
+  if (!VALID_MUTE_AUDIT_ACTIONS.has(action) || !VALID_MUTE_AUDIT_REASONS.has(reason)) {
+    return null;
+  }
+  const groupJid =
+    typeof e.groupJid === 'string' && e.groupJid.trim()
+      ? e.groupJid.trim().slice(0, 120)
+      : fallbackGroupJid;
+  const canonicalKey =
+    typeof e.canonicalKey === 'string' && e.canonicalKey.trim()
+      ? e.canonicalKey.trim().slice(0, 80)
+      : '';
+  const memberJid =
+    typeof e.memberJid === 'string' && e.memberJid.trim()
+      ? e.memberJid.trim().slice(0, 120)
+      : '';
+  if (!groupJid || (!canonicalKey && !memberJid)) return null;
+  const timestamp =
+    typeof e.timestamp === 'string' && e.timestamp.trim()
+      ? e.timestamp.trim()
+      : new Date().toISOString();
+  const id =
+    typeof e.id === 'string' && e.id.trim()
+      ? e.id.trim().slice(0, 80)
+      : `ma_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
+  return {
+    id,
+    groupJid,
+    canonicalKey: canonicalKey || normalizeMuteDigits(memberJid) || memberJid,
+    memberJid: memberJid || `${canonicalKey}@s.whatsapp.net`,
+    displayName:
+      typeof e.displayName === 'string' && e.displayName.trim()
+        ? e.displayName.trim().slice(0, 80)
+        : canonicalKey || memberJid,
+    action,
+    reason,
+    actorJid:
+      typeof e.actorJid === 'string' && e.actorJid.trim()
+        ? e.actorJid.trim().slice(0, 120)
+        : 'system',
+    ...(typeof e.inGroupBefore === 'boolean' ? { inGroupBefore: e.inGroupBefore } : {}),
+    timestamp,
+    ...(typeof e.detail === 'string' && e.detail.trim()
+      ? { detail: e.detail.trim().slice(0, 240) }
+      : {}),
+  };
+}
+
+export function sanitizeMuteAuditHistory(
+  raw: unknown,
+  fallbackGroupJid = '',
+  maxEntries = MAX_MUTE_AUDIT_HISTORY
+): MuteAuditEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MuteAuditEntry[] = [];
+  for (const item of raw) {
+    const clean = sanitizeMuteAuditEntry(item, fallbackGroupJid);
+    if (clean) out.push(clean);
+    if (out.length >= maxEntries) break;
+  }
+  return out;
+}
+
+export function appendMuteAuditEntries(
+  existing: MuteAuditEntry[] | undefined,
+  additions: MuteAuditEntry[],
+  maxEntries = MAX_MUTE_AUDIT_HISTORY
+): MuteAuditEntry[] {
+  const cleanAdditions = additions
+    .map((entry) => sanitizeMuteAuditEntry(entry, entry.groupJid))
+    .filter((entry): entry is MuteAuditEntry => entry !== null);
+  const base = Array.isArray(existing) ? existing : [];
+  if (cleanAdditions.length === 0) return base.slice(0, maxEntries);
+  const seen = new Set<string>();
+  const merged: MuteAuditEntry[] = [];
+  for (const entry of [...cleanAdditions, ...base]) {
+    if (seen.has(entry.id)) continue;
+    seen.add(entry.id);
+    merged.push(entry);
+    if (merged.length >= maxEntries) break;
+  }
+  return merged;
+}
+
+export function chunkMuteReAddBatch<T>(
+  items: T[],
+  batchSize = MUTE_READD_BATCH_SIZE
+): T[][] {
+  const safeSize = Math.max(1, Math.floor(batchSize || MUTE_READD_BATCH_SIZE));
+  const batches: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    batches.push(items.slice(i, i + safeSize));
+  }
+  return batches;
+}
+
+export function resolveMuteReAddJid(rec: MutedMemberRecord): string | null {
+  const pn = normalizeMuteJid(rec.pnJid);
+  if (pn) return pn;
+  if (rec.canonicalKey && /^\d{5,20}$/.test(rec.canonicalKey)) {
+    return `${rec.canonicalKey}@s.whatsapp.net`;
+  }
+  const lid = normalizeMuteJid(rec.lidJid);
+  if (lid) return lid;
+  return null;
+}
+
+export function isParticipantInGroupList(
+  rec: MutedMemberRecord,
+  participants: Array<{ id?: string; jid?: string; phoneNumber?: string }>
+): boolean {
+  if (!Array.isArray(participants) || participants.length === 0) {
+    return !rec.removedAt;
+  }
+  const recDigits = new Set<string>();
+  if (rec.pnJid) {
+    const d = normalizeMuteDigits(rec.pnJid);
+    if (d.length >= 5) recDigits.add(d);
+  }
+  if (rec.lidJid) {
+    const d = normalizeMuteDigits(rec.lidJid);
+    if (d.length >= 5) recDigits.add(d);
+  }
+  if (rec.canonicalKey) {
+    const raw = rec.canonicalKey.startsWith('lid_')
+      ? rec.canonicalKey.slice(4)
+      : rec.canonicalKey;
+    const d = normalizeMuteDigits(raw);
+    if (d.length >= 5) recDigits.add(d);
+  }
+
+  return participants.some((p) => {
+    const candidates = [p.id, p.jid, p.phoneNumber];
+    for (const c of candidates) {
+      if (!c) continue;
+      const norm = normalizeMuteJid(c);
+      if (rec.pnJid && norm === rec.pnJid) return true;
+      if (rec.lidJid && norm === rec.lidJid) return true;
+      const d = normalizeMuteDigits(c);
+      if (d.length >= 5 && recDigits.has(d)) return true;
+    }
+    return false;
+  });
+}
+
+export function sanitizePendingMuteReAddRecord(
+  raw: unknown
+): PendingMuteReAddRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  const canonicalKey =
+    typeof e.canonicalKey === 'string' && e.canonicalKey.trim()
+      ? e.canonicalKey.trim().slice(0, 80)
+      : '';
+  const memberJid =
+    typeof e.memberJid === 'string' && e.memberJid.trim()
+      ? e.memberJid.trim().slice(0, 120)
+      : '';
+  if (!canonicalKey || !memberJid) return null;
+  const rawReason = String(e.reason || 'time_expired') as MuteAuditReason;
+  const reason: MuteAuditReason = VALID_MUTE_AUDIT_REASONS.has(rawReason)
+    ? rawReason
+    : 'time_expired';
+  const execRaw = Number(e.executeAtMs);
+  const executeAtMs = Number.isFinite(execRaw) && execRaw > 0 ? Math.floor(execRaw) : Date.now();
+  const attemptsRaw = Number(e.attempts ?? 0);
+  const attempts =
+    Number.isFinite(attemptsRaw) && attemptsRaw >= 0
+      ? Math.min(10, Math.floor(attemptsRaw))
+      : 0;
+  const lastLoggedRaw =
+    typeof e.lastLoggedSecond === 'number' && Number.isFinite(e.lastLoggedSecond)
+      ? Math.max(0, Math.floor(e.lastLoggedSecond))
+      : undefined;
+
+  return {
+    canonicalKey,
+    memberJid,
+    displayName:
+      typeof e.displayName === 'string' && e.displayName.trim()
+        ? e.displayName.trim().slice(0, 80)
+        : memberJid,
+    reason,
+    actorJid:
+      typeof e.actorJid === 'string' && e.actorJid.trim()
+        ? e.actorJid.trim().slice(0, 120)
+        : 'system',
+    queuedAt:
+      typeof e.queuedAt === 'string' && e.queuedAt.trim()
+        ? e.queuedAt.trim()
+        : new Date().toISOString(),
+    executeAtMs,
+    ...(lastLoggedRaw !== undefined ? { lastLoggedSecond: lastLoggedRaw } : {}),
+    attempts,
+    ...(typeof e.countdownNoticeSent === 'boolean'
+      ? { countdownNoticeSent: e.countdownNoticeSent }
+      : {}),
+    ...(typeof e.wasLateSleep === 'boolean' ? { wasLateSleep: e.wasLateSleep } : {}),
+  };
+}
+
+export function sanitizePendingMuteReAddsMap(
+  raw: unknown
+): Record<string, PendingMuteReAddRecord> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, PendingMuteReAddRecord> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const clean = sanitizePendingMuteReAddRecord(v);
+    if (clean) {
+      out[clean.canonicalKey || k] = clean;
+    }
+  }
+  return out;
 }
 
 export function sanitizeMutedMembersMap(raw: unknown): Record<string, MutedMemberRecord> {
@@ -494,11 +820,8 @@ export function buildFunnySleepingApology(memberJids: string[]): {
 } {
   const unique = Array.from(new Set(memberJids.filter(Boolean)));
   const tags = unique.map(formatMentionTag).join(' ');
-  const isPlural = unique.length > 1;
   return {
-    text: isPlural
-      ? `😴😅 Oops ${tags}! I fell fast asleep while disconnected and totally forgot to add you all back on time. Please forgive me — you’re unmuted and back now, you can talk freely! 🙏😂`
-      : `😴😅 Oops ${tags}! I fell fast asleep while disconnected and totally forgot to add you back on time. Please forgive me — you’re unmuted and back now, you can talk freely! 🙏😂`,
+    text: `😴😅 Oops ${tags}! I fell fast asleep while disconnected and totally forgot to add you back on time. Please forgive me — you’re unmuted and back now, you can now talk/type freely 👄🙏😂`,
     mentions: unique,
   };
 }
@@ -575,6 +898,104 @@ export function buildMuteCountdownMessage(params: {
   };
 }
 
+export function buildMuteReAddCountdownMessages(params: {
+  memberJids: string[];
+  countdownSeconds?: number;
+  wasLateSleep?: boolean;
+}): Array<{ text: string; mentions: string[] }> {
+  const unique = Array.from(new Set(params.memberJids.filter(Boolean)));
+  if (unique.length === 0) return [];
+  const secs = Math.max(1, Math.round(params.countdownSeconds ?? MUTE_READD_COUNTDOWN_SECONDS));
+  const chunks = chunkMuteReAddBatch(unique, MUTE_TAG_CHUNK_SIZE);
+  return chunks.map((chunk) => {
+    const tags = chunk.map(formatMentionTag).join(' ');
+    const text = params.wasLateSleep
+      ? `😴😅 Oops ${tags}! I fell asleep and missed your unmute time — you are unmuted now and will be added back in *${secs} seconds* so you can talk and type again! 👄`
+      : `🔊 Unmuted! ${tags} — you will be added back to the group in *${secs} seconds* so you can now talk and type! 👄`;
+    return { text, mentions: chunk };
+  });
+}
+
+export function buildMuteInGroupGreetingMessages(params: {
+  memberJids: string[];
+  remainder?: string;
+}): Array<{ text: string; mentions: string[] }> {
+  const unique = Array.from(new Set(params.memberJids.filter(Boolean)));
+  if (unique.length === 0) return [];
+  const chunks = chunkMuteReAddBatch(unique, MUTE_TAG_CHUNK_SIZE);
+  return chunks.map((chunk, idx) => {
+    const tags = chunk.map(formatMentionTag).join(' ');
+    const prefix = idx === 0 && params.remainder?.trim() ? `${params.remainder.trim()}\n\n` : '';
+    return {
+      text: `${prefix}🔊 ${tags} ${chunk.length === 1 ? 'has' : 'have'} been unmuted — you can now talk and type in this group! 👄`,
+      mentions: chunk,
+    };
+  });
+}
+
+export function buildMuteUnmutedBatchMessages(params: {
+  alreadyInGroup: string[];
+  addedBack: string[];
+  failedInviteSent: string[];
+  failedNoLink: string[];
+  wasLateSleep?: boolean;
+  remainder?: string;
+}): Array<{ text: string; mentions: string[] }> {
+  const out: Array<{ text: string; mentions: string[] }> = [];
+  if (params.alreadyInGroup.length > 0) {
+    out.push(
+      ...buildMuteInGroupGreetingMessages({
+        memberJids: params.alreadyInGroup,
+        remainder: params.remainder,
+      })
+    );
+  }
+  if (params.addedBack.length > 0) {
+    const chunks = chunkMuteReAddBatch(
+      Array.from(new Set(params.addedBack.filter(Boolean))),
+      MUTE_TAG_CHUNK_SIZE
+    );
+    chunks.forEach((chunk, idx) => {
+      const tags = chunk.map(formatMentionTag).join(' ');
+      const prefix =
+        out.length === 0 && idx === 0 && params.remainder?.trim()
+          ? `${params.remainder.trim()}\n\n`
+          : '';
+      const body = params.wasLateSleep
+        ? buildFunnySleepingApology(chunk).text
+        : `✅ Welcome back ${tags}! You are unmuted and added back — you can now talk and type! 👄`;
+      out.push({ text: `${prefix}${body}`, mentions: chunk });
+    });
+  }
+  if (params.failedInviteSent.length > 0) {
+    const chunks = chunkMuteReAddBatch(
+      Array.from(new Set(params.failedInviteSent.filter(Boolean))),
+      MUTE_TAG_CHUNK_SIZE
+    );
+    chunks.forEach((chunk) => {
+      const tags = chunk.map(formatMentionTag).join(' ');
+      out.push({
+        text: `📩 Could not add ${tags} directly (privacy settings) — group invite link was sent to them privately.`,
+        mentions: chunk,
+      });
+    });
+  }
+  if (params.failedNoLink.length > 0) {
+    const chunks = chunkMuteReAddBatch(
+      Array.from(new Set(params.failedNoLink.filter(Boolean))),
+      MUTE_TAG_CHUNK_SIZE
+    );
+    chunks.forEach((chunk) => {
+      const tags = chunk.map(formatMentionTag).join(' ');
+      out.push({
+        text: `⚠️ Unmuted ${tags}, but could not add them back or send an invite link automatically.`,
+        mentions: chunk,
+      });
+    });
+  }
+  return out;
+}
+
 export function buildMuteUnmutedBatchMessage(params: {
   alreadyInGroup: string[];
   addedBack: string[];
@@ -583,47 +1004,10 @@ export function buildMuteUnmutedBatchMessage(params: {
   wasLateSleep?: boolean;
   remainder?: string;
 }): { text: string; mentions: string[] } {
-  const mentions = Array.from(
-    new Set(
-      [
-        ...params.alreadyInGroup,
-        ...params.addedBack,
-        ...params.failedInviteSent,
-        ...params.failedNoLink,
-      ].filter(Boolean)
-    )
-  );
-  const lines: string[] = [];
-  if (params.remainder && params.remainder.trim()) {
-    lines.push(params.remainder.trim(), '');
-  }
-  if (params.alreadyInGroup.length > 0) {
-    const tags = params.alreadyInGroup.map(formatMentionTag).join(' ');
-    lines.push(
-      `🔊 ${tags} ${params.alreadyInGroup.length === 1 ? 'has' : 'have'} been unmuted — you can now talk in this group!`
-    );
-  }
-  if (params.addedBack.length > 0) {
-    const tags = params.addedBack.map(formatMentionTag).join(' ');
-    if (params.wasLateSleep) {
-      lines.push(buildFunnySleepingApology(params.addedBack).text);
-    } else {
-      lines.push(
-        `✅ Unmuted and added back ${tags} — welcome back, you can talk now!`
-      );
-    }
-  }
-  if (params.failedInviteSent.length > 0) {
-    const tags = params.failedInviteSent.map(formatMentionTag).join(' ');
-    lines.push(
-      `📩 Could not add ${tags} directly (privacy settings) — group invite link was sent to them privately.`
-    );
-  }
-  if (params.failedNoLink.length > 0) {
-    const tags = params.failedNoLink.map(formatMentionTag).join(' ');
-    lines.push(
-      `⚠️ Unmuted ${tags}, but could not add them back or send an invite link automatically.`
-    );
-  }
-  return { text: lines.join('\n'), mentions };
+  const parts = buildMuteUnmutedBatchMessages(params);
+  if (parts.length === 0) return { text: '', mentions: [] };
+  return {
+    text: parts.map((p) => p.text).join('\n'),
+    mentions: Array.from(new Set(parts.flatMap((p) => p.mentions))),
+  };
 }

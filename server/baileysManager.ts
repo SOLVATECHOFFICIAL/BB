@@ -77,6 +77,7 @@ import {
 import {
   appendSharedWarningHistory,
   claimOfflineDmReviewDecision,
+  appendSharedGroupMuteAudit,
   claimOfflineReviewDecision,
   claimRandomGroupAction,
   clearSharedGroupWarnings,
@@ -399,30 +400,45 @@ import {
 import {
   DEFAULT_MUTE_WARN_LIMIT,
   MUTE_LATE_APOLOGY_MS,
+  MUTE_READD_BATCH_SIZE,
+  MUTE_READD_COUNTDOWN_SECONDS,
+  MUTE_READD_MAX_ATTEMPTS,
+  MUTE_READD_SPACE_MS,
   MUTE_REMOVAL_DELAY_MS,
   MUTE_SNAPSHOT_TTL_MS,
+  type MuteAuditAction,
+  type MuteAuditEntry,
+  type MuteAuditReason,
   type MuteListSnapshot,
   type MuteSnapshotEntry,
   type MutedMemberRecord,
+  type PendingMuteReAddRecord,
   buildFunnySleepingApology,
   buildMuteAppliedMessage,
   buildMuteCanonicalKey,
   buildMuteCountdownMessage,
   buildMuteFirstWarnMessage,
+  buildMuteInGroupGreetingMessages,
+  buildMuteReAddCountdownMessages,
   buildMuteUnmutedBatchMessage,
+  buildMuteUnmutedBatchMessages,
   buildMutedListMessage,
+  chunkMuteReAddBatch,
   clampMuteWarnLimit,
   findMutedMemberKey,
   freezeMutedMember,
   getMuteRemainingMs,
   isMentioningAllToken,
   isMuteExpired,
+  isParticipantInGroupList,
   normalizeMuteDigits,
   normalizeMuteJid,
   parseMuteCommandArgs,
   parseUnmuteCommandArgs,
+  resolveMuteReAddJid,
   resolveUnmuteSelection,
   sanitizeMutedMembersMap,
+  sanitizePendingMuteReAddsMap,
   unfreezeMutedMember,
 } from '../src/utils/groupMute.ts';
 import {
@@ -1122,10 +1138,12 @@ export class BaileysManager {
   private lidToPn = new Map<string, string>();
   private statusPrivacyConfig: StatusPrivacySettings = { ...DEFAULT_STATUS_PRIVACY_SETTINGS };
   private groupMutedMembers: Record<string, Record<string, MutedMemberRecord>> = {};
+  private groupPendingReAdds: Record<string, Record<string, PendingMuteReAddRecord>> = {};
   private muteListSnapshots = new Map<string, MuteListSnapshot>();
   private muteKickTimers = new Map<string, NodeJS.Timeout>();
   private muteExpiryTimer: NodeJS.Timeout | null = null;
   private muteExpiryBusy = false;
+  private muteReAddBusyGroups = new Set<string>();
   private muteAdminLostNotified = new Set<string>();
   private listeners = new Set<StateListener>();
   private processedMsgIds = new Set<string>();
@@ -1248,6 +1266,10 @@ export class BaileysManager {
       this.groupMutedMembers = {
         ...this.groupMutedMembers,
         [groupJid]: shared.mutedMembers ?? {},
+      };
+      this.groupPendingReAdds = {
+        ...this.groupPendingReAdds,
+        [groupJid]: sanitizePendingMuteReAddsMap(shared.pendingReAdds),
       };
       this.groupGreetingsConfig = {
         ...this.groupGreetingsConfig,
@@ -4583,9 +4605,15 @@ export class BaileysManager {
                 ''
           );
           if (action === 'remove') {
+            const eventAuthor =
+              typeof (event as { author?: string }).author === 'string' &&
+              (event as { author?: string }).author
+                ? (event as { author?: string }).author!
+                : 'external_admin';
+            void this.recordMutedMembersRemovedExternally(event.id, participantList, eventAuthor);
             for (const leftJid of participantList) {
               if (leftJid) {
-                void this.clearGroupWarnings(event.id, leftJid);
+                void this.clearGroupWarnings(event.id, leftJid, { skipUnmuteReAdd: true });
               }
             }
           }
@@ -6441,6 +6469,7 @@ export class BaileysManager {
         const nextAeGroups = { ...this.antiEditConfig.groups };
         const nextArGroups = { ...this.autoReactConfig.groups };
         const nextMutedByGroup = { ...this.groupMutedMembers };
+        const nextPendingReAddsByGroup = { ...this.groupPendingReAdds };
 
         for (const [jid, shared] of sharedStates.entries()) {
           nextSecGroups[jid] = shared.security;
@@ -6455,6 +6484,7 @@ export class BaileysManager {
           nextAeGroups[jid] = shared.antiEditEnabled;
           nextArGroups[jid] = shared.autoReact;
           nextMutedByGroup[jid] = sanitizeMutedMembersMap(shared.mutedMembers);
+          nextPendingReAddsByGroup[jid] = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
         }
 
         const mergedHistory = mergeWarningHistory(...mergedSources);
@@ -6466,6 +6496,7 @@ export class BaileysManager {
           warningHistory: mergedHistory,
         };
         this.groupMutedMembers = nextMutedByGroup;
+        this.groupPendingReAdds = nextPendingReAddsByGroup;
         this.groupGreetingsConfig = {
           ...this.groupGreetingsConfig,
           groups: nextGreetingsGroups,
@@ -12824,6 +12855,16 @@ export class BaileysManager {
       }
     }
 
+    // If admin turned mute OFF (muteEnabled === false), unmute all muted members first,
+    // add back anyone out of the group (in batches of 20), and then inform them they can talk/type.
+    if (patch.muteEnabled === false) {
+      const actorJid = normalizeOwnerDmJid(this.sock?.user?.id) || 'admin';
+      void this.unmuteGroupMembers(jid, undefined, {
+        reason: 'mute_disabled',
+        actorJid,
+      }).catch(() => undefined);
+    }
+
     return this.getSnapshot();
   }
 
@@ -12924,7 +12965,7 @@ export class BaileysManager {
       try {
         await sock.groupParticipantsUpdate(groupJid, [entry.memberJid], 'remove');
         removedMembers.push(entry.memberJid);
-        await this.clearGroupWarnings(groupJid, entry.memberJid);
+        await this.clearGroupWarnings(groupJid, entry.memberJid, { skipUnmuteReAdd: true });
         const historyEntry: WarningHistoryEntry = {
           id: `wh_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`,
           timestamp: new Date().toISOString(),
@@ -12973,7 +13014,12 @@ export class BaileysManager {
 
   public async clearGroupWarnings(
     groupJid: string,
-    memberJid?: string
+    memberJid?: string,
+    options?: {
+      skipUnmuteReAdd?: boolean;
+      actorJid?: string;
+      suppressGroupNotice?: boolean;
+    }
   ): Promise<WhatsAppStateSnapshot> {
     const group = this.groups.find((g) => g.jid === groupJid);
     if (!group || !group.isAdmin) {
@@ -13006,6 +13052,25 @@ export class BaileysManager {
     this.groupSecurityConfig = { ...this.groupSecurityConfig, warnings };
     await this.persistGroupSecurityConfig();
     this.emitState();
+
+    // When admin clears warnings (not during a kick event), if the member(s) are muted
+    // unmute them FIRST, add them back (batches of 20) if out of group, then inform them.
+    if (!options?.skipUnmuteReAdd) {
+      const actorJid = options?.actorJid || normalizeOwnerDmJid(this.sock?.user?.id) || 'admin';
+      const reply = await this.unmuteMutedTargetsAfterWarningClear({
+        groupJid,
+        memberJid,
+        actorJid,
+        reason: memberJid ? 'admin_clearwarns' : 'admin_resetwarns',
+      });
+      if (!options?.suppressGroupNotice && reply.text && this.sock && this.isSocketLive()) {
+        await this.sock
+          .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
+          .catch(() => undefined);
+        await this.recordMuteAuditInformed(groupJid, reply.informedTargets, actorJid, memberJid ? 'admin_clearwarns' : 'admin_resetwarns');
+      }
+    }
+
     return this.getSnapshot();
   }
 
@@ -14590,7 +14655,7 @@ export class BaileysManager {
         if (count >= limit) {
           try {
             await sock.groupParticipantsUpdate(groupJid, [info.rawSenderJid], 'remove');
-            await this.clearGroupWarnings(groupJid, info.rawSenderJid);
+            await this.clearGroupWarnings(groupJid, info.rawSenderJid, { skipUnmuteReAdd: true });
             resultLines.push(`• ${tag} — removed (${count}/${limit} warnings)`);
           } catch {
             resultLines.push(`• ${tag} — reached ${count}/${limit} warnings (missing permission to remove)`);
@@ -14911,7 +14976,7 @@ export class BaileysManager {
       let removeOutcome: WarningHistoryEntry['outcome'] = 'removed';
       try {
         await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
-        await this.clearGroupWarnings(groupJid, senderJid);
+        await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
       } catch {
         removeOutcome = 'limit_reached_no_perm';
       }
@@ -14951,7 +15016,7 @@ export class BaileysManager {
       try {
         await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
         outcome = 'removed';
-        await this.clearGroupWarnings(groupJid, senderJid);
+        await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
       } catch {
         outcome = 'limit_reached_no_perm';
       }
@@ -15016,16 +15081,28 @@ export class BaileysManager {
       });
     }
 
+    const notifyOwnerDm = async (text: string) => {
+      const dmTarget = ownerDmJid || ownerLidJid;
+      if (!dmTarget) return;
+      const body = isGroup ? `${text}\n\n_Group: ${groupName}_` : text;
+      await sock.sendMessage(dmTarget, { text: body }).catch(() => undefined);
+    };
+
     const editReply = (text: string, mentions?: string[]) =>
       this.editCommandReply(sock, chatJid, msg.key, text, {
         mentions,
         trackMenuSent: true,
       });
 
-    // Strict authoritative server-side permission gate (runs BEFORE everything else)
+    // Strict authoritative server-side permission gate (runs BEFORE everything else).
+    // In group chats, send permission errors privately to the owner's own DM so the bot stays strictly private.
     const perm = evaluateGroupCommandPermission({ cmd, isGroup, roles });
     if (!perm.allowed) {
-      await editReply(perm.message).catch(() => undefined);
+      if (isGroup) {
+        await notifyOwnerDm(perm.message);
+      } else {
+        await editReply(perm.message).catch(() => undefined);
+      }
       return;
     }
 
@@ -15789,11 +15866,11 @@ export class BaileysManager {
             return;
           }
           if (isMentioningAllToken(cmd.rawArgs)) {
-            await editReply('⚠️ You cannot use *.mute @all*. Mention specific member(s) or reply to their message.');
+            await notifyOwnerDm('⚠️ You cannot use *.mute @all*. Mention specific member(s) or reply to their message.');
             return;
           }
           if (!roles.botIsAdmin) {
-            await editReply('⚠️ Make PHANTOM a WhatsApp group admin first so it can delete muted messages.');
+            await notifyOwnerDm('⚠️ Make PHANTOM a WhatsApp group admin first so it can delete muted messages.');
             return;
           }
           const durationParsed = parseMuteCommandArgs(cmd.rawArgs);
@@ -15843,8 +15920,10 @@ export class BaileysManager {
               groupName,
               targetJids: targets,
               actorJid: ownerJid,
+              reason: 'admin_unmute',
             });
             await editReply(reply.text, reply.mentions);
+            await this.recordMuteAuditInformed(chatJid, reply.informedTargets, ownerJid, 'admin_unmute');
             return;
           }
           const selection = parseUnmuteCommandArgs(cmd.rawArgs);
@@ -15892,12 +15971,13 @@ export class BaileysManager {
             groupName,
             canonicalKeys: keys,
             actorJid: ownerJid,
-            announceProgress: resolved.selected.length >= 2,
+            reason: 'admin_unmute',
           });
           await editReply(
             notePrefix ? `${notePrefix}\n\n${reply.text}` : reply.text,
             reply.mentions
           );
+          await this.recordMuteAuditInformed(chatJid, reply.informedTargets, ownerJid, 'admin_unmute');
           break;
         }
 
@@ -15965,7 +16045,7 @@ export class BaileysManager {
               try {
                 await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
                 outcome = 'removed';
-                await this.clearGroupWarnings(chatJid, target);
+                await this.clearGroupWarnings(chatJid, target, { skipUnmuteReAdd: true });
               } catch {
                 outcome = 'limit_reached_no_perm';
               }
@@ -16022,30 +16102,64 @@ export class BaileysManager {
           if (!isGroup) return;
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) return;
-          await this.clearGroupWarnings(chatJid, targets[0]);
-          await editReply(`✅ Cleared warnings for @${targets[0].split('@')[0]}.`, [
-            targets[0],
-          ]);
+          await this.clearGroupWarnings(chatJid, targets[0], {
+            skipUnmuteReAdd: true,
+            actorJid: ownerJid,
+          });
+          const unmuteReply = await this.unmuteMutedTargetsAfterWarningClear({
+            groupJid: chatJid,
+            memberJid: targets[0],
+            actorJid: ownerJid,
+            reason: 'admin_clearwarns',
+          });
+          const clearedText = `✅ Cleared warnings for @${targets[0].split('@')[0]}.`;
+          const mergedMentions = Array.from(
+            new Set([targets[0], ...unmuteReply.mentions].filter(Boolean))
+          );
+          await editReply(
+            unmuteReply.text ? `${clearedText}\n${unmuteReply.text}` : clearedText,
+            mergedMentions
+          );
+          await this.recordMuteAuditInformed(chatJid, unmuteReply.informedTargets, ownerJid, 'admin_clearwarns');
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
             actorJid: targets[0],
             action: 'clearwarns',
-            detail: `Cleared warnings for ${targets[0].split('@')[0]}`,
+            detail: `Cleared warnings for ${targets[0].split('@')[0]}${
+              unmuteReply.informedTargets.length > 0 ? ' (unmuted & processed re-add)' : ''
+            }`,
           });
           break;
         }
 
         case 'resetwarns': {
           if (!isGroup) return;
-          await this.clearGroupWarnings(chatJid);
-          await editReply('✅ All group warnings reset to 0.');
+          await this.clearGroupWarnings(chatJid, undefined, {
+            skipUnmuteReAdd: true,
+            actorJid: ownerJid,
+          });
+          const unmuteReply = await this.unmuteMutedTargetsAfterWarningClear({
+            groupJid: chatJid,
+            actorJid: ownerJid,
+            reason: 'admin_resetwarns',
+          });
+          const clearedText = '✅ All group warnings reset to 0.';
+          await editReply(
+            unmuteReply.text ? `${clearedText}\n${unmuteReply.text}` : clearedText,
+            unmuteReply.mentions
+          );
+          await this.recordMuteAuditInformed(chatJid, unmuteReply.informedTargets, ownerJid, 'admin_resetwarns');
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
             actorJid: ownerJid,
             action: 'resetwarns',
-            detail: 'Reset all group warnings to 0',
+            detail: `Reset all group warnings to 0${
+              unmuteReply.informedTargets.length > 0
+                ? ` (unmuted ${unmuteReply.informedTargets.length} member(s))`
+                : ''
+            }`,
           });
           break;
         }
@@ -16113,9 +16227,10 @@ export class BaileysManager {
 
   private startMuteExpiryScheduler(): void {
     if (this.muteExpiryTimer) return;
+    // Tick every 1 second so MongoDB-backed re-add countdowns log every second and execute promptly at 0s
     this.muteExpiryTimer = setInterval(() => {
       void this.tickGroupMutes();
-    }, 10_000);
+    }, 1_000);
     if (typeof this.muteExpiryTimer.unref === 'function') {
       this.muteExpiryTimer.unref();
     }
@@ -16132,6 +16247,18 @@ export class BaileysManager {
     };
     await saveSharedGroupPatch(groupJid, { mutedMembers: clean });
     this.emitState();
+  }
+
+  private async persistGroupPendingReAdds(
+    groupJid: string,
+    map: Record<string, PendingMuteReAddRecord>
+  ): Promise<void> {
+    const clean = sanitizePendingMuteReAddsMap(map);
+    this.groupPendingReAdds = {
+      ...this.groupPendingReAdds,
+      [groupJid]: clean,
+    };
+    await saveSharedGroupPatch(groupJid, { pendingReAdds: clean });
   }
 
   private resolveMuteParticipantMeta(
@@ -16358,6 +16485,32 @@ export class BaileysManager {
 
     if (mutedJids.length > 0) {
       await this.persistGroupMutedMembers(groupJid, map);
+      const nowIso = new Date(nowMs).toISOString();
+      const muteAuditRows: MuteAuditEntry[] = [];
+      for (const raw of targetJids) {
+        const info = this.resolveMuteParticipantMeta(meta.participants || [], raw);
+        if (!info.canonicalKey || !map[info.canonicalKey] || info.isAdmin) continue;
+        if (!mutedJids.includes(info.mentionJid)) continue;
+        muteAuditRows.push({
+          id: `ma_mute_${info.canonicalKey}_${nowMs}`,
+          groupJid,
+          canonicalKey: info.canonicalKey,
+          memberJid: info.mentionJid,
+          displayName: info.displayName,
+          action: 'muted',
+          reason: 'manual_mute',
+          actorJid,
+          inGroupBefore: true,
+          timestamp: nowIso,
+          detail:
+            durationMinutes === null
+              ? 'Muted indefinitely'
+              : `Muted for ${durationMinutes} min`,
+        });
+      }
+      if (muteAuditRows.length > 0) {
+        void appendSharedGroupMuteAudit(groupJid, muteAuditRows).catch(() => undefined);
+      }
       this.pushGroupSecurityLog({
         groupJid,
         groupName,
@@ -16407,16 +16560,27 @@ export class BaileysManager {
       return false;
     }
 
-    // If timed mute already expired, unmute cleanly and let message pass
+    // If timed mute already expired, unmute FIRST, add back if out, and THEN inform!
     if (isMuteExpired(record, nowMs)) {
+      const wasLateSleep = nowMs - Date.parse(record.expiresAt || '') > MUTE_LATE_APOLOGY_MS;
       void this.executeUnmuteByKeys({
         sock,
         groupJid,
         groupName: this.groupNames.get(groupJid) || groupJid,
         canonicalKeys: [key],
         actorJid: 'system',
-        wasLateSleep: nowMs - Date.parse(record.expiresAt || '') > MUTE_LATE_APOLOGY_MS,
-      });
+        reason: 'time_expired',
+        wasLateSleep,
+      })
+        .then(async (reply) => {
+          if (reply.text) {
+            await sock
+              .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
+              .catch(() => undefined);
+            await this.recordMuteAuditInformed(groupJid, reply.informedTargets, 'system', 'time_expired');
+          }
+        })
+        .catch(() => undefined);
       return false;
     }
 
@@ -16447,11 +16611,16 @@ export class BaileysManager {
     if (!roles.botIsAdmin) {
       if (!this.muteAdminLostNotified.has(groupJid)) {
         this.muteAdminLostNotified.add(groupJid);
-        await sock
-          .sendMessage(groupJid, {
-            text: '⚠️ Cannot enforce mute right now — PHANTOM needs WhatsApp group admin permission.',
-          })
-          .catch(() => undefined);
+        // Strictly private: NEVER announce missing admin permission inside the group chat!
+        const dmTarget = ownerDm || ownerLid;
+        if (dmTarget) {
+          const gName = this.groupNames.get(groupJid) || groupJid;
+          await sock
+            .sendMessage(dmTarget, {
+              text: `⚠️ Cannot enforce mute in *${gName}* right now — your account needs WhatsApp group admin permission.`,
+            })
+            .catch(() => undefined);
+        }
       }
       return false;
     }
@@ -16610,13 +16779,34 @@ export class BaileysManager {
 
     try {
       await sock.groupParticipantsUpdate(groupJid, [removeJid], 'remove');
+      const removedAtIso = new Date().toISOString();
       map[canonicalKey] = {
         ...record,
-        removedAt: new Date().toISOString(),
+        removedAt: removedAtIso,
+        removedBy: 'system_mute_limit',
         reAddPending: record.durationMinutes !== null,
+        reAddStatus: 'pending',
         kickScheduledAt: null,
       };
       await this.persistGroupMutedMembers(groupJid, map);
+      void appendSharedGroupMuteAudit(groupJid, [
+        {
+          id: `ma_rm_${canonicalKey}_${Date.now()}`,
+          groupJid,
+          canonicalKey,
+          memberJid: targetJid,
+          displayName: record.displayName || targetJid,
+          action: 'removed',
+          reason: 'mute_warn_limit',
+          actorJid: 'system_mute_limit',
+          inGroupBefore: true,
+          timestamp: removedAtIso,
+          detail:
+            record.durationMinutes !== null
+              ? 'Removed after mute warnings; scheduled for auto re-add on expiry'
+              : 'Removed after mute warnings until unmuted by admin',
+        },
+      ]).catch(() => undefined);
       await sock
         .sendMessage(groupJid, {
           text:
@@ -16632,13 +16822,162 @@ export class BaileysManager {
     }
   }
 
+  private async recordMutedMembersRemovedExternally(
+    groupJid: string,
+    participantJids: string[],
+    removedBy: string
+  ): Promise<void> {
+    if (!groupJid.endsWith('@g.us') || participantJids.length === 0) return;
+    const shared = await getSharedGroupState(groupJid);
+    const map = { ...sanitizeMutedMembersMap(shared.mutedMembers) };
+    const nowIso = new Date().toISOString();
+    const auditEntries: MuteAuditEntry[] = [];
+    let changed = false;
+    for (const rawJid of participantJids) {
+      if (!rawJid) continue;
+      const key = findMutedMemberKey(map, [rawJid]);
+      if (!key) continue;
+      const rec = map[key];
+      if (!rec) continue;
+      map[key] = {
+        ...rec,
+        removedAt: nowIso,
+        removedBy,
+        reAddPending: rec.durationMinutes !== null,
+        reAddStatus: 'pending',
+        kickScheduledAt: null,
+      };
+      changed = true;
+      auditEntries.push({
+        id: `ma_extrm_${key}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        groupJid,
+        canonicalKey: key,
+        memberJid: rec.pnJid || rec.lidJid || rawJid,
+        displayName: rec.displayName || rawJid,
+        action: 'removed',
+        reason: 'external_remove',
+        actorJid: removedBy,
+        inGroupBefore: true,
+        timestamp: nowIso,
+        detail: `Removed from group while muted (by ${removedBy})`,
+      });
+    }
+    if (changed) {
+      await this.persistGroupMutedMembers(groupJid, map);
+      void appendSharedGroupMuteAudit(groupJid, auditEntries).catch(() => undefined);
+    }
+  }
+
+  private async recordMuteAuditInformed(
+    groupJid: string,
+    targets: Array<{ canonicalKey: string; memberJid: string; displayName: string; inGroupBefore: boolean }>,
+    actorJid: string,
+    reason: MuteAuditReason
+  ): Promise<void> {
+    if (!targets || targets.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const entries: MuteAuditEntry[] = targets.map((t) => ({
+      id: `ma_inf_${t.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      groupJid,
+      canonicalKey: t.canonicalKey,
+      memberJid: t.memberJid,
+      displayName: t.displayName,
+      action: 'informed',
+      reason,
+      actorJid,
+      inGroupBefore: t.inGroupBefore,
+      timestamp: nowIso,
+      detail: t.inGroupBefore
+        ? 'Informed in group they can now talk/type'
+        : 'Added back then informed they can now talk/type',
+    }));
+    await appendSharedGroupMuteAudit(groupJid, entries).catch(() => undefined);
+  }
+
+  private async unmuteMutedTargetsAfterWarningClear(params: {
+    groupJid: string;
+    memberJid?: string;
+    actorJid: string;
+    reason: MuteAuditReason;
+  }): Promise<{
+    text: string;
+    mentions: string[];
+    informedTargets: Array<{
+      canonicalKey: string;
+      memberJid: string;
+      displayName: string;
+      inGroupBefore: boolean;
+    }>;
+  }> {
+    const shared = await getSharedGroupState(params.groupJid);
+    const map = sanitizeMutedMembersMap(shared.mutedMembers);
+    const keys: string[] = [];
+    if (params.memberJid) {
+      const k = findMutedMemberKey(map, [params.memberJid]);
+      if (k) keys.push(k);
+    } else {
+      keys.push(...Object.keys(map));
+    }
+    if (keys.length === 0) {
+      return { text: '', mentions: [], informedTargets: [] };
+    }
+
+    const sock = this.sock;
+    if (sock && this.isSocketLive()) {
+      return this.executeUnmuteByKeys({
+        sock,
+        groupJid: params.groupJid,
+        groupName: this.groupNames.get(params.groupJid) || params.groupJid,
+        canonicalKeys: keys,
+        actorJid: params.actorJid,
+        reason: params.reason,
+      });
+    }
+
+    // Offline fallback: still mark unmuted in MongoDB immediately & log audit
+    const next = { ...map };
+    const nowIso = new Date().toISOString();
+    const auditEntries: MuteAuditEntry[] = [];
+    for (const k of keys) {
+      const rec = next[k];
+      if (!rec) continue;
+      delete next[k];
+      auditEntries.push({
+        id: `ma_unm_${k}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        groupJid: params.groupJid,
+        canonicalKey: k,
+        memberJid: rec.pnJid || rec.lidJid || `${k}@s.whatsapp.net`,
+        displayName: rec.displayName || k,
+        action: 'unmuted',
+        reason: params.reason,
+        actorJid: params.actorJid,
+        inGroupBefore: !rec.removedAt,
+        timestamp: nowIso,
+        detail: 'Unmuted while socket offline (warnings cleared)',
+      });
+    }
+    await this.persistGroupMutedMembers(params.groupJid, next);
+    void appendSharedGroupMuteAudit(params.groupJid, auditEntries).catch(() => undefined);
+    return { text: '', mentions: [], informedTargets: [] };
+  }
+
   private async executeUnmuteByJids(params: {
     sock: WASocket;
     groupJid: string;
     groupName: string;
     targetJids: string[];
     actorJid: string;
-  }): Promise<{ text: string; mentions: string[] }> {
+    reason?: MuteAuditReason;
+  }): Promise<{
+    text: string;
+    mentions: string[];
+    informedTargets: Array<{
+      canonicalKey: string;
+      memberJid: string;
+      displayName: string;
+      inGroupBefore: boolean;
+    }>;
+  }> {
     const shared = await getSharedGroupState(params.groupJid);
     const map = sanitizeMutedMembersMap(shared.mutedMembers);
     const keys: string[] = [];
@@ -16647,12 +16986,16 @@ export class BaileysManager {
       if (k && !keys.includes(k)) keys.push(k);
     }
     if (keys.length === 0) {
-      return { text: '✅ None of those user(s) are currently muted.', mentions: [] };
+      return {
+        text: '✅ None of those user(s) are currently muted.',
+        mentions: [],
+        informedTargets: [],
+      };
     }
     return this.executeUnmuteByKeys({
       ...params,
       canonicalKeys: keys,
-      announceProgress: keys.length >= 2,
+      reason: params.reason ?? 'admin_unmute',
     });
   }
 
@@ -16662,10 +17005,21 @@ export class BaileysManager {
     groupName: string;
     canonicalKeys: string[];
     actorJid: string;
+    reason?: MuteAuditReason;
     wasLateSleep?: boolean;
     announceProgress?: boolean;
-  }): Promise<{ text: string; mentions: string[] }> {
+  }): Promise<{
+    text: string;
+    mentions: string[];
+    informedTargets: Array<{
+      canonicalKey: string;
+      memberJid: string;
+      displayName: string;
+      inGroupBefore: boolean;
+    }>;
+  }> {
     const { sock, groupJid, groupName, canonicalKeys, actorJid } = params;
+    const reason: MuteAuditReason = params.reason ?? 'admin_unmute';
     const shared = await getSharedGroupState(groupJid);
     const map = { ...sanitizeMutedMembersMap(shared.mutedMembers) };
 
@@ -16684,125 +17038,154 @@ export class BaileysManager {
     }
 
     if (targets.length === 0) {
-      return { text: '✅ No matching muted members were found.', mentions: [] };
+      return {
+        text: '✅ No matching muted members were found.',
+        mentions: [],
+        informedTargets: [],
+      };
     }
 
-    // Step 1: ALWAYS clear the mute FIRST before re-adding or announcing!
+    // Step 1: ALWAYS clear the mute FIRST in MongoDB & memory before adding back or informing!
     await this.persistGroupMutedMembers(groupJid, map);
 
+    // Fetch fresh live participants so we split strictly into the 2 paths: IN group vs OUT of group
     let participants: GroupMetadata['participants'] = [];
     try {
-      const meta = await this.getCachedGroupMetadata(sock, groupJid);
+      const meta = await this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true });
       participants = meta.participants || [];
     } catch {
-      // Continue safely
+      try {
+        const fallbackMeta = await this.getCachedGroupMetadata(sock, groupJid);
+        participants = fallbackMeta.participants || [];
+      } catch {
+        // Fall back to stored removedAt flag
+      }
     }
 
     const alreadyInGroup: string[] = [];
     const needReAdd: MutedMemberRecord[] = [];
+    const inGroupMap = new Map<string, boolean>();
     for (const rec of targets) {
-      const mentionJid = rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
-      const inGroup =
-        participants.length > 0
-          ? participants.some((p) => {
-              const pNorm = normalizeMuteJid(p.id);
-              const pPhone = normalizeMuteJid((p as { phoneNumber?: string }).phoneNumber);
-              return (
-                (rec.pnJid && (pNorm === rec.pnJid || pPhone === rec.pnJid)) ||
-                (rec.lidJid && pNorm === rec.lidJid)
-              );
-            })
-          : !rec.removedAt;
+      const mentionJid =
+        resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
+      const inGroup = isParticipantInGroupList(rec, participants);
+      inGroupMap.set(rec.canonicalKey, inGroup);
       if (inGroup) alreadyInGroup.push(mentionJid);
       else needReAdd.push(rec);
     }
 
-    if (params.announceProgress && needReAdd.length > 0) {
-      const reAddMentions = needReAdd.map(
-        (r) => r.pnJid || r.lidJid || `${r.canonicalKey}@s.whatsapp.net`
+    const nowIso = new Date().toISOString();
+    const auditEntries: MuteAuditEntry[] = targets.map((rec) => {
+      const memberJid =
+        resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
+      const inGroupBefore = inGroupMap.get(rec.canonicalKey) ?? !rec.removedAt;
+      return {
+        id: `ma_unm_${rec.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        groupJid,
+        canonicalKey: rec.canonicalKey,
+        memberJid,
+        displayName: rec.displayName || memberJid,
+        action: 'unmuted' as MuteAuditAction,
+        reason,
+        actorJid,
+        inGroupBefore,
+        timestamp: nowIso,
+        detail: inGroupBefore
+          ? 'Unmuted while already in group'
+          : 'Unmuted while out of group; adding back first',
+      };
+    });
+
+    // Step 2: Queue OUT-of-group users in MongoDB `pendingReAdds` with a 10-second countdown!
+    // The 1-second MongoDB scheduler logs the countdown every second and adds them back spaced
+    // one-by-one (so WhatsApp accepts 30+ adds reliably), then greets them after adding.
+    const pendingReAddJids: string[] = [];
+    if (needReAdd.length > 0) {
+      const existingPending = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
+      const executeAtMs = Date.now() + MUTE_READD_COUNTDOWN_SECONDS * 1000;
+      const queuedAtIso = new Date().toISOString();
+      for (const rec of needReAdd) {
+        const jid =
+          resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
+        pendingReAddJids.push(jid);
+        existingPending[rec.canonicalKey] = {
+          canonicalKey: rec.canonicalKey,
+          memberJid: jid,
+          displayName: rec.displayName || jid,
+          reason,
+          actorJid,
+          queuedAt: queuedAtIso,
+          executeAtMs,
+          lastLoggedSecond: MUTE_READD_COUNTDOWN_SECONDS,
+          attempts: 0,
+          countdownNoticeSent: true,
+          ...(params.wasLateSleep ? { wasLateSleep: true } : {}),
+        };
+      }
+      await this.persistGroupPendingReAdds(groupJid, existingPending);
+      console.log(
+        `[PHANTOM][re-add] Queued ${pendingReAddJids.length} user(s) in MongoDB for ${groupName} (${MUTE_READD_COUNTDOWN_SECONDS}s countdown before spaced add-back)`
       );
-      await sock
-        .sendMessage(groupJid, {
-          text: `🔊 Unmuted! Adding *${needReAdd.length}* previously muted member${
-            needReAdd.length === 1 ? '' : 's'
-          } back to the group: ${reAddMentions.map((j) => `@${j.split('@')[0]}`).join(' ')}`,
-          mentions: reAddMentions,
-        })
-        .catch(() => undefined);
+      this.pushGroupSecurityLog({
+        groupJid,
+        groupName,
+        actorJid,
+        action: 'unmute',
+        detail: `Queued ${pendingReAddJids.length} removed member(s) in MongoDB — adding back in ${MUTE_READD_COUNTDOWN_SECONDS}s`,
+      });
     }
 
-    const addedBack: string[] = [];
-    const failedToAdd: MutedMemberRecord[] = [];
-    for (const rec of needReAdd) {
-      const jid = rec.pnJid || rec.lidJid;
-      if (!jid) {
-        failedToAdd.push(rec);
-        continue;
-      }
-      try {
-        const res = await sock.groupParticipantsUpdate(groupJid, [jid], 'add');
-        const firstStatus = Array.isArray(res) ? Number((res[0] as { status?: unknown })?.status ?? 200) : 200;
-        if (firstStatus >= 200 && firstStatus < 300) {
-          addedBack.push(jid);
-        } else {
-          failedToAdd.push(rec);
-        }
-      } catch {
-        failedToAdd.push(rec);
-      }
-    }
-
-    const failedInviteSent: string[] = [];
-    const failedNoLink: string[] = [];
-    if (failedToAdd.length > 0) {
-      let inviteUrl: string | null = null;
-      try {
-        const code = await sock.groupInviteCode(groupJid);
-        if (code) inviteUrl = `https://chat.whatsapp.com/${code}`;
-      } catch {
-        inviteUrl = null;
-      }
-      for (const rec of failedToAdd) {
-        const jid = rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
-        if (!inviteUrl) {
-          failedNoLink.push(jid);
-          continue;
-        }
-        try {
-          await sock.sendMessage(jid, {
-            text: `🔊 You have been unmuted in *${groupName}*! I couldn't add you back directly because of WhatsApp privacy settings — use this link to rejoin:\n${inviteUrl}`,
-          });
-          failedInviteSent.push(jid);
-        } catch {
-          failedNoLink.push(jid);
-        }
-      }
-    }
+    // Save unmute audit history to MongoDB
+    await appendSharedGroupMuteAudit(groupJid, auditEntries).catch(() => undefined);
 
     this.pushGroupSecurityLog({
       groupJid,
       groupName,
       actorJid,
       action: 'unmute',
-      detail: `Unmuted ${targets.length} (in-group: ${alreadyInGroup.length}, added: ${addedBack.length}, invite DM: ${failedInviteSent.length}, failed: ${failedNoLink.length})`,
+      detail: `Unmuted ${targets.length} [${reason}] (in-group: ${alreadyInGroup.length}, queued for ${MUTE_READD_COUNTDOWN_SECONDS}s re-add: ${pendingReAddJids.length})`,
     });
 
-    return buildMuteUnmutedBatchMessage({
-      alreadyInGroup,
-      addedBack,
-      failedInviteSent,
-      failedNoLink,
-      wasLateSleep: params.wasLateSleep,
-    });
+    // Only already-in-group users are marked informed now; out-of-group users are marked informed
+    // ONLY AFTER they are actually added back and greeted by the 1-second re-add scheduler!
+    const informedTargets = targets
+      .filter((rec) => inGroupMap.get(rec.canonicalKey))
+      .map((rec) => ({
+        canonicalKey: rec.canonicalKey,
+        memberJid:
+          resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`,
+        displayName: rec.displayName || rec.canonicalKey,
+        inGroupBefore: true,
+      }));
+
+    // Build chunked messages (up to 20 tags per message):
+    // 1) In-group users: immediate greeting that they can now talk and type!
+    // 2) Out-of-group users: countdown notice that they will be added back in 10 seconds!
+    const noticeParts: Array<{ text: string; mentions: string[] }> = [
+      ...buildMuteInGroupGreetingMessages({ memberJids: alreadyInGroup }),
+      ...buildMuteReAddCountdownMessages({
+        memberJids: pendingReAddJids,
+        countdownSeconds: MUTE_READD_COUNTDOWN_SECONDS,
+        wasLateSleep: params.wasLateSleep,
+      }),
+    ];
+
+    return {
+      text: noticeParts.map((p) => p.text).join('\n\n'),
+      mentions: Array.from(new Set(noticeParts.flatMap((p) => p.mentions))),
+      informedTargets,
+    };
   }
 
   public async unmuteGroupMembers(
     groupJid: string,
-    canonicalKeys?: string[]
+    canonicalKeys?: string[],
+    options?: { reason?: MuteAuditReason; actorJid?: string }
   ): Promise<WhatsAppStateSnapshot> {
     if (!groupJid.endsWith('@g.us')) {
       throw new Error('Valid group JID ending in @g.us is required.');
     }
+    const reason: MuteAuditReason = options?.reason ?? 'admin_unmute';
     const sock = this.sock;
     const shared = await getSharedGroupState(groupJid);
     const allKeys = Object.keys(sanitizeMutedMembersMap(shared.mutedMembers));
@@ -16813,24 +17196,352 @@ export class BaileysManager {
     if (keysToUnmute.length === 0) return this.getSnapshot();
 
     if (sock && this.isSocketLive()) {
-      const ownerJid = normalizeOwnerDmJid(sock.user?.id) || 'dashboard';
+      const ownerJid = options?.actorJid || normalizeOwnerDmJid(sock.user?.id) || 'dashboard';
       const reply = await this.executeUnmuteByKeys({
         sock,
         groupJid,
         groupName: this.groupNames.get(groupJid) || groupJid,
         canonicalKeys: keysToUnmute,
         actorJid: ownerJid,
-        announceProgress: keysToUnmute.length >= 2,
+        reason,
       });
-      await sock
-        .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
-        .catch(() => undefined);
+      if (reply.text) {
+        await sock
+          .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
+          .catch(() => undefined);
+        await this.recordMuteAuditInformed(groupJid, reply.informedTargets, ownerJid, reason);
+      }
     } else {
-      const next = { ...sanitizeMutedMembersMap(shared.mutedMembers) };
-      for (const k of keysToUnmute) delete next[k];
-      await this.persistGroupMutedMembers(groupJid, next);
+      const map = { ...sanitizeMutedMembersMap(shared.mutedMembers) };
+      const pendingMap = { ...sanitizePendingMuteReAddsMap(shared.pendingReAdds) };
+      const nowIso = new Date().toISOString();
+      const executeAtMs = Date.now() + MUTE_READD_COUNTDOWN_SECONDS * 1000;
+      const actorJid = options?.actorJid || 'dashboard';
+      const auditEntries: MuteAuditEntry[] = [];
+      let pendingChanged = false;
+      for (const k of keysToUnmute) {
+        const rec = map[k];
+        if (!rec) continue;
+        const memberJid =
+          resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${k}@s.whatsapp.net`;
+        delete map[k];
+        // If removed while offline, queue in MongoDB so the 1s scheduler adds them back once reconnected!
+        if (rec.removedAt) {
+          pendingMap[k] = {
+            canonicalKey: k,
+            memberJid,
+            displayName: rec.displayName || k,
+            reason,
+            actorJid,
+            queuedAt: nowIso,
+            executeAtMs,
+            lastLoggedSecond: MUTE_READD_COUNTDOWN_SECONDS,
+            attempts: 0,
+            countdownNoticeSent: false,
+          };
+          pendingChanged = true;
+        }
+        auditEntries.push({
+          id: `ma_unm_${k}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          groupJid,
+          canonicalKey: k,
+          memberJid,
+          displayName: rec.displayName || k,
+          action: 'unmuted',
+          reason,
+          actorJid,
+          inGroupBefore: !rec.removedAt,
+          timestamp: nowIso,
+          detail: rec.removedAt
+            ? 'Unmuted while offline; queued in MongoDB for automatic re-add on reconnect'
+            : 'Unmuted while socket offline',
+        });
+      }
+      await this.persistGroupMutedMembers(groupJid, map);
+      if (pendingChanged) {
+        await this.persistGroupPendingReAdds(groupJid, pendingMap);
+      }
+      void appendSharedGroupMuteAudit(groupJid, auditEntries).catch(() => undefined);
     }
     return this.getSnapshot();
+  }
+
+  private async processPendingMuteReAddsForGroup(
+    sock: WASocket,
+    groupJid: string,
+    nowMs: number
+  ): Promise<void> {
+    if (this.muteReAddBusyGroups.has(groupJid)) return;
+    const rawMap = this.groupPendingReAdds[groupJid];
+    if (!rawMap || typeof rawMap !== 'object') return;
+    const entries = Object.values(rawMap);
+    if (entries.length === 0) return;
+
+    const groupName = this.groupNames.get(groupJid) || groupJid;
+    const due: PendingMuteReAddRecord[] = [];
+    for (const rec of entries) {
+      if (rec.executeAtMs > nowMs) {
+        const secsLeft = Math.max(1, Math.ceil((rec.executeAtMs - nowMs) / 1000));
+        if (rec.lastLoggedSecond !== secsLeft) {
+          rec.lastLoggedSecond = secsLeft;
+          console.log(
+            `[PHANTOM][re-add] ${groupName} · ${rec.displayName} (${rec.memberJid}) — adding back in ${secsLeft}s`
+          );
+          if (secsLeft === 5 || secsLeft === 3 || secsLeft === 2 || secsLeft === 1) {
+            this.pushGroupSecurityLog({
+              groupJid,
+              groupName,
+              actorJid: rec.actorJid,
+              action: 'unmute',
+              detail: `Re-add countdown: ${rec.displayName} adding back in ${secsLeft}s`,
+            });
+          }
+        }
+      } else {
+        due.push(rec);
+      }
+    }
+
+    if (due.length === 0) return;
+
+    this.muteReAddBusyGroups.add(groupJid);
+    try {
+      // Refresh authoritative pending map from MongoDB before adding
+      const shared = await getSharedGroupState(groupJid);
+      const pendingMap = { ...sanitizePendingMuteReAddsMap(shared.pendingReAdds) };
+      const stillDue = due.filter((d) => Boolean(pendingMap[d.canonicalKey]));
+      if (stillDue.length === 0) return;
+
+      // Cross-bot election so two connected PHANTOM admin bots never double-add the same person
+      const won = await claimRandomGroupAction({
+        groupJid,
+        kind: 'mute',
+        eventKey: `readd:${stillDue.map((d) => d.canonicalKey).sort().join(',')}`,
+        ownerUid: this.ownerUid,
+        ttlMs: 3 * 60_000,
+      });
+      if (!won) return;
+
+      // Check fresh live membership so we never call 'add' for someone who already rejoined
+      let participants: GroupMetadata['participants'] = [];
+      try {
+        const meta = await this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true });
+        participants = meta.participants || [];
+      } catch {
+        // Proceed with adding directly
+      }
+
+      const addedBack: PendingMuteReAddRecord[] = [];
+      const alreadyBack: PendingMuteReAddRecord[] = [];
+      const failedFinal: PendingMuteReAddRecord[] = [];
+      const auditEntries: MuteAuditEntry[] = [];
+
+      // Add spaced one-by-one (MUTE_READD_SPACE_MS) so WhatsApp allows 30+ adds reliably
+      for (let i = 0; i < stillDue.length; i += 1) {
+        if (this.disposed || !this.isSocketLive()) break;
+        const item = stillDue[i];
+        const fakeRec: MutedMemberRecord = {
+          canonicalKey: item.canonicalKey,
+          pnJid: item.memberJid.endsWith('@s.whatsapp.net') ? item.memberJid : null,
+          lidJid: item.memberJid.endsWith('@lid') ? item.memberJid : null,
+          displayName: item.displayName,
+          mutedAt: item.queuedAt,
+          mutedBy: item.actorJid,
+          durationMinutes: null,
+          expiresAt: null,
+          remainingMs: null,
+          frozenAsAdmin: false,
+          warnings: 0,
+          kickScheduledAt: null,
+          removedAt: item.queuedAt,
+          reAddPending: true,
+          reAddBlocked: false,
+          lastNoticeAt: null,
+        };
+
+        if (participants.length > 0 && isParticipantInGroupList(fakeRec, participants)) {
+          delete pendingMap[item.canonicalKey];
+          alreadyBack.push(item);
+          await this.persistGroupPendingReAdds(groupJid, pendingMap);
+          continue;
+        }
+
+        const attemptNum = (item.attempts || 0) + 1;
+        console.log(
+          `[PHANTOM][re-add] ${groupName} · Adding back ${item.displayName} (${item.memberJid}) [attempt ${attemptNum}/${MUTE_READD_MAX_ATTEMPTS}] (${i + 1}/${stillDue.length})`
+        );
+
+        let added = false;
+        let permanentPrivacyBlock = false;
+        try {
+          const res = await sock.groupParticipantsUpdate(groupJid, [item.memberJid], 'add');
+          const status = Array.isArray(res)
+            ? Number((res[0] as { status?: unknown })?.status ?? 200)
+            : 200;
+          if (status >= 200 && status < 300) {
+            added = true;
+          } else if (status === 403 || status === 409) {
+            permanentPrivacyBlock = status === 403;
+            added = status === 409; // 409 = already a participant
+          }
+        } catch {
+          added = false;
+        }
+
+        if (added) {
+          delete pendingMap[item.canonicalKey];
+          addedBack.push(item);
+          auditEntries.push({
+            id: `ma_add_${item.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            groupJid,
+            canonicalKey: item.canonicalKey,
+            memberJid: item.memberJid,
+            displayName: item.displayName,
+            action: 're_added',
+            reason: item.reason,
+            actorJid: item.actorJid,
+            inGroupBefore: false,
+            timestamp: new Date().toISOString(),
+            detail: `Added back automatically after countdown (spaced ${MUTE_READD_SPACE_MS}ms)`,
+          });
+          await this.persistGroupPendingReAdds(groupJid, pendingMap);
+        } else if (permanentPrivacyBlock || attemptNum >= MUTE_READD_MAX_ATTEMPTS) {
+          delete pendingMap[item.canonicalKey];
+          failedFinal.push(item);
+          await this.persistGroupPendingReAdds(groupJid, pendingMap);
+        } else {
+          // Transient error: keep in MongoDB and retry in 5 seconds!
+          pendingMap[item.canonicalKey] = {
+            ...item,
+            attempts: attemptNum,
+            executeAtMs: Date.now() + 5_000,
+            lastLoggedSecond: 5,
+          };
+          await this.persistGroupPendingReAdds(groupJid, pendingMap);
+        }
+
+        // Space out adds so WhatsApp never rejects bulk re-adds (e.g. 30+ members)
+        if (i < stillDue.length - 1) {
+          await new Promise((r) => setTimeout(r, MUTE_READD_SPACE_MS));
+        }
+      }
+
+      if (addedBack.length > 0) {
+        this.groupMetadataCache.invalidate(groupJid);
+      }
+
+      // Send invite link DM for users blocked by privacy settings
+      const failedInviteSent: string[] = [];
+      const failedNoLink: string[] = [];
+      if (failedFinal.length > 0) {
+        let inviteUrl: string | null = null;
+        try {
+          const code = await sock.groupInviteCode(groupJid);
+          if (code) inviteUrl = `https://chat.whatsapp.com/${code}`;
+        } catch {
+          inviteUrl = null;
+        }
+        for (const item of failedFinal) {
+          if (!inviteUrl) {
+            failedNoLink.push(item.memberJid);
+            auditEntries.push({
+              id: `ma_fail_${item.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              groupJid,
+              canonicalKey: item.canonicalKey,
+              memberJid: item.memberJid,
+              displayName: item.displayName,
+              action: 're_add_failed',
+              reason: item.reason,
+              actorJid: item.actorJid,
+              inGroupBefore: false,
+              timestamp: new Date().toISOString(),
+              detail: 'Could not add back directly or fetch invite link',
+            });
+            continue;
+          }
+          try {
+            await sock.sendMessage(item.memberJid, {
+              text: `🔊 You have been unmuted in *${groupName}*! I couldn't add you back directly because of WhatsApp privacy settings — use this link to rejoin and talk/type 👄:\n${inviteUrl}`,
+            });
+            failedInviteSent.push(item.memberJid);
+            auditEntries.push({
+              id: `ma_inv_${item.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              groupJid,
+              canonicalKey: item.canonicalKey,
+              memberJid: item.memberJid,
+              displayName: item.displayName,
+              action: 're_add_invite_sent',
+              reason: item.reason,
+              actorJid: item.actorJid,
+              inGroupBefore: false,
+              timestamp: new Date().toISOString(),
+              detail: 'Privacy blocked direct add; sent invite link via DM',
+            });
+          } catch {
+            failedNoLink.push(item.memberJid);
+            auditEntries.push({
+              id: `ma_fail_${item.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              groupJid,
+              canonicalKey: item.canonicalKey,
+              memberJid: item.memberJid,
+              displayName: item.displayName,
+              action: 're_add_failed',
+              reason: item.reason,
+              actorJid: item.actorJid,
+              inGroupBefore: false,
+              timestamp: new Date().toISOString(),
+              detail: 'Direct add and invite DM both failed',
+            });
+          }
+        }
+      }
+
+      if (auditEntries.length > 0) {
+        await appendSharedGroupMuteAudit(groupJid, auditEntries).catch(() => undefined);
+      }
+
+      // Greet everyone AFTER they are back in the group (tagged in chunks of up to 20)!
+      const wasLateSleep = stillDue.some((d) => d.wasLateSleep);
+      const greetingMessages = buildMuteUnmutedBatchMessages({
+        alreadyInGroup: alreadyBack.map((x) => x.memberJid),
+        addedBack: addedBack.map((x) => x.memberJid),
+        failedInviteSent,
+        failedNoLink,
+        wasLateSleep,
+      });
+      for (const gm of greetingMessages) {
+        await sock
+          .sendMessage(groupJid, { text: gm.text, mentions: gm.mentions })
+          .catch(() => undefined);
+      }
+
+      const greetTargets = [...alreadyBack, ...addedBack];
+      if (greetTargets.length > 0) {
+        await this.recordMuteAuditInformed(
+          groupJid,
+          greetTargets.map((g) => ({
+            canonicalKey: g.canonicalKey,
+            memberJid: g.memberJid,
+            displayName: g.displayName,
+            inGroupBefore: alreadyBack.some((a) => a.canonicalKey === g.canonicalKey),
+          })),
+          greetTargets[0].actorJid,
+          greetTargets[0].reason
+        );
+      }
+
+      if (addedBack.length > 0 || failedInviteSent.length > 0 || failedNoLink.length > 0) {
+        this.pushGroupSecurityLog({
+          groupJid,
+          groupName,
+          actorJid: stillDue[0].actorJid,
+          action: 'unmute',
+          detail: `Auto re-add complete (added: ${addedBack.length}, already back: ${alreadyBack.length}, invite DM: ${failedInviteSent.length}, failed: ${failedNoLink.length})`,
+        });
+      }
+    } finally {
+      this.muteReAddBusyGroups.delete(groupJid);
+    }
   }
 
   private async tickGroupMutes(): Promise<void> {
@@ -16841,6 +17552,8 @@ export class BaileysManager {
     this.muteExpiryBusy = true;
     try {
       const nowMs = Date.now();
+
+      // 1) Tick expired mutes — unmute immediately, greet in-group users, queue out-of-group users in MongoDB
       for (const [groupJid, map] of Object.entries(this.groupMutedMembers)) {
         if (!map || typeof map !== 'object') continue;
         const expiredKeys: string[] = [];
@@ -16870,14 +17583,20 @@ export class BaileysManager {
           groupName: this.groupNames.get(groupJid) || groupJid,
           canonicalKeys: expiredKeys,
           actorJid: 'system',
+          reason: 'time_expired',
           wasLateSleep: hasLate,
-          announceProgress: expiredKeys.length >= 2,
         });
         if (reply.text) {
           await sock
             .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
             .catch(() => undefined);
+          await this.recordMuteAuditInformed(groupJid, reply.informedTargets, 'system', 'time_expired');
         }
+      }
+
+      // 2) Tick MongoDB pending re-add queue EVERY SECOND (countdown logs + spaced 1-by-1 add + greet after)
+      for (const groupJid of Object.keys(this.groupPendingReAdds)) {
+        await this.processPendingMuteReAddsForGroup(sock, groupJid, nowMs);
       }
     } finally {
       this.muteExpiryBusy = false;

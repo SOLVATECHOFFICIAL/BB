@@ -42,10 +42,16 @@ import {
   type StatusPrivacySettings,
 } from '../src/utils/statusScheduler.ts';
 import {
+  appendMuteAuditEntries,
+  sanitizeMuteAuditHistory,
   sanitizeMutedMembersMap,
+  sanitizePendingMuteReAddsMap,
+  type MuteAuditEntry,
   type MutedMemberRecord,
+  type PendingMuteReAddRecord,
 } from '../src/utils/groupMute.ts';
 import {
+  capMuteAuditHistoryForMongo,
   capWarningHistoryForMongo,
   isFirestoreQuotaLikeError,
   isMongoAppStateConfigured,
@@ -73,6 +79,8 @@ export interface SharedGroupState {
   warnings: Record<string, number>;
   warningHistory: WarningHistoryEntry[];
   mutedMembers: Record<string, MutedMemberRecord>;
+  pendingReAdds: Record<string, PendingMuteReAddRecord>;
+  muteAuditHistory: MuteAuditEntry[];
   updatedAt: string;
 }
 
@@ -130,6 +138,8 @@ function createEmptySharedGroupState(groupJid: string): SharedGroupState {
     warnings: {},
     warningHistory: [],
     mutedMembers: {},
+    pendingReAdds: {},
+    muteAuditHistory: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -172,6 +182,8 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
     warnings: sanitizeWarningsMap(data.warnings),
     warningHistory: normalizeWarningHistory(data.warningHistory, groupJid),
     mutedMembers: sanitizeMutedMembersMap(data.mutedMembers),
+    pendingReAdds: sanitizePendingMuteReAddsMap(data.pendingReAdds),
+    muteAuditHistory: sanitizeMuteAuditHistory(data.muteAuditHistory, groupJid),
     updatedAt:
       typeof data.updatedAt === 'string'
         ? data.updatedAt
@@ -385,6 +397,8 @@ function sharedGroupStateToRecord(state: SharedGroupState): Record<string, unkno
     warnings: sanitizeWarningsMap(state.warnings),
     warningHistory: capWarningHistoryForMongo(state.warningHistory),
     mutedMembers: sanitizeMutedMembersMap(state.mutedMembers),
+    pendingReAdds: sanitizePendingMuteReAddsMap(state.pendingReAdds),
+    muteAuditHistory: capMuteAuditHistoryForMongo(sanitizeMuteAuditHistory(state.muteAuditHistory, state.groupJid)),
     updatedAt: state.updatedAt,
   };
 }
@@ -594,6 +608,8 @@ export async function saveSharedGroupPatchDetailed(
     antiEditEnabled: boolean;
     autoReact: { enabled: boolean; mode: AutoReactMode };
     mutedMembers: Record<string, MutedMemberRecord>;
+    pendingReAdds: Record<string, PendingMuteReAddRecord>;
+    muteAuditHistory: MuteAuditEntry[];
   }>
 ): Promise<SharedGroupPatchResult> {
   if (!groupJid || !groupJid.endsWith('@g.us')) {
@@ -627,6 +643,14 @@ export async function saveSharedGroupPatchDetailed(
     patch.mutedMembers !== undefined
       ? sanitizeMutedMembersMap(patch.mutedMembers)
       : current.mutedMembers;
+  const nextPendingReAdds =
+    patch.pendingReAdds !== undefined
+      ? sanitizePendingMuteReAddsMap(patch.pendingReAdds)
+      : current.pendingReAdds;
+  const nextMuteAuditHistory =
+    patch.muteAuditHistory !== undefined
+      ? capMuteAuditHistoryForMongo(sanitizeMuteAuditHistory(patch.muteAuditHistory, groupJid))
+      : current.muteAuditHistory;
 
   // Skip no-op writes to minimize Firestore write costs and unnecessary cross-admin broadcasts
   const changed =
@@ -635,7 +659,9 @@ export async function saveSharedGroupPatchDetailed(
     (patch.antiDeleteEnabled !== undefined && nextAntiDelete !== current.antiDeleteEnabled) ||
     (patch.antiEditEnabled !== undefined && nextAntiEdit !== current.antiEditEnabled) ||
     (patch.autoReact !== undefined && !stableJsonEqual(nextAutoReact, current.autoReact)) ||
-    (patch.mutedMembers !== undefined && !stableJsonEqual(nextMutedMembers, current.mutedMembers));
+    (patch.mutedMembers !== undefined && !stableJsonEqual(nextMutedMembers, current.mutedMembers)) ||
+    (patch.pendingReAdds !== undefined && !stableJsonEqual(nextPendingReAdds, current.pendingReAdds)) ||
+    (patch.muteAuditHistory !== undefined && !stableJsonEqual(nextMuteAuditHistory, current.muteAuditHistory));
 
   if (!changed) {
     costMetrics.skippedNoOpWrites += 1;
@@ -650,6 +676,8 @@ export async function saveSharedGroupPatchDetailed(
     antiEditEnabled: nextAntiEdit,
     autoReact: nextAutoReact,
     mutedMembers: nextMutedMembers,
+    pendingReAdds: nextPendingReAdds,
+    muteAuditHistory: nextMuteAuditHistory,
     updatedAt: new Date().toISOString(),
   };
 
@@ -689,6 +717,8 @@ export async function saveSharedGroupPatchDetailed(
     if (patch.antiEditEnabled !== undefined) payload.antiEditEnabled = next.antiEditEnabled;
     if (patch.autoReact !== undefined) payload.autoReact = next.autoReact;
     if (patch.mutedMembers !== undefined) payload.mutedMembers = next.mutedMembers;
+    if (patch.pendingReAdds !== undefined) payload.pendingReAdds = next.pendingReAdds;
+    if (patch.muteAuditHistory !== undefined) payload.muteAuditHistory = next.muteAuditHistory;
 
     await db.collection('groupSharedConfigs').doc(docId).set(payload, { merge: true });
     costMetrics.firestoreWrites += 1;
@@ -713,10 +743,28 @@ export async function saveSharedGroupPatch(
     antiEditEnabled: boolean;
     autoReact: { enabled: boolean; mode: AutoReactMode };
     mutedMembers: Record<string, MutedMemberRecord>;
+    pendingReAdds: Record<string, PendingMuteReAddRecord>;
+    muteAuditHistory: MuteAuditEntry[];
   }>
 ): Promise<SharedGroupState> {
   const result = await saveSharedGroupPatchDetailed(groupJid, patch);
   return result.state;
+}
+
+/**
+ * Appends mute/removal/unmute/re-add/informed audit entries to the shared group MongoDB document.
+ */
+export async function appendSharedGroupMuteAudit(
+  groupJid: string,
+  entries: MuteAuditEntry[]
+): Promise<MuteAuditEntry[]> {
+  if (!groupJid || !groupJid.endsWith('@g.us') || entries.length === 0) return [];
+  const current = await getSharedGroupState(groupJid);
+  const nextHistory = capMuteAuditHistoryForMongo(
+    appendMuteAuditEntries(current.muteAuditHistory, entries)
+  );
+  await saveSharedGroupPatch(groupJid, { muteAuditHistory: nextHistory });
+  return nextHistory;
 }
 
 /**
