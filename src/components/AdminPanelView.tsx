@@ -39,7 +39,8 @@ import { showErrorPopup } from '../utils/errorPopup';
 import { useSeason } from '../context/SeasonContext';
 import type { SeasonUpdatePublicStatus } from '../config/update';
 import { FreeAccessWizardModal } from './FreeAccessWizardModal';
-import type { FreeAccessPublicStatus } from '../utils/freeAccess';
+import { FreeAccessSchedulePanel } from './FreeAccessSchedulePanel';
+import type { FreeAccessAdminStatus, FreeAccessPublicStatus } from '../utils/freeAccess';
 import {
   EMPTY_BANK_DETAILS,
   LIFETIME_PLAN_ID,
@@ -391,7 +392,7 @@ export function AdminPanelView({
   const season = useSeason();
   const [togglingSeason, setTogglingSeason] = useState(false);
 
-  const [freeAccess, setFreeAccess] = useState<FreeAccessPublicStatus | null>(null);
+  const [freeAccess, setFreeAccess] = useState<FreeAccessAdminStatus | null>(null);
   const [freeAccessWizardOpen, setFreeAccessWizardOpen] = useState(false);
   const [confirmDeactivateFreeAccessOpen, setConfirmDeactivateFreeAccessOpen] = useState(false);
   const [deactivatingFreeAccess, setDeactivatingFreeAccess] = useState(false);
@@ -400,7 +401,7 @@ export function AdminPanelView({
     try {
       const res = await authFetch('/api/admin/free-access');
       if (!res.ok) return;
-      const data = (await res.json()) as FreeAccessPublicStatus & { adminBotConnected?: boolean };
+      const data = (await res.json()) as FreeAccessAdminStatus & { adminBotConnected?: boolean };
       setFreeAccess(data);
       if (typeof data.adminBotConnected === 'boolean') {
         setAdminBotConnected(data.adminBotConnected);
@@ -415,12 +416,22 @@ export function AdminPanelView({
     const onFreeAccessPush = (event: Event) => {
       const detail = (event as CustomEvent<FreeAccessPublicStatus>).detail;
       if (detail && typeof detail.active === 'boolean') {
-        setFreeAccess(detail);
+        setFreeAccess((prev) =>
+          prev
+            ? { ...prev, ...detail }
+            : null
+        );
+        void loadFreeAccessState();
       }
     };
+    const onSchedulePush = () => {
+      void loadFreeAccessState();
+    };
     window.addEventListener('phantom:free-access-update', onFreeAccessPush);
+    window.addEventListener('phantom:free-access-schedule-update', onSchedulePush);
     return () => {
       window.removeEventListener('phantom:free-access-update', onFreeAccessPush);
+      window.removeEventListener('phantom:free-access-schedule-update', onSchedulePush);
     };
   }, [loadFreeAccessState]);
 
@@ -433,6 +444,7 @@ export function AdminPanelView({
       const data = (await res.json()) as {
         ok?: boolean;
         status?: FreeAccessPublicStatus;
+        adminStatus?: FreeAccessAdminStatus;
         error?: string;
       };
       if (!res.ok || !data.status) {
@@ -442,21 +454,28 @@ export function AdminPanelView({
         });
         return;
       }
-      setFreeAccess(data.status);
+      if (data.adminStatus) {
+        setFreeAccess((prev) => ({
+          ...data.adminStatus!,
+          adminBotConnected: prev?.adminBotConnected,
+        }));
+      } else {
+        void loadFreeAccessState();
+      }
       setConfirmDeactivateFreeAccessOpen(false);
       window.dispatchEvent(
         new CustomEvent('phantom:free-access-update', { detail: data.status })
       );
       setNotice({
         tone: 'ok',
-        text: 'Global Free Access turned OFF. Users without an active plan are being dropped from live bots & the queue, paused plans resumed to the exact second, and the AI wizard context was cleared.',
+        text: 'Global Free Access turned OFF. Any upcoming scheduled OFF turned grey ("button is off now — only a scheduled ON will trigger it back on"), users without an active plan are being dropped, and paused plans resumed to the exact second.',
       });
     } catch {
       setNotice({ tone: 'error', text: 'Network error while turning off Global Free Access.' });
     } finally {
       setDeactivatingFreeAccess(false);
     }
-  }, [authFetch]);
+  }, [authFetch, loadFreeAccessState]);
 
   const handleToggleSeason = useCallback(
     async (nextEnabled: boolean) => {
@@ -1751,13 +1770,43 @@ export function AdminPanelView({
         />
       </section>
 
+      {/* Auto Schedule Timeline (Africa/Lagos · WAT) */}
+      <FreeAccessSchedulePanel
+        freeAccess={freeAccess}
+        authFetch={authFetch}
+        onUpdated={(adminStatus) =>
+          setFreeAccess((prev) => ({
+            ...adminStatus,
+            adminBotConnected: prev?.adminBotConnected,
+          }))
+        }
+        onNotice={setNotice}
+      />
+
       <FreeAccessWizardModal
         open={freeAccessWizardOpen}
         adminBotConnected={Boolean(adminBotConnected)}
         authFetch={authFetch}
         onClose={() => setFreeAccessWizardOpen(false)}
+        onSchedulesSaved={(adminStatus, addedCount) => {
+          setFreeAccess((prev) => ({
+            ...adminStatus,
+            adminBotConnected: prev?.adminBotConnected,
+          }));
+          setNotice({
+            tone: 'ok',
+            text: `Saved ${addedCount} AI-drafted schedule${addedCount === 1 ? '' : 's'} in Nigeria / Lagos time (in-app + push only, no WhatsApp).`,
+          });
+        }}
         onActivated={(payload) => {
-          setFreeAccess(payload.status);
+          if (payload.adminStatus) {
+            setFreeAccess((prev) => ({
+              ...payload.adminStatus!,
+              adminBotConnected: prev?.adminBotConnected,
+            }));
+          } else {
+            void loadFreeAccessState();
+          }
           setFreeAccessWizardOpen(false);
           window.dispatchEvent(
             new CustomEvent('phantom:free-access-update', { detail: payload.status })

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Bell,
+  CalendarClock,
   CalendarDays,
   CheckCircle2,
   Loader2,
@@ -10,24 +12,29 @@ import {
   PauseCircle,
   Send,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import { ModalPortal } from './ModalPortal';
 import { ToggleSwitch } from './ToggleSwitch';
 import type {
+  FreeAccessAdminStatus,
   FreeAccessChatMessage,
   FreeAccessDailyMessage,
   FreeAccessDraft,
   FreeAccessPublicStatus,
 } from '../utils/freeAccess';
+import { formatLagosDateTime } from '../utils/freeAccessSchedule';
 
 interface FreeAccessWizardModalProps {
   open: boolean;
   adminBotConnected: boolean;
   authFetch: (input: string, init?: RequestInit) => Promise<Response>;
   onClose: () => void;
+  onSchedulesSaved?: (adminStatus: FreeAccessAdminStatus, addedCount: number) => void;
   onActivated: (payload: {
     status: FreeAccessPublicStatus;
+    adminStatus?: FreeAccessAdminStatus;
     inAppNotificationSent: boolean;
     inAppNotificationError: string | null;
     whatsappJobId: string | null;
@@ -39,7 +46,7 @@ interface FreeAccessWizardModalProps {
 const INITIAL_AI_PROMPT: FreeAccessChatMessage = {
   role: 'assistant',
   content:
-    'What are you doing? Tell me the event or reason (for example, "Christmas Eve" or "Celebrating 100 users") and how long you plan to leave free access on — I can also write different messages for each day.',
+    'What are you doing? Tell me the event (for example, "Christmas Eve") — you can turn it ON now or ask me to schedule automatic Lagos-time ON/OFF windows (like "4 PM to 6 PM, then ON at midnight for Christmas until further notice"). Scheduled auto-ON sends in-app + push notifications only, never WhatsApp.',
 };
 
 export function FreeAccessWizardModal({
@@ -47,6 +54,7 @@ export function FreeAccessWizardModal({
   adminBotConnected,
   authFetch,
   onClose,
+  onSchedulesSaved,
   onActivated,
 }: FreeAccessWizardModalProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -60,10 +68,13 @@ export function FreeAccessWizardModal({
     whatsappMessage: '',
     dailyMessages: [],
     plannedDurationLabel: null,
+    schedules: [],
+    rejectedSchedules: [],
   });
   const [notifyInApp, setNotifyInApp] = useState(true);
   const [notifyWhatsapp, setNotifyWhatsapp] = useState(false);
   const [activating, setActivating] = useState(false);
+  const [savingSchedules, setSavingSchedules] = useState(false);
   const [activateError, setActivateError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -81,10 +92,13 @@ export function FreeAccessWizardModal({
       whatsappMessage: '',
       dailyMessages: [],
       plannedDurationLabel: null,
+      schedules: [],
+      rejectedSchedules: [],
     });
     setNotifyInApp(true);
     setNotifyWhatsapp(false);
     setActivating(false);
+    setSavingSchedules(false);
     setActivateError(null);
   }, [open]);
 
@@ -132,12 +146,51 @@ export function FreeAccessWizardModal({
           whatsappMessage: data.draft.whatsappMessage || data.draft.announcementMessage || '',
           dailyMessages: Array.isArray(data.draft.dailyMessages) ? data.draft.dailyMessages : [],
           plannedDurationLabel: data.draft.plannedDurationLabel ?? null,
+          schedules: Array.isArray(data.draft.schedules) ? data.draft.schedules : [],
+          rejectedSchedules: Array.isArray(data.draft.rejectedSchedules)
+            ? data.draft.rejectedSchedules
+            : [],
         });
       }
     } catch {
       setAiError('Network error while talking with the AI assistant.');
     } finally {
       setAiLoading(false);
+    }
+  };
+
+  const handleSaveSchedulesOnly = async () => {
+    if (savingSchedules || !draft.schedules || draft.schedules.length === 0) return;
+    setAiError(null);
+    setSavingSchedules(true);
+    try {
+      const res = await authFetch('/api/admin/free-access/schedules/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schedules: draft.schedules }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        added?: unknown[];
+        rejected?: Array<{ title: string; error: string }>;
+        adminStatus?: FreeAccessAdminStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.adminStatus) {
+        setAiError(data.error || 'Could not save the drafted schedules.');
+        return;
+      }
+      window.dispatchEvent(
+        new CustomEvent('phantom:free-access-schedule-update', {
+          detail: { updatedAt: data.adminStatus.updatedAt },
+        })
+      );
+      onSchedulesSaved?.(data.adminStatus, Array.isArray(data.added) ? data.added.length : 0);
+      onClose();
+    } catch {
+      setAiError('Network error while saving AI schedules.');
+    } finally {
+      setSavingSchedules(false);
     }
   };
 
@@ -157,11 +210,13 @@ export function FreeAccessWizardModal({
           plannedDurationLabel: draft.plannedDurationLabel,
           notifyInApp,
           notifyWhatsapp,
+          schedules: draft.schedules || [],
         }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
         status?: FreeAccessPublicStatus;
+        adminStatus?: FreeAccessAdminStatus;
         inAppNotificationSent?: boolean;
         inAppNotificationError?: string | null;
         whatsappJobId?: string | null;
@@ -175,6 +230,7 @@ export function FreeAccessWizardModal({
       }
       onActivated({
         status: data.status,
+        adminStatus: data.adminStatus,
         inAppNotificationSent: Boolean(data.inAppNotificationSent),
         inAppNotificationError: data.inAppNotificationError ?? null,
         whatsappJobId: data.whatsappJobId ?? null,
@@ -388,6 +444,83 @@ export function FreeAccessWizardModal({
                       </div>
                     </div>
                   )}
+
+                  {((draft.schedules && draft.schedules.length > 0) ||
+                    (draft.rejectedSchedules && draft.rejectedSchedules.length > 0)) && (
+                    <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
+                          <CalendarClock className="w-3.5 h-3.5" />
+                          AI-Drafted Schedule (Lagos · WAT · no WhatsApp)
+                        </p>
+                        {draft.schedules && draft.schedules.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveSchedulesOnly()}
+                            disabled={savingSchedules}
+                            data-testid="free-access-save-ai-schedules-btn"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            {savingSchedules && <Loader2 className="w-3 h-3 animate-spin" />}
+                            Save Schedule{draft.schedules.length > 1 ? 's' : ''} Only
+                          </button>
+                        )}
+                      </div>
+
+                      {draft.schedules && draft.schedules.length > 0 && (
+                        <div className="space-y-1.5">
+                          {draft.schedules.map((s, idx) => (
+                            <div
+                              key={`${s.title}-${idx}`}
+                              className="rounded-lg bg-zinc-900/90 border border-emerald-500/25 px-2.5 py-2 flex items-start justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <p className="font-semibold text-white truncate">{s.title}</p>
+                                <p className="text-zinc-300">
+                                  {s.kind === 'close_live'
+                                    ? `Live switch OFF: ${formatLagosDateTime(s.endAt)}`
+                                    : `ON: ${formatLagosDateTime(s.startAt)} → ${
+                                        s.endAt
+                                          ? `OFF: ${formatLagosDateTime(s.endAt)}`
+                                          : 'Until further notice'
+                                      }`}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDraft((prev) => ({
+                                    ...prev,
+                                    schedules: (prev.schedules || []).filter((_, i) => i !== idx),
+                                  }))
+                                }
+                                className="p-1 rounded text-zinc-400 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer shrink-0"
+                                aria-label="Remove drafted schedule"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {draft.rejectedSchedules && draft.rejectedSchedules.length > 0 && (
+                        <div className="space-y-1">
+                          {draft.rejectedSchedules.map((rej, idx) => (
+                            <div
+                              key={`${rej.title}-${idx}`}
+                              className="rounded-lg bg-rose-500/10 border border-rose-500/30 px-2.5 py-1.5 flex items-start gap-2 text-[11px] text-rose-200"
+                            >
+                              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-300" />
+                              <span>
+                                Skipped <strong>{rej.title}</strong>: {rej.error}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </>
             )}
@@ -525,6 +658,16 @@ export function FreeAccessWizardModal({
                         {notifyWhatsapp ? 'ON (link preview included)' : 'OFF'}
                       </strong>
                     </li>
+                    {draft.schedules && draft.schedules.length > 0 && (
+                      <li>
+                        Follow-up schedule:{' '}
+                        <strong className="text-emerald-300">
+                          {draft.schedules.length} Lagos-time rule
+                          {draft.schedules.length > 1 ? 's' : ''} will also be saved (in-app + push
+                          only)
+                        </strong>
+                      </li>
+                    )}
                   </ul>
                 </div>
 

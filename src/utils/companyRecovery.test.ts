@@ -333,4 +333,145 @@ test('classifyRecoveryCandidate treats expired users as active_not_connected dur
   assert.match(res?.reasonDetail || '', /Christmas Eve Free Access/);
 });
 
+test('custom 6-hour per-group cooldown works and survives group shifts without 5-minute spam bursts', async () => {
+  await updateCompanyGroupRule('license_expired', {
+    autoSend: true,
+    cooldownHours: 6,
+    maxReminders: 3,
+  });
+  await updateCompanyGroupRule('active_not_connected', {
+    autoSend: true,
+    cooldownHours: 6,
+    maxReminders: 3,
+  });
+
+  const t0 = Date.parse('2026-12-24T10:00:00.000Z');
+  const uid = `six-hour-${Date.now()}`;
+  const phone = `234809${String(Date.now()).slice(-7)}`;
+  const expiredCustomer = {
+    uid,
+    fullName: 'Chidi',
+    email: 'chidi@example.com',
+    phoneNumberNormalized: phone,
+    role: 'user',
+    accountStatus: 'active',
+    emailVerified: true,
+    subscriptionStatus: 'expired',
+    planName: '7 Days',
+    isLifetime: false,
+    expiresAt: '2026-12-23T00:00:00.000Z',
+    trialExpiresAt: null,
+    hasSavedSession: false,
+    sessionRevoked: false,
+    createdAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  let sends = 0;
+  const sender = async () => {
+    sends += 1;
+  };
+
+  // First send in license_expired at t0
+  const r1 = await runCompanyAutoSendTick({
+    customers: [expiredCustomer],
+    workers: [],
+    delayMs: 0,
+    nowMs: t0,
+    ignoreFreeAccessPause: true,
+    sendTextMessage: sender,
+  });
+  assert.equal(r1.sent, 1);
+
+  // Flips to active_not_connected 10 minutes later: blocked by 30m cross-group flap guard (no instant spam!)
+  const activeCustomer = {
+    ...expiredCustomer,
+    subscriptionStatus: 'active',
+    expiresAt: '2027-01-10T00:00:00.000Z',
+  };
+  const rFlap = await runCompanyAutoSendTick({
+    customers: [activeCustomer],
+    workers: [],
+    delayMs: 0,
+    nowMs: t0 + 10 * 60_000,
+    ignoreFreeAccessPause: true,
+    sendTextMessage: sender,
+  });
+  assert.equal(rFlap.sent, 0);
+
+  // Flips back to license_expired at +2h: still blocked by license_expired's 6h cooldown!
+  const rBack2h = await runCompanyAutoSendTick({
+    customers: [expiredCustomer],
+    workers: [],
+    delayMs: 0,
+    nowMs: t0 + 2 * 3_600_000,
+    ignoreFreeAccessPause: true,
+    sendTextMessage: sender,
+  });
+  assert.equal(rBack2h.sent, 0);
+
+  // At +6h 1m: custom 6h reminder fires cleanly (proving there is NO rigid 24h global lock!)
+  const r6h = await runCompanyAutoSendTick({
+    customers: [expiredCustomer],
+    workers: [],
+    delayMs: 0,
+    nowMs: t0 + 6 * 3_600_000 + 60_000,
+    ignoreFreeAccessPause: true,
+    sendTextMessage: sender,
+  });
+  assert.equal(r6h.sent, 1);
+  assert.equal(sends, 2);
+
+  await updateCompanyGroupRule('license_expired', { autoSend: false, cooldownHours: 24 });
+  await updateCompanyGroupRule('active_not_connected', { autoSend: false, cooldownHours: 24 });
+});
+
+test('runCompanyAutoSendTick pauses automatically while Global Free Access is active', async () => {
+  const { activateFreeAccess, deactivateFreeAccess } = await import('../../server/freeAccessService.ts');
+  await updateCompanyGroupRule('active_not_connected', { autoSend: true, cooldownHours: 6 });
+
+  const nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+  await activateFreeAccess({
+    title: 'Pause Test Event',
+    announcementMessage: 'Testing free access auto-send pause.',
+    nowMs,
+  });
+
+  let sends = 0;
+  const pausedRes = await runCompanyAutoSendTick({
+    customers: [
+      {
+        uid: `fa-pause-${Date.now()}`,
+        fullName: 'Kemi',
+        email: 'kemi@example.com',
+        phoneNumberNormalized: '2348055554444',
+        role: 'user',
+        accountStatus: 'active',
+        emailVerified: true,
+        subscriptionStatus: 'expired',
+        planName: null,
+        isLifetime: false,
+        expiresAt: '2026-12-20T00:00:00.000Z',
+        trialExpiresAt: null,
+        hasSavedSession: false,
+        sessionRevoked: false,
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+    workers: [],
+    delayMs: 0,
+    nowMs: nowMs + 60_000,
+    sendTextMessage: async () => {
+      sends += 1;
+    },
+  });
+  assert.equal(pausedRes.pausedByFreeAccess, true);
+  assert.equal(pausedRes.sent, 0);
+  assert.equal(sends, 0);
+
+  // Clean up test state
+  await deactivateFreeAccess(nowMs + 120_000);
+  await updateCompanyGroupRule('active_not_connected', { autoSend: false, cooldownHours: 24 });
+});
+
+
 

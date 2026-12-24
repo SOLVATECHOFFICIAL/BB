@@ -600,10 +600,27 @@ function reconcileState(
       }
 
       if (groupChanged || wasResolved) {
-        // Priority shift (e.g. phone_offline -> reconnect_failed -> active_not_connected) OR returning after being resolved.
-        // Preserve BOTH lastSentByGroup AND lastAnySentAt so category flapping after a restart NEVER triggers spam!
+        // Priority shift (e.g. license_expired <-> active_not_connected <-> phone_offline) OR returning after being resolved.
+        // Preserve lastSentByGroup, lastAnySentAt, AND any still-future nextReminderAt/lockedCooldownHours
+        // so flipping Free Access ON/OFF or reconnecting NEVER wipes out a user's cooldown timer or resets reminder bursts!
         const priorGroupLastSent = lastSentByGroup[result.groupId] ?? null;
         const priorAnySentAt = latestIso(existing.lastAnySentAt, existing.lastSentAt);
+        const priorNextMs = existing.nextReminderAt ? Date.parse(existing.nextReminderAt) : NaN;
+        const preserveNextTimer =
+          !groupChanged && Number.isFinite(priorNextMs) && priorNextMs > nowMs
+            ? existing.nextReminderAt
+            : null;
+        const preserveReminderCount =
+          !groupChanged && existing.reminderCount > 0 ? existing.reminderCount : 0;
+        const ruleForTarget = state.rules[result.groupId];
+        const priorGroupMs = priorGroupLastSent ? Date.parse(priorGroupLastSent) : NaN;
+        const targetCooldownMs = Math.max(1, ruleForTarget?.cooldownHours ?? 24) * 3_600_000;
+        const targetNextReminderAt =
+          preserveNextTimer ??
+          (Number.isFinite(priorGroupMs) && priorGroupMs + targetCooldownMs > nowMs
+            ? new Date(priorGroupMs + targetCooldownMs).toISOString()
+            : null);
+
         state.tracking[customer.uid] = {
           uid: customer.uid,
           groupId: result.groupId,
@@ -612,7 +629,11 @@ function reconcileState(
           lastSentAt: groupChanged ? priorGroupLastSent : existing.lastSentAt ?? priorGroupLastSent,
           lastAnySentAt: priorAnySentAt,
           lastSentByGroup,
-          reminderCount: 0,
+          reminderCount: preserveReminderCount,
+          nextReminderAt: targetNextReminderAt,
+          lockedCooldownHours: targetNextReminderAt
+            ? existing.lockedCooldownHours ?? ruleForTarget?.cooldownHours ?? 24
+            : ruleForTarget?.cooldownHours ?? 24,
           snoozedUntil: existing.doNotRemind ? existing.snoozedUntil : null,
           doNotRemind: existing.doNotRemind,
           resolvedAt: null,
@@ -893,9 +914,10 @@ function recordMessageSent(
   incidentKey: string,
   incidentStartedAt: string,
   phoneDigits?: string,
-  cooldownHoursOverride?: number
+  cooldownHoursOverride?: number,
+  nowMsOverride?: number
 ): void {
-  const nowMs = Date.now();
+  const nowMs = nowMsOverride ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const prev = state.tracking[uid];
   const sameGroup = prev && prev.groupId === groupId && !prev.resolvedAt;
@@ -929,6 +951,23 @@ function recordMessageSent(
     state.sentByPhone[cleanDigits] = nowIso;
   }
   state.pendingQueue = state.pendingQueue.filter((q) => q.uid !== uid);
+}
+
+function getGroupLastSentMs(
+  track: RecoveryTrackingEntry | undefined,
+  groupId: RecoveryGroupId
+): number {
+  if (!track) return NaN;
+  const groupTs = track.lastSentByGroup?.[groupId];
+  if (groupTs) {
+    const ms = Date.parse(groupTs);
+    if (Number.isFinite(ms)) return ms;
+  }
+  if (track.groupId === groupId && track.lastSentAt) {
+    const ms = Date.parse(track.lastSentAt);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return NaN;
 }
 
 function getEffectiveLastSentMs(
@@ -1169,12 +1208,29 @@ export async function dispatchCompanyRecoveryMessages(params: {
 }
 
 let autoTickInFlight = false;
+const FREE_ACCESS_SETTLE_MS = 10 * 60_000;
+const CROSS_GROUP_FLAP_GUARD_MS = 30 * 60_000;
+const DEFAULT_MAX_PER_TICK = 5;
+
+function isCompanyAutoSendPausedByFreeAccess(nowMs: number): boolean {
+  const freeAccess = getFreeAccessStateSync();
+  if (freeAccess.active) return true;
+  const lastWindow = (freeAccess.windows || [])[freeAccess.windows.length - 1];
+  const lastEndedMs = lastWindow?.endedAt ? Date.parse(lastWindow.endedAt) : NaN;
+  if (Number.isFinite(lastEndedMs) && nowMs >= lastEndedMs && nowMs - lastEndedMs < FREE_ACCESS_SETTLE_MS) {
+    return true;
+  }
+  return false;
+}
 
 /**
  * Background server tick (runs every 60s, ZERO Firestore reads).
+ * - Pauses automatically during Global Free Access and for 10 minutes right after it ends,
+ *   so toggling Free Access or reconnecting users NEVER blasts Company recovery WhatsApp messages.
  * - Only acts on groups where admin explicitly turned `autoSend: true`.
- * - Sends directly when Admin WhatsApp is connected; otherwise adds to Waiting Queue.
- * - Never exceeds 8 messages per tick to keep Admin WhatsApp healthy.
+ * - Respects each group's configured `cooldownHours` (e.g. 6h, 12h, 24h) even after group shifts,
+ *   plus a 30-minute cross-group anti-flap guard (no rigid 24h global lock).
+ * - Never exceeds 5 messages per tick by default to keep Admin WhatsApp healthy.
  */
 export async function runCompanyAutoSendTick(params: {
   customers: CompanyCustomerRecord[];
@@ -1182,8 +1238,11 @@ export async function runCompanyAutoSendTick(params: {
   siteUrl?: string | null;
   sendTextMessage: ((phoneDigits: string, text: string) => Promise<void>) | null;
   delayMs?: number;
+  maxPerTick?: number;
+  nowMs?: number;
+  ignoreFreeAccessPause?: boolean;
   queueContext?: CompanyQueueContext;
-}): Promise<{ sent: number; queued: number }> {
+}): Promise<{ sent: number; queued: number; pausedByFreeAccess?: boolean }> {
   if (autoTickInFlight || params.customers.length === 0) {
     return { sent: 0, queued: 0 };
   }
@@ -1192,7 +1251,7 @@ export async function runCompanyAutoSendTick(params: {
   let queued = 0;
 
   try {
-    const nowMs = Date.now();
+    const nowMs = params.nowMs ?? Date.now();
     const state = await ensureLoaded();
     const hasAnyAuto = RECOVERY_GROUPS.some((m) => state.rules[m.id]?.autoSend);
     const workersByUid = new Map(params.workers.map((w) => [w.uid, w]));
@@ -1209,7 +1268,14 @@ export async function runCompanyAutoSendTick(params: {
       return { sent: 0, queued: 0 };
     }
 
-    const MAX_PER_TICK = 8;
+    // Pause background Company auto-send during Global Free Access and the 10-minute settle window after OFF.
+    // Manual Send / Remind buttons in Company Hub remain available whenever admin taps them directly.
+    if (!params.ignoreFreeAccessPause && isCompanyAutoSendPausedByFreeAccess(nowMs)) {
+      if (changed) schedulePersist(state);
+      return { sent: 0, queued: 0, pausedByFreeAccess: true };
+    }
+
+    const MAX_PER_TICK = Math.max(1, Math.min(8, Math.floor(params.maxPerTick ?? DEFAULT_MAX_PER_TICK)));
     let processed = 0;
 
     // Sort fairly: never-reminded customers FIRST, then oldest last-sent timestamp!
@@ -1239,19 +1305,22 @@ export async function runCompanyAutoSendTick(params: {
       const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
       if (phoneDigits.length < 7 || phoneDigits.length > 16) continue;
 
-      // STRICT locked per-user timer: changing rule cooldownHours (e.g. 24h -> 2h) NEVER cuts
-      // short an existing user's locked nextReminderAt. The new interval applies only to brand-new
-      // members or after the current locked timer expires and the next message sends.
+      // Respect THIS group's exact configured cooldownHours (e.g. 6h, 12h, 24h) even if the user
+      // bounced out and back into this group during a Free Access toggle or reconnect flap.
       const lockedNextMs =
         sameGroupActive && track?.nextReminderAt ? Date.parse(track.nextReminderAt) : NaN;
-      const lastSentMs = getEffectiveLastSentMs(track, result.groupId, phoneDigits, state.sentByPhone);
+      const groupLastSentMs = getGroupLastSentMs(track, result.groupId);
+      const anyLastSentMs = getEffectiveLastSentMs(track, result.groupId, phoneDigits, state.sentByPhone);
       const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
-      if (Number.isFinite(lockedNextMs)) {
-        if (nowMs < lockedNextMs) continue;
-      } else if (sameGroupActive && Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) {
+      if (Number.isFinite(lockedNextMs) && nowMs < lockedNextMs) {
         continue;
-      } else if (!sameGroupActive && Number.isFinite(lastSentMs) && nowMs - lastSentMs < 5 * 60_000) {
-        // Brief 5-minute anti-flap guard for category switches, while still messaging brand-new entrants immediately.
+      }
+      if (Number.isFinite(groupLastSentMs) && nowMs - groupLastSentMs < cooldownMs) {
+        continue;
+      }
+      // Cross-group anti-flap guard (30 minutes, NOT a rigid 24h lock) so custom 6h per-group reminders still work
+      // while preventing instant back-to-back different messages when a user changes groups.
+      if (Number.isFinite(anyLastSentMs) && nowMs - anyLastSentMs < CROSS_GROUP_FLAP_GUARD_MS) {
         continue;
       }
 
@@ -1298,7 +1367,8 @@ export async function runCompanyAutoSendTick(params: {
           result.incidentKey,
           result.incidentStartedAt,
           phoneDigits,
-          rule.cooldownHours
+          rule.cooldownHours,
+          nowMs
         );
         // Persist immediately after EVERY sent message so restarts can NEVER re-spam!
         await persistStateNow(state);

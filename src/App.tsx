@@ -1645,6 +1645,12 @@ export default function App() {
             void fetchSubscriptionSummary();
             return;
           }
+          if (parsed.type === 'free_access_schedule_update' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:free-access-schedule-update', { detail: parsed.payload })
+            );
+            return;
+          }
           if (parsed.type === 'live_connected_count' && parsed.payload) {
             window.dispatchEvent(
               new CustomEvent('phantom:live-connected', { detail: parsed.payload })

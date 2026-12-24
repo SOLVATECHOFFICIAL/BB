@@ -1,3 +1,9 @@
+import type {
+  FreeAccessScheduleEvaluation,
+  FreeAccessScheduleInput,
+  FreeAccessScheduleItem,
+} from './freeAccessSchedule.ts';
+
 export interface FreeAccessDailyMessage {
   dayOffset: number;
   label: string;
@@ -22,12 +28,15 @@ export interface FreeAccessActiveEvent {
   startedBy: string | null;
   notifyInApp: boolean;
   notifyWhatsapp: boolean;
+  /** Optional schedule item ID when activated automatically by the scheduler. */
+  scheduleId?: string | null;
 }
 
 export interface FreeAccessState {
   active: boolean;
   currentEvent: FreeAccessActiveEvent | null;
   windows: FreeAccessWindow[];
+  schedules?: FreeAccessScheduleItem[];
   updatedAt: string | null;
 }
 
@@ -42,7 +51,19 @@ export interface FreeAccessPublicStatus {
   startedAt: string | null;
   dailyMessages: FreeAccessDailyMessage[];
   windows: FreeAccessWindow[];
+  scheduledOffAt?: string | null;
   updatedAt: string | null;
+}
+
+export interface FreeAccessAdminStatus extends FreeAccessPublicStatus {
+  schedules: FreeAccessScheduleItem[];
+  scheduleEvaluation: FreeAccessScheduleEvaluation;
+  adminBotConnected?: boolean;
+}
+
+export interface FreeAccessRejectedScheduleDraft {
+  title: string;
+  error: string;
 }
 
 export interface FreeAccessDraft {
@@ -51,6 +72,8 @@ export interface FreeAccessDraft {
   whatsappMessage: string;
   dailyMessages: FreeAccessDailyMessage[];
   plannedDurationLabel: string | null;
+  schedules?: FreeAccessScheduleInput[];
+  rejectedSchedules?: FreeAccessRejectedScheduleDraft[];
 }
 
 export interface FreeAccessChatMessage {
@@ -62,6 +85,7 @@ export const EMPTY_FREE_ACCESS_STATE: FreeAccessState = {
   active: false,
   currentEvent: null,
   windows: [],
+  schedules: [],
   updatedAt: null,
 };
 
@@ -155,6 +179,11 @@ export function buildPublicFreeAccessStatus(
   }
 
   const resolved = resolveActiveFreeAccessMessage(safe.currentEvent, nowMs);
+  const nextOffIso =
+    (safe.schedules || [])
+      .filter((s) => Boolean(s.endAt) && !s.offFiredAt)
+      .map((s) => s.endAt!)
+      .sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
   return {
     active: true,
     eventId: safe.currentEvent.id,
@@ -166,6 +195,7 @@ export function buildPublicFreeAccessStatus(
     startedAt: safe.currentEvent.startedAt,
     dailyMessages: safe.currentEvent.dailyMessages || [],
     windows,
+    scheduledOffAt: nextOffIso,
     updatedAt: safe.updatedAt ?? null,
   };
 }
