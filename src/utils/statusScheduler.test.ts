@@ -33,8 +33,50 @@ test('buildStatusJidList puts owner PN and LID first, deduplicates, and filters 
   ]);
 });
 
-test('resolveStatusBackgroundColor handles ARGB ints, hex strings, and default fallback', () => {
+test('buildStatusJidList single-mode LID/PN addressing avoids duplicate owner & aliased contacts', () => {
+  const lidToPnEntries: Array<[string, string]> = [
+    ['111222333444@lid', '2348099998888@s.whatsapp.net'],
+    ['555666777888@lid', '2348077776666@s.whatsapp.net'],
+  ];
+
+  const lidMode = buildStatusJidList({
+    ownerJid: '2348011112222:14@s.whatsapp.net',
+    ownerLid: '123456789012345:2@lid',
+    ownerAddressing: 'lid',
+    contactLids: ['111222333444@lid', '123456789012345@lid'],
+    contactJids: [
+      '2348011112222@s.whatsapp.net', // owner PN must NOT be added in LID mode
+      '2348099998888@s.whatsapp.net', // aliased to 111222333444@lid
+      '2348077776666@s.whatsapp.net', // should map to 555666777888@lid
+      '2348055554444@s.whatsapp.net', // unmapped PN kept as fallback
+    ],
+    lidToPnEntries,
+  });
+
+  assert.deepEqual(lidMode, [
+    '123456789012345@lid',
+    '111222333444@lid',
+    '555666777888@lid',
+    '2348055554444@s.whatsapp.net',
+  ]);
+
+  const pnMode = buildStatusJidList({
+    ownerJid: '2348011112222:14@s.whatsapp.net',
+    ownerLid: '123456789012345:2@lid',
+    ownerAddressing: 'pn',
+    contactJids: ['2348099998888@s.whatsapp.net', '2348011112222@s.whatsapp.net'],
+    lidToPnEntries,
+  });
+
+  assert.deepEqual(pnMode, [
+    '2348011112222@s.whatsapp.net',
+    '2348099998888@s.whatsapp.net',
+  ]);
+});
+
+test('resolveStatusBackgroundColor handles ARGB ints, zero-alpha RGB ints, hex strings, and default fallback', () => {
   assert.equal(resolveStatusBackgroundColor(0xff6d28d9), '#FF6D28D9');
+  assert.equal(resolveStatusBackgroundColor(0x001b5e20), '#FF1B5E20');
   assert.equal(resolveStatusBackgroundColor('#22C55E'), '#22C55E');
   assert.equal(resolveStatusBackgroundColor(null), DEFAULT_STATUS_BACKGROUND_COLOR);
   assert.equal(resolveStatusBackgroundColor('not-a-color'), DEFAULT_STATUS_BACKGROUND_COLOR);

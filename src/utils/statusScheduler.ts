@@ -50,7 +50,11 @@ export const DEFAULT_STATUS_FONT = 1;
  */
 export function resolveStatusBackgroundColor(raw?: number | string | null): string {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    const unsigned = raw >>> 0;
+    let unsigned = raw >>> 0;
+    // Ensure alpha channel is opaque when a 24-bit RGB or zero-alpha ARGB int is passed
+    if ((unsigned & 0xff000000) === 0) {
+      unsigned = (0xff000000 | unsigned) >>> 0;
+    }
     return `#${unsigned.toString(16).toUpperCase().padStart(8, '0')}`;
   }
   if (typeof raw === 'string' && /^#[0-9a-f]{6,8}$/i.test(raw.trim())) {
@@ -59,56 +63,139 @@ export function resolveStatusBackgroundColor(raw?: number | string | null): stri
   return DEFAULT_STATUS_BACKGROUND_COLOR;
 }
 
+export type StatusOwnerAddressing = 'both' | 'lid' | 'pn';
+
 /**
- * Builds a deduplicated, safe `statusJidList` for `status@broadcast` with BOTH
- * the owner's PN (`@s.whatsapp.net`) and LID (`@lid`) guaranteed at the front
- * so WhatsApp mobile clients always display the posted status in My Status.
+ * Builds a deduplicated, safe `statusJidList` for `status@broadcast`.
+ *
+ * When `ownerAddressing` is `'lid'` or `'pn'`, ONLY the matching single owner
+ * JID is placed at the front (preventing Baileys v7 `extractDeviceJids` from
+ * emitting both `ownerPn:0` and `ownerLid:0` and double-encrypting the same
+ * Signal session row, which triggers WhatsApp `<ack error="479"/>`).
  */
 export function buildStatusJidList(params: {
   ownerJid?: string | null;
   ownerLid?: string | null;
+  ownerAddressing?: StatusOwnerAddressing;
   contactJids?: Iterable<string>;
+  contactLids?: Iterable<string>;
   lidToPnValues?: Iterable<string>;
+  lidToPnEntries?: Iterable<[string, string]>;
   maxRecipients?: number;
 }): string[] {
   const maxRecipients = Math.max(1, Math.min(500, params.maxRecipients ?? 500));
+  const mode: StatusOwnerAddressing = params.ownerAddressing ?? 'both';
   const out: string[] = [];
   const seen = new Set<string>();
+  const seenUsers = new Set<string>();
 
-  const pushJid = (raw: string | null | undefined, allowLid = false) => {
-    if (!raw || typeof raw !== 'string') return;
+  const normalizeCandidate = (
+    raw: string | null | undefined,
+    allowLid: boolean,
+    allowPn = true
+  ): string | null => {
+    if (!raw || typeof raw !== 'string') return null;
     const trimmed = raw.trim();
-    if (!trimmed) return;
+    if (!trimmed) return null;
     const at = trimmed.indexOf('@');
-    if (at <= 0) return;
+    if (at <= 0) return null;
     const userPart = trimmed.slice(0, at);
     const serverPart = trimmed.slice(at + 1);
     const colon = userPart.indexOf(':');
     const cleanUser = colon === -1 ? userPart : userPart.slice(0, colon);
-    if (!cleanUser || !/^\d{5,20}$/.test(cleanUser)) return;
+    if (!cleanUser || !/^\d{5,20}$/.test(cleanUser)) return null;
     const isPn = serverPart === 's.whatsapp.net';
     const isLid = serverPart === 'lid';
-    if (!isPn && !(allowLid && isLid)) return;
-    const normalized = `${cleanUser}@${serverPart}`;
-    if (seen.has(normalized)) return;
+    if (!((allowPn && isPn) || (allowLid && isLid))) return null;
+    return `${cleanUser}@${serverPart}`;
+  };
+
+  const lidToPnMap = new Map<string, string>();
+  const pnToLidMap = new Map<string, string>();
+  if (params.lidToPnEntries) {
+    for (const [rawLid, rawPn] of params.lidToPnEntries) {
+      const lid = normalizeCandidate(rawLid, true, false);
+      const pn = normalizeCandidate(rawPn, false, true);
+      if (lid && pn) {
+        lidToPnMap.set(lid, pn);
+        pnToLidMap.set(pn, lid);
+      }
+    }
+  }
+
+  const pushUnique = (
+    raw: string | null | undefined,
+    allowLid: boolean,
+    allowPn = true
+  ) => {
+    const normalized = normalizeCandidate(raw, allowLid, allowPn);
+    if (!normalized) return;
+    if (seen.has(normalized) || seenUsers.has(normalized)) return;
+    const alias = normalized.endsWith('@lid')
+      ? lidToPnMap.get(normalized)
+      : pnToLidMap.get(normalized);
+    if (alias && seenUsers.has(alias)) return;
     seen.add(normalized);
+    seenUsers.add(normalized);
+    if (alias) seenUsers.add(alias);
     out.push(normalized);
   };
 
-  // Always place owner PN + owner LID first so My Status renders reliably in LID mode
-  pushJid(params.ownerJid, false);
-  pushJid(params.ownerLid, true);
+  // Mark owner aliases as seen so contacts never re-add the owner under another domain
+  const ownerPnNorm = normalizeCandidate(params.ownerJid, false, true);
+  const ownerLidNorm = normalizeCandidate(params.ownerLid, true, false);
+  if (mode === 'lid') {
+    if (ownerLidNorm) {
+      pushUnique(ownerLidNorm, true, false);
+      if (ownerPnNorm) seenUsers.add(ownerPnNorm);
+    } else if (ownerPnNorm) {
+      pushUnique(ownerPnNorm, false, true);
+    }
+  } else if (mode === 'pn') {
+    if (ownerPnNorm) {
+      pushUnique(ownerPnNorm, false, true);
+      if (ownerLidNorm) seenUsers.add(ownerLidNorm);
+    } else if (ownerLidNorm) {
+      pushUnique(ownerLidNorm, true, false);
+    }
+  } else {
+    pushUnique(ownerPnNorm, false, true);
+    pushUnique(ownerLidNorm, true, false);
+  }
+
+  if (mode === 'lid' && params.contactLids) {
+    for (const jid of params.contactLids) {
+      if (out.length >= maxRecipients) break;
+      pushUnique(jid, true, false);
+    }
+  }
 
   if (params.contactJids) {
     for (const jid of params.contactJids) {
       if (out.length >= maxRecipients) break;
-      pushJid(jid, false);
+      const pn = normalizeCandidate(jid, false, true);
+      if (mode === 'lid' && pn) {
+        const mappedLid = pnToLidMap.get(pn);
+        if (mappedLid) {
+          pushUnique(mappedLid, true, false);
+          continue;
+        }
+      }
+      pushUnique(jid, false, true);
     }
   }
   if (params.lidToPnValues) {
     for (const jid of params.lidToPnValues) {
       if (out.length >= maxRecipients) break;
-      pushJid(jid, false);
+      const pn = normalizeCandidate(jid, false, true);
+      if (mode === 'lid' && pn) {
+        const mappedLid = pnToLidMap.get(pn);
+        if (mappedLid) {
+          pushUnique(mappedLid, true, false);
+          continue;
+        }
+      }
+      pushUnique(jid, false, true);
     }
   }
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import makeWASocket, {
+  type AnyMessageContent,
   type AuthenticationState,
   type BinaryNode,
   Browsers,
@@ -9,9 +10,11 @@ import makeWASocket, {
   DisconnectReason,
   type DownloadableMessage,
   type GroupMetadata,
+  type MessageRelayOptions,
   S_WHATSAPP_NET,
   type WAMessage,
   type WAMessageKey,
+  WAMessageStatus,
   WAMessageStubType,
   type WASocket,
   aesEncryptCTR,
@@ -23,6 +26,8 @@ import makeWASocket, {
   downloadMediaMessage,
   extractSyncdPatches,
   fetchLatestBaileysVersion,
+  generateMessageIDV2,
+  generateWAMessage,
   generateWAMessageFromContent,
   getBinaryNodeChild,
   jidEncode,
@@ -4438,6 +4443,14 @@ export class BaileysManager {
           this.indexStoredMessage(updatedMsg, false, false);
           void this.handleIncomingViewOnceAutoCapture(sock, updatedMsg, true);
           updated = true;
+        }
+        if (update?.status === WAMessageStatus.ERROR) {
+          console.warn('[wa-ack-error]', {
+            remoteJid: key?.remoteJid,
+            id: key?.id,
+            fromMe: key?.fromMe,
+            stubParams: update.messageStubParameters,
+          });
         }
       }
       if (updated) {
@@ -13023,12 +13036,15 @@ export class BaileysManager {
     recipients: number;
     trimmed: boolean;
     mediaType: ScheduledStatusMediaType;
+    usedFallback: boolean;
+    fallbackReason?: string;
   }> {
     const { sock, refMsg, logId } = params;
     const ownerJid = normalizeOwnerDmJid(sock.user?.id);
     const ownerLid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
+    const statusUserJid = ownerLid || ownerJid || sock.user?.id || '';
 
     const unwrapped = refMsg?.message
       ? unwrapContainer(refMsg.message as Record<string, unknown>)
@@ -13040,65 +13056,223 @@ export class BaileysManager {
       );
     }
 
-    const statusJidList = buildStatusJidList({
-      ownerJid,
-      ownerLid,
-      contactJids: this.contactDirectory.keys(),
-      lidToPnValues: this.lidToPn.values(),
-      maxRecipients: 500,
-    });
+    // Gather LID<->PN mappings from both our cache and Baileys' internal mapping store
+    const mergedLidToPn: Array<[string, string]> = Array.from(this.lidToPn.entries());
+    const contactLids: string[] = [];
+    const contactPns: string[] = [];
+    for (const jid of this.contactDirectory.keys()) {
+      if (jid.endsWith('@lid')) contactLids.push(jid);
+      else if (jid.endsWith('@s.whatsapp.net')) contactPns.push(jid);
+    }
+
+    const lidMapping = (
+      sock as unknown as {
+        signalRepository?: {
+          lidMapping?: {
+            getLIDsForPNs?: (
+              pns: string[],
+              opts?: { useUSync?: boolean }
+            ) => Promise<Array<{ pn: string; lid: string }> | null | undefined>;
+          };
+        };
+      }
+    )?.signalRepository?.lidMapping;
+
+    if (ownerLid && lidMapping?.getLIDsForPNs && contactPns.length > 0) {
+      try {
+        const pnSample = contactPns.slice(0, 300);
+        const mapped = await lidMapping.getLIDsForPNs(pnSample, { useUSync: false });
+        if (Array.isArray(mapped)) {
+          for (const pair of mapped) {
+            const lidNorm = normalizeOwnerDmJid(pair?.lid);
+            const pnNorm = normalizeOwnerDmJid(pair?.pn);
+            if (lidNorm && pnNorm && lidNorm.endsWith('@lid') && pnNorm.endsWith('@s.whatsapp.net')) {
+              mergedLidToPn.push([lidNorm, pnNorm]);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: continue with cached LID mappings
+      }
+    }
+
+    // Single-mode audience lists prevent Baileys v7 extractDeviceJids from emitting
+    // BOTH ownerPn:0 and ownerLid:0 (which double-encrypts the owner's Signal session
+    // and triggers WhatsApp <ack error="479"/>).
+    const lidAudience = ownerLid
+      ? buildStatusJidList({
+          ownerJid,
+          ownerLid,
+          ownerAddressing: 'lid',
+          contactJids: contactPns,
+          contactLids,
+          lidToPnValues: this.lidToPn.values(),
+          lidToPnEntries: mergedLidToPn,
+          maxRecipients: 250,
+        })
+      : [];
+
+    const pnAudience = ownerJid
+      ? buildStatusJidList({
+          ownerJid,
+          ownerLid,
+          ownerAddressing: 'pn',
+          contactJids: contactPns,
+          lidToPnValues: this.lidToPn.values(),
+          lidToPnEntries: mergedLidToPn,
+          maxRecipients: 150,
+        })
+      : [];
+
+    const describeAckError = (err: unknown): string => {
+      const code =
+        (err as { output?: { statusCode?: number }; data?: { statusCode?: number } } | null)
+          ?.output?.statusCode ??
+        (err as { data?: { statusCode?: number } } | null)?.data?.statusCode;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (code === 479) {
+        return `error 479 (smax-invalid: rejected addressing/session)`;
+      }
+      if (code === 408) {
+        return `error 408 (timed out waiting for WhatsApp status ACK)`;
+      }
+      if (typeof code === 'number' && code > 0 && !msg.includes(String(code))) {
+        return `error ${code} (${msg})`;
+      }
+      return msg;
+    };
 
     const sendToStatusWithFallback = async (
-      content: Parameters<WASocket['sendMessage']>[1],
+      content: AnyMessageContent,
       extraOpts?: { backgroundColor?: string; font?: number }
     ) => {
-      const buildOpts = (jids: string[]) => ({
-        ...(jids.length > 0 ? { statusJidList: jids } : {}),
-        broadcast: true,
+      // Upload media & build protobuf ONCE; retries reuse the already-uploaded payload
+      const initialMsgId = generateMessageIDV2(statusUserJid);
+      const fullMsg = await generateWAMessage('status@broadcast', content, {
+        logger,
+        userJid: statusUserJid,
+        upload: sock.waUploadToServer,
+        messageId: initialMsgId,
         ...(extraOpts?.backgroundColor
           ? { backgroundColor: extraOpts.backgroundColor }
           : {}),
         ...(typeof extraOpts?.font === 'number' ? { font: extraOpts.font } : {}),
       });
 
-      let lastErr: unknown = null;
-      try {
-        const sent = await sock.sendMessage(
-          'status@broadcast',
-          content,
-          buildOpts(statusJidList)
-        );
-        if (sent?.key?.id) {
-          return { sent, recipients: statusJidList.length };
-        }
-        lastErr = new Error('WhatsApp did not return a status message ID.');
-      } catch (err) {
-        lastErr = err;
-        console.warn('[status-post] full statusJidList send failed, retrying focused list:', {
-          id: logId,
-          mediaType: params.mediaType,
-          recipients: statusJidList.length,
-          error: err instanceof Error ? err.message : String(err),
+      if (!fullMsg?.message) {
+        throw new Error('Could not build WhatsApp status message payload.');
+      }
+
+      const rawTiers: Array<{
+        label: string;
+        jids: string[];
+        useUserDevicesCache: boolean;
+        selfOnly: boolean;
+      }> = [];
+
+      if (lidAudience.length > 0) {
+        rawTiers.push({
+          label: 'lid-audience',
+          jids: lidAudience,
+          useUserDevicesCache: true,
+          selfOnly: lidAudience.length <= 1,
+        });
+      }
+      if (pnAudience.length > 0) {
+        rawTiers.push({
+          label: 'pn-audience',
+          jids: pnAudience,
+          useUserDevicesCache: false,
+          selfOnly: pnAudience.length <= 1,
+        });
+      }
+      if (ownerLid) {
+        rawTiers.push({
+          label: 'lid-self-only',
+          jids: [ownerLid],
+          useUserDevicesCache: false,
+          selfOnly: true,
+        });
+      }
+      if (ownerJid && ownerJid !== ownerLid) {
+        rawTiers.push({
+          label: 'pn-self-only',
+          jids: [ownerJid],
+          useUserDevicesCache: false,
+          selfOnly: true,
         });
       }
 
-      const focusedList = buildStatusJidList({
-        ownerJid,
-        ownerLid,
-        contactJids: statusJidList.slice(0, 100),
-        maxRecipients: 102,
+      const seenTierKeys = new Set<string>();
+      const tiers = rawTiers.filter((t) => {
+        const key = `${t.useUserDevicesCache ? '1' : '0'}:${t.jids.join(',')}`;
+        if (seenTierKeys.has(key)) return false;
+        seenTierKeys.add(key);
+        return true;
       });
-      const sentRetry = await sock.sendMessage(
-        'status@broadcast',
-        content,
-        buildOpts(focusedList)
-      );
-      if (!sentRetry?.key?.id) {
-        throw lastErr instanceof Error
-          ? lastErr
-          : new Error('WhatsApp did not accept the status post.');
+
+      if (tiers.length === 0) {
+        throw new Error('Linked account JID is missing — cannot post status.');
       }
-      return { sent: sentRetry, recipients: focusedList.length };
+
+      let lastErr: unknown = null;
+      let firstFailureReason: string | undefined;
+
+      for (let i = 0; i < tiers.length; i += 1) {
+        const tier = tiers[i];
+        // Fresh messageId on retry avoids Baileys 409 ACK-collision and reused rejected IDs
+        const msgId = i === 0 ? initialMsgId : generateMessageIDV2(statusUserJid);
+        try {
+          const relayOpts: MessageRelayOptions & { awaitServerAck?: boolean } = {
+            messageId: msgId,
+            statusJidList: tier.jids,
+            useUserDevicesCache: tier.useUserDevicesCache,
+            awaitServerAck: true,
+          };
+          await sock.relayMessage('status@broadcast', fullMsg.message, relayOpts);
+
+          const sentMsg: WAMessage = {
+            ...fullMsg,
+            key: { ...fullMsg.key, remoteJid: 'status@broadcast', fromMe: true, id: msgId },
+          };
+          this.indexStoredMessage(sentMsg, false, false);
+
+          console.log('[status-post] ACK confirmed by WhatsApp:', {
+            id: logId,
+            tier: tier.label,
+            mediaType: params.mediaType,
+            ownerJid,
+            ownerLid,
+            recipients: tier.jids.length,
+            msgId,
+          });
+
+          return {
+            sent: sentMsg,
+            recipients: tier.jids.length,
+            usedFallback: i > 0 && tier.selfOnly,
+            ...(i > 0 && firstFailureReason ? { fallbackReason: firstFailureReason } : {}),
+          };
+        } catch (err) {
+          lastErr = err;
+          const reason = describeAckError(err);
+          if (!firstFailureReason) firstFailureReason = reason;
+          console.warn('[status-post] tier rejected/failed:', {
+            id: logId,
+            tier: tier.label,
+            mediaType: params.mediaType,
+            ownerJid,
+            ownerLid,
+            recipients: tier.jids.length,
+            msgId,
+            reason,
+          });
+        }
+      }
+
+      throw new Error(
+        `WhatsApp server rejected the status (${describeAckError(lastErr)}).`
+      );
     };
 
     const downloadMediaWithRetry = async () => {
@@ -13280,13 +13454,16 @@ export class BaileysManager {
         recipients: sentResult.recipients,
       });
       if (notifyJid) {
+        const fallbackNote = sentResult.usedFallback
+          ? `\n⚠️ Full contact list rejected (${sentResult.fallbackReason || 'server error'}) — posted to your account only.`
+          : '';
         await sock
           .sendMessage(notifyJid, {
             text: `✅ *Scheduled Status Posted*\nType: ${sentResult.mediaType}${
               sentResult.trimmed ? ' (trimmed to 90s)' : ''
             }\nAudience synced: ${sentResult.recipients} contact(s)${
               item.captionPreview ? `\nPreview: ${item.captionPreview}` : ''
-            }`,
+            }${fallbackNote}`,
           })
           .catch(() => undefined);
       }
@@ -13699,13 +13876,16 @@ export class BaileysManager {
         logId: `instant-${msgId.slice(0, 8)}`,
       });
       await editPromise;
+      const fallbackNote = sentResult.usedFallback
+        ? `\n⚠️ Full contact list rejected (${sentResult.fallbackReason || 'server error'}) — posted to your account only.`
+        : '';
       await sock
         .sendMessage(notifyJid, {
           text: `✅ *Posted to Status*\nType: ${sentResult.mediaType}${
             sentResult.trimmed ? ' (trimmed to 90s)' : ''
           }\nAudience synced: ${sentResult.recipients} contact(s)${
             preview ? `\nPreview: ${preview.slice(0, 80)}` : ''
-          }`,
+          }${fallbackNote}`,
         })
         .catch(() => undefined);
     } catch (err) {
