@@ -31,10 +31,28 @@ export function AdminLiveConnectedBar({
   useEffect(() => {
     if (!isAdmin) return;
     let cancelled = false;
+    let inFlight = false;
 
-    const loadInitial = async () => {
+    const applyIfChanged = (next: LiveConnectedSummary) => {
+      setSummary((prev) => {
+        if (
+          prev &&
+          prev.connected === next.connected &&
+          prev.activeWorkers === next.activeWorkers &&
+          prev.reconnecting === next.reconnecting &&
+          prev.maxConcurrentWorkers === next.maxConcurrentWorkers
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    };
+
+    const loadLive = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
-        const res = await authFetch('/api/admin/workers');
+        const res = await authFetch('/api/admin/workers', { cache: 'no-store' });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           connectedWorkers?: number;
@@ -43,7 +61,7 @@ export function AdminLiveConnectedBar({
           maxConcurrentWorkers?: number;
         };
         if (cancelled) return;
-        setSummary({
+        applyIfChanged({
           connected: Number(data.connectedWorkers ?? 0),
           activeWorkers: Number(data.activeWorkers ?? 0),
           reconnecting: Number(data.reconnectingWorkers ?? 0),
@@ -51,28 +69,29 @@ export function AdminLiveConnectedBar({
           updatedAt: new Date().toISOString(),
         });
       } catch {
-        // Live WebSocket updates will populate as soon as connected
+        // Keep last valid state silently; next 1s tick or WebSocket event will refresh
+      } finally {
+        inFlight = false;
       }
     };
 
-    void loadInitial();
+    void loadLive();
 
     const onLiveUpdate = (event: Event) => {
       const detail = (event as CustomEvent<LiveConnectedSummary>).detail;
       if (!detail || typeof detail.connected !== 'number') return;
-      setSummary((prev) => {
-        if (prev && prev.connected !== detail.connected) {
-          setFlash(true);
-          window.setTimeout(() => setFlash(false), 700);
-        }
-        return detail;
-      });
+      applyIfChanged(detail);
     };
 
     window.addEventListener('phantom:live-connected', onLiveUpdate);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadLive();
+    }, 1000);
+    setFlash(false);
     return () => {
       cancelled = true;
       window.removeEventListener('phantom:live-connected', onLiveUpdate);
+      window.clearInterval(timer);
     };
   }, [isAdmin, authFetch]);
 

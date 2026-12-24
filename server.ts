@@ -42,6 +42,7 @@ import {
   getCustomerSubscriptionDashboard,
   getFirestoreUsageStats,
   getKnownActiveSubscriptionUids,
+  getCachedPaidAccessSummary,
   getPlans,
   grantTimeToUserByAdmin,
   invalidateAdminOverviewCache,
@@ -109,6 +110,7 @@ import {
   getFreeAccessAdminStatus,
   getFreeAccessPublicStatus,
   getFreeAccessState,
+  getFreeAccessStateSync,
   removeFreeAccessSchedule,
   retireFreeAccessSchedules,
   runFreeAccessWizardChat,
@@ -2997,8 +2999,52 @@ async function bootstrap() {
   app.get('/api/admin/connecting-status', async (_req, res) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const snapshot = await connectingQueue.getSnapshot();
       const freeStateNow = await getFreeAccessState();
+      const workersOverview = sessionManager.getAdminWorkersOverview();
+      const workersByUid = new Map(
+        workersOverview.workers.map((w) => [
+          w.uid,
+          {
+            socketLive: Boolean(w.socketLive),
+            status: w.status,
+            removedFromPhone: w.failureCategory === 'auth_revoked',
+            failureCategory: w.failureCategory ?? null,
+            hasSavedSession: Boolean(w.hasSavedSession),
+            lastError: w.disconnectReason ?? null,
+          },
+        ])
+      );
+      const snapshotBefore = await connectingQueue.getSnapshot();
+      const accessByUid = new Map<
+        string,
+        { allowed: boolean; isAdmin?: boolean; suspended?: boolean; reason?: string | null }
+      >();
+      for (const u of snapshotBefore.users) {
+        const cached = getCachedPaidAccessSummary(u.uid);
+        if (!cached) continue;
+        const expired =
+          !cached.isAdmin &&
+          cached.expiresAtMs !== null &&
+          Date.now() >= cached.expiresAtMs;
+        accessByUid.set(u.uid, {
+          allowed: Boolean(cached.allowed && !expired),
+          isAdmin: cached.isAdmin,
+          suspended: cached.suspended,
+          reason: cached.suspensionReason || cached.error || null,
+        });
+      }
+      const promoted = connectingQueue.syncLiveWorkerStates({
+        workersByUid,
+        accessByUid,
+        freeAccessActive: freeStateNow.active,
+      });
+      for (const uid of promoted) {
+        triggerSingleUserLiveReconnect(uid, {
+          subscriptionStatus: 'active',
+          accountStatus: 'active',
+        });
+      }
+      const snapshot = await connectingQueue.getSnapshot();
       res.json({
         ...snapshot,
         running: connectingQueue.isRunning(),
@@ -4900,7 +4946,7 @@ async function bootstrap() {
     });
   });
 
-  const AUTO_RECONNECT_CACHE_TTL_MS = 24 * 60 * 60_000;
+  const AUTO_RECONNECT_CACHE_TTL_MS = 2 * 60_000;
   const canAutoReconnectUid = async (uid: string): Promise<boolean> => {
     if (isProd && !getAuthHealth().adminConfigured) {
       throw new Error('Firebase Admin not ready yet');
@@ -4931,14 +4977,17 @@ async function bootstrap() {
       });
       return true;
     }
-    // Only cache genuine permanent denials (expired/missing subscription or suspended account).
-    // Transient errors bubble up so sessionManager retries quickly instead of locking out for 5m.
-    if (access.code === 'SUBSCRIPTION_REQUIRED' || access.code === 'ACCOUNT_SUSPENDED') {
-      const DENIED_CACHE_TTL_MS = 5 * 60_000;
+    // Never cache SUBSCRIPTION_REQUIRED ("no license") denials so newly purchased or
+    // redeemed licenses reconnect immediately without any waiting window.
+    if (access.code === 'ACCOUNT_SUSPENDED') {
       autoReconnectCache.set(uid, {
         allowed: false,
-        expiresAtMs: nowMs + DENIED_CACHE_TTL_MS,
+        expiresAtMs: nowMs + 30_000,
       });
+      return false;
+    }
+    if (access.code === 'SUBSCRIPTION_REQUIRED') {
+      autoReconnectCache.delete(uid);
       return false;
     }
     throw new Error(access.error || access.code || 'Temporary eligibility check error');
@@ -5178,6 +5227,77 @@ async function bootstrap() {
   if (typeof cachedExpiryTimer.unref === 'function') {
     cachedExpiryTimer.unref();
   }
+  // Pure in-memory 1-second live sync for Connecting tab & top live counter:
+  // Zero Firestore reads, zero disconnects, zero reconnects of connected bots —
+  // broadcasts WS updates ONLY when a user's real state or count actually changes.
+  let lastBroadcastLiveSummaryKey = '';
+  const liveSyncTimer = setInterval(() => {
+    const workersOverview = sessionManager.getAdminWorkersOverview();
+    const liveSummary = {
+      connected: workersOverview.connectedWorkers,
+      activeWorkers: workersOverview.activeWorkers,
+      reconnecting: workersOverview.reconnectingWorkers,
+      maxConcurrentWorkers: workersOverview.maxConcurrentWorkers,
+    };
+    const summaryKey = `${liveSummary.connected}|${liveSummary.activeWorkers}|${liveSummary.reconnecting}|${liveSummary.maxConcurrentWorkers}`;
+    if (summaryKey !== lastBroadcastLiveSummaryKey) {
+      lastBroadcastLiveSummaryKey = summaryKey;
+      broadcastWsJson(adminWsClients, {
+        type: 'live_connected_count',
+        payload: { ...liveSummary, updatedAt: new Date().toISOString() },
+      });
+    }
+    const workersByUid = new Map(
+      workersOverview.workers.map((w) => [
+        w.uid,
+        {
+          socketLive: Boolean(w.socketLive),
+          status: w.status,
+          removedFromPhone: w.failureCategory === 'auth_revoked',
+          failureCategory: w.failureCategory ?? null,
+          hasSavedSession: Boolean(w.hasSavedSession),
+          lastError: w.disconnectReason ?? null,
+        },
+      ])
+    );
+    const accessByUid = new Map<
+      string,
+      { allowed: boolean; isAdmin?: boolean; suspended?: boolean; reason?: string | null }
+    >();
+    const freeActive = Boolean(getFreeAccessStateSync().active);
+    const allTrackedUids = new Set<string>([
+      ...workersByUid.keys(),
+      ...connectingQueue.getTrackedUids(),
+    ]);
+    for (const uid of allTrackedUids) {
+      const cached = getCachedPaidAccessSummary(uid);
+      if (!cached) continue;
+      const expired =
+        !cached.isAdmin &&
+        cached.expiresAtMs !== null &&
+        Date.now() >= cached.expiresAtMs;
+      accessByUid.set(uid, {
+        allowed: Boolean(cached.allowed && !expired),
+        isAdmin: cached.isAdmin,
+        suspended: cached.suspended,
+        reason: cached.suspensionReason || cached.error || null,
+      });
+    }
+    const promoted = connectingQueue.syncLiveWorkerStates({
+      workersByUid,
+      accessByUid,
+      freeAccessActive: freeActive,
+    });
+    for (const uid of promoted) {
+      triggerSingleUserLiveReconnect(uid, {
+        subscriptionStatus: 'active',
+        accountStatus: 'active',
+      });
+    }
+  }, 1_000);
+  if (typeof liveSyncTimer.unref === 'function') {
+    liveSyncTimer.unref();
+  }
   const reconnectTimer = setInterval(() => {
     // Only auto-send recovery ticks run here — NEVER bulk reconnect users!
     // Wait 3 minutes after server boot so workers finish reconnecting before any auto-send runs.
@@ -5243,6 +5363,7 @@ async function bootstrap() {
     console.log(`[PHANTOM] Received ${signal}. Shutting down customer workers gracefully...`);
     clearInterval(sweepTimer);
     clearInterval(cachedExpiryTimer);
+    clearInterval(liveSyncTimer);
     clearInterval(reconnectTimer);
     clearInterval(freeAccessScheduleTimer);
     clearTimeout(freeAccessBootTimer);

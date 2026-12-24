@@ -39,25 +39,15 @@ type FilterKey =
   | 'eliminated_suspended'
   | 'eliminated_never_linked';
 
-const CACHE_KEY = 'phantom_admin_connecting_queue_v1';
-
-function readCached(): ConnectingApiResponse | null {
-  try {
-    const raw = sessionStorage.getItem(CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as ConnectingApiResponse;
-    return parsed && Array.isArray(parsed.users) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCached(data: ConnectingApiResponse): void {
-  try {
-    sessionStorage.setItem(CACHE_KEY, JSON.stringify(data));
-  } catch {
-    // Ignore storage quota errors
-  }
+function buildSnapshotSignature(snap: ConnectingApiResponse): string {
+  const c = snap.counts;
+  const userKey = snap.users
+    .map(
+      (u) =>
+        `${u.uid}:${u.status}:${u.attemptsInPass}:${u.totalAttempts}:${u.lastError ?? ''}:${u.connectedAt ?? ''}:${u.providerMismatch ?? ''}:${u.priority ? 1 : 0}`
+    )
+    .join('|');
+  return `${snap.running ? 1 : 0}|${snap.phase}|${snap.passNumber}|${snap.totalUsers}|${snap.processedCount}|${snap.freeAccessActive ? 1 : 0}|${c.connected},${c.waiting},${c.connecting},${c.paused},${c.needsAttention},${c.loggedOut},${c.eliminatedNoLicense},${c.eliminatedSuspended},${c.eliminatedNeverLinked}|${userKey}`;
 }
 
 function statusMeta(status: ConnectingEntryStatus): {
@@ -124,8 +114,8 @@ function statusMeta(status: ConnectingEntryStatus): {
 }
 
 export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch }) => {
-  const [data, setData] = useState<ConnectingApiResponse | null>(() => readCached());
-  const [loading, setLoading] = useState(!readCached());
+  const [data, setData] = useState<ConnectingApiResponse | null>(null);
+  const [loading, setLoading] = useState(true);
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
@@ -210,48 +200,79 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
     [authFetch]
   );
 
+  const applySnapshotIfChanged = useCallback((next: ConnectingApiResponse) => {
+    setData((prev) => {
+      if (prev && buildSnapshotSignature(prev) === buildSnapshotSignature(next)) {
+        return prev;
+      }
+      return next;
+    });
+    setError(null);
+    setLoading(false);
+  }, []);
+
   const fetchStatus = useCallback(
     async (silent = false) => {
-      if (!silent) setLoading((prev) => (data ? prev : true));
+      if (!silent) {
+        setLoading((prev) => prev);
+      }
       try {
-        const res = await authFetch('/api/admin/connecting-status');
+        const res = await authFetch('/api/admin/connecting-status', {
+          cache: 'no-store',
+        });
         if (!res.ok) throw new Error('Could not load connecting queue.');
         const json = (await res.json()) as ConnectingApiResponse;
-        setData(json);
-        writeCached(json);
-        setError(null);
+        applySnapshotIfChanged(json);
       } catch (err) {
         if (!silent) {
           setError(err instanceof Error ? err.message : 'Failed to load queue status.');
         }
-      } finally {
         setLoading(false);
       }
     },
-    [authFetch, data]
+    [authFetch, applySnapshotIfChanged]
   );
 
   useEffect(() => {
-    void fetchStatus(Boolean(data));
+    // Purge any legacy cached queue snapshot immediately
+    try {
+      sessionStorage.removeItem('phantom_admin_connecting_queue_v1');
+    } catch {
+      // Ignore storage access errors
+    }
+    let cancelled = false;
+    let inFlight = false;
+
+    const tick = async (silent: boolean) => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        await fetchStatus(silent);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void tick(false);
+
     const onLiveQueue = (event: Event) => {
       const detail = (event as CustomEvent<ConnectingApiResponse>).detail;
       if (detail && Array.isArray(detail.users)) {
-        setData(detail);
-        writeCached(detail);
-        setError(null);
-        setLoading(false);
+        applySnapshotIfChanged(detail);
       }
     };
     window.addEventListener('phantom:connecting-queue', onLiveQueue);
+
     const timer = setInterval(() => {
-      if (!document.hidden) void fetchStatus(true);
-    }, 30_000);
+      if (!document.hidden) void tick(true);
+    }, 1000);
+
     return () => {
+      cancelled = true;
       window.removeEventListener('phantom:connecting-queue', onLiveQueue);
       clearInterval(timer);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [fetchStatus, applySnapshotIfChanged]);
 
   const handleRestartQueue = async () => {
     setRestarting(true);
@@ -262,8 +283,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
       });
       if (!res.ok) throw new Error('Could not restart queue.');
       const json = (await res.json()) as ConnectingApiResponse;
-      setData(json);
-      writeCached(json);
+      applySnapshotIfChanged(json);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to restart queue.');
     } finally {

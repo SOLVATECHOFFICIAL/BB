@@ -950,9 +950,18 @@ export class BaileysManager {
 
     let active = true;
     let flip = false;
+    let pulseCount = 0;
+    const MAX_PULSES = 5;
     let pulseTimer: NodeJS.Timeout | null = null;
     const schedulePulse = () => {
-      if (!active || !reactKey || this.disposed || this.sock !== sock || !this.isSocketLive()) {
+      if (
+        !active ||
+        !reactKey ||
+        pulseCount >= MAX_PULSES ||
+        this.disposed ||
+        this.sock !== sock ||
+        !this.isSocketLive()
+      ) {
         return;
       }
       pulseTimer = setTimeout(() => {
@@ -961,17 +970,18 @@ export class BaileysManager {
           pulseTimer = null;
         }
         if (!active || this.disposed || this.sock !== sock || !this.isSocketLive()) return;
+        pulseCount += 1;
         flip = !flip;
         void queueReact(flip ? '⌛' : '⏳').finally(() => {
           schedulePulse();
         });
-      }, 1200);
+      }, 2500);
       if (typeof pulseTimer.unref === 'function') pulseTimer.unref();
       this.commandReactionTimers.add(pulseTimer);
     };
 
     if (reactKey) {
-      // Instantly react with loading emoji on EVERY command
+      // Instantly react with loading emoji on EVERY command (non-blocking)
       void queueReact('⏳');
       schedulePulse();
     }
@@ -990,7 +1000,8 @@ export class BaileysManager {
         pulseTimer = null;
       }
       if (reactKey) {
-        await queueReact(succeeded ? '✅' : '❌');
+        // Fire-and-forget so slow reaction acks never stall the user's command lane
+        void queueReact(succeeded ? '✅' : '❌');
         const clearTimer = setTimeout(() => {
           this.commandReactionTimers.delete(clearTimer);
           void queueReact('');
@@ -4102,6 +4113,8 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  private lastLiveExpiryVerifyAtMs = 0;
+
   public isLicenseExpiredNow(): boolean {
     const cachedAccess =
       this.ownerUid && this.ownerUid !== 'default'
@@ -4113,26 +4126,31 @@ export class BaileysManager {
     if (getFreeAccessStateSync().active) {
       return false;
     }
-    if (cachedAccess) {
-      if (cachedAccess.suspended && !cachedAccess.isAdmin) return true;
-      if (cachedAccess.isAdmin) return false;
-      if (!cachedAccess.allowed) return true;
+    if (cachedAccess?.isAdmin) {
+      return false;
+    }
+    // Trust a fresh positive cache entry and enforce its exact-second expiry
+    if (cachedAccess?.allowed) {
       if (cachedAccess.expiresAtMs !== null && Date.now() >= cachedAccess.expiresAtMs) {
         return true;
       }
+      return false;
     }
+    // Never let a stale cached non-suspended denial override an active licenseConfig;
+    // check licenseConfig first and confirm with live Firestore in startExpiryGuard().
     const cfg = this.licenseConfig;
     if (cfg.isLifetime && cfg.active) return false;
-    // Always honor explicit revocation/deactivation and elapsed expiry timestamps,
-    // regardless of whether source was synced from 'firebase' or restored from cache.
-    if (!cfg.active) return true;
-    if (cfg.expiresAt) {
-      const expMs = Date.parse(cfg.expiresAt);
-      if (Number.isFinite(expMs) && Date.now() >= expMs) {
-        return true;
+    if (cfg.active) {
+      if (cfg.expiresAt) {
+        const expMs = Date.parse(cfg.expiresAt);
+        if (Number.isFinite(expMs) && Date.now() >= expMs) {
+          return true;
+        }
       }
+      return false;
     }
-    return false;
+    if (cachedAccess && !cachedAccess.allowed) return true;
+    return true;
   }
 
   private startExpiryGuard(): void {
@@ -4140,7 +4158,73 @@ export class BaileysManager {
     this.expiryGuardTimer = setInterval(() => {
       if (this.disposed || this.expiryPauseInFlight) return;
       if (!this.isSocketLive() && this.status !== 'connecting') return;
-      if (this.isLicenseExpiredNow()) {
+      if (!this.isLicenseExpiredNow()) return;
+
+      // Before disconnecting a live socket for "no license", verify live against Firestore
+      // so paying users are never kicked off by stale cache or a race after purchase.
+      const nowMs = Date.now();
+      const canVerifyLive =
+        Boolean(getAdminFirestore()) &&
+        Boolean(this.ownerUid && this.ownerUid !== 'default') &&
+        nowMs - this.lastLiveExpiryVerifyAtMs >= 30_000;
+      if (canVerifyLive) {
+        this.lastLiveExpiryVerifyAtMs = nowMs;
+        void this.getLiveUserLicenseSnapshot({ bypassCache: true })
+          .then(async (live) => {
+            if (this.disposed || this.expiryPauseInFlight) return;
+            const liveActive =
+              !live.accountSuspended &&
+              (live.isAdmin ||
+                live.status === 'active' ||
+                live.status === 'trial_active');
+            if (liveActive) {
+              this.licenseConfig = sanitizeLicenseConfig({
+                ...this.licenseConfig,
+                source: 'firebase',
+                active: true,
+                planName: live.planName || this.licenseConfig.planName,
+                expiresAt: live.isLifetime ? null : live.expiresAt ?? live.trialExpiresAt ?? null,
+                isLifetime: Boolean(live.isLifetime),
+              });
+              await this.persistLicenseConfig().catch(() => undefined);
+              this.emitState();
+              return;
+            }
+            if (!this.isSocketLive() && this.status !== 'connecting') return;
+            const reason = live.accountSuspended
+              ? live.suspensionReason || 'Account suspended by administrator.'
+              : 'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.';
+            await this.pauseForExpiredLicense(reason);
+          })
+          .catch(() => {
+            // If Firestore is temporarily unreachable, only pause if licenseConfig itself is past real expiry
+            if (this.disposed || this.expiryPauseInFlight) return;
+            const cfg = this.licenseConfig;
+            const hardExpired =
+              !cfg.isLifetime &&
+              cfg.expiresAt &&
+              Number.isFinite(Date.parse(cfg.expiresAt)) &&
+              Date.now() >= Date.parse(cfg.expiresAt);
+            if (hardExpired) {
+              void this.pauseForExpiredLicense(
+                'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
+              );
+            }
+          });
+        return;
+      }
+
+      const cached =
+        this.ownerUid && this.ownerUid !== 'default'
+          ? getCachedPaidAccessSummary(this.ownerUid)
+          : null;
+      if (cached?.suspended && !cached.isAdmin) {
+        void this.pauseForExpiredLicense(
+          cached.suspensionReason || 'Account suspended by administrator.'
+        );
+        return;
+      }
+      if (!this.licenseConfig.active) {
         void this.pauseForExpiredLicense(
           'Your licence has expired. Your WhatsApp credentials are saved — renew to reconnect automatically.'
         );
@@ -4962,22 +5046,42 @@ export class BaileysManager {
             void this.tickGroupMutes();
           }
           if (this.offlineBackupConfig.enabled && mySeq === this.sessionSeq) {
-            void this.runOfflineBackupCatchUp(sock);
+            const catchUpTimer = setTimeout(() => {
+              if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+                void this.runOfflineBackupCatchUp(sock);
+              }
+            }, 5000);
+            if (typeof catchUpTimer.unref === 'function') {
+              catchUpTimer.unref();
+            }
           }
         });
 
-        // Scan real WhatsApp hidden/muted statuses right after connect (read-only app state)
-        void this.scanHiddenStatuses(false);
-        // Refresh metadata & subscribe to live updates for discovered followed channels
-        void this.refreshChannels();
-        // Follow-up sync after history sync finishes populating chats & newsletter threads
+        // Stagger heavy background syncs after connect so user commands reply immediately
+        const channelSyncTimer = setTimeout(() => {
+          if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+            void this.refreshChannels();
+          }
+        }, 4000);
+        if (typeof channelSyncTimer.unref === 'function') {
+          channelSyncTimer.unref();
+        }
         const followUpChannelTimer = setTimeout(() => {
           if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
             void this.refreshChannels();
           }
-        }, 5000);
+        }, 12_000);
         if (typeof followUpChannelTimer.unref === 'function') {
           followUpChannelTimer.unref();
+        }
+        // Lightweight deferred app-state scan on connect (full deep sync still runs before posting a status)
+        const hiddenStatusTimer = setTimeout(() => {
+          if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+            void this.scanHiddenStatuses(false, { maxPages: 8 });
+          }
+        }, 12_000);
+        if (typeof hiddenStatusTimer.unref === 'function') {
+          hiddenStatusTimer.unref();
         }
 
         // Keep-alive check: detect silent drops without spawning overlapping sockets
@@ -8698,10 +8802,14 @@ export class BaileysManager {
   }
 
   private liveLicenseSnapshotCache: { data: LiveLicenseCardInput; cachedAtMs: number } | null = null;
-  private static readonly LIVE_LICENSE_CACHE_TTL_MS = 24 * 60 * 60_000;
+  private static readonly LIVE_LICENSE_CACHE_TTL_MS = 5 * 60_000;
 
-  private async getLiveUserLicenseSnapshot(): Promise<LiveLicenseCardInput> {
+  private async getLiveUserLicenseSnapshot(options?: {
+    bypassCache?: boolean;
+  }): Promise<LiveLicenseCardInput> {
+    const bypassCache = Boolean(options?.bypassCache);
     if (
+      !bypassCache &&
       this.liveLicenseSnapshotCache &&
       Date.now() - this.liveLicenseSnapshotCache.cachedAtMs < BaileysManager.LIVE_LICENSE_CACHE_TTL_MS
     ) {
@@ -8739,7 +8847,7 @@ export class BaileysManager {
     }
 
     // Reuse the zero-cost in-memory paid access cache before hitting 3 Firestore docs per worker
-    const cachedAccess = getCachedPaidAccessSummary(this.ownerUid);
+    const cachedAccess = bypassCache ? null : getCachedPaidAccessSummary(this.ownerUid);
     if (cachedAccess) {
       const cachedExpired =
         !cachedAccess.isAdmin &&
@@ -10477,11 +10585,18 @@ export class BaileysManager {
    * and `regular`) to read `SyncActionValue.userStatusMuteAction` (index `userStatusMute`).
    * Never modifies Baileys' saved LTHash or app-state-sync-version.
    */
-  public async scanHiddenStatuses(force = false): Promise<WhatsAppStateSnapshot> {
+  public async scanHiddenStatuses(
+    force = false,
+    options?: { maxPages?: number }
+  ): Promise<WhatsAppStateSnapshot> {
     if (this.statusHiddenScanPromise && !force) {
       await this.statusHiddenScanPromise;
       return this.getSnapshot();
     }
+    const maxPages =
+      typeof options?.maxPages === 'number' && options.maxPages > 0
+        ? Math.min(STATUS_SYNC_MAX_APP_STATE_PAGES, Math.floor(options.maxPages))
+        : STATUS_SYNC_MAX_APP_STATE_PAGES;
     const sock = this.sock;
     const authKeys = this.authKeys;
     if (!sock || !this.isSocketLive() || !authKeys) {
@@ -10528,7 +10643,7 @@ export class BaileysManager {
               indexValueMap: {} as Record<string, { valueMac: Uint8Array }>,
             };
 
-            for (let pageIdx = 0; pageIdx < STATUS_SYNC_MAX_APP_STATE_PAGES; pageIdx++) {
+            for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
               const prevVersion = version;
               const reply = await sock.query({
                 tag: 'iq',
@@ -14540,17 +14655,33 @@ export class BaileysManager {
           id: key.id,
         });
       }
-      for (const editKey of editKeyCandidates) {
-        try {
-          const sent = await sock.sendMessage(chatJid, {
-            ...payload,
-            edit: editKey,
-          });
-          track(sent, key.id);
-          return sent;
-        } catch {
-          // Retry editing the same message without participant before giving up
+      const retryDelaysMs = [0, 350, 750];
+      let lastEditErr: unknown = null;
+      for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
+        if (attempt > 0) {
+          if (this.disposed || this.sock !== sock || !this.isSocketLive()) break;
+          await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
         }
+        for (const editKey of editKeyCandidates) {
+          try {
+            const sent = await sock.sendMessage(chatJid, {
+              ...payload,
+              edit: editKey,
+            });
+            track(sent, key.id);
+            return sent;
+          } catch (err) {
+            lastEditErr = err;
+          }
+        }
+      }
+      if (lastEditErr) {
+        console.warn('[PHANTOM][cmd-reply] in-place edit failed after retries:', {
+          ownerUid: this.ownerUid,
+          chatJid,
+          msgId: key.id,
+          error: lastEditErr instanceof Error ? lastEditErr.message : String(lastEditErr),
+        });
       }
       // Strictly never spawn a separate text message when editing the owner's command
       if (options?.fallbackSend !== true) {

@@ -2669,7 +2669,8 @@ interface CachedPaidAccessEntry {
 }
 
 const FIRESTORE_QUOTA_COOLDOWN_MS = 10 * 60_000;
-const ACCESS_LIVE_CACHE_TTL_MS = 24 * 60 * 60_000;
+const ACCESS_LIVE_CACHE_TTL_MS = 5 * 60_000;
+const ACCESS_DENIED_CACHE_TTL_MS = 10_000;
 const FULL_WARM_SWEEP_INTERVAL_MS = 60 * 60_000;
 const SWEEP_PAGE_SIZE = 250;
 const ACCESS_CACHE_PATH = path.resolve(process.cwd(), '.baileys_customers', '_access_cache.json');
@@ -2744,6 +2745,9 @@ function mergeAccessCacheMap(raw: Record<string, unknown> | null): void {
     if (!uid) continue;
     const clean = sanitizeCachedAccessEntry(value);
     if (!clean) continue;
+    // Never resurrect stale "no license" denials from disk/MongoDB — only trust
+    // persisted allowed/admin/suspended entries so a newly paid user is never locked out.
+    if (!clean.allowed && !clean.isAdmin && !clean.suspended) continue;
     const existing = paidAccessCache.get(uid);
     if (!existing || clean.cachedAtMs >= existing.cachedAtMs) {
       paidAccessCache.set(uid, clean);
@@ -2776,6 +2780,8 @@ function schedulePersistAccessCache(): void {
     accessCachePersistTimer = null;
     const obj: Record<string, CachedPaidAccessEntry> = {};
     for (const [uid, entry] of paidAccessCache.entries()) {
+      // Do not persist non-suspended "no license" denials so restarts never lock out paying users.
+      if (!entry.allowed && !entry.isAdmin && !entry.suspended) continue;
       obj[uid] = entry;
     }
     void fs
@@ -2828,7 +2834,17 @@ export function getCachedPaidAccessExpiryMs(uid: string): number | null {
 }
 
 export function getCachedPaidAccessSummary(uid: string): CachedPaidAccessEntry | null {
-  return paidAccessCache.get(uid) ?? null;
+  const entry = paidAccessCache.get(uid);
+  if (!entry) return null;
+  const ttl =
+    !entry.allowed && !entry.isAdmin && !entry.suspended
+      ? ACCESS_DENIED_CACHE_TTL_MS
+      : ACCESS_LIVE_CACHE_TTL_MS;
+  if (Date.now() - entry.cachedAtMs >= ttl) {
+    paidAccessCache.delete(uid);
+    return null;
+  }
+  return entry;
 }
 
 // Lightweight Admin-only Firestore read/write/cache telemetry (reset on server restart)
@@ -3346,7 +3362,11 @@ export async function checkPaidBotAccess(
 
   // Serve fresh in-memory cache while enforcing real-clock expiry on every single call
   const cached = paidAccessCache.get(user.uid);
-  if (cached && Date.now() - cached.cachedAtMs < ACCESS_LIVE_CACHE_TTL_MS) {
+  const cachedTtlMs =
+    cached && !cached.allowed && !cached.isAdmin && !cached.suspended
+      ? ACCESS_DENIED_CACHE_TTL_MS
+      : ACCESS_LIVE_CACHE_TTL_MS;
+  if (cached && Date.now() - cached.cachedAtMs < cachedTtlMs) {
     firestoreTelemetry.cacheHits += 1;
     if (cached.suspended && !cached.isAdmin) {
       return {
@@ -3367,15 +3387,9 @@ export async function checkPaidBotAccess(
       } else {
         return { allowed: true };
       }
-    } else {
-      await disconnectUidSafely(user.uid, hooks);
-      return {
-        allowed: false,
-        status: cached.status || 402,
-        code: cached.code || 'SUBSCRIPTION_REQUIRED',
-        error: cached.error || 'An active PHANTOM licence is required for this action.',
-      };
     }
+    // Never disconnect a user from a cached non-suspended denial — always fall through
+    // to a live Firestore check so newly purchased/redeemed licenses take effect instantly.
   }
 
   try {

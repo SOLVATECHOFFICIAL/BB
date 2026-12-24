@@ -192,6 +192,11 @@ export class ConnectingQueueService {
     return this.running;
   }
 
+  public getTrackedUids(): string[] {
+    if (!this.snapshot) return [];
+    return this.snapshot.users.map((u) => u.uid);
+  }
+
   /**
    * Synchronizes Connecting Queue state directly into Company Recovery Hub so:
    * - Solved/connected users are NEVER listed as problems or messaged.
@@ -374,6 +379,167 @@ export class ConnectingQueueService {
     snap.currentUid = snap.activeUids[0] ?? null;
     this.refreshCounters();
     this.schedulePersist();
+  }
+
+  /**
+   * Non-disruptive live sync: reconciles real worker socket states & fresh license
+   * states directly into the snapshot without disconnecting, reconnecting, or blinking
+   * any already-connected user. Emits a WebSocket update ONLY when a row actually changes.
+   * Returns UIDs that were promoted out of eliminated_no_license and have a saved session
+   * ready for targeted single-user reconnect.
+   */
+  public syncLiveWorkerStates(params: {
+    workersByUid: Map<
+      string,
+      {
+        socketLive: boolean;
+        status: string;
+        removedFromPhone?: boolean;
+        failureCategory?: string | null;
+        hasSavedSession?: boolean;
+        lastError?: string | null;
+      }
+    >;
+    accessByUid?: Map<
+      string,
+      {
+        allowed: boolean;
+        isAdmin?: boolean;
+        suspended?: boolean;
+        reason?: string | null;
+      }
+    >;
+    freeAccessActive?: boolean;
+  }): string[] {
+    const snap = this.snapshot;
+    if (!snap) return [];
+
+    const nowIso = new Date().toISOString();
+    let changed = false;
+    const promotedForReconnect: string[] = [];
+
+    for (const u of snap.users) {
+      const worker = params.workersByUid.get(u.uid);
+      const access = params.accessByUid?.get(u.uid);
+      const liveConnected = Boolean(worker && (worker.socketLive || worker.status === 'connected'));
+      const liveConnecting = Boolean(worker && worker.status === 'connecting' && !liveConnected);
+      const liveRevoked = Boolean(
+        worker && worker.removedFromPhone && worker.failureCategory === 'auth_revoked'
+      );
+
+      if (access?.suspended && !access.isAdmin) {
+        if (u.status !== 'eliminated_suspended') {
+          this.clearDelayedRetry(u.uid);
+          u.status = 'eliminated_suspended';
+          u.priority = false;
+          u.priorityRequestedAt = null;
+          u.lastError = (access.reason || 'Account suspended.').slice(0, 240);
+          u.updatedAt = nowIso;
+          snap.activeUids = snap.activeUids.filter((id) => id !== u.uid);
+          changed = true;
+        }
+        continue;
+      }
+
+      if (liveConnected) {
+        if (u.status !== 'connected') {
+          this.clearDelayedRetry(u.uid);
+          u.status = 'connected';
+          u.connectedAt = u.connectedAt || nowIso;
+          u.lastError = null;
+          u.priority = false;
+          u.priorityRequestedAt = null;
+          u.providerMismatch = null;
+          u.updatedAt = nowIso;
+          snap.activeUids = snap.activeUids.filter((id) => id !== u.uid);
+          changed = true;
+        }
+        continue;
+      }
+
+      // If live access confirms the user has NO active license (and free access is off),
+      // immediately move them to eliminated_no_license without disturbing anyone else.
+      const explicitlyNoLicense =
+        !params.freeAccessActive &&
+        Boolean(access && !access.allowed && !access.isAdmin && !access.suspended);
+      if (explicitlyNoLicense) {
+        if (u.status !== 'eliminated_no_license') {
+          this.clearDelayedRetry(u.uid);
+          u.status = 'eliminated_no_license';
+          u.priority = false;
+          u.priorityRequestedAt = null;
+          u.lastError = (access?.reason || 'No active licence.').slice(0, 240);
+          u.updatedAt = nowIso;
+          snap.activeUids = snap.activeUids.filter((id) => id !== u.uid);
+          changed = true;
+        }
+        continue;
+      }
+
+      // If user was stuck in eliminated_no_license and now has an active license or free access,
+      // immediately promote them out so they are never trapped under "No license".
+      const licenseNowActive = Boolean(params.freeAccessActive || access?.allowed || access?.isAdmin);
+      if (u.status === 'eliminated_no_license' && licenseNowActive) {
+        this.clearDelayedRetry(u.uid);
+        u.status = liveRevoked
+          ? 'logged_out'
+          : liveConnecting
+            ? 'connecting'
+            : 'waiting';
+        u.lastError = null;
+        u.notifiedNeedsAttention = false;
+        u.delayedRetryAt = null;
+        u.delayedRetryUsed = false;
+        u.updatedAt = nowIso;
+        changed = true;
+        if (!liveRevoked && worker?.hasSavedSession) {
+          promotedForReconnect.push(u.uid);
+        }
+        continue;
+      }
+
+      // Reflect real WhatsApp logout immediately even while connected
+      if (liveRevoked && u.status !== 'logged_out') {
+        this.clearDelayedRetry(u.uid);
+        u.status = 'logged_out';
+        u.priority = false;
+        u.priorityRequestedAt = null;
+        u.lastError = (worker?.lastError || 'Logged out on WhatsApp.').slice(0, 240);
+        u.updatedAt = nowIso;
+        snap.activeUids = snap.activeUids.filter((id) => id !== u.uid);
+        changed = true;
+        continue;
+      }
+
+      // Reflect real live drop: if marked connected in queue but socket is no longer live
+      if (u.status === 'connected' && worker && !liveConnected) {
+        u.status = liveConnecting ? 'connecting' : 'waiting';
+        u.updatedAt = nowIso;
+        if (liveConnecting && !snap.activeUids.includes(u.uid)) {
+          snap.activeUids.push(u.uid);
+        }
+        changed = true;
+        continue;
+      }
+
+      // Reflect active connecting handshake in real time
+      if (liveConnecting && u.status === 'waiting') {
+        u.status = 'connecting';
+        u.updatedAt = nowIso;
+        if (!snap.activeUids.includes(u.uid)) {
+          snap.activeUids.push(u.uid);
+        }
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      snap.currentUid = snap.activeUids[0] ?? null;
+      this.refreshCounters();
+      this.schedulePersist();
+    }
+
+    return promotedForReconnect;
   }
 
   /**
