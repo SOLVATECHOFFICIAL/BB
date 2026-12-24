@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  DEFAULT_STATUS_BACKGROUND_COLOR,
+  MAX_STATUS_MEDIA_SECONDS,
+  buildStatusJidList,
+  parseInstantStatusCommand,
+  parseScheduleCommand,
+  resolveStatusBackgroundColor,
+} from './statusScheduler.ts';
+import { sanitizeScheduledStatusesForMongo } from '../../server/mongoAppStateStore.ts';
+
+test('buildStatusJidList puts owner PN and LID first, deduplicates, and filters invalid JIDs', () => {
+  const list = buildStatusJidList({
+    ownerJid: '2348011112222:14@s.whatsapp.net',
+    ownerLid: '123456789012345:2@lid',
+    contactJids: [
+      '2348011112222@s.whatsapp.net', // duplicate owner
+      '2348099998888@s.whatsapp.net',
+      '120363000000000@g.us', // group excluded
+      'status@broadcast', // broadcast excluded
+      '999888777666@lid', // non-owner LID excluded
+      '120363111111111@newsletter', // channel excluded
+    ],
+    lidToPnValues: ['2348077776666@s.whatsapp.net', '2348099998888@s.whatsapp.net'],
+  });
+
+  assert.deepEqual(list, [
+    '2348011112222@s.whatsapp.net',
+    '123456789012345@lid',
+    '2348099998888@s.whatsapp.net',
+    '2348077776666@s.whatsapp.net',
+  ]);
+});
+
+test('resolveStatusBackgroundColor handles ARGB ints, hex strings, and default fallback', () => {
+  assert.equal(resolveStatusBackgroundColor(0xff6d28d9), '#FF6D28D9');
+  assert.equal(resolveStatusBackgroundColor('#22C55E'), '#22C55E');
+  assert.equal(resolveStatusBackgroundColor(null), DEFAULT_STATUS_BACKGROUND_COLOR);
+  assert.equal(resolveStatusBackgroundColor('not-a-color'), DEFAULT_STATUS_BACKGROUND_COLOR);
+});
+
+test('sanitizeScheduledStatusesForMongo preserves text/caption/style fields while excluding mediaBase64', () => {
+  const sanitized = sanitizeScheduledStatusesForMongo([
+    {
+      id: 'st1',
+      chatJid: '2348011112222@s.whatsapp.net',
+      quotedMsgId: 'MSG1',
+      mediaType: 'text',
+      captionPreview: 'Hello world',
+      fullText: 'Hello world full scheduled status text',
+      captionText: 'Video caption here',
+      backgroundArgb: 0xff1b5e20,
+      font: 2,
+      mediaBase64: 'SHOULD_BE_DROPPED',
+      status: 'pending',
+    },
+  ]);
+
+  assert.equal(sanitized.length, 1);
+  assert.equal(sanitized[0].fullText, 'Hello world full scheduled status text');
+  assert.equal(sanitized[0].captionText, 'Video caption here');
+  assert.equal(sanitized[0].backgroundArgb, 0xff1b5e20);
+  assert.equal(sanitized[0].font, 2);
+  assert.equal('mediaBase64' in sanitized[0], false);
+});
+
+test('parseInstantStatusCommand, parseScheduleCommand remainder, and 90s cap work cleanly', () => {
+  assert.equal(MAX_STATUS_MEDIA_SECONDS, 90);
+  assert.deepEqual(parseScheduleCommand('.schedule'), { hasExtraArgs: false, remainder: '' });
+  assert.deepEqual(parseScheduleCommand('schedule check this'), {
+    hasExtraArgs: true,
+    remainder: 'check this',
+  });
+  assert.equal(parseScheduleCommand('.schedules'), null);
+
+  assert.deepEqual(parseInstantStatusCommand('.post'), { remainder: '' });
+  assert.deepEqual(parseInstantStatusCommand('  .POST   nice clip '), {
+    remainder: 'nice clip',
+  });
+  assert.equal(parseInstantStatusCommand('.status'), null);
+  assert.equal(parseInstantStatusCommand('post'), null);
+  assert.equal(parseInstantStatusCommand('.posts'), null);
+});

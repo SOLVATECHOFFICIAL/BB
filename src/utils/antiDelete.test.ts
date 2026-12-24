@@ -153,7 +153,9 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
   });
   assert.match(menu, /PHANTOM MENU/);
   assert.match(menu, /\.menu/);
-  assert.match(menu, /\.send/);
+  assert.match(menu, /\.post \[text\]/);
+  assert.match(menu, /• \*send \[text\]\*/);
+  assert.doesNotMatch(menu, /\.send\b/);
   assert.match(menu, /\.sticker/);
   assert.match(menu, /\.antisticker/);
   assert.match(menu, /\.tagall/);

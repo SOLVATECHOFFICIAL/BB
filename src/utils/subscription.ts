@@ -115,6 +115,7 @@ export interface CustomerSubscription {
   trialExpiresAt?: string | null;
   lastPaymentId: string | null;
   lastLicenseId: string | null;
+  freeAccessClockAnchorMs?: number | null;
   suspendedReason?: string | null;
   suspendedAt?: string | null;
   suspendedBy?: string | null;

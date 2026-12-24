@@ -23,6 +23,7 @@ import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
 import { LiveSubscriptionBanner } from './components/LiveSubscriptionBanner';
+import type { FreeAccessPublicStatus } from './utils/freeAccess';
 import { useAuth } from './contexts/AuthContext';
 import { useSeason } from './context/SeasonContext';
 import { type AppTabId, type WhatsAppStateSnapshot } from './types/whatsapp';
@@ -453,6 +454,35 @@ export default function App() {
   const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionStatus>('none');
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [serverTickNow, setServerTickNow] = useState(() => Date.now());
+  const [freeAccess, setFreeAccess] = useState<FreeAccessPublicStatus | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadFreeAccess = async () => {
+      try {
+        const res = await fetch('/api/free-access/status', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as FreeAccessPublicStatus;
+        if (typeof data?.active === 'boolean') {
+          setFreeAccess(data);
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
+    void loadFreeAccess();
+    const onFreeAccessPush = (event: Event) => {
+      const detail = (event as CustomEvent<FreeAccessPublicStatus>).detail;
+      if (detail && typeof detail.active === 'boolean') {
+        setFreeAccess(detail);
+      }
+    };
+    window.addEventListener('phantom:free-access-update', onFreeAccessPush);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('phantom:free-access-update', onFreeAccessPush);
+    };
+  }, []);
   const [licenseNotice, setLicenseNotice] = useState<string | null>(null);
   const [adminStatusChecked, setAdminStatusChecked] = useState(false);
   const [accountSuspended, setAccountSuspended] = useState(false);
@@ -1606,6 +1636,13 @@ export default function App() {
             window.dispatchEvent(
               new CustomEvent('phantom:season-update', { detail: parsed.payload })
             );
+            return;
+          }
+          if (parsed.type === 'free_access_update' && parsed.payload) {
+            window.dispatchEvent(
+              new CustomEvent('phantom:free-access-update', { detail: parsed.payload })
+            );
+            void fetchSubscriptionSummary();
             return;
           }
           if (parsed.type === 'live_connected_count' && parsed.payload) {
@@ -3159,6 +3196,7 @@ export default function App() {
             suspensionReason={suspensionReason}
             serverNowMs={serverTickNow}
             isAdmin={isAdmin}
+            freeAccess={freeAccess}
             onOpenSubscription={() => handleNavigateTab('subscription')}
           />
         </div>

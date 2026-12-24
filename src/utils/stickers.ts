@@ -18,11 +18,18 @@ export const MAX_STICKER_SOUND_BYTES = 1_000_000;
 export const MAX_STICKER_SOUND_SECONDS = 30;
 export const MAX_ANIMATED_STICKER_SECONDS = 10;
 
+const STICKER_CMD_RE = /^\.(sticker|antisticker)(?:\s+([\s\S]*))?$/i;
+
 export function parseStickerCommand(rawText: string): '.sticker' | '.antisticker' | null {
-  const trimmed = rawText.trim().toLowerCase();
-  if (trimmed === '.sticker') return '.sticker';
-  if (trimmed === '.antisticker') return '.antisticker';
-  return null;
+  const match = rawText.trim().match(STICKER_CMD_RE);
+  if (!match) return null;
+  return match[1].toLowerCase() === 'antisticker' ? '.antisticker' : '.sticker';
+}
+
+export function extractStickerRemainderText(rawText: string): string {
+  const match = rawText.trim().match(STICKER_CMD_RE);
+  if (!match) return '';
+  return (match[2] || '').trim();
 }
 
 export function canChatCarryStickerSound(chatJid: string): boolean {

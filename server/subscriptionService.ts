@@ -25,6 +25,8 @@ import {
   mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { getFreeAccessState, getFreeAccessStateSync } from './freeAccessService.ts';
+import { resolveSubscriptionPauseInfo } from '../src/utils/freeAccess.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
 import {
   DAY_MS,
@@ -234,6 +236,11 @@ function mapSubscriptionDoc(uid: string, data?: Record<string, unknown>): Custom
     trialExpiresAt: toIso(data.trialExpiresAt),
     lastPaymentId: typeof data.lastPaymentId === 'string' ? data.lastPaymentId : null,
     lastLicenseId: typeof data.lastLicenseId === 'string' ? data.lastLicenseId : null,
+    freeAccessClockAnchorMs:
+      typeof data.freeAccessClockAnchorMs === 'number' &&
+      Number.isFinite(data.freeAccessClockAnchorMs)
+        ? data.freeAccessClockAnchorMs
+        : null,
     updatedAt: toIso(data.updatedAt),
   };
 }
@@ -303,6 +310,7 @@ export async function ensureOneTimeTrialIfEligible(
       trialExpiresAt: endTs,
       lastPaymentId: null,
       lastLicenseId: null,
+      freeAccessClockAnchorMs: nowMs,
       updatedAt: serverNow,
     });
 
@@ -335,6 +343,7 @@ export async function ensureOneTimeTrialIfEligible(
         trialExpiresAt: new Date(trialEndsMs).toISOString(),
         lastPaymentId: null,
         lastLicenseId: null,
+        freeAccessClockAnchorMs: nowMs,
         updatedAt: new Date(nowMs).toISOString(),
       },
     };
@@ -584,10 +593,28 @@ async function expireSubscriptionIfNeeded(
   const isPaid = sub.status === 'active';
   if (!isTrial && !isPaid) return sub;
 
-  const effectiveExpiryIso = isTrial ? sub.trialExpiresAt || sub.expiresAt : sub.expiresAt;
+  const freeState = await getFreeAccessState();
+  if (freeState.active) {
+    return sub;
+  }
+  const nowMs = Date.now();
+  const pauseInfo = resolveSubscriptionPauseInfo({
+    status: sub.status,
+    isLifetime: sub.isLifetime,
+    expiresAt: sub.expiresAt,
+    trialExpiresAt: sub.trialExpiresAt,
+    trialStartedAt: sub.trialStartedAt,
+    activatedAt: sub.activatedAt,
+    updatedAt: sub.updatedAt,
+    freeAccessClockAnchorMs: sub.freeAccessClockAnchorMs,
+    freeState,
+    nowMs,
+  });
+  const effectiveExpiryIso =
+    pauseInfo.effectiveExpiresAtIso || (isTrial ? sub.trialExpiresAt || sub.expiresAt : sub.expiresAt);
   if (!effectiveExpiryIso) return sub;
   const expiresMs = Date.parse(effectiveExpiryIso);
-  if (!Number.isFinite(expiresMs) || expiresMs > Date.now()) return sub;
+  if (!Number.isFinite(expiresMs) || expiresMs > nowMs) return sub;
 
   const nextStatus = isTrial ? 'trial_expired' : 'expired';
   const subRef = db.collection('subscriptions').doc(uid);
@@ -595,11 +622,21 @@ async function expireSubscriptionIfNeeded(
     const fresh = await tx.get(subRef);
     const freshSub = mapSubscriptionDoc(uid, fresh.data() as Record<string, unknown> | undefined);
     if (freshSub.status !== 'active' && freshSub.status !== 'trial_active') return false;
-    const freshExpIso =
-      freshSub.status === 'trial_active'
-        ? freshSub.trialExpiresAt || freshSub.expiresAt
-        : freshSub.expiresAt;
-    if (!freshExpIso || Date.parse(freshExpIso) > Date.now()) return false;
+    const freshPause = resolveSubscriptionPauseInfo({
+      status: freshSub.status,
+      isLifetime: freshSub.isLifetime,
+      expiresAt: freshSub.expiresAt,
+      trialExpiresAt: freshSub.trialExpiresAt,
+      trialStartedAt: freshSub.trialStartedAt,
+      activatedAt: freshSub.activatedAt,
+      updatedAt: freshSub.updatedAt,
+      freeAccessClockAnchorMs: freshSub.freeAccessClockAnchorMs,
+      freeState,
+      nowMs: Date.now(),
+    });
+    if (!freshPause.effectiveExpiresAtMs || freshPause.effectiveExpiresAtMs > Date.now()) {
+      return false;
+    }
     tx.update(subRef, {
       status: freshSub.status === 'trial_active' ? 'trial_expired' : 'expired',
       updatedAt: FieldValue.serverTimestamp(),
@@ -722,7 +759,22 @@ async function emitExpiryWarningNotificationIfNeeded(
   const isPaid = sub.status === 'active';
   if (!isTrial && !isPaid) return null;
 
-  const effectiveExpiryIso = isTrial ? sub.trialExpiresAt || sub.expiresAt : sub.expiresAt;
+  const freeState = await getFreeAccessState();
+  if (freeState.active) return null;
+  const pauseInfo = resolveSubscriptionPauseInfo({
+    status: sub.status,
+    isLifetime: sub.isLifetime,
+    expiresAt: sub.expiresAt,
+    trialExpiresAt: sub.trialExpiresAt,
+    trialStartedAt: sub.trialStartedAt,
+    activatedAt: sub.activatedAt,
+    updatedAt: sub.updatedAt,
+    freeAccessClockAnchorMs: sub.freeAccessClockAnchorMs,
+    freeState,
+    nowMs,
+  });
+  const effectiveExpiryIso =
+    pauseInfo.effectiveExpiresAtIso || (isTrial ? sub.trialExpiresAt || sub.expiresAt : sub.expiresAt);
   if (!effectiveExpiryIso) return null;
   const expiresMs = Date.parse(effectiveExpiryIso);
   if (!Number.isFinite(expiresMs)) return null;
@@ -861,8 +913,35 @@ export async function getCustomerSubscriptionDashboard(
         trialExpiresAt: null,
       };
     } else {
-      // Expiry ALWAYS counts down on server time even while suspended or disconnected!
+      // Expiry counts down on pause-adjusted server time (freezes cleanly during Global Free Access)
       subscription = await expireSubscriptionIfNeeded(db, user.uid, subscription, hooks);
+      const freeState = await getFreeAccessState();
+      const pauseInfo = resolveSubscriptionPauseInfo({
+        status: subscription.status,
+        isLifetime: subscription.isLifetime,
+        expiresAt: subscription.expiresAt,
+        trialExpiresAt: subscription.trialExpiresAt,
+        trialStartedAt: subscription.trialStartedAt,
+        activatedAt: subscription.activatedAt,
+        updatedAt: subscription.updatedAt,
+        freeAccessClockAnchorMs: subscription.freeAccessClockAnchorMs,
+        freeState,
+        nowMs: Date.now(),
+      });
+      if (pauseInfo.effectiveExpiresAtIso) {
+        if (subscription.status === 'trial_active') {
+          subscription = {
+            ...subscription,
+            expiresAt: pauseInfo.effectiveExpiresAtIso,
+            trialExpiresAt: pauseInfo.effectiveExpiresAtIso,
+          };
+        } else if (subscription.status === 'active' && !subscription.isLifetime) {
+          subscription = {
+            ...subscription,
+            expiresAt: pauseInfo.effectiveExpiresAtIso,
+          };
+        }
+      }
     }
 
     const payments = paymentsSnap.docs
@@ -1142,10 +1221,24 @@ export async function approvePaymentByAdmin(params: {
       payment.planId === LIFETIME_PLAN_ID || payment.planDurationDays === 0
     );
     const keepLifetime = Boolean(currentSub.isLifetime || paymentIsLifetime);
+    const freeState = await getFreeAccessState();
+    const pauseInfo = resolveSubscriptionPauseInfo({
+      status: currentSub.status,
+      isLifetime: currentSub.isLifetime,
+      expiresAt: currentSub.expiresAt,
+      trialExpiresAt: currentSub.trialExpiresAt,
+      trialStartedAt: currentSub.trialStartedAt,
+      activatedAt: currentSub.activatedAt,
+      updatedAt: currentSub.updatedAt,
+      freeAccessClockAnchorMs: currentSub.freeAccessClockAnchorMs,
+      freeState,
+      nowMs,
+    });
     const currentExpiryIso =
-      currentSub.status === 'trial_active'
+      pauseInfo.effectiveExpiresAtIso ||
+      (currentSub.status === 'trial_active'
         ? currentSub.trialExpiresAt || currentSub.expiresAt
-        : currentSub.expiresAt;
+        : currentSub.expiresAt);
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
     const nextExpiryMs = keepLifetime
       ? null
@@ -1193,6 +1286,7 @@ export async function approvePaymentByAdmin(params: {
         : null,
       lastPaymentId: payment.id,
       lastLicenseId: currentSub.lastLicenseId,
+      freeAccessClockAnchorMs: nowMs,
       updatedAt: serverNow,
     });
 
@@ -1850,10 +1944,24 @@ export async function redeemLicenseCode(
     const maskedCode =
       typeof codeData.maskedCode === 'string' ? codeData.maskedCode : maskLicenseCode(normalized);
 
+    const freeState = await getFreeAccessState();
+    const pauseInfo = resolveSubscriptionPauseInfo({
+      status: currentSub.status,
+      isLifetime: currentSub.isLifetime,
+      expiresAt: currentSub.expiresAt,
+      trialExpiresAt: currentSub.trialExpiresAt,
+      trialStartedAt: currentSub.trialStartedAt,
+      activatedAt: currentSub.activatedAt,
+      updatedAt: currentSub.updatedAt,
+      freeAccessClockAnchorMs: currentSub.freeAccessClockAnchorMs,
+      freeState,
+      nowMs,
+    });
     const currentExpiryIso =
-      currentSub.status === 'trial_active'
+      pauseInfo.effectiveExpiresAtIso ||
+      (currentSub.status === 'trial_active'
         ? currentSub.trialExpiresAt || currentSub.expiresAt
-        : currentSub.expiresAt;
+        : currentSub.expiresAt);
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
     const nextExpiryMs = keepLifetime
       ? null
@@ -1895,6 +2003,7 @@ export async function redeemLicenseCode(
         : null,
       lastPaymentId: currentSub.lastPaymentId,
       lastLicenseId: codeHash,
+      freeAccessClockAnchorMs: nowMs,
       updatedAt: serverNow,
     });
 
@@ -2066,10 +2175,24 @@ export async function grantTimeToUserByAdmin(params: {
       subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined
     );
     const keepLifetime = Boolean(makeLifetime || currentSub.isLifetime);
+    const freeState = await getFreeAccessState();
+    const pauseInfo = resolveSubscriptionPauseInfo({
+      status: currentSub.status,
+      isLifetime: currentSub.isLifetime,
+      expiresAt: currentSub.expiresAt,
+      trialExpiresAt: currentSub.trialExpiresAt,
+      trialStartedAt: currentSub.trialStartedAt,
+      activatedAt: currentSub.activatedAt,
+      updatedAt: currentSub.updatedAt,
+      freeAccessClockAnchorMs: currentSub.freeAccessClockAnchorMs,
+      freeState,
+      nowMs,
+    });
     const currentExpiryIso =
-      currentSub.status === 'trial_active'
+      pauseInfo.effectiveExpiresAtIso ||
+      (currentSub.status === 'trial_active'
         ? currentSub.trialExpiresAt || currentSub.expiresAt
-        : currentSub.expiresAt;
+        : currentSub.expiresAt);
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
     const nextExpiryMs = keepLifetime
       ? null
@@ -2113,6 +2236,7 @@ export async function grantTimeToUserByAdmin(params: {
         : null,
       lastPaymentId: currentSub.lastPaymentId,
       lastLicenseId: currentSub.lastLicenseId,
+      freeAccessClockAnchorMs: nowMs,
       updatedAt: serverNow,
     });
 
@@ -2666,6 +2790,22 @@ function schedulePersistAccessCache(): void {
 }
 
 function resolveSubscriptionExpiryMs(sub: CustomerSubscription): number | null {
+  if (sub.isLifetime && sub.status === 'active') return null;
+  const pauseInfo = resolveSubscriptionPauseInfo({
+    status: sub.status,
+    isLifetime: sub.isLifetime,
+    expiresAt: sub.expiresAt,
+    trialExpiresAt: sub.trialExpiresAt,
+    trialStartedAt: sub.trialStartedAt,
+    activatedAt: sub.activatedAt,
+    updatedAt: sub.updatedAt,
+    freeAccessClockAnchorMs: sub.freeAccessClockAnchorMs,
+    freeState: getFreeAccessStateSync(),
+    nowMs: Date.now(),
+  });
+  if (pauseInfo.effectiveExpiresAtMs !== null) {
+    return pauseInfo.effectiveExpiresAtMs;
+  }
   if (sub.status === 'trial_active') {
     const ms = sub.trialExpiresAt ? Date.parse(sub.trialExpiresAt) : NaN;
     return Number.isFinite(ms) ? ms : null;
@@ -2942,6 +3082,8 @@ function schedulePersistWarningDedupe(): void {
 export async function runCachedSubscriptionExpirySweep(
   hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<number> {
+  const freeState = await getFreeAccessState();
+  if (freeState.active) return 0;
   await ensureAccessCacheLoaded();
   await ensureWarningDedupeLoaded();
   const nowMs = Date.now();
@@ -3066,6 +3208,8 @@ async function processSweepDoc(
 export async function runSubscriptionExpirySweep(
   hooks: CustomerSessionHooks | BaileysManager | null
 ): Promise<number> {
+  const freeState = await getFreeAccessState();
+  if (freeState.active) return 0;
   const db = getAdminFirestore();
   if (!db) return runCachedSubscriptionExpirySweep(hooks);
   if (isFirestoreQuotaCooldownActive()) {
@@ -3183,7 +3327,20 @@ export async function checkPaidBotAccess(
   }
 
   await ensureAccessCacheLoaded();
+  const freeState = await getFreeAccessState();
   if (isFirestoreQuotaCooldownActive()) {
+    if (freeState.active) {
+      const entry = paidAccessCache.get(user.uid);
+      if (entry?.suspended && !entry.isAdmin) {
+        return {
+          allowed: false,
+          status: 403,
+          code: 'ACCOUNT_SUSPENDED',
+          error: entry.suspensionReason || 'Account suspended by administrator.',
+        };
+      }
+      return { allowed: true };
+    }
     return evaluateCachedPaidAccess(user.uid, hooks);
   }
 
@@ -3199,7 +3356,7 @@ export async function checkPaidBotAccess(
         error: cached.suspensionReason || 'Account suspended by administrator.',
       };
     }
-    if (cached.isAdmin) {
+    if (cached.isAdmin || freeState.active) {
       return { allowed: true };
     }
     if (cached.allowed) {
@@ -3262,6 +3419,10 @@ export async function checkPaidBotAccess(
         code: 'OK',
         error: '',
       });
+      return { allowed: true };
+    }
+
+    if (freeState.active) {
       return { allowed: true };
     }
 
@@ -3378,7 +3539,8 @@ export async function checkCodeGenerationAccess(
     return { allowed: true, isAdmin: true, licenseActive };
   }
 
-  if (licenseActive) {
+  const freeState = await getFreeAccessState();
+  if (licenseActive || freeState.active) {
     return { allowed: true, isAdmin: false, licenseActive: true };
   }
 

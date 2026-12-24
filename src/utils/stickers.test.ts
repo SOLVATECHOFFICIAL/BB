@@ -4,6 +4,7 @@ import { extractDeletedContent } from './antiDelete.ts';
 import {
   type StickerOriginalRecord,
   canChatCarryStickerSound,
+  extractStickerRemainderText,
   findStickerOriginal,
   getStickerFpsFromDelays,
   normalizeFileSha256Hex,
@@ -11,13 +12,18 @@ import {
   validateStickerTarget,
 } from './stickers.ts';
 
-test('parseStickerCommand strictly matches .sticker and .antisticker', () => {
+test('parseStickerCommand matches .sticker and .antisticker with optional trailing text', () => {
   assert.equal(parseStickerCommand('.sticker'), '.sticker');
   assert.equal(parseStickerCommand('  .STICKER '), '.sticker');
+  assert.equal(parseStickerCommand('.sticker wassup'), '.sticker');
   assert.equal(parseStickerCommand('.antisticker'), '.antisticker');
-  assert.equal(parseStickerCommand('.AntiSticker'), '.antisticker');
+  assert.equal(parseStickerCommand('.AntiSticker hi there'), '.antisticker');
   assert.equal(parseStickerCommand('.stickers'), null);
   assert.equal(parseStickerCommand('make .sticker'), null);
+
+  assert.equal(extractStickerRemainderText('.sticker'), '');
+  assert.equal(extractStickerRemainderText('.sticker wassup'), 'wassup');
+  assert.equal(extractStickerRemainderText('.antisticker   nice one '), 'nice one');
 });
 
 test('validateStickerTarget enforces reply-only and blocks sticker/media crossover', () => {

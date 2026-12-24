@@ -38,6 +38,8 @@ import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
 import { useSeason } from '../context/SeasonContext';
 import type { SeasonUpdatePublicStatus } from '../config/update';
+import { FreeAccessWizardModal } from './FreeAccessWizardModal';
+import type { FreeAccessPublicStatus } from '../utils/freeAccess';
 import {
   EMPTY_BANK_DETAILS,
   LIFETIME_PLAN_ID,
@@ -388,6 +390,73 @@ export function AdminPanelView({
 
   const season = useSeason();
   const [togglingSeason, setTogglingSeason] = useState(false);
+
+  const [freeAccess, setFreeAccess] = useState<FreeAccessPublicStatus | null>(null);
+  const [freeAccessWizardOpen, setFreeAccessWizardOpen] = useState(false);
+  const [confirmDeactivateFreeAccessOpen, setConfirmDeactivateFreeAccessOpen] = useState(false);
+  const [deactivatingFreeAccess, setDeactivatingFreeAccess] = useState(false);
+
+  const loadFreeAccessState = useCallback(async () => {
+    try {
+      const res = await authFetch('/api/admin/free-access');
+      if (!res.ok) return;
+      const data = (await res.json()) as FreeAccessPublicStatus & { adminBotConnected?: boolean };
+      setFreeAccess(data);
+      if (typeof data.adminBotConnected === 'boolean') {
+        setAdminBotConnected(data.adminBotConnected);
+      }
+    } catch {
+      // Ignore transient fetch failure
+    }
+  }, [authFetch]);
+
+  useEffect(() => {
+    void loadFreeAccessState();
+    const onFreeAccessPush = (event: Event) => {
+      const detail = (event as CustomEvent<FreeAccessPublicStatus>).detail;
+      if (detail && typeof detail.active === 'boolean') {
+        setFreeAccess(detail);
+      }
+    };
+    window.addEventListener('phantom:free-access-update', onFreeAccessPush);
+    return () => {
+      window.removeEventListener('phantom:free-access-update', onFreeAccessPush);
+    };
+  }, [loadFreeAccessState]);
+
+  const handleConfirmDeactivateFreeAccess = useCallback(async () => {
+    setDeactivatingFreeAccess(true);
+    try {
+      const res = await authFetch('/api/admin/free-access/deactivate', {
+        method: 'POST',
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: FreeAccessPublicStatus;
+        error?: string;
+      };
+      if (!res.ok || !data.status) {
+        setNotice({
+          tone: 'error',
+          text: data.error || 'Could not turn off Global Free Access.',
+        });
+        return;
+      }
+      setFreeAccess(data.status);
+      setConfirmDeactivateFreeAccessOpen(false);
+      window.dispatchEvent(
+        new CustomEvent('phantom:free-access-update', { detail: data.status })
+      );
+      setNotice({
+        tone: 'ok',
+        text: 'Global Free Access turned OFF. Paused plans resumed from the exact second they stopped, and the AI wizard context was cleared.',
+      });
+    } catch {
+      setNotice({ tone: 'error', text: 'Network error while turning off Global Free Access.' });
+    } finally {
+      setDeactivatingFreeAccess(false);
+    }
+  }, [authFetch]);
 
   const handleToggleSeason = useCallback(
     async (nextEnabled: boolean) => {
@@ -1620,6 +1689,130 @@ export function AdminPanelView({
           onChange={(next) => void handleToggleSeason(next)}
         />
       </section>
+
+      {/* Global Free Access Switch (with 3-step AI wizard & exact licence pause) */}
+      <section
+        data-testid="admin-free-access-card"
+        className={`rounded-2xl bg-[#12121A] border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+          freeAccess?.active ? 'border-emerald-400/50' : 'border-zinc-800/90'
+        }`}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <div
+            className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+              freeAccess?.active
+                ? 'bg-emerald-500/20 border-emerald-400/45'
+                : 'bg-zinc-800/80 border-zinc-700/80'
+            }`}
+          >
+            <Sparkles
+              className={`w-5 h-5 ${freeAccess?.active ? 'text-emerald-300' : 'text-zinc-400'}`}
+              aria-hidden="true"
+            />
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-sm sm:text-base font-semibold text-white">
+                Global Free Access
+              </h2>
+              <span
+                className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border ${
+                  freeAccess?.active
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                    : 'bg-zinc-800 border-zinc-700 text-zinc-400'
+                }`}
+              >
+                {freeAccess?.active ? 'LIVE FOR EVERYONE' : 'Off'}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+              {freeAccess?.active
+                ? `${freeAccess.title || 'Free Access'}: "${freeAccess.message || ''}" — Active paid & trial licences are paused to the exact second until you switch this OFF.`
+                : 'Give every non-suspended user free access for any celebration. Turning ON opens the 3-step AI wizard and freezes active/new/renewed plans until you turn it OFF.'}
+            </p>
+          </div>
+        </div>
+        <ToggleSwitch
+          checked={Boolean(freeAccess?.active)}
+          disabled={deactivatingFreeAccess}
+          label="Global Free Access"
+          testId="admin-free-access-toggle"
+          onChange={(next) => {
+            if (next) {
+              setFreeAccessWizardOpen(true);
+            } else {
+              setConfirmDeactivateFreeAccessOpen(true);
+            }
+          }}
+        />
+      </section>
+
+      <FreeAccessWizardModal
+        open={freeAccessWizardOpen}
+        adminBotConnected={Boolean(adminBotConnected)}
+        authFetch={authFetch}
+        onClose={() => setFreeAccessWizardOpen(false)}
+        onActivated={(payload) => {
+          setFreeAccess(payload.status);
+          setFreeAccessWizardOpen(false);
+          window.dispatchEvent(
+            new CustomEvent('phantom:free-access-update', { detail: payload.status })
+          );
+          const extras: string[] = [];
+          if (payload.inAppNotificationSent) extras.push('app notification sent');
+          if (payload.whatsappJobId) extras.push('WhatsApp broadcast started');
+          if (payload.queuedReconnects > 0)
+            extras.push(`${payload.queuedReconnects} saved bot(s) queued to reconnect`);
+          if (payload.whatsappError) extras.push(payload.whatsappError);
+          if (payload.inAppNotificationError) extras.push(payload.inAppNotificationError);
+          setNotice({
+            tone: payload.whatsappError || payload.inAppNotificationError ? 'error' : 'ok',
+            text: `Global Free Access is now LIVE${extras.length ? ` (${extras.join(' · ')})` : ''}.`,
+          });
+        }}
+      />
+
+      {confirmDeactivateFreeAccessOpen && (
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Turn off Global Free Access"
+          >
+            <div className="w-full max-w-md rounded-2xl bg-[#12121A] border border-zinc-800 p-5 space-y-4 shadow-2xl">
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-white">Turn OFF Global Free Access?</h3>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Everyone&apos;s paused plan (active, new signup, or renewed during the event)
+                  will immediately resume from the exact second it stopped. Expired and no-licence
+                  users will return to normal paused status. Your AI setup chat will also be
+                  cleared fresh for next time.
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeactivateFreeAccessOpen(false)}
+                  disabled={deactivatingFreeAccess}
+                  className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-semibold cursor-pointer"
+                >
+                  Keep ON
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmDeactivateFreeAccess()}
+                  disabled={deactivatingFreeAccess}
+                  data-testid="confirm-deactivate-free-access-btn"
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+                >
+                  {deactivatingFreeAccess ? 'Turning OFF...' : 'Turn OFF Now'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">

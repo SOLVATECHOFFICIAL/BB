@@ -274,6 +274,16 @@ export function sanitizeScheduledStatusesForMongo(raw: unknown): ScheduledStatus
         typeof e.captionPreview === 'string'
           ? e.captionPreview.slice(0, MAX_CAPTION_PREVIEW_LEN)
           : '',
+      ...(typeof e.fullText === 'string' && e.fullText
+        ? { fullText: e.fullText.slice(0, 4000) }
+        : {}),
+      ...(typeof e.captionText === 'string' && e.captionText
+        ? { captionText: e.captionText.slice(0, 2000) }
+        : {}),
+      ...(typeof e.backgroundArgb === 'number' && Number.isFinite(e.backgroundArgb)
+        ? { backgroundArgb: e.backgroundArgb }
+        : {}),
+      ...(typeof e.font === 'number' && Number.isFinite(e.font) ? { font: e.font } : {}),
       status,
       postedAt: typeof e.postedAt === 'string' && e.postedAt ? e.postedAt : null,
       error: typeof e.error === 'string' && e.error ? e.error.slice(0, MAX_ERROR_LEN) : null,

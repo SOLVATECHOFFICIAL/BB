@@ -3625,7 +3625,7 @@ function ScheduledStatusRow({
             {item.captionPreview || '(no caption)'}
           </p>
           {item.error && (
-            <p className="text-[11px] font-mono text-rose-400 truncate">
+            <p className="text-[11px] font-mono text-rose-400 break-words leading-snug">
               {item.error}
             </p>
           )}

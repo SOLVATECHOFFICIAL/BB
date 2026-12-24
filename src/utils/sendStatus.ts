@@ -13,10 +13,21 @@ export interface SendStatusLogEntry {
   error?: string;
 }
 
-const SEND_COMMAND_RE = /^\.send$/i;
+const SEND_COMMAND_RE = /^send(?:\s+([\s\S]*))?$/i;
 
 export function parseSendCommand(rawText: string): boolean {
   return SEND_COMMAND_RE.test(rawText.trim());
+}
+
+/**
+ * Strips the leading `send` keyword and keeps any remaining message text verbatim.
+ * - `"send what's up"` -> `"what's up"`
+ * - `"send"` -> `""`
+ */
+export function extractSendRemainderText(rawText: string): string {
+  const match = rawText.trim().match(SEND_COMMAND_RE);
+  if (!match) return '';
+  return (match[1] || '').trim();
 }
 
 export function resolveSendTargetJid(params: {

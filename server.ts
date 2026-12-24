@@ -100,6 +100,15 @@ import {
   subscribeSeasonUpdates,
 } from './server/seasonUpdateService.ts';
 import {
+  activateFreeAccess,
+  deactivateFreeAccess,
+  getFreeAccessPublicStatus,
+  getFreeAccessState,
+  runFreeAccessWizardChat,
+  subscribeFreeAccessUpdates,
+} from './server/freeAccessService.ts';
+import { resolveSubscriptionPauseInfo } from './src/utils/freeAccess.ts';
+import {
   buildChannelInviteUrl,
   parseChannelInviteCode,
   parseOpenGraphChannelHtml,
@@ -1015,6 +1024,17 @@ async function bootstrap() {
     }
   });
 
+  // --- Global Free Access Status (public so banner updates immediately across all tabs) ---
+  app.get('/api/free-access/status', async (_req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const status = await getFreeAccessPublicStatus(Date.now());
+      res.json(status);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load free access status.', 'FREE_ACCESS_ERROR');
+    }
+  });
+
   // Zero-DB-read version endpoints so browsers keep data cached locally forever
   // and only re-fetch when an actual change occurs.
   app.get('/api/public/sync-version', async (_req, res) => {
@@ -1428,6 +1448,219 @@ async function bootstrap() {
       res.json(updated);
     } catch (err) {
       sendKnownError(res, err, 'Failed to update seasonal switch.', 'SEASON_ERROR');
+    }
+  });
+
+  // --- Admin Global Free Access Switch & 3-Step AI Wizard ---
+  app.get('/api/admin/free-access', async (req, res) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const status = await getFreeAccessPublicStatus(Date.now());
+      const worker = sessionManager.getExistingWorker(req.authUser!.uid);
+      const snap = worker ? worker.getSnapshot() : null;
+      res.json({
+        ...status,
+        adminBotConnected: Boolean(snap?.socketLive && snap?.status === 'connected'),
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to load Global Free Access state.', 'FREE_ACCESS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/free-access/chat', async (req, res) => {
+    try {
+      const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+      const result = await runFreeAccessWizardChat({
+        messages: rawMessages,
+        currentDateIso: new Date().toISOString(),
+      });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'AI could not respond right now. Please try again.';
+      const status = /GEMINI_API_KEY|API_KEY_INVALID|not configured/i.test(message) ? 503 : 500;
+      res.status(status).json({ error: message, code: 'FREE_ACCESS_AI_ERROR' });
+    }
+  });
+
+  app.post('/api/admin/free-access/activate', async (req, res) => {
+    try {
+      const title = typeof req.body?.title === 'string' ? req.body.title : '';
+      const announcementMessage =
+        typeof req.body?.announcementMessage === 'string' ? req.body.announcementMessage : '';
+      const whatsappMessage =
+        typeof req.body?.whatsappMessage === 'string' ? req.body.whatsappMessage : '';
+      const plannedDurationLabel =
+        typeof req.body?.plannedDurationLabel === 'string' ? req.body.plannedDurationLabel : null;
+      const dailyMessages = Array.isArray(req.body?.dailyMessages) ? req.body.dailyMessages : [];
+      const notifyInApp = req.body?.notifyInApp !== false; // default ON
+      const notifyWhatsapp = Boolean(req.body?.notifyWhatsapp); // default OFF
+
+      const { state, status } = await activateFreeAccess({
+        title,
+        announcementMessage,
+        whatsappMessage,
+        dailyMessages,
+        plannedDurationLabel,
+        notifyInApp,
+        notifyWhatsapp,
+        startedBy: req.authUser?.email ?? req.authUser?.uid ?? null,
+      });
+
+      invalidatePaidAccessCache();
+      broadcastWsJson(allWsClients, { type: 'free_access_update', payload: status });
+
+      let inAppNotificationSent = false;
+      let inAppNotificationError: string | null = null;
+      if (notifyInApp) {
+        try {
+          await createGlobalNotification({
+            adminUid: req.authUser!.uid,
+            title: status.title || title,
+            message: status.message || announcementMessage,
+            severity: 'important',
+            linkTab: 'subscription',
+          });
+          inAppNotificationSent = true;
+        } catch (err) {
+          inAppNotificationError =
+            err instanceof Error ? err.message : 'Could not publish app notification.';
+        }
+      }
+
+      let whatsappJobId: string | null = null;
+      let whatsappError: string | null = null;
+      if (notifyWhatsapp) {
+        const worker = sessionManager.getExistingWorker(req.authUser!.uid);
+        const snap = worker ? worker.getSnapshot() : null;
+        if (!worker || !snap?.socketLive || snap.status !== 'connected') {
+          whatsappError =
+            'Global Free Access is ON, but WhatsApp broadcast was skipped because your admin WhatsApp bot is not connected.';
+        } else if (typeof worker.sendDirectTextMessage !== 'function') {
+          whatsappError =
+            'Global Free Access is ON, but WhatsApp direct messaging is unavailable right now.';
+        } else {
+          try {
+            const overview = await getAdminPaymentOrdersAndSuspensions({ forceRefresh: false });
+            const recipients: BroadcastRecipient[] = overview.customers
+              .filter(
+                (u) =>
+                  u.accountStatus !== 'suspended' &&
+                  typeof u.phoneNumberNormalized === 'string' &&
+                  u.phoneNumberNormalized.replace(/\D/g, '').length >= 8
+              )
+              .map((u) => ({
+                uid: u.uid,
+                name: u.fullName || '',
+                email: u.email || '',
+                phone: u.phoneNumberNormalized || '',
+              }));
+            if (recipients.length > 0) {
+              const sendDirect = worker.sendDirectTextMessage.bind(worker);
+              const job = startAdminWhatsappBroadcast({
+                adminUid: req.authUser!.uid,
+                recipients,
+                messageTemplate: state.currentEvent?.whatsappMessage || announcementMessage,
+                sendTextMessage: (phoneDigits, text) => sendDirect(phoneDigits, text),
+              });
+              whatsappJobId = job.id;
+            } else {
+              whatsappError = 'No eligible user phone numbers found for WhatsApp broadcast.';
+            }
+          } catch (err) {
+            whatsappError =
+              err instanceof Error ? err.message : 'Could not start WhatsApp broadcast.';
+          }
+        }
+      }
+
+      // Queue reconnect for unrevoked expired/no-license users with saved sessions (non-blocking)
+      let queuedReconnects = 0;
+      try {
+        const overview = await getAdminPaymentOrdersAndSuspensions({ forceRefresh: false });
+        for (const u of overview.customers) {
+          if (u.accountStatus === 'suspended') continue;
+          const statusNow = u.subscriptionStatus || 'none';
+          if (statusNow === 'active' || statusNow === 'trial_active') continue;
+          if (!u.hasSavedSession || u.sessionRevoked) continue;
+          queuedReconnects += 1;
+          triggerSingleUserLiveReconnect(u.uid, {
+            subscriptionStatus: 'active',
+            isLifetime: false,
+            expiresAt: null,
+            trialExpiresAt: null,
+            accountStatus: u.accountStatus,
+          });
+        }
+      } catch {
+        // Non-fatal background enqueue
+      }
+
+      res.json({
+        ok: true,
+        status,
+        inAppNotificationSent,
+        inAppNotificationError,
+        whatsappJobId,
+        whatsappError,
+        queuedReconnects,
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to activate Global Free Access.', 'FREE_ACCESS_ERROR');
+    }
+  });
+
+  app.post('/api/admin/free-access/deactivate', async (_req, res) => {
+    try {
+      const nowMs = Date.now();
+      const { state, status, closedWindow } = await deactivateFreeAccess(nowMs);
+      invalidatePaidAccessCache();
+      broadcastWsJson(allWsClients, { type: 'free_access_update', payload: status });
+
+      // Disconnect any loaded non-admin, non-lifetime worker whose pause-adjusted license is not active
+      let disconnectedCount = 0;
+      void (async () => {
+        try {
+          const overview = await getAdminPaymentOrdersAndSuspensions({ forceRefresh: false });
+          for (const u of overview.customers) {
+            if (u.role === 'admin') continue;
+            if (u.accountStatus === 'suspended') {
+              await sessionManager.disconnectCustomerNonDestructive(u.uid).catch(() => undefined);
+              disconnectedCount += 1;
+              continue;
+            }
+            if (u.isLifetime && u.subscriptionStatus === 'active') continue;
+            const pauseInfo = resolveSubscriptionPauseInfo({
+              status: u.subscriptionStatus,
+              isLifetime: u.isLifetime,
+              expiresAt: u.expiresAt,
+              trialExpiresAt: u.trialExpiresAt,
+              activatedAt: u.createdAt,
+              freeState: state,
+              nowMs,
+            });
+            const hasRemaining =
+              (u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active') &&
+              pauseInfo.effectiveExpiresAtMs !== null &&
+              pauseInfo.effectiveExpiresAtMs > nowMs;
+            if (!hasRemaining) {
+              await sessionManager.disconnectCustomerNonDestructive(u.uid).catch(() => undefined);
+              disconnectedCount += 1;
+            }
+          }
+        } catch {
+          // Sweep will also reconcile within seconds
+        }
+      })();
+
+      res.json({
+        ok: true,
+        status,
+        closedWindow,
+        disconnectedCount,
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to turn off Global Free Access.', 'FREE_ACCESS_ERROR');
     }
   });
 
@@ -4555,6 +4788,10 @@ async function bootstrap() {
   const unsubSeasonWs = subscribeSeasonUpdates((season) => {
     broadcastWsJson(allWsClients, { type: 'season_update', payload: season });
   });
+  void getFreeAccessState().catch(() => undefined);
+  const unsubFreeAccessWs = subscribeFreeAccessUpdates((freeAccess) => {
+    broadcastWsJson(allWsClients, { type: 'free_access_update', payload: freeAccess });
+  });
   const unsubLiveCountWs = sessionManager.subscribeLiveCount((summary) => {
     broadcastWsJson(adminWsClients, { type: 'live_connected_count', payload: summary });
   });
@@ -4640,6 +4877,7 @@ async function bootstrap() {
     unsubQueueWs();
     unsubSwapWs();
     unsubSeasonWs();
+    unsubFreeAccessWs();
     unsubLiveCountWs();
     connectingQueue.stop();
     stopMongoCleanup();

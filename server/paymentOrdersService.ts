@@ -25,6 +25,8 @@ import {
   setCachedPaidAccess,
 } from './subscriptionService.ts';
 import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { getFreeAccessState } from './freeAccessService.ts';
+import { resolveSubscriptionPauseInfo } from '../src/utils/freeAccess.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
 import {
   DAY_MS,
@@ -584,10 +586,27 @@ export async function approvePaymentOrderByAdmin(params: {
     const subSnap = await tx.get(subRef);
     const subData = subSnap.exists ? (subSnap.data() as Record<string, unknown>) : undefined;
     const currentStatus = (subData?.status as CustomerSubscription['status']) || 'none';
+    const freeState = await getFreeAccessState();
+    const pauseInfo = resolveSubscriptionPauseInfo({
+      status: currentStatus,
+      isLifetime: Boolean(subData?.isLifetime || subData?.planId === LIFETIME_PLAN_ID),
+      expiresAt: toIso(subData?.expiresAt),
+      trialExpiresAt: toIso(subData?.trialExpiresAt),
+      trialStartedAt: toIso(subData?.trialStartedAt),
+      activatedAt: toIso(subData?.activatedAt),
+      updatedAt: toIso(subData?.updatedAt),
+      freeAccessClockAnchorMs:
+        typeof subData?.freeAccessClockAnchorMs === 'number'
+          ? subData.freeAccessClockAnchorMs
+          : null,
+      freeState,
+      nowMs,
+    });
     const currentExpiryIso =
-      currentStatus === 'trial_active'
+      pauseInfo.effectiveExpiresAtIso ||
+      (currentStatus === 'trial_active'
         ? toIso(subData?.trialExpiresAt) || toIso(subData?.expiresAt)
-        : toIso(subData?.expiresAt);
+        : toIso(subData?.expiresAt));
     const currentExpiryMs = currentExpiryIso ? Date.parse(currentExpiryIso) : null;
 
     const alreadyLifetime =
@@ -633,6 +652,7 @@ export async function approvePaymentOrderByAdmin(params: {
             trialEligible: false,
             trialUsed: true,
             lastPaymentId: order.id,
+            freeAccessClockAnchorMs: nowMs,
             updatedAt: serverNow,
           }
         : {
@@ -647,6 +667,7 @@ export async function approvePaymentOrderByAdmin(params: {
             trialEligible: false,
             trialUsed: true,
             lastPaymentId: order.id,
+            freeAccessClockAnchorMs: nowMs,
             updatedAt: serverNow,
           },
       { merge: true }

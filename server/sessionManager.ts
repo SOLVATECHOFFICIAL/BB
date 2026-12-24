@@ -895,6 +895,10 @@ export class MultiCustomerSessionManager {
    * safely preserving local + cloud WhatsApp credentials for auto-reconnect.
    */
   public async enforceExpiredLicensesOnLoadedWorkers(): Promise<number> {
+    const { getFreeAccessStateSync } = await import('./freeAccessService.ts');
+    if (getFreeAccessStateSync().active) {
+      return 0;
+    }
     let paused = 0;
     for (const [uid, entry] of Array.from(this.workers.entries())) {
       const snap = entry.worker.getSnapshot();

@@ -13,6 +13,7 @@ import {
   type CustomerSubscription,
   type SubscriptionStatus,
 } from '../utils/subscription';
+import type { FreeAccessPublicStatus } from '../utils/freeAccess';
 
 interface LiveSubscriptionBannerProps {
   subscription: CustomerSubscription | null;
@@ -21,6 +22,7 @@ interface LiveSubscriptionBannerProps {
   suspensionReason?: string | null;
   serverNowMs: number;
   isAdmin: boolean;
+  freeAccess?: FreeAccessPublicStatus | null;
   onOpenSubscription: () => void;
 }
 
@@ -36,6 +38,7 @@ export function LiveSubscriptionBanner({
   suspensionReason,
   serverNowMs,
   isAdmin,
+  freeAccess,
   onOpenSubscription,
 }: LiveSubscriptionBannerProps) {
   if (isAdmin) return null;
@@ -92,6 +95,31 @@ export function LiveSubscriptionBanner({
     icon = <ShieldAlert className="w-4.5 h-4.5 text-red-100 shrink-0" aria-hidden="true" />;
     title = 'Account Suspended';
     subtitle = suspensionReason || 'Tap for subscription & support details';
+    rightText = 'Details';
+  } else if (freeAccess?.active) {
+    containerClass =
+      'license-bar-slowmo-active border-emerald-200/60 text-white shadow-[0_6px_28px_rgba(16,185,129,0.38)]';
+    dotClass = 'bg-white';
+    pingClass = 'bg-emerald-100';
+    animateDot = true;
+    icon = <Sparkles className="w-4.5 h-4.5 text-white shrink-0 drop-shadow" aria-hidden="true" />;
+    title = freeAccess.title || 'Global Free Access Live';
+    const hasPausedPlan =
+      (displayStatus === 'active' || displayStatus === 'trial_active') &&
+      (isLifetime || (remainingMs !== null && remainingMs > 0));
+    subtitle = hasPausedPlan
+      ? isLifetime
+        ? `${freeAccess.message || 'Enjoy free access!'} · Lifetime active`
+        : `${freeAccess.message || 'Enjoy free access!'} · Plan paused & safe`
+      : freeAccess.message || 'Everyone has free access right now!';
+    countdownText =
+      hasPausedPlan && !isLifetime && expiryIso
+        ? `PAUSED · ${
+            displayStatus === 'trial_active'
+              ? formatCountdownMMSS(expiryIso, serverNowMs)
+              : formatRemainingTime(expiryIso, serverNowMs).replace(' remaining', '')
+          }`
+        : 'FREE';
     rightText = 'Details';
   } else if (displayStatus === 'active' && isLifetime) {
     containerClass =

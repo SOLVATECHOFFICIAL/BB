@@ -182,6 +182,7 @@ import {
   recordFirestoreRead,
   setCachedPaidAccess,
 } from './subscriptionService.ts';
+import { getFreeAccessStateSync } from './freeAccessService.ts';
 import {
   DEFAULT_CHANNEL_REACT_EMOJIS,
   MAX_CHANNEL_REACT_LOGS,
@@ -225,6 +226,7 @@ import {
 import {
   type SendStatusLogEntry,
   extractQuotedRemoteJid,
+  extractSendRemainderText,
   parseSendCommand,
   resolveSendTargetJid,
 } from '../src/utils/sendStatus.ts';
@@ -280,6 +282,7 @@ import {
   type StickerLogEntry,
   type StickerOriginalRecord,
   canChatCarryStickerSound,
+  extractStickerRemainderText,
   findStickerOriginal,
   isAnimatedGifMedia,
   isSupportedStickerAudioBuffer,
@@ -328,10 +331,12 @@ import {
   toOfflineBackupSummary,
 } from '../src/utils/offlineBackup.ts';
 import {
+  convertAudioForStatusVoiceNote,
   convertImageToFullSticker,
   convertStickerToMedia,
   convertVideoToAnimatedSticker,
   repackStickerWebp,
+  trimVideoForStatus,
 } from './mediaConverter.ts';
 import { runAiAssistant, runImageOcr } from './geminiService.ts';
 import {
@@ -368,11 +373,16 @@ import {
   sanitizeUnifiedModerationPolicy,
 } from '../src/utils/groupSecurity.ts';
 import {
+  DEFAULT_STATUS_FONT,
+  MAX_STATUS_MEDIA_SECONDS,
   type ScheduledStatusItem,
   type ScheduledStatusMediaType,
+  buildStatusJidList,
   formatCountdown,
   isScheduleLocked,
+  parseInstantStatusCommand,
   parseScheduleCommand,
+  resolveStatusBackgroundColor,
   validateScheduleTimestamp,
 } from '../src/utils/statusScheduler.ts';
 import {
@@ -747,6 +757,7 @@ function isBotCommandText(text: string): boolean {
   return Boolean(
     parseMenuCommand(text) ||
       parseSendCommand(text) ||
+      parseInstantStatusCommand(text) ||
       parseStickerCommand(text) ||
       parseGroupMentionCommand(text) ||
       isVivCommand(text)
@@ -983,6 +994,7 @@ export class BaileysManager {
   private scheduledStatuses: ScheduledStatusItem[] = [];
   private statusSchedulerTimer: NodeJS.Timeout | null = null;
   private statusSchedulerBusy = false;
+  private statusCommandProcessedIds = new Set<string>();
   private spamSettings: SpamSettings = { ...DEFAULT_SPAM_SETTINGS };
   private spamActiveAbort = false;
   private spamStatus: SpamStatusSnapshot = {
@@ -1649,13 +1661,34 @@ export class BaileysManager {
     this.msgStore.set(compositeKey, msg);
     this.msgIdIndex.set(msgId, compositeKey);
 
-    while (this.msgStore.size > MAX_STORED_MESSAGES) {
+    const protectedScheduledIds = new Set(
+      this.scheduledStatuses
+        .filter(
+          (s) =>
+            s.status === 'awaiting_time' ||
+            s.status === 'pending' ||
+            s.status === 'posting'
+        )
+        .map((s) => s.quotedMsgId)
+        .filter(Boolean)
+    );
+    let evictedScan = 0;
+    const maxScan = this.msgStore.size;
+    while (this.msgStore.size > MAX_STORED_MESSAGES && evictedScan < maxScan) {
       const oldestKey = this.msgStore.keys().next().value;
       if (!oldestKey) break;
+      evictedScan += 1;
       const oldest = this.msgStore.get(oldestKey);
+      const oldestId = oldest?.key?.id;
+      if (oldestId && protectedScheduledIds.has(oldestId)) {
+        // Rotate protected scheduled status reference to the tail so it is never evicted
+        this.msgStore.delete(oldestKey);
+        if (oldest) this.msgStore.set(oldestKey, oldest);
+        continue;
+      }
       this.msgStore.delete(oldestKey);
-      if (oldest?.key?.id && this.msgIdIndex.get(oldest.key.id) === oldestKey) {
-        this.msgIdIndex.delete(oldest.key.id);
+      if (oldestId && this.msgIdIndex.get(oldestId) === oldestKey) {
+        this.msgIdIndex.delete(oldestId);
       }
     }
 
@@ -3821,6 +3854,12 @@ export class BaileysManager {
       this.ownerUid && this.ownerUid !== 'default'
         ? getCachedPaidAccessSummary(this.ownerUid)
         : null;
+    if (cachedAccess?.suspended && !cachedAccess.isAdmin) {
+      return true;
+    }
+    if (getFreeAccessStateSync().active) {
+      return false;
+    }
     if (cachedAccess) {
       if (cachedAccess.suspended && !cachedAccess.isAdmin) return true;
       if (cachedAccess.isAdmin) return false;
@@ -4955,20 +4994,26 @@ export class BaileysManager {
           continue;
         }
 
-        // 0b. .send command — strictly owner-only clean lossless status repost into chat
+        const liveQuotedCtx = extractQuotedContext(msg.message);
+        const hasLiveQuotedReply = Boolean(
+          liveQuotedCtx.stanzaId || liveQuotedCtx.quotedMessage
+        );
+
+        // 0b. send [text] command (no dot) — strictly owner-only when replying to a status/message; sends to owner DM & edits trigger in place
         if (
           fromOwner &&
           (type === 'notify' || allowOfflineCommandReplay) &&
           !this.sendSentIds.has(msgId) &&
+          hasLiveQuotedReply &&
           parseSendCommand(text)
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleSendStatusCommand(sock, msg));
+          this.dispatchForUser(msg, () => this.handleSendStatusCommand(sock, msg, text));
           continue;
         }
 
-        // 0c. .sticker / .antisticker commands — strictly owner-only
+        // 0c. .sticker [text] / .antisticker [text] commands — strictly owner-only, edited in place
         const stickerCmd = parseStickerCommand(text);
         if (
           fromOwner &&
@@ -4978,7 +5023,10 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleStickerCommand(sock, msg, stickerCmd));
+          const stickerRemainder = extractStickerRemainderText(text);
+          this.dispatchForUser(msg, () =>
+            this.handleStickerCommand(sock, msg, stickerCmd, stickerRemainder)
+          );
           continue;
         }
 
@@ -4996,6 +5044,7 @@ export class BaileysManager {
         }
 
         const scheduleCmd = parseScheduleCommand(text);
+        const instantStatusCmd = parseInstantStatusCommand(text);
         const extCmd = parseExtendedCommand(text);
         const offlineDecision = parseOfflineReviewCommand(text);
         const normMsgChat = normalizeOwnerDmJid(msgChatJid);
@@ -5008,7 +5057,11 @@ export class BaileysManager {
         const isOwnerExtOrViv =
           fromOwner &&
           type === 'notify' &&
-          (Boolean(scheduleCmd) || Boolean(extCmd) || Boolean(offlineDecision) || isVivCommand(text));
+          (Boolean(scheduleCmd) ||
+            Boolean(instantStatusCmd) ||
+            Boolean(extCmd) ||
+            Boolean(offlineDecision) ||
+            isVivCommand(text));
 
         // 0e. Keyword Auto-Reply (background lane so owner commands like .open/.close never queue behind it)
         // Offline DM messages that match an auto-reply rule go to the user's DM review prompt instead of spamming!
@@ -5058,11 +5111,30 @@ export class BaileysManager {
           }
         }
 
-        // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue
+        // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue (edits trigger in place)
         if (fromOwner && type === 'notify' && scheduleCmd) {
           this.markHandledCommand(msgId);
           this.dispatchForUser(msg, () =>
-            this.handleScheduleStatusCommand(sock, msg, scheduleCmd.hasExtraArgs)
+            this.handleScheduleStatusCommand(
+              sock,
+              msg,
+              scheduleCmd.hasExtraArgs,
+              scheduleCmd.remainder
+            )
+          );
+          continue;
+        }
+
+        // 0g2. .post [text] — strictly owner-only instant Status poster (90s max, edits trigger in place)
+        if (
+          fromOwner &&
+          type === 'notify' &&
+          instantStatusCmd &&
+          !this.statusCommandProcessedIds.has(msgId)
+        ) {
+          this.markHandledCommand(msgId);
+          this.dispatchForUser(msg, () =>
+            this.handleInstantStatusCommand(sock, msg, instantStatusCmd.remainder)
           );
           continue;
         }
@@ -7865,6 +7937,59 @@ export class BaileysManager {
     return { edited: false, editText: remainder };
   }
 
+  /**
+   * Edits any owner command trigger message in place — NEVER deletes it.
+   * - If `remainder` is non-empty, replaces the trigger with `remainder`.
+   * - Otherwise replaces it with an invisible blank character (`\u200B`, fallback `\u200E`, `\u2800`).
+   */
+  private async editCommandTriggerText(
+    sock: WASocket,
+    chatJid: string,
+    key: WAMessageKey | undefined,
+    remainder: string
+  ): Promise<{ edited: boolean; editText: string }> {
+    if (!key?.remoteJid || !key?.id || !key.fromMe) {
+      return { edited: false, editText: '' };
+    }
+    this.trackBotEditedId(key.id);
+
+    const editKeyCandidates: WAMessageKey[] = [
+      {
+        remoteJid: key.remoteJid,
+        fromMe: true,
+        id: key.id,
+        ...(key.participant ? { participant: key.participant } : {}),
+      },
+    ];
+    if (key.participant) {
+      editKeyCandidates.push({
+        remoteJid: key.remoteJid,
+        fromMe: true,
+        id: key.id,
+      });
+    }
+
+    const cleanRemainder = remainder.trim();
+    const candidates = cleanRemainder
+      ? [cleanRemainder]
+      : [...OPEN_INVISIBLE_EDIT_CANDIDATES];
+
+    for (const candidateText of candidates) {
+      for (const editKey of editKeyCandidates) {
+        try {
+          await sock.sendMessage(chatJid, {
+            text: candidateText,
+            edit: editKey,
+          });
+          return { edited: true, editText: candidateText };
+        } catch {
+          // Try alternate editKey / next invisible blank candidate
+        }
+      }
+    }
+    return { edited: false, editText: cleanRemainder };
+  }
+
   private recordLidPnMapping(lid?: string | null, pn?: string | null): void {
     const lidNorm = normalizeOwnerDmJid(lid ?? undefined);
     const pnNorm = normalizeOwnerDmJid(pn ?? undefined);
@@ -9171,7 +9296,16 @@ export class BaileysManager {
       if (await fileExists(this.paths.SCHEDULED_STATUSES_PATH)) {
         const parsed = JSON.parse(await fs.readFile(this.paths.SCHEDULED_STATUSES_PATH, 'utf8'));
         if (Array.isArray(parsed)) {
-          this.scheduledStatuses = parsed.slice(0, MAX_SCHEDULED_STATUSES);
+          this.scheduledStatuses = (parsed as ScheduledStatusItem[])
+            .slice(0, MAX_SCHEDULED_STATUSES)
+            .map((entry) =>
+              entry && entry.status === 'posting'
+                ? {
+                    ...entry,
+                    status: entry.scheduledFor ? 'pending' : 'awaiting_time',
+                  }
+                : entry
+            );
         }
       }
     } catch {
@@ -9388,7 +9522,8 @@ export class BaileysManager {
 
   private async handleSendStatusCommand(
     sock: WASocket,
-    msg: WAMessage
+    msg: WAMessage,
+    rawText = ''
   ): Promise<void> {
     const msgId = msg.key?.id;
     const chatJid = msg.key?.remoteJid;
@@ -9403,6 +9538,12 @@ export class BaileysManager {
       return;
     }
 
+    const quotedCtx = extractQuotedContext(msg.message);
+    if (!quotedCtx.quotedMessage && !quotedCtx.stanzaId) {
+      // Never intercept bare non-reply "send" messages
+      return;
+    }
+
     if (this.sendProcessedIds.has(msgId)) return;
     this.sendProcessedIds.add(msgId);
     if (this.sendProcessedIds.size > 500) {
@@ -9410,30 +9551,40 @@ export class BaileysManager {
       if (oldest) this.sendProcessedIds.delete(oldest);
     }
 
-    // React then delete the .send trigger so it disappears cleanly
-    const triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
+    // Edit trigger message in place — NEVER delete (no "This message was deleted")
+    const remainderText = extractSendRemainderText(rawText);
+    const editPromise = this.editCommandTriggerText(sock, chatJid, msg.key, remainderText).catch(
+      () => ({ edited: false, editText: remainderText })
+    );
+    const triggerDeleted = false;
 
-    const quotedCtx = extractQuotedContext(msg.message);
     const quotedRemoteJid = extractQuotedRemoteJid(msg.message);
-    const targetChatJid = resolveSendTargetJid({
-      chatJid,
-      quotedParticipant: quotedCtx.participant,
-    });
+    // Always deliver to the owner's own personal DM (not the sender's chat/group)
+    const targetChatJid =
+      ownerDmJid ||
+      ownerLidJid ||
+      resolveSendTargetJid({
+        chatJid,
+        quotedParticipant: quotedCtx.participant,
+      });
 
     const resolveTargetLabel = (jid: string): string => {
+      if (ownerDmJid && jid === ownerDmJid) return 'My DM';
+      if (ownerLidJid && jid === ownerLidJid) return 'My DM';
       if (jid.endsWith('@g.us')) return this.groupNames.get(jid) || jid;
       const contact = this.lookupContactForSender(jid, null);
       return resolveSenderDisplay({ contact, senderJid: jid }).displayName;
     };
 
-    if (!targetChatJid || (!quotedCtx.quotedMessage && !quotedCtx.stanzaId)) {
+    if (!targetChatJid) {
+      await editPromise;
       this.pushSendStatusLog({
-        targetChatJid: targetChatJid || chatJid,
-        targetLabel: resolveTargetLabel(targetChatJid || chatJid),
+        targetChatJid: chatJid,
+        targetLabel: resolveTargetLabel(chatJid),
         contentType: 'other',
         triggerDeleted,
         status: 'error',
-        error: 'Reply directly to a status (photo, video, text, or audio) with .send.',
+        error: 'Could not resolve your personal DM address.',
       });
       return;
     }
@@ -9532,6 +9683,7 @@ export class BaileysManager {
         }
       }
 
+      await editPromise;
       this.pushSendStatusLog({
         targetChatJid,
         targetLabel,
@@ -9545,6 +9697,9 @@ export class BaileysManager {
         ...(sizeBytes ? { sizeBytes } : {}),
       });
     } catch (err) {
+      await editPromise;
+      const errMessage =
+        err instanceof Error ? err.message : 'Failed to download or send message.';
       this.pushSendStatusLog({
         targetChatJid,
         targetLabel,
@@ -9555,11 +9710,15 @@ export class BaileysManager {
         triggerDeleted,
         status: 'error',
         ...(preview ? { preview } : {}),
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to download or send status.',
+        error: errMessage,
       });
+      if (ownerDmJid || ownerLidJid) {
+        await sock
+          .sendMessage((ownerDmJid || ownerLidJid) as string, {
+            text: `❌ *send failed*\n${errMessage}`,
+          })
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -10916,13 +11075,21 @@ export class BaileysManager {
           this.markReplayedCommand(msgId);
           void this.handleMenuCommand(sock, msg);
         } else if (parseSendCommand(text) && !this.sendSentIds.has(msgId)) {
-          this.markReplayedCommand(msgId);
-          void this.handleSendStatusCommand(sock, msg);
+          const replayQuoted = extractQuotedContext(msg.message);
+          if (replayQuoted.stanzaId || replayQuoted.quotedMessage) {
+            this.markReplayedCommand(msgId);
+            void this.handleSendStatusCommand(sock, msg, text);
+          }
         } else {
           const stickerCmd = parseStickerCommand(text);
           if (stickerCmd && !this.stickerSentIds.has(msgId)) {
             this.markReplayedCommand(msgId);
-            void this.handleStickerCommand(sock, msg, stickerCmd);
+            void this.handleStickerCommand(
+              sock,
+              msg,
+              stickerCmd,
+              extractStickerRemainderText(text)
+            );
           } else if (parseGroupMentionCommand(text) && !this.tagAllSentIds.has(msgId)) {
             this.markReplayedCommand(msgId);
             void this.handleTagAllCommand(sock, msg, text);
@@ -11810,7 +11977,8 @@ export class BaileysManager {
   private async handleStickerCommand(
     sock: WASocket,
     msg: WAMessage,
-    command: '.sticker' | '.antisticker'
+    command: '.sticker' | '.antisticker',
+    remainderText = ''
   ): Promise<void> {
     const msgId = msg.key?.id;
     const chatJid = msg.key?.remoteJid;
@@ -11838,10 +12006,12 @@ export class BaileysManager {
           senderJid: chatJid,
         }).displayName;
 
-    // Only delete someone else's command if bot is live-verified group admin
+    // Edit owner's command in place (keeping trailing text or invisible blank) — NEVER delete
     let triggerDeleted = false;
     if (fromOwner) {
-      triggerDeleted = await this.reactAndDeleteCommand(sock, msg.key);
+      await this.editCommandTriggerText(sock, chatJid, msg.key, remainderText).catch(
+        () => undefined
+      );
     } else if (isGroup) {
       const roles = await resolveLiveGroupRoles({
         fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
@@ -12839,6 +13009,236 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  private async publishMessageToStatus(params: {
+    sock: WASocket;
+    refMsg: WAMessage | null;
+    mediaType: ScheduledStatusMediaType;
+    captionText?: string | null;
+    fullText?: string | null;
+    backgroundArgb?: number | null;
+    font?: number | null;
+    logId: string;
+  }): Promise<{
+    sent: WAMessage | undefined;
+    recipients: number;
+    trimmed: boolean;
+    mediaType: ScheduledStatusMediaType;
+  }> {
+    const { sock, refMsg, logId } = params;
+    const ownerJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+
+    const unwrapped = refMsg?.message
+      ? unwrapContainer(refMsg.message as Record<string, unknown>)
+      : null;
+
+    if (params.mediaType !== 'text' && (!refMsg?.message || !unwrapped)) {
+      throw new Error(
+        'Original media message is no longer in WhatsApp memory. Reply again to the media and keep it in chat.'
+      );
+    }
+
+    const statusJidList = buildStatusJidList({
+      ownerJid,
+      ownerLid,
+      contactJids: this.contactDirectory.keys(),
+      lidToPnValues: this.lidToPn.values(),
+      maxRecipients: 500,
+    });
+
+    const sendToStatusWithFallback = async (
+      content: Parameters<WASocket['sendMessage']>[1],
+      extraOpts?: { backgroundColor?: string; font?: number }
+    ) => {
+      const buildOpts = (jids: string[]) => ({
+        ...(jids.length > 0 ? { statusJidList: jids } : {}),
+        broadcast: true,
+        ...(extraOpts?.backgroundColor
+          ? { backgroundColor: extraOpts.backgroundColor }
+          : {}),
+        ...(typeof extraOpts?.font === 'number' ? { font: extraOpts.font } : {}),
+      });
+
+      let lastErr: unknown = null;
+      try {
+        const sent = await sock.sendMessage(
+          'status@broadcast',
+          content,
+          buildOpts(statusJidList)
+        );
+        if (sent?.key?.id) {
+          return { sent, recipients: statusJidList.length };
+        }
+        lastErr = new Error('WhatsApp did not return a status message ID.');
+      } catch (err) {
+        lastErr = err;
+        console.warn('[status-post] full statusJidList send failed, retrying focused list:', {
+          id: logId,
+          mediaType: params.mediaType,
+          recipients: statusJidList.length,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      const focusedList = buildStatusJidList({
+        ownerJid,
+        ownerLid,
+        contactJids: statusJidList.slice(0, 100),
+        maxRecipients: 102,
+      });
+      const sentRetry = await sock.sendMessage(
+        'status@broadcast',
+        content,
+        buildOpts(focusedList)
+      );
+      if (!sentRetry?.key?.id) {
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error('WhatsApp did not accept the status post.');
+      }
+      return { sent: sentRetry, recipients: focusedList.length };
+    };
+
+    const downloadMediaWithRetry = async () => {
+      if (!refMsg) {
+        throw new Error('Original media message is missing.');
+      }
+      let lastDownloadErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const buf = (await downloadMediaMessage(
+            refMsg,
+            'buffer',
+            {},
+            { logger, reuploadRequest: sock.updateMediaMessage }
+          )) as Buffer;
+          if (Buffer.isBuffer(buf) && buf.length > 0) {
+            return buf;
+          }
+          lastDownloadErr = new Error('Downloaded media file was empty.');
+        } catch (err) {
+          lastDownloadErr = err;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 800));
+          }
+        }
+      }
+      throw lastDownloadErr instanceof Error
+        ? lastDownloadErr
+        : new Error('Could not download media from WhatsApp.');
+    };
+
+    const docMeta = unwrapped?.documentMessage as
+      | { mimetype?: string; fileName?: string; caption?: string }
+      | undefined;
+    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
+    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+
+    if (unwrapped?.imageMessage) {
+      const imgMeta = unwrapped.imageMessage as {
+        caption?: string;
+        mimetype?: string;
+      };
+      const buf = await downloadMediaWithRetry();
+      const caption =
+        (typeof imgMeta.caption === 'string' && imgMeta.caption.trim()) ||
+        (typeof params.captionText === 'string' && params.captionText.trim()) ||
+        undefined;
+      const mimetype =
+        typeof imgMeta.mimetype === 'string' && imgMeta.mimetype.startsWith('image/')
+          ? imgMeta.mimetype
+          : 'image/jpeg';
+      const sentResult = await sendToStatusWithFallback({
+        image: buf,
+        mimetype,
+        ...(caption ? { caption } : {}),
+      });
+      return { ...sentResult, trimmed: false, mediaType: 'image' };
+    }
+
+    if (unwrapped?.videoMessage) {
+      const vidMeta = unwrapped.videoMessage as {
+        caption?: string;
+        mimetype?: string;
+        gifPlayback?: boolean;
+        seconds?: number;
+      };
+      const rawBuf = await downloadMediaWithRetry();
+      const caption =
+        (typeof vidMeta.caption === 'string' && vidMeta.caption.trim()) ||
+        (typeof params.captionText === 'string' && params.captionText.trim()) ||
+        undefined;
+      const rawMime =
+        typeof vidMeta.mimetype === 'string' ? vidMeta.mimetype.split(';')[0].trim() : '';
+      const ext = resolveMediaExtFromMime(rawMime || 'video/mp4', 'mp4');
+      const vid = await trimVideoForStatus(rawBuf, ext, MAX_STATUS_MEDIA_SECONDS);
+      const sentResult = await sendToStatusWithFallback({
+        video: vid.buffer,
+        mimetype: vid.mimetype || (rawMime.startsWith('video/') ? rawMime : 'video/mp4'),
+        ...(caption ? { caption } : {}),
+        ...(vidMeta.gifPlayback && !vid.trimmed ? { gifPlayback: true } : {}),
+        ...(vid.seconds ? { seconds: vid.seconds } : {}),
+      });
+      return { ...sentResult, trimmed: vid.trimmed, mediaType: 'video' };
+    }
+
+    if (unwrapped?.audioMessage || isAudioDocument) {
+      const rawBuf = await downloadMediaWithRetry();
+      const audioMeta = (unwrapped?.audioMessage ?? docMeta) as {
+        mimetype?: string;
+        ptt?: boolean;
+        backgroundArgb?: number;
+      };
+      const rawMime =
+        typeof audioMeta?.mimetype === 'string' ? audioMeta.mimetype.split(';')[0].trim() : '';
+      const ext = resolveMediaExtFromMime(rawMime || 'audio/ogg', 'ogg');
+      const converted = await convertAudioForStatusVoiceNote(
+        rawBuf,
+        ext,
+        MAX_STATUS_MEDIA_SECONDS
+      );
+      const sentResult = await sendToStatusWithFallback(
+        {
+          audio: converted.buffer,
+          mimetype: converted.mimetype,
+          ptt: true,
+          seconds: converted.seconds,
+        },
+        {
+          backgroundColor: resolveStatusBackgroundColor(
+            audioMeta?.backgroundArgb ?? params.backgroundArgb
+          ),
+        }
+      );
+      return { ...sentResult, trimmed: converted.trimmed, mediaType: 'audio' };
+    }
+
+    const extracted = refMsg?.message ? extractMessageText(refMsg.message) : '';
+    const text = (extracted || params.fullText || '').trim();
+    if (!text) {
+      throw new Error('Referenced message has no text or supported status media.');
+    }
+    const extMeta = unwrapped?.extendedTextMessage as
+      | { backgroundArgb?: number; font?: number }
+      | undefined;
+    const backgroundColor = resolveStatusBackgroundColor(
+      extMeta?.backgroundArgb ?? params.backgroundArgb
+    );
+    const font =
+      typeof extMeta?.font === 'number' && Number.isFinite(extMeta.font)
+        ? extMeta.font
+        : typeof params.font === 'number' && Number.isFinite(params.font)
+          ? params.font
+          : DEFAULT_STATUS_FONT;
+    const sentResult = await sendToStatusWithFallback(
+      { text },
+      { backgroundColor, font }
+    );
+    return { ...sentResult, trimmed: false, mediaType: 'text' };
+  }
+
   private async executeScheduledStatus(sock: WASocket, id: string): Promise<void> {
     const item = this.scheduledStatuses.find((entry) => entry.id === id);
     if (!item || item.status === 'posting' || item.status === 'posted') return;
@@ -12847,95 +13247,44 @@ export class BaileysManager {
     item.error = null;
     this.emitState();
 
+    const ownerJid = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLid = normalizeOwnerDmJid(
+      (sock.user as { lid?: string } | undefined)?.lid
+    );
+    const notifyJid = ownerJid || ownerLid;
+
     try {
-      const stored = this.getStoredMessage(item.chatJid, item.quotedMsgId);
-      if (!stored?.message) {
-        throw new Error(
-          'Original message reference is no longer in WhatsApp memory. Keep the message in chat or reschedule it.'
-        );
-      }
+      const stored =
+        this.getStoredMessage(item.chatJid, item.quotedMsgId) ||
+        this.getStoredMessage('status@broadcast', item.quotedMsgId);
 
-      const unwrapped = unwrapContainer(stored.message as Record<string, unknown>);
-      if (!unwrapped) {
-        throw new Error('Unable to read media/text content from the referenced message.');
-      }
-
-      const ownerJid = normalizeOwnerDmJid(sock.user?.id);
-      const statusJidList = Array.from(
-        new Set([
-          ...(ownerJid ? [ownerJid] : []),
-          ...Array.from(this.contactDirectory.keys()).filter((j) =>
-            j.endsWith('@s.whatsapp.net')
-          ),
-        ])
-      ).slice(0, 500);
-
-      const sendOpts = statusJidList.length > 0 ? { statusJidList } : {};
-
-      if (unwrapped.imageMessage) {
-        const buf = await downloadMediaMessage(
-          stored,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
-        const caption =
-          (unwrapped.imageMessage as { caption?: string }).caption || undefined;
-        await sock.sendMessage(
-          'status@broadcast',
-          { image: buf as Buffer, ...(caption ? { caption } : {}) },
-          sendOpts
-        );
-      } else if (unwrapped.videoMessage) {
-        const buf = await downloadMediaMessage(
-          stored,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
-        const caption =
-          (unwrapped.videoMessage as { caption?: string }).caption || undefined;
-        await sock.sendMessage(
-          'status@broadcast',
-          { video: buf as Buffer, ...(caption ? { caption } : {}) },
-          sendOpts
-        );
-      } else if (unwrapped.audioMessage) {
-        const buf = await downloadMediaMessage(
-          stored,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
-        const audioMeta = unwrapped.audioMessage as { mimetype?: string; ptt?: boolean };
-        await sock.sendMessage(
-          'status@broadcast',
-          {
-            audio: buf as Buffer,
-            mimetype: audioMeta.mimetype || 'audio/mp4',
-            ptt: Boolean(audioMeta.ptt),
-          },
-          sendOpts
-        );
-      } else {
-        const text = extractMessageText(stored.message);
-        if (!text.trim()) {
-          throw new Error('Referenced message has no text or supported status media.');
-        }
-        await sock.sendMessage(
-          'status@broadcast',
-          { text },
-          sendOpts
-        );
-      }
+      const sentResult = await this.publishMessageToStatus({
+        sock,
+        refMsg: stored ?? null,
+        mediaType: item.mediaType,
+        captionText: item.captionText,
+        fullText: item.fullText,
+        backgroundArgb: item.backgroundArgb,
+        font: item.font,
+        logId: item.id,
+      });
 
       item.status = 'posted';
       item.postedAt = new Date().toISOString();
       item.error = null;
-      if (ownerJid) {
+      console.log('[status-scheduler] posted status:', {
+        id: item.id,
+        mediaType: sentResult.mediaType,
+        trimmed: sentResult.trimmed,
+        msgId: sentResult.sent?.key?.id,
+        recipients: sentResult.recipients,
+      });
+      if (notifyJid) {
         await sock
-          .sendMessage(ownerJid, {
-            text: `✅ *Scheduled Status Posted*\nType: ${item.mediaType}${
+          .sendMessage(notifyJid, {
+            text: `✅ *Scheduled Status Posted*\nType: ${sentResult.mediaType}${
+              sentResult.trimmed ? ' (trimmed to 90s)' : ''
+            }\nAudience synced: ${sentResult.recipients} contact(s)${
               item.captionPreview ? `\nPreview: ${item.captionPreview}` : ''
             }`,
           })
@@ -12944,6 +13293,18 @@ export class BaileysManager {
     } catch (err) {
       item.status = 'failed';
       item.error = err instanceof Error ? err.message : 'Failed to post status.';
+      console.error('[status-scheduler] failed to post status:', {
+        id: item.id,
+        mediaType: item.mediaType,
+        error: item.error,
+      });
+      if (notifyJid) {
+        await sock
+          .sendMessage(notifyJid, {
+            text: `❌ *Scheduled Status Failed*\nType: ${item.mediaType}\nReason: ${item.error}`,
+          })
+          .catch(() => undefined);
+      }
     }
 
     await this.persistScheduledStatuses();
@@ -13064,30 +13425,58 @@ export class BaileysManager {
   private async handleScheduleStatusCommand(
     sock: WASocket,
     msg: WAMessage,
-    hasExtraArgs: boolean
+    hasExtraArgs: boolean,
+    remainderText = ''
   ): Promise<void> {
     if (!this.isOwnerCommand(msg)) return;
     const chatJid = msg.key?.remoteJid || '';
     if (!chatJid) return;
 
+    const ownerJidNorm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidNorm = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const notifyJid = ownerJidNorm || ownerLidNorm || chatJid;
+
+    // Always edit command in place (keeping any trailing text or invisible blank) — NEVER delete
+    const editPromise = this.editCommandTriggerText(sock, chatJid, msg.key, remainderText).catch(
+      () => undefined
+    );
+
     const quotedCtx = extractQuotedContext(msg.message);
-    if (!quotedCtx.stanzaId || !quotedCtx.quotedMessage) {
-      await this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        '⚠️ Reply to any video, photo, audio, or text message with *schedule* only.\n_Then open the website to set the exact date & time._',
-        { trackMenuSent: true }
-      );
+    const quotedRemoteJid = extractQuotedRemoteJid(msg.message);
+    const storedOriginal = quotedCtx.stanzaId
+      ? (quotedRemoteJid === 'status@broadcast'
+          ? this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
+          : null) ||
+        this.getStoredMessage(chatJid, quotedCtx.stanzaId) ||
+        this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
+      : null;
+
+    if (!quotedCtx.stanzaId || (!quotedCtx.quotedMessage && !storedOriginal?.message)) {
+      await editPromise;
+      await sock
+        .sendMessage(notifyJid, {
+          text: '⚠️ Reply to any video, photo, voice note, audio file, or text message with *.schedule*.\n_Then open the website to set the exact date & time._',
+        })
+        .catch(() => undefined);
       return;
     }
 
     // Store ONLY lightweight message metadata/reference inside msgStore.
-    // ZERO video/photo binaries are saved on the website.
-    const storedOriginal = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+    // ZERO video/photo/audio binaries are saved on the website.
+    const quotedPartNorm = normalizeOwnerDmJid(quotedCtx.participant ?? undefined);
+    const chatNorm = normalizeOwnerDmJid(chatJid);
+    const isSelfDm = Boolean(
+      chatNorm && (chatNorm === ownerJidNorm || chatNorm === ownerLidNorm)
+    );
+    const quotedFromMe = Boolean(
+      isSelfDm ||
+        (quotedPartNorm && (quotedPartNorm === ownerJidNorm || quotedPartNorm === ownerLidNorm))
+    );
+    const effectiveChatJid = storedOriginal?.key?.remoteJid || quotedRemoteJid || chatJid;
     const refMsg: WAMessage = storedOriginal ?? {
       key: {
-        remoteJid: chatJid,
+        remoteJid: effectiveChatJid,
+        fromMe: quotedFromMe,
         id: quotedCtx.stanzaId,
         participant: quotedCtx.participant ?? undefined,
       },
@@ -13099,30 +13488,62 @@ export class BaileysManager {
     const unwrapped = unwrapContainer(
       (storedOriginal?.message ?? quotedCtx.quotedMessage) as Record<string, unknown>
     );
+    const docMeta = unwrapped?.documentMessage as
+      | { mimetype?: string; fileName?: string; caption?: string }
+      | undefined;
+    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
+    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+
     let mediaType: ScheduledStatusMediaType = 'text';
     let captionPreview = '';
+    let fullText: string | null = null;
+    let captionText: string | null = null;
+    let backgroundArgb: number | null = null;
+    let font: number | null = null;
     if (unwrapped?.videoMessage) {
       mediaType = 'video';
-      captionPreview = String((unwrapped.videoMessage as { caption?: string }).caption || '');
+      const cap = String((unwrapped.videoMessage as { caption?: string }).caption || '').trim();
+      captionPreview = cap;
+      captionText = cap || null;
     } else if (unwrapped?.imageMessage) {
       mediaType = 'image';
-      captionPreview = String((unwrapped.imageMessage as { caption?: string }).caption || '');
-    } else if (unwrapped?.audioMessage) {
+      const cap = String((unwrapped.imageMessage as { caption?: string }).caption || '').trim();
+      captionPreview = cap;
+      captionText = cap || null;
+    } else if (unwrapped?.audioMessage || isAudioDocument) {
       mediaType = 'audio';
-      captionPreview = 'Voice / Audio status';
+      captionPreview = docMeta?.fileName?.trim() || 'Voice / Audio status';
+      const bg = (unwrapped?.audioMessage as { backgroundArgb?: number } | undefined)
+        ?.backgroundArgb;
+      if (typeof bg === 'number' && Number.isFinite(bg) && bg > 0) backgroundArgb = bg;
     } else {
       mediaType = 'text';
-      captionPreview = extractMessageText(refMsg.message);
+      const extractedText = extractMessageText(refMsg.message).trim();
+      captionPreview = extractedText;
+      fullText = extractedText ? extractedText.slice(0, 4000) : null;
+      const ext = unwrapped?.extendedTextMessage as
+        | { backgroundArgb?: number; font?: number }
+        | undefined;
+      if (typeof ext?.backgroundArgb === 'number' && Number.isFinite(ext.backgroundArgb) && ext.backgroundArgb > 0) {
+        backgroundArgb = ext.backgroundArgb;
+      }
+      if (typeof ext?.font === 'number' && Number.isFinite(ext.font)) {
+        font = ext.font;
+      }
     }
 
     const item: ScheduledStatusItem = {
       id: crypto.randomUUID().slice(0, 8),
       createdAt: new Date().toISOString(),
       scheduledFor: null,
-      chatJid,
+      chatJid: effectiveChatJid,
       quotedMsgId: quotedCtx.stanzaId,
       mediaType,
       captionPreview: captionPreview.trim().slice(0, 140),
+      ...(fullText ? { fullText } : {}),
+      ...(captionText ? { captionText } : {}),
+      ...(backgroundArgb ? { backgroundArgb } : {}),
+      ...(typeof font === 'number' ? { font } : {}),
       status: 'awaiting_time',
       postedAt: null,
       error: null,
@@ -13132,18 +13553,170 @@ export class BaileysManager {
     await this.persistScheduledStatuses();
     this.emitState();
 
+    await editPromise;
+    const mediaNote =
+      mediaType === 'audio'
+        ? '\n_Audio will be wrapped as a WhatsApp voice note (90s max)._'
+        : mediaType === 'video'
+          ? '\n_Videos longer than 90s are auto-trimmed._'
+          : '';
     const extraNote = hasExtraArgs
       ? '\n_Note: Time is not set from WhatsApp — set it on the website._'
       : '';
-    await this.editCommandReply(
-      sock,
-      chatJid,
-      msg.key,
-      `✅ *Scheduled* (#${item.id})\n• Type: *${mediaType}*${
-        item.captionPreview ? `\n• Preview: _${item.captionPreview.slice(0, 80)}_` : ''
-      }\n• Next step: *Go to the website to set the exact date & time* (up to 7 days).${extraNote}\n_No photos or videos are saved on the website._`,
-      { trackMenuSent: true }
+    await sock
+      .sendMessage(notifyJid, {
+        text: `✅ *Scheduled* (#${item.id})\n• Type: *${mediaType}*${
+          item.captionPreview ? `\n• Preview: _${item.captionPreview.slice(0, 80)}_` : ''
+        }\n• Next step: *Go to the website to set the exact date & time* (up to 7 days).${mediaNote}${extraNote}\n_No photos or videos are saved on the website._`,
+      })
+      .catch(() => undefined);
+  }
+
+  private async handleInstantStatusCommand(
+    sock: WASocket,
+    msg: WAMessage,
+    remainderText = ''
+  ): Promise<void> {
+    if (!this.isOwnerCommand(msg)) return;
+    const msgId = msg.key?.id;
+    const chatJid = msg.key?.remoteJid || '';
+    if (!msgId || !chatJid || !msg.message) return;
+
+    if (this.statusCommandProcessedIds.has(msgId)) return;
+    this.statusCommandProcessedIds.add(msgId);
+    if (this.statusCommandProcessedIds.size > 500) {
+      const oldest = this.statusCommandProcessedIds.values().next().value;
+      if (oldest) this.statusCommandProcessedIds.delete(oldest);
+    }
+
+    const ownerJidNorm = normalizeOwnerDmJid(sock.user?.id);
+    const ownerLidNorm = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const notifyJid = ownerJidNorm || ownerLidNorm || chatJid;
+
+    // Edit command trigger in place (keeping any trailing text or invisible blank) — NEVER delete
+    const editPromise = this.editCommandTriggerText(sock, chatJid, msg.key, remainderText).catch(
+      () => undefined
     );
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    const quotedRemoteJid = extractQuotedRemoteJid(msg.message);
+    const storedOriginal = quotedCtx.stanzaId
+      ? (quotedRemoteJid === 'status@broadcast'
+          ? this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
+          : null) ||
+        this.getStoredMessage(chatJid, quotedCtx.stanzaId) ||
+        this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
+      : null;
+
+    if (!quotedCtx.stanzaId || (!quotedCtx.quotedMessage && !storedOriginal?.message)) {
+      await editPromise;
+      await sock
+        .sendMessage(notifyJid, {
+          text: '⚠️ Reply to any photo, video, voice note, audio file, or text with *.post* to post it immediately (90s max).',
+        })
+        .catch(() => undefined);
+      return;
+    }
+
+    const bestMessage =
+      storedOriginal?.message &&
+      (this.hasMessageMediaKey(storedOriginal) || !quotedCtx.quotedMessage)
+        ? (storedOriginal.message as Record<string, unknown>)
+        : mergeQuotedWithStoredMessage(
+            quotedCtx.quotedMessage,
+            (storedOriginal?.message as Record<string, unknown> | undefined) ?? null
+          ) ?? (quotedCtx.quotedMessage as Record<string, unknown> | null);
+
+    const effectiveChatJid = storedOriginal?.key?.remoteJid || quotedRemoteJid || chatJid;
+    const refMsg: WAMessage =
+      storedOriginal?.message && this.hasMessageMediaKey(storedOriginal)
+        ? storedOriginal
+        : {
+            key: {
+              remoteJid: effectiveChatJid,
+              fromMe: false,
+              id: quotedCtx.stanzaId,
+              ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
+            },
+            message: bestMessage as proto.IMessage,
+          };
+
+    const unwrapped = bestMessage ? unwrapContainer(bestMessage) : null;
+    const docMeta = unwrapped?.documentMessage as
+      | { mimetype?: string; fileName?: string; caption?: string }
+      | undefined;
+    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
+    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+
+    let mediaType: ScheduledStatusMediaType = 'text';
+    let captionText: string | null = null;
+    let fullText: string | null = null;
+    let backgroundArgb: number | null = null;
+    let font: number | null = null;
+    let preview = '';
+
+    if (unwrapped?.videoMessage) {
+      mediaType = 'video';
+      const cap = String((unwrapped.videoMessage as { caption?: string }).caption || '').trim();
+      captionText = cap || null;
+      preview = cap;
+    } else if (unwrapped?.imageMessage) {
+      mediaType = 'image';
+      const cap = String((unwrapped.imageMessage as { caption?: string }).caption || '').trim();
+      captionText = cap || null;
+      preview = cap;
+    } else if (unwrapped?.audioMessage || isAudioDocument) {
+      mediaType = 'audio';
+      preview = docMeta?.fileName?.trim() || 'Voice / Audio status';
+      const bg = (unwrapped?.audioMessage as { backgroundArgb?: number } | undefined)
+        ?.backgroundArgb;
+      if (typeof bg === 'number' && Number.isFinite(bg) && bg > 0) backgroundArgb = bg;
+    } else {
+      mediaType = 'text';
+      const extractedText = extractMessageText(refMsg.message).trim();
+      fullText = extractedText ? extractedText.slice(0, 4000) : null;
+      preview = extractedText;
+      const ext = unwrapped?.extendedTextMessage as
+        | { backgroundArgb?: number; font?: number }
+        | undefined;
+      if (typeof ext?.backgroundArgb === 'number' && Number.isFinite(ext.backgroundArgb) && ext.backgroundArgb > 0) {
+        backgroundArgb = ext.backgroundArgb;
+      }
+      if (typeof ext?.font === 'number' && Number.isFinite(ext.font)) {
+        font = ext.font;
+      }
+    }
+
+    try {
+      const sentResult = await this.publishMessageToStatus({
+        sock,
+        refMsg,
+        mediaType,
+        captionText,
+        fullText,
+        backgroundArgb,
+        font,
+        logId: `instant-${msgId.slice(0, 8)}`,
+      });
+      await editPromise;
+      await sock
+        .sendMessage(notifyJid, {
+          text: `✅ *Posted to Status*\nType: ${sentResult.mediaType}${
+            sentResult.trimmed ? ' (trimmed to 90s)' : ''
+          }\nAudience synced: ${sentResult.recipients} contact(s)${
+            preview ? `\nPreview: ${preview.slice(0, 80)}` : ''
+          }`,
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      await editPromise;
+      const reason = err instanceof Error ? err.message : 'Failed to post status.';
+      await sock
+        .sendMessage(notifyJid, {
+          text: `❌ *Status Post Failed*\nType: ${mediaType}\nReason: ${reason}`,
+        })
+        .catch(() => undefined);
+    }
   }
 
   private async incrementMemberWarning(
