@@ -259,16 +259,27 @@ test('customer isolation, concurrent write serialization, worker lease lock, out
     workerA.deleteCustomerSessionBackups({ actorUid: 'cust_other', targetUid: 'cust_iso' })
   );
 
-  // Worker lease lock prevents worker-B from taking over active session
-  await assert.rejects(
-    () => workerB.acquireWorkerLease('cust_iso', 'primary'),
-    /session is syncing/i
-  );
+  // Worker lease lock prevents worker-B from taking over active session when distributed leases are enabled
+  const prevDistributedLeases = process.env.ENABLE_DISTRIBUTED_LEASES;
+  process.env.ENABLE_DISTRIBUTED_LEASES = 'true';
+  try {
+    await workerA.acquireWorkerLease('cust_iso', 'primary');
+    await assert.rejects(
+      () => workerB.acquireWorkerLease('cust_iso', 'primary'),
+      /session is syncing/i
+    );
 
-  // Releasing lease lets worker-B acquire cleanly
-  await workerA.releaseWorkerLease('cust_iso');
-  const acquiredB = await workerB.acquireWorkerLease('cust_iso', 'primary');
-  assert.equal(acquiredB.leaseWorkerId, 'worker-B');
+    // Releasing lease lets worker-B acquire cleanly
+    await workerA.releaseWorkerLease('cust_iso');
+    const acquiredB = await workerB.acquireWorkerLease('cust_iso', 'primary');
+    assert.equal(acquiredB.leaseWorkerId, 'worker-B');
+  } finally {
+    if (prevDistributedLeases === undefined) {
+      delete process.env.ENABLE_DISTRIBUTED_LEASES;
+    } else {
+      process.env.ENABLE_DISTRIBUTED_LEASES = prevDistributedLeases;
+    }
+  }
 
   // Empty/invalid session must never overwrite a valid backup
   const badCheck = validateSessionBundlePayload({

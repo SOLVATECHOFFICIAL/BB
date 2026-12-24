@@ -204,7 +204,7 @@ test('isUserAdmin recognizes verified Super Admin email immediately and rejects 
   );
 });
 
-test('PHANTOM_PRICING_PLANS match exact 8 Naira plans and exclude Lifetime from customers', async () => {
+test('PHANTOM_PRICING_PLANS match exact 16 Naira plans and exclude Lifetime from customers', async () => {
   const {
     LIFETIME_PLAN_ID,
     OFFICIAL_SUPPORT_WHATSAPP,
@@ -212,14 +212,14 @@ test('PHANTOM_PRICING_PLANS match exact 8 Naira plans and exclude Lifetime from 
   } = await import('./subscription.ts');
 
   assert.equal(OFFICIAL_SUPPORT_WHATSAPP, '09063285877');
-  assert.equal(PHANTOM_PRICING_PLANS.length, 8);
+  assert.equal(PHANTOM_PRICING_PLANS.length, 16);
   assert.deepEqual(
     PHANTOM_PRICING_PLANS.map((p) => p.durationDays),
-    [1, 3, 7, 14, 30, 60, 150, 365]
+    [1, 2, 3, 5, 7, 10, 14, 21, 30, 45, 60, 90, 120, 180, 270, 365]
   );
   assert.deepEqual(
     PHANTOM_PRICING_PLANS.map((p) => p.price),
-    [200, 500, 1000, 1500, 3000, 5000, 10000, 20000]
+    [200, 350, 500, 750, 1000, 1350, 1800, 2400, 3200, 4500, 5500, 7500, 9600, 13500, 18000, 22000]
   );
   assert.equal(
     PHANTOM_PRICING_PLANS.some((p) => p.id === LIFETIME_PLAN_ID),

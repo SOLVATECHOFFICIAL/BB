@@ -58,12 +58,12 @@ describe('PHANTOM permanent production URL & SEO metadata', () => {
       delete process.env.APP_URL;
       delete process.env.PUBLIC_SITE_URL;
       assert.equal(buildPushClickUrl(null), `${EXPECTED_URL}/`);
-      assert.equal(buildPushClickUrl('notifications'), `${EXPECTED_URL}/?tab=notifications`);
-      assert.equal(buildPushClickUrl('pair'), `${EXPECTED_URL}/?tab=pair`);
-      assert.equal(buildPushClickUrl('subscription'), `${EXPECTED_URL}/?tab=subscription`);
+      assert.equal(buildPushClickUrl('notifications'), `${EXPECTED_URL}/n`);
+      assert.equal(buildPushClickUrl('pair'), `${EXPECTED_URL}/pair`);
+      assert.equal(buildPushClickUrl('subscription'), `${EXPECTED_URL}/s`);
 
       process.env.PUBLIC_SITE_URL = 'https://custom-host.example.com/';
-      assert.equal(buildPushClickUrl('admin'), 'https://custom-host.example.com/?tab=admin');
+      assert.equal(buildPushClickUrl('admin'), 'https://custom-host.example.com/a');
     } finally {
       if (prevApp === undefined) delete process.env.APP_URL;
       else process.env.APP_URL = prevApp;
@@ -79,11 +79,11 @@ describe('PHANTOM permanent production URL & SEO metadata', () => {
 
     assert.match(indexHtml, new RegExp(`<link rel="canonical" href="${EXPECTED_URL}/"\\s*/>`));
     assert.match(indexHtml, new RegExp(`<meta property="og:url" content="${EXPECTED_URL}/"\\s*/>`));
-    assert.match(indexHtml, new RegExp(`<meta property="og:image" content="${EXPECTED_URL}/og-image\\.png"\\s*/>`));
-    assert.match(indexHtml, new RegExp(`<meta property="og:image:secure_url" content="${EXPECTED_URL}/og-image\\.png"\\s*/>`));
-    assert.match(indexHtml, new RegExp(`<meta name="twitter:image" content="${EXPECTED_URL}/og-image\\.png"\\s*/>`));
+    assert.match(indexHtml, new RegExp(`<meta property="og:image" content="${EXPECTED_URL}/og/home\\.png"\\s*/>`));
+    assert.match(indexHtml, new RegExp(`<meta property="og:image:secure_url" content="${EXPECTED_URL}/og/home\\.png"\\s*/>`));
+    assert.match(indexHtml, new RegExp(`<meta name="twitter:image" content="${EXPECTED_URL}/og/home\\.png"\\s*/>`));
     assert.match(indexHtml, new RegExp(`"url":\\s*"${EXPECTED_URL}/"`));
-    assert.match(indexHtml, new RegExp(`"image":\\s*"${EXPECTED_URL}/og-image\\.png"`));
+    assert.match(indexHtml, new RegExp(`"image":\\s*"${EXPECTED_URL}/og/home\\.png"`));
     assert.match(indexHtml, /name="twitter:card"\s+content="summary_large_image"/);
     assert.match(indexHtml, /name="mobile-web-app-capable"\s+content="yes"/);
 

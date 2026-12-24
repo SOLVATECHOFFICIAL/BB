@@ -4437,7 +4437,6 @@ async function bootstrap() {
       antiBotEnabled?: boolean;
       antiStatusEnabled?: boolean;
       muteEnabled?: boolean;
-      muteWarnLimit?: number;
       warnLimit?: number;
       allowedDomains?: string[];
     } = {};
@@ -4455,9 +4454,6 @@ async function bootstrap() {
     }
     if (typeof req.body?.muteEnabled === 'boolean') {
       patch.muteEnabled = req.body.muteEnabled;
-    }
-    if (req.body?.muteWarnLimit !== undefined) {
-      patch.muteWarnLimit = Number(req.body.muteWarnLimit);
     }
     if (req.body?.warnLimit !== undefined) {
       patch.warnLimit = Number(req.body.warnLimit);

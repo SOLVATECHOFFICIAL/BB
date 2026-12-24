@@ -128,7 +128,7 @@ describe('PHANTOM branded card builders', () => {
     });
     assert.match(owner, /PSYCHO/);
     assert.match(owner, /09063285877/);
-    assert.match(owner, /Firebase Live/);
+    assert.match(owner, /Verified/);
     assert.doesNotMatch(owner, /Local Preview/);
     assert.match(owner, /https:\/\/phantom-bot\.up\.railway\.app/);
 
@@ -176,7 +176,7 @@ describe('PHANTOM branded card builders', () => {
     assert.match(activeText, /Active/);
     assert.match(activeText, /3d/);
     assert.match(activeText, /2026/);
-    assert.match(activeText, /Firebase Live/);
+    assert.match(activeText, /Verified/);
 
     const trialText = buildExpireCardText({
       planName: '30-Minute Free Trial',

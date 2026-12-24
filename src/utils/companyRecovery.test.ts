@@ -289,6 +289,7 @@ test('auto-send strictly enforces 24h cooldown across changing timestamps and se
     customers,
     workers: [],
     delayMs: 0,
+    ignoreFreeAccessPause: true,
     sendTextMessage: async (phone) => {
       sentTo.push(phone);
     },
@@ -305,6 +306,7 @@ test('auto-send strictly enforces 24h cooldown across changing timestamps and se
     customers: mutatedCustomers,
     workers: [],
     delayMs: 0,
+    ignoreFreeAccessPause: true,
     sendTextMessage: async (phone) => {
       sentTo.push(phone);
     },

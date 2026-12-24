@@ -3,20 +3,15 @@ import test from 'node:test';
 import {
   MAX_MUTE_AUDIT_HISTORY,
   MUTE_READD_BATCH_SIZE,
-  MUTE_READD_COUNTDOWN_SECONDS,
   MUTE_TAG_CHUNK_SIZE,
   appendMuteAuditEntries,
   buildFunnySleepingApology,
   buildMuteAppliedMessage,
-  buildMuteCountdownMessage,
-  buildMuteFirstWarnMessage,
   buildMuteInGroupGreetingMessages,
-  buildMuteReAddCountdownMessages,
   buildMuteUnmutedBatchMessage,
   buildMuteUnmutedBatchMessages,
   buildMutedListMessage,
   chunkMuteReAddBatch,
-  clampMuteWarnLimit,
   findMutedMemberKey,
   freezeMutedMember,
   getMuteRemainingMs,
@@ -164,11 +159,7 @@ test('findMutedMemberKey matches both PN and LID aliases', () => {
   assert.equal(findMutedMemberKey(map, ['2348099999999@s.whatsapp.net']), null);
 });
 
-test('clampMuteWarnLimit and sanitizeMutedMemberRecord clamp invalid inputs safely', () => {
-  assert.equal(clampMuteWarnLimit(1), 2);
-  assert.equal(clampMuteWarnLimit(25), 20);
-  assert.equal(clampMuteWarnLimit(undefined), 3);
-
+test('sanitizeMutedMemberRecord clamps invalid inputs safely', () => {
   const bad = sanitizeMutedMemberRecord({ canonicalKey: '' });
   assert.equal(bad, null);
 
@@ -195,26 +186,6 @@ test('mute message builders always tag users and format list, warning, countdown
   assert.ok(applied.mentions.includes(jid));
   assert.ok(applied.mentions.includes(adminJid));
   assert.ok(applied.text.includes('indefinitely'));
-
-  const firstWarn = buildMuteFirstWarnMessage({
-    mentionJid: jid,
-    durationMinutes: null,
-    remainingMs: null,
-    warnings: 1,
-    limit: 3,
-  });
-  assert.deepEqual(firstWarn.mentions, [jid]);
-  assert.ok(firstWarn.text.includes('1/3'));
-
-  const countdown = buildMuteCountdownMessage({
-    mentionJid: jid,
-    durationMinutes: 30,
-    warnings: 3,
-    limit: 3,
-  });
-  assert.deepEqual(countdown.mentions, [jid]);
-  assert.ok(countdown.text.includes('10 seconds'));
-  assert.ok(countdown.text.includes('added back'));
 
   const apology = buildFunnySleepingApology([jid]);
   assert.deepEqual(apology.mentions, [jid]);
@@ -360,31 +331,6 @@ test('sanitizePendingMuteReAddRecord and sanitizePendingMuteReAddsMap validate a
     good: valid,
   });
   assert.deepEqual(Object.keys(map), ['2348011112222']);
-});
-
-test('buildMuteReAddCountdownMessages chunks 30 users into 20 + 10 with 10s countdown copy', () => {
-  assert.equal(MUTE_READD_COUNTDOWN_SECONDS, 10);
-  assert.equal(MUTE_TAG_CHUNK_SIZE, 20);
-  const users = Array.from({ length: 30 }, (_, i) => `2348000000${String(i).padStart(2, '0')}@s.whatsapp.net`);
-
-  const msgs = buildMuteReAddCountdownMessages({ memberJids: users });
-  assert.equal(msgs.length, 2);
-  assert.equal(msgs[0].mentions.length, 20);
-  assert.equal(msgs[1].mentions.length, 10);
-  assert.ok(msgs[0].text.includes('10 seconds'));
-  assert.ok(msgs[0].text.includes('adding'));
-  assert.ok(msgs[0].text.includes('greet'));
-  assert.ok(!msgs[0].text.includes('talk and type'));
-
-  const lateMsgs = buildMuteReAddCountdownMessages({
-    memberJids: users.slice(0, 2),
-    countdownSeconds: 8,
-    wasLateSleep: true,
-  });
-  assert.equal(lateMsgs.length, 1);
-  assert.ok(lateMsgs[0].text.includes('fell asleep'));
-  assert.ok(lateMsgs[0].text.includes('8 seconds'));
-  assert.ok(!lateMsgs[0].text.includes('talk and type'));
 });
 
 test('buildMuteInGroupGreetingMessages chunks 30 users into 20 + 10 and includes remainder only on first chunk', () => {

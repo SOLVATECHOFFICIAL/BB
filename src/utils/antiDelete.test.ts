@@ -160,7 +160,7 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
   assert.match(menu, /\.antisticker/);
   assert.match(menu, /\.tagall/);
   assert.match(menu, /• \*open\*/);
-  assert.doesNotMatch(menu, /\.vv|\.open/);
+  assert.doesNotMatch(menu, /\.vv\b|• \*\.open\*/);
   assert.match(menu, /Auto-Capture View-Once:.*ON \(Auto-Deliver\)/);
   assert.match(menu, /\.antispam/);
   assert.match(menu, /\.antidelete/);

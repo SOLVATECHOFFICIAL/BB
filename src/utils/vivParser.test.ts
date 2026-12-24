@@ -358,7 +358,8 @@ test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate
   assert.match(src, /fetchMessageHistory/);
   assert.match(src, /getContactAliases\(chatJid\)/);
   assert.match(src, /tryForwardFromVault/);
-  assert.match(src, /reactAndDeleteCommand\(sock, msg\.key\)/);
+  assert.match(src, /runCommandWithLoadingReaction/);
+  assert.match(src, /editCommandReply/);
 });
 
 test('Single pairing code flow uses universal Chrome profile for WhatsApp & WhatsApp Business compatibility', () => {

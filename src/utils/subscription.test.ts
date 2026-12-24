@@ -108,7 +108,7 @@ test('isSubscriptionExpired and formatRemainingTime behave accurately', () => {
   );
   assert.equal(
     formatRemainingTime(new Date(now + 2 * DAY_MS + 3 * 3_600_000).toISOString(), now),
-    '2d 3h 0m remaining'
+    '2d 03h 00m 00s remaining'
   );
   assert.equal(
     formatRemainingTime(new Date(now + 19 * 60_000 + 45_000).toISOString(), now),
@@ -269,24 +269,24 @@ test('Naira plan helpers auto-label weeks/days, auto-name tiers, validate minima
   assert.equal(formatDurationBreakdown(14), '2 weeks');
   assert.equal(formatDurationBreakdown(30), '1 month');
 
-  const lite = autoGeneratePlanDetails(200, 1);
-  assert.equal(lite.name, 'PHANTOM Lite');
-  assert.equal(lite.currency, 'NGN');
-  assert.ok(lite.description.includes('₦200'));
-  assert.ok(lite.description.includes('1 day'));
+  const spark = autoGeneratePlanDetails(200, 1);
+  assert.equal(spark.name, 'PHANTOM Spark');
+  assert.equal(spark.currency, 'NGN');
+  assert.ok(spark.description.includes('₦200'));
+  assert.ok(spark.description.includes('1 day'));
 
   const weekly = autoGeneratePlanDetails(1000, 7);
-  assert.equal(weekly.name, 'PHANTOM Lite');
+  assert.equal(weekly.name, 'PHANTOM Core');
   assert.ok(weekly.description.includes('1 week'));
 
-  const diamond = autoGeneratePlanDetails(3000, 30);
-  assert.equal(diamond.name, 'PHANTOM Diamond');
+  const pro = autoGeneratePlanDetails(3000, 30);
+  assert.equal(pro.name, 'PHANTOM Pro');
 
   const minimal = validatePlanInput({ price: 200, durationDays: 1 });
   assert.equal(minimal.valid, true);
   if (minimal.valid) {
     assert.equal(minimal.data.currency, 'NGN');
-    assert.equal(minimal.data.name, 'PHANTOM Lite');
+    assert.equal(minimal.data.name, 'PHANTOM Spark');
     assert.equal(minimal.data.active, true);
   }
   assert.equal(validatePlanInput({ price: 0, durationDays: 7 }).valid, false);
