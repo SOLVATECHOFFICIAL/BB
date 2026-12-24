@@ -335,6 +335,8 @@ test('sanitizePendingMuteReAddRecord and sanitizePendingMuteReAddsMap validate a
   const valid = sanitizePendingMuteReAddRecord({
     canonicalKey: '2348011112222',
     memberJid: '2348011112222@s.whatsapp.net',
+    pnJid: '2348011112222@s.whatsapp.net',
+    lidJid: '12345678901234@lid',
     displayName: 'Tunde',
     reason: 'unknown_reason',
     executeAtMs: 1700000010000,
@@ -344,6 +346,8 @@ test('sanitizePendingMuteReAddRecord and sanitizePendingMuteReAddsMap validate a
     wasLateSleep: false,
   });
   assert.ok(valid);
+  assert.equal(valid?.pnJid, '2348011112222@s.whatsapp.net');
+  assert.equal(valid?.lidJid, '12345678901234@lid');
   assert.equal(valid?.reason, 'time_expired');
   assert.equal(valid?.actorJid, 'system');
   assert.equal(valid?.attempts, 10);
@@ -368,8 +372,9 @@ test('buildMuteReAddCountdownMessages chunks 30 users into 20 + 10 with 10s coun
   assert.equal(msgs[0].mentions.length, 20);
   assert.equal(msgs[1].mentions.length, 10);
   assert.ok(msgs[0].text.includes('10 seconds'));
-  assert.ok(msgs[0].text.includes('talk and type'));
-  assert.ok(msgs[0].text.includes('👄'));
+  assert.ok(msgs[0].text.includes('adding'));
+  assert.ok(msgs[0].text.includes('greet'));
+  assert.ok(!msgs[0].text.includes('talk and type'));
 
   const lateMsgs = buildMuteReAddCountdownMessages({
     memberJids: users.slice(0, 2),
@@ -379,6 +384,7 @@ test('buildMuteReAddCountdownMessages chunks 30 users into 20 + 10 with 10s coun
   assert.equal(lateMsgs.length, 1);
   assert.ok(lateMsgs[0].text.includes('fell asleep'));
   assert.ok(lateMsgs[0].text.includes('8 seconds'));
+  assert.ok(!lateMsgs[0].text.includes('talk and type'));
 });
 
 test('buildMuteInGroupGreetingMessages chunks 30 users into 20 + 10 and includes remainder only on first chunk', () => {

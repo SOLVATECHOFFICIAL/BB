@@ -352,7 +352,7 @@ test('hasRecoverableMediaKey detects mediaKey-only View-Once payloads for reuplo
 
 test('baileysManager scans quoted replies, ptvMessage, LID/PN aliases, immediate PDO resend, and history sync', () => {
   const src = fs.readFileSync('server/baileysManager.ts', 'utf8');
-  assert.match(src, /for \(const key of \['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage'\]\)/);
+  assert.match(src, /for \(const key of \['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage'\]\)/);
   assert.match(src, /Also harvest View-Once decryption keys embedded inside any quoted reply/);
   assert.match(src, /sendPeerDataOperationMessage/);
   assert.match(src, /fetchMessageHistory/);

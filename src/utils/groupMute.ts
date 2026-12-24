@@ -56,6 +56,8 @@ export interface MuteAuditEntry {
 export interface PendingMuteReAddRecord {
   canonicalKey: string;
   memberJid: string;
+  pnJid?: string | null;
+  lidJid?: string | null;
   displayName: string;
   reason: MuteAuditReason;
   actorJid: string;
@@ -459,9 +461,14 @@ export function sanitizePendingMuteReAddRecord(
       ? Math.max(0, Math.floor(e.lastLoggedSecond))
       : undefined;
 
+  const pnJid = normalizeMuteJid(typeof e.pnJid === 'string' ? e.pnJid : null);
+  const lidJid = normalizeMuteJid(typeof e.lidJid === 'string' ? e.lidJid : null);
+
   return {
     canonicalKey,
     memberJid,
+    ...(pnJid ? { pnJid } : {}),
+    ...(lidJid ? { lidJid } : {}),
     displayName:
       typeof e.displayName === 'string' && e.displayName.trim()
         ? e.displayName.trim().slice(0, 80)
@@ -910,8 +917,8 @@ export function buildMuteReAddCountdownMessages(params: {
   return chunks.map((chunk) => {
     const tags = chunk.map(formatMentionTag).join(' ');
     const text = params.wasLateSleep
-      ? `😴😅 Oops ${tags}! I fell asleep and missed your unmute time — you are unmuted now and will be added back in *${secs} seconds* so you can talk and type again! 👄`
-      : `🔊 Unmuted! ${tags} — you will be added back to the group in *${secs} seconds* so you can now talk and type! 👄`;
+      ? `😴😅 Oops! I fell asleep and missed unmuting ${tags} on time — adding ${chunk.length === 1 ? 'them' : 'them'} back in *${secs} seconds* first, then I will greet ${chunk.length === 1 ? 'them' : 'them'}!`
+      : `⏳ Unmuted! ${tags} ${chunk.length === 1 ? 'is' : 'are'} outside the group — adding ${chunk.length === 1 ? 'them' : 'them'} back in *${secs} seconds* first, then I will greet ${chunk.length === 1 ? 'them' : 'them'}.`;
     return { text, mentions: chunk };
   });
 }

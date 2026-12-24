@@ -1193,71 +1193,163 @@ export async function convertStickerToMedia(
 }
 
 export const MAX_STATUS_MEDIA_DURATION_SEC = 90;
+/** WhatsApp native voice-note status (PTT) limit is 60 seconds. */
+export const MAX_STATUS_VOICE_DURATION_SEC = 60;
+
+/**
+ * Computes a WhatsApp-compatible 64-bar voice-note waveform (0..100 Uint8Array)
+ * directly via ffmpeg PCM decode so we never depend on `audio-decode`.
+ */
+async function extractWaveformFromOgg(oggPath: string, pcmPath: string): Promise<Uint8Array> {
+  const bars = 64;
+  try {
+    await runFfmpeg([
+      '-y',
+      '-i',
+      oggPath,
+      '-ac',
+      '1',
+      '-ar',
+      '8000',
+      '-f',
+      's16le',
+      pcmPath,
+    ]);
+    const pcmBuf = await fs.readFile(pcmPath);
+    const sampleCount = Math.floor(pcmBuf.byteLength / 2);
+    if (sampleCount < bars) {
+      return new Uint8Array(bars).fill(24);
+    }
+    const blockSize = Math.max(1, Math.floor(sampleCount / bars));
+    const raw: number[] = new Array(bars);
+    let maxVal = 0;
+    for (let i = 0; i < bars; i++) {
+      const start = i * blockSize;
+      const end = Math.min(sampleCount, start + blockSize);
+      let sum = 0;
+      let count = 0;
+      for (let j = start; j < end; j++) {
+        sum += Math.abs(pcmBuf.readInt16LE(j * 2));
+        count++;
+      }
+      const avg = count > 0 ? sum / count : 0;
+      raw[i] = avg;
+      if (avg > maxVal) maxVal = avg;
+    }
+    if (maxVal <= 0) {
+      return new Uint8Array(bars).fill(10);
+    }
+    const out = new Uint8Array(bars);
+    for (let i = 0; i < bars; i++) {
+      out[i] = Math.min(100, Math.max(4, Math.round((raw[i] / maxVal) * 100)));
+    }
+    return out;
+  } catch {
+    return new Uint8Array(bars).fill(24);
+  }
+}
 
 /**
  * Converts ANY audio message, voice note, or music file (MP3, M4A, WAV, AAC, OGG, etc.)
- * into a native WhatsApp voice-note status (`audio/ogg; codecs=opus`, mono 48kHz, <= 90s).
+ * into a native WhatsApp voice-note status (`audio/ogg; codecs=opus`, mono 48kHz, <= 60s)
+ * complete with a real 64-byte waveform so WhatsApp mobile renders and plays it reliably.
  */
 export async function convertAudioForStatusVoiceNote(
   inputBuffer: Buffer,
-  ext = 'ogg',
-  maxSeconds = MAX_STATUS_MEDIA_DURATION_SEC
+  ext = 'audio',
+  maxSeconds = MAX_STATUS_VOICE_DURATION_SEC
 ): Promise<{
   buffer: Buffer;
   mimetype: 'audio/ogg; codecs=opus';
   seconds: number;
+  waveform: Uint8Array;
   trimmed: boolean;
 }> {
   if (!inputBuffer || inputBuffer.byteLength === 0) {
     throw new Error('Audio data is empty or unreadable.');
   }
-  const safeMax = Math.max(1, Math.min(MAX_STATUS_MEDIA_DURATION_SEC, Math.floor(maxSeconds)));
+  const safeMax = Math.max(1, Math.min(MAX_STATUS_VOICE_DURATION_SEC, Math.floor(maxSeconds)));
   const dir = await makeTempDir('cb-st-aud-');
-  const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'ogg';
+  const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'audio';
   const inputPath = path.join(dir, `in.${safeExt}`);
+  const fallbackInputPath = path.join(dir, 'in.bin');
   const outputPath = path.join(dir, 'out.ogg');
+  const pcmPath = path.join(dir, 'wave.pcm');
 
-  try {
-    await fs.writeFile(inputPath, inputBuffer);
-    const sourceDuration = await probeDurationSec(inputPath);
-    const trimmed = Boolean(sourceDuration && sourceDuration > safeMax + 0.25);
-    const targetSec = sourceDuration ? Math.max(0.2, Math.min(safeMax, sourceDuration)) : safeMax;
-
+  const encodeToVoiceOgg = async (srcPath: string, durationLimit: number) => {
+    // Keep 0.35s headroom when capping at 60s so Opus packet framing never crosses 60.0s
+    const encodeDur =
+      durationLimit >= safeMax ? Math.max(0.5, safeMax - 0.35) : Math.max(0.5, durationLimit);
     await runFfmpeg([
       '-y',
       '-i',
-      inputPath,
+      srcPath,
+      '-map',
+      '0:a:0',
       '-map_metadata',
       '-1',
-      '-fflags',
-      '+genpts',
       '-vn',
       '-t',
-      targetSec.toFixed(3),
+      encodeDur.toFixed(3),
       '-c:a',
       'libopus',
       '-b:a',
-      '48k',
+      '32k',
       '-vbr',
       'on',
+      '-compression_level',
+      '10',
+      '-frame_duration',
+      '20',
       '-ac',
       '1',
       '-ar',
       '48000',
       '-application',
       'voip',
+      '-page_duration',
+      '20000',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-f',
+      'ogg',
       outputPath,
     ]);
+  };
 
-    const buffer = await fs.readFile(outputPath);
-    if (buffer.byteLength === 0) {
-      throw new Error('Could not convert audio into a WhatsApp voice note.');
+  try {
+    await fs.writeFile(inputPath, inputBuffer);
+    let sourcePath = inputPath;
+    let sourceDuration = await probeDurationSec(sourcePath);
+
+    try {
+      const targetSec = sourceDuration ? Math.max(0.5, Math.min(safeMax, sourceDuration)) : safeMax;
+      await encodeToVoiceOgg(sourcePath, targetSec);
+    } catch {
+      // Retry without a potentially misleading extension (e.g. MP3 sent as .ogg or .bin)
+      await fs.writeFile(fallbackInputPath, inputBuffer);
+      sourcePath = fallbackInputPath;
+      sourceDuration = await probeDurationSec(sourcePath);
+      const targetSec = sourceDuration ? Math.max(0.5, Math.min(safeMax, sourceDuration)) : safeMax;
+      await encodeToVoiceOgg(sourcePath, targetSec);
     }
-    const finalDur = (await probeDurationSec(outputPath)) ?? targetSec;
+
+    const trimmed = Boolean(sourceDuration && sourceDuration > safeMax + 0.25);
+    const buffer = await fs.readFile(outputPath);
+    if (
+      buffer.byteLength === 0 ||
+      buffer.byteLength < 64 ||
+      buffer.subarray(0, 4).toString('ascii') !== 'OggS'
+    ) {
+      throw new Error('Could not wrap audio into a valid WhatsApp voice note.');
+    }
+    const finalDur = (await probeDurationSec(outputPath)) ?? sourceDuration ?? safeMax;
+    const waveform = await extractWaveformFromOgg(outputPath, pcmPath);
     return {
       buffer,
       mimetype: 'audio/ogg; codecs=opus',
       seconds: Math.max(1, Math.min(safeMax, Math.round(finalDur))),
+      waveform,
       trimmed,
     };
   } finally {

@@ -6,6 +6,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  MAX_STATUS_VOICE_DURATION_SEC,
+  convertAudioForStatusVoiceNote,
   convertImageToFullSticker,
   convertStickerToMedia,
   convertVideoToAnimatedSticker,
@@ -213,3 +215,69 @@ test('all photo, silent video, sound video (including 32s -> <=30s), repack, and
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('convertAudioForStatusVoiceNote wraps MP3s into <=60s PTT Ogg Opus with 64-bar waveform', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'phantom-voice-status-'));
+  try {
+    const ffmpegBin = await getFfmpegBinary();
+    const ffprobeBin = await getFfprobeBinary();
+
+    const shortMp3 = path.join(tmpDir, 'short.mp3');
+    await execFileAsync(ffmpegBin, [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:duration=2',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      shortMp3,
+    ]);
+    const shortRes = await convertAudioForStatusVoiceNote(await fs.readFile(shortMp3), 'mp3');
+    assert.equal(shortRes.mimetype, 'audio/ogg; codecs=opus');
+    assert.equal(shortRes.trimmed, false);
+    assert.equal(shortRes.buffer.subarray(0, 4).toString('ascii'), 'OggS');
+    assert.equal(shortRes.waveform.length, 64);
+    assert.ok(shortRes.waveform.every((v) => v >= 0 && v <= 100));
+    assert.ok(shortRes.seconds >= 1 && shortRes.seconds <= 3);
+
+    const longMp3 = path.join(tmpDir, 'long65.mp3');
+    await execFileAsync(ffmpegBin, [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=330:duration=65',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '64k',
+      longMp3,
+    ]);
+    const longRes = await convertAudioForStatusVoiceNote(await fs.readFile(longMp3), 'audio');
+    assert.equal(longRes.mimetype, 'audio/ogg; codecs=opus');
+    assert.equal(longRes.trimmed, true);
+    assert.equal(longRes.buffer.subarray(0, 4).toString('ascii'), 'OggS');
+    assert.equal(longRes.waveform.length, 64);
+    assert.ok(longRes.seconds <= MAX_STATUS_VOICE_DURATION_SEC);
+
+    const outPath = path.join(tmpDir, 'long_out.ogg');
+    await fs.writeFile(outPath, longRes.buffer);
+    const { stdout: durRaw } = await execFileAsync(ffprobeBin, [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      outPath,
+    ]);
+    const dur = Number(durRaw.trim());
+    assert.ok(dur > 58 && dur <= 60.0, `Expected 58..60s Ogg Opus voice note, got ${dur}s`);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+

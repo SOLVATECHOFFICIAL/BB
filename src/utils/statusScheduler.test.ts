@@ -3,9 +3,12 @@ import test from 'node:test';
 import {
   DEFAULT_STATUS_BACKGROUND_COLOR,
   MAX_STATUS_MEDIA_SECONDS,
+  MAX_STATUS_VOICE_SECONDS,
   buildStatusJidList,
   chunkStatusAudience,
   formatStatusPrivacySummary,
+  inferAudioExtension,
+  isAudioDocumentMeta,
   parseBaileysStatusPrivacyAction,
   parseInstantStatusCommand,
   parseScheduleCommand,
@@ -191,3 +194,20 @@ test('buildStatusJidList enforces blacklist/whitelist with PN↔LID aliases and 
     assert.equal(ch[0], '2348099998888@s.whatsapp.net');
   }
 });
+
+test('isAudioDocumentMeta and inferAudioExtension detect MP3/audio documents even with octet-stream mime', () => {
+  assert.equal(MAX_STATUS_VOICE_SECONDS, 60);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'audio/mpeg', fileName: 'song.mp3' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/octet-stream', fileName: 'MySong.MP3' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/x-mp3', fileName: 'track' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: '', fileName: 'beat.m4a' }), true);
+  assert.equal(isAudioDocumentMeta({ mimetype: 'application/pdf', fileName: 'doc.pdf' }), false);
+  assert.equal(isAudioDocumentMeta(null), false);
+
+  assert.equal(inferAudioExtension('application/octet-stream', 'MySong.MP3'), 'mp3');
+  assert.equal(inferAudioExtension('audio/mpeg', undefined), 'mp3');
+  assert.equal(inferAudioExtension('audio/mp4', undefined), 'm4a');
+  assert.equal(inferAudioExtension('audio/ogg; codecs=opus', undefined), 'ogg');
+  assert.equal(inferAudioExtension('application/octet-stream', 'noext'), 'audio');
+});
+

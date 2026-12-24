@@ -399,6 +399,79 @@ const SCHEDULE_ONLY_RE = /^\.?schedule(?:\s+([\s\S]+))?$/i;
  * Date/time is no longer accepted from WhatsApp — it is set exclusively on the website.
  */
 export const MAX_STATUS_MEDIA_SECONDS = 90;
+/** WhatsApp native voice-note status (PTT) limit is 60 seconds (video status is 90s). */
+export const MAX_STATUS_VOICE_SECONDS = 60;
+
+const AUDIO_DOCUMENT_MIMES = new Set([
+  'application/ogg',
+  'application/x-ogg',
+  'application/mp3',
+  'application/x-mp3',
+  'application/mpeg',
+  'application/x-m4a',
+  'application/x-wav',
+  'application/x-flac',
+  'application/x-aac',
+  'application/opus',
+]);
+
+const AUDIO_EXT_RE =
+  /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|amr|wma|m4r|mpga|mp2|3gp|webm)$/i;
+
+/**
+ * Recognizes ANY audio file sent as a WhatsApp document (`documentMessage`),
+ * including MP3s that arrive with `application/octet-stream` or empty mimetype.
+ */
+export function isAudioDocumentMeta(
+  docMeta?: { mimetype?: string | null; fileName?: string | null } | null
+): boolean {
+  if (!docMeta) return false;
+  const rawMime =
+    typeof docMeta.mimetype === 'string'
+      ? docMeta.mimetype.split(';')[0].trim().toLowerCase()
+      : '';
+  if (rawMime.startsWith('audio/') || AUDIO_DOCUMENT_MIMES.has(rawMime)) {
+    return true;
+  }
+  const fileName = typeof docMeta.fileName === 'string' ? docMeta.fileName.trim() : '';
+  return Boolean(fileName && AUDIO_EXT_RE.test(fileName));
+}
+
+/**
+ * Infers the best audio file extension for ffmpeg from mimetype and/or filename.
+ */
+export function inferAudioExtension(
+  rawMime?: string | null,
+  fileName?: string | null,
+  fallback = 'audio'
+): string {
+  const cleanName = typeof fileName === 'string' ? fileName.trim() : '';
+  const nameMatch = cleanName.match(AUDIO_EXT_RE);
+  if (nameMatch?.[1]) {
+    return nameMatch[1].toLowerCase();
+  }
+  const mime = typeof rawMime === 'string' ? rawMime.split(';')[0].trim().toLowerCase() : '';
+  if (mime === 'audio/mpeg' || mime === 'audio/mp3' || mime === 'application/mp3' || mime === 'application/x-mp3') {
+    return 'mp3';
+  }
+  if (mime === 'audio/mp4' || mime === 'audio/x-m4a' || mime === 'audio/m4a' || mime === 'application/x-m4a') {
+    return 'm4a';
+  }
+  if (mime === 'audio/aac' || mime === 'application/x-aac') return 'aac';
+  if (mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave' || mime === 'application/x-wav') {
+    return 'wav';
+  }
+  if (mime === 'audio/flac' || mime === 'application/x-flac') return 'flac';
+  if (mime === 'audio/amr') return 'amr';
+  if (mime === 'audio/ogg' || mime === 'audio/opus' || mime === 'application/ogg' || mime === 'application/x-ogg' || mime === 'application/opus') {
+    return 'ogg';
+  }
+  if (mime === 'audio/webm') return 'webm';
+  if (mime === 'audio/3gpp') return '3gp';
+  if (mime === 'audio/x-ms-wma') return 'wma';
+  return fallback;
+}
+
 const STATUS_ONLY_RE = /^\.post(?:\s+([\s\S]*))?$/i;
 
 export function parseScheduleCommand(

@@ -557,7 +557,7 @@ export function mergeQuotedWithStoredMessage(
   const quotedWasViewOnce = hasViewOnceWrapper(quotedMessage);
   const storedWasViewOnce = hasViewOnceWrapper(storedMessage);
 
-  for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage']) {
+  for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage']) {
     const qNode = asRecord(quotedInner[key]);
     const sNode = asRecord(storedInner[key]);
     if (qNode && sNode) {
@@ -577,7 +577,13 @@ export function mergeQuotedWithStoredMessage(
           fileEncSha256: pickNonEmpty(qNode.fileEncSha256, sNode.fileEncSha256),
           mimetype: pickNonEmpty(qNode.mimetype, sNode.mimetype),
           caption: pickNonEmpty(qNode.caption, sNode.caption),
-          ptt: Boolean(qNode.ptt || sNode.ptt),
+          ...(key === 'documentMessage'
+            ? {
+                fileName: pickNonEmpty(qNode.fileName, sNode.fileName),
+                title: pickNonEmpty(qNode.title, sNode.title),
+              }
+            : {}),
+          ...(key === 'audioMessage' ? { ptt: Boolean(qNode.ptt || sNode.ptt) } : {}),
           ...(mergedViewOnce ? { viewOnce: true } : {}),
         },
       };

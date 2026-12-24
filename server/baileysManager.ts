@@ -383,12 +383,15 @@ import {
   DEFAULT_STATUS_FONT,
   DEFAULT_STATUS_PRIVACY_SETTINGS,
   MAX_STATUS_MEDIA_SECONDS,
+  MAX_STATUS_VOICE_SECONDS,
   type ScheduledStatusItem,
   type ScheduledStatusMediaType,
   type StatusPrivacySettings,
   buildStatusJidList,
   formatCountdown,
   formatStatusPrivacySummary,
+  inferAudioExtension,
+  isAudioDocumentMeta,
   isScheduleLocked,
   parseBaileysStatusPrivacyAction,
   parseInstantStatusCommand,
@@ -937,6 +940,10 @@ export class BaileysManager {
       clearTimeout(t);
     }
     this.muteKickTimers.clear();
+    for (const t of this.muteReAddTimers.values()) {
+      clearTimeout(t);
+    }
+    this.muteReAddTimers.clear();
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
@@ -1141,6 +1148,7 @@ export class BaileysManager {
   private groupPendingReAdds: Record<string, Record<string, PendingMuteReAddRecord>> = {};
   private muteListSnapshots = new Map<string, MuteListSnapshot>();
   private muteKickTimers = new Map<string, NodeJS.Timeout>();
+  private muteReAddTimers = new Map<string, NodeJS.Timeout>();
   private muteExpiryTimer: NodeJS.Timeout | null = null;
   private muteExpiryBusy = false;
   private muteReAddBusyGroups = new Set<string>();
@@ -1245,7 +1253,8 @@ export class BaileysManager {
         Boolean(this.groupSecurityConfig.groups[groupJid]) ||
         Boolean(this.groupGreetingsConfig.groups[groupJid]) ||
         Boolean(this.autoReactConfig.groups[groupJid]) ||
-        Boolean(this.groupMutedMembers[groupJid]);
+        Boolean(this.groupMutedMembers[groupJid]) ||
+        Boolean(this.groupPendingReAdds[groupJid]);
       if (!tracksGroup) return;
 
       this.groupSecurityConfig = {
@@ -1267,10 +1276,15 @@ export class BaileysManager {
         ...this.groupMutedMembers,
         [groupJid]: shared.mutedMembers ?? {},
       };
+      const remotePending = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
       this.groupPendingReAdds = {
         ...this.groupPendingReAdds,
-        [groupJid]: sanitizePendingMuteReAddsMap(shared.pendingReAdds),
+        [groupJid]: remotePending,
       };
+      if (Object.keys(remotePending).length > 0) {
+        const soonest = Math.min(...Object.values(remotePending).map((r) => r.executeAtMs));
+        this.schedulePendingReAddTimer(groupJid, soonest);
+      }
       this.groupGreetingsConfig = {
         ...this.groupGreetingsConfig,
         groups: {
@@ -1307,7 +1321,7 @@ export class BaileysManager {
     if (!msg?.message) return false;
     const inner = unwrapContainer(msg.message as Record<string, unknown>);
     if (!inner) return false;
-    for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage']) {
+    for (const key of ['imageMessage', 'videoMessage', 'ptvMessage', 'audioMessage', 'documentMessage']) {
       const node = inner[key];
       if (
         node &&
@@ -13534,8 +13548,7 @@ export class BaileysManager {
     const docMeta = unwrapped?.documentMessage as
       | { mimetype?: string; fileName?: string; caption?: string }
       | undefined;
-    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
-    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+    const isAudioDocument = isAudioDocumentMeta(docMeta);
 
     if (unwrapped?.imageMessage) {
       const imgMeta = unwrapped.imageMessage as {
@@ -13589,24 +13602,35 @@ export class BaileysManager {
       const rawBuf = await downloadMediaWithRetry();
       const audioMeta = (unwrapped?.audioMessage ?? docMeta) as {
         mimetype?: string;
+        fileName?: string;
         ptt?: boolean;
         backgroundArgb?: number;
       };
       const rawMime =
         typeof audioMeta?.mimetype === 'string' ? audioMeta.mimetype.split(';')[0].trim() : '';
-      const ext = resolveMediaExtFromMime(rawMime || 'audio/ogg', 'ogg');
+      const ext = inferAudioExtension(rawMime, docMeta?.fileName, 'audio');
       const converted = await convertAudioForStatusVoiceNote(
         rawBuf,
         ext,
-        MAX_STATUS_MEDIA_SECONDS
+        MAX_STATUS_VOICE_SECONDS
       );
+      console.log('[status-post] audio wrapped as voice note:', {
+        id: logId,
+        sourceMime: rawMime || 'unknown',
+        sourceExt: ext,
+        oggBytes: converted.buffer.byteLength,
+        seconds: converted.seconds,
+        waveformBars: converted.waveform.length,
+        trimmed: converted.trimmed,
+      });
       const sentResult = await sendToStatusWithFallback(
         {
           audio: converted.buffer,
           mimetype: converted.mimetype,
           ptt: true,
           seconds: converted.seconds,
-        },
+          waveform: converted.waveform,
+        } as AnyMessageContent,
         {
           backgroundColor: resolveStatusBackgroundColor(
             audioMeta?.backgroundArgb ?? params.backgroundArgb
@@ -13690,7 +13714,13 @@ export class BaileysManager {
         await sock
           .sendMessage(notifyJid, {
             text: `✅ *Scheduled Status Posted*\nType: ${sentResult.mediaType}${
-              sentResult.trimmed ? ' (trimmed to 90s)' : ''
+              sentResult.trimmed
+                ? sentResult.mediaType === 'audio'
+                  ? ' (voice note trimmed to 60s)'
+                  : ' (trimmed to 90s)'
+                : sentResult.mediaType === 'audio'
+                  ? ' (wrapped as voice note)'
+                  : ''
             }\nAudience synced: ${sentResult.recipients} contact(s)${
               item.captionPreview ? `\nPreview: ${item.captionPreview}` : ''
             }${fallbackNote}`,
@@ -13854,14 +13884,15 @@ export class BaileysManager {
     const ownerLidNorm = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
     const notifyJid = ownerJidNorm || ownerLidNorm || chatJid;
 
-    // Always edit command in place in plain text (keeping trailing text + confirmation) — NEVER delete
-    const editWithNote = (note: string) =>
-      this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        remainderText ? `${remainderText}\n\n${note}` : note
-      ).catch(() => undefined);
+    // Always edit command in place in plain text (keeping trailing text + confirmation) — NEVER delete.
+    // If WhatsApp rejects the edit, fall back privately to the owner's DM so confirmation is never silent.
+    const editWithNote = async (note: string) => {
+      const body = remainderText ? `${remainderText}\n\n${note}` : note;
+      const edited = await this.editCommandReply(sock, chatJid, msg.key, body).catch(() => undefined);
+      if (!edited && notifyJid) {
+        await sock.sendMessage(notifyJid, { text: body }).catch(() => undefined);
+      }
+    };
     const editPromise = Promise.resolve();
 
     const quotedCtx = extractQuotedContext(msg.message);
@@ -13911,8 +13942,7 @@ export class BaileysManager {
     const docMeta = unwrapped?.documentMessage as
       | { mimetype?: string; fileName?: string; caption?: string }
       | undefined;
-    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
-    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+    const isAudioDocument = isAudioDocumentMeta(docMeta);
 
     let mediaType: ScheduledStatusMediaType = 'text';
     let captionPreview = '';
@@ -13975,7 +14005,7 @@ export class BaileysManager {
 
     const mediaNote =
       mediaType === 'audio'
-        ? '\n_Audio will be wrapped as a WhatsApp voice note (90s max)._'
+        ? '\n_Audio will be wrapped as a WhatsApp voice note (60s max)._'
         : mediaType === 'video'
           ? '\n_Videos longer than 90s are auto-trimmed._'
           : '';
@@ -14023,17 +14053,30 @@ export class BaileysManager {
         this.getStoredMessage('status@broadcast', quotedCtx.stanzaId)
       : null;
 
+    const replyStatus = async (text: string) => {
+      const body = remainderText ? `${remainderText}\n\n${text}` : text;
+      const edited = await this.editCommandReply(sock, chatJid, msg.key, body).catch(() => undefined);
+      if (!edited && notifyJid) {
+        await sock.sendMessage(notifyJid, { text: body }).catch(() => undefined);
+      }
+    };
+
     if (!quotedCtx.stanzaId || (!quotedCtx.quotedMessage && !storedOriginal?.message)) {
-      const usage =
-        '⚠️ Reply to any photo, video, voice note, audio file, or text with *.post* to post it immediately (90s max).';
-      await this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        remainderText ? `${remainderText}\n\n${usage}` : usage
-      ).catch(() => undefined);
+      await replyStatus(
+        '⚠️ Reply to any photo, video, voice note, audio file (MP3/M4A/etc.), or text with *.post* to post it immediately (60s voice note / 90s video).'
+      );
       return;
     }
+
+    const quotedPartNorm = normalizeOwnerDmJid(quotedCtx.participant ?? undefined);
+    const chatNorm = normalizeOwnerDmJid(chatJid);
+    const isSelfDm = Boolean(
+      chatNorm && (chatNorm === ownerJidNorm || chatNorm === ownerLidNorm)
+    );
+    const quotedFromMe = Boolean(
+      isSelfDm ||
+        (quotedPartNorm && (quotedPartNorm === ownerJidNorm || quotedPartNorm === ownerLidNorm))
+    );
 
     const bestMessage =
       storedOriginal?.message &&
@@ -14051,7 +14094,7 @@ export class BaileysManager {
         : {
             key: {
               remoteJid: effectiveChatJid,
-              fromMe: false,
+              fromMe: quotedFromMe,
               id: quotedCtx.stanzaId,
               ...(quotedCtx.participant ? { participant: quotedCtx.participant } : {}),
             },
@@ -14062,8 +14105,7 @@ export class BaileysManager {
     const docMeta = unwrapped?.documentMessage as
       | { mimetype?: string; fileName?: string; caption?: string }
       | undefined;
-    const docMime = typeof docMeta?.mimetype === 'string' ? docMeta.mimetype.trim().toLowerCase() : '';
-    const isAudioDocument = Boolean(docMeta && docMime.startsWith('audio/'));
+    const isAudioDocument = isAudioDocumentMeta(docMeta);
 
     let mediaType: ScheduledStatusMediaType = 'text';
     let captionText: string | null = null;
@@ -14121,26 +14163,21 @@ export class BaileysManager {
         : '';
       const privacyLine = `\nPrivacy rule: ${formatStatusPrivacySummary(this.statusPrivacyConfig)}`;
       const summaryText = `✅ *Posted to Status*\nType: ${sentResult.mediaType}${
-        sentResult.trimmed ? ' (trimmed to 90s)' : ''
+        sentResult.trimmed
+          ? sentResult.mediaType === 'audio'
+            ? ' (voice note trimmed to 60s)'
+            : ' (trimmed to 90s)'
+          : sentResult.mediaType === 'audio'
+            ? ' (wrapped as voice note)'
+            : ''
       }${privacyLine}\nAudience synced: ${sentResult.recipients} contact(s)${
         preview ? `\nPreview: ${preview.slice(0, 80)}` : ''
       }${fallbackNote}`;
-      await this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        remainderText ? `${remainderText}\n\n${summaryText}` : summaryText
-      ).catch(() => undefined);
+      await replyStatus(summaryText);
     } catch (err) {
       await editPromise;
       const reason = err instanceof Error ? err.message : 'Failed to post status.';
-      const errText = `❌ *Status Post Failed*\nType: ${mediaType}\nReason: ${reason}`;
-      await this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        remainderText ? `${remainderText}\n\n${errText}` : errText
-      ).catch(() => undefined);
+      await replyStatus(`❌ *Status Post Failed*\nType: ${mediaType}\nReason: ${reason}`);
     }
   }
 
@@ -16249,6 +16286,31 @@ export class BaileysManager {
     this.emitState();
   }
 
+  private schedulePendingReAddTimer(groupJid: string, executeAtMs: number): void {
+    const existing = this.muteReAddTimers.get(groupJid);
+    if (existing) {
+      clearTimeout(existing);
+      this.muteReAddTimers.delete(groupJid);
+    }
+    const delayMs = Math.max(250, Math.min(60_000, executeAtMs - Date.now() + 150));
+    const timer = setTimeout(() => {
+      this.muteReAddTimers.delete(groupJid);
+      if (this.disposed) return;
+      const sock = this.sock;
+      if (!sock || !this.isSocketLive()) return;
+      void this.processPendingMuteReAddsForGroup(sock, groupJid, Date.now()).catch((err) => {
+        console.error('[PHANTOM][re-add] scheduled timer failed:', {
+          groupJid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }, delayMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.muteReAddTimers.set(groupJid, timer);
+  }
+
   private async persistGroupPendingReAdds(
     groupJid: string,
     map: Record<string, PendingMuteReAddRecord>
@@ -16258,7 +16320,23 @@ export class BaileysManager {
       ...this.groupPendingReAdds,
       [groupJid]: clean,
     };
-    await saveSharedGroupPatch(groupJid, { pendingReAdds: clean });
+    await saveSharedGroupPatch(groupJid, { pendingReAdds: clean }).catch((err) => {
+      console.warn('[PHANTOM][re-add] failed saving pendingReAdds to MongoDB (kept in memory):', {
+        groupJid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    const values = Object.values(clean);
+    if (values.length > 0) {
+      const soonest = Math.min(...values.map((r) => r.executeAtMs));
+      this.schedulePendingReAddTimer(groupJid, soonest);
+    } else {
+      const existing = this.muteReAddTimers.get(groupJid);
+      if (existing) {
+        clearTimeout(existing);
+        this.muteReAddTimers.delete(groupJid);
+      }
+    }
   }
 
   private resolveMuteParticipantMeta(
@@ -16934,29 +17012,56 @@ export class BaileysManager {
       });
     }
 
-    // Offline fallback: still mark unmuted in MongoDB immediately & log audit
+    // Offline fallback: mark unmuted in MongoDB immediately, queue removed users for auto re-add on reconnect & log audit
     const next = { ...map };
+    const pendingMap = { ...sanitizePendingMuteReAddsMap(shared.pendingReAdds) };
     const nowIso = new Date().toISOString();
+    const executeAtMs = Date.now() + MUTE_READD_COUNTDOWN_SECONDS * 1000;
     const auditEntries: MuteAuditEntry[] = [];
+    let pendingChanged = false;
     for (const k of keys) {
       const rec = next[k];
       if (!rec) continue;
+      const memberJid =
+        resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${k}@s.whatsapp.net`;
       delete next[k];
+      if (rec.removedAt) {
+        pendingMap[k] = {
+          canonicalKey: k,
+          memberJid,
+          pnJid: rec.pnJid,
+          lidJid: rec.lidJid,
+          displayName: rec.displayName || k,
+          reason: params.reason,
+          actorJid: params.actorJid,
+          queuedAt: nowIso,
+          executeAtMs,
+          lastLoggedSecond: MUTE_READD_COUNTDOWN_SECONDS,
+          attempts: 0,
+          countdownNoticeSent: false,
+        };
+        pendingChanged = true;
+      }
       auditEntries.push({
         id: `ma_unm_${k}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         groupJid: params.groupJid,
         canonicalKey: k,
-        memberJid: rec.pnJid || rec.lidJid || `${k}@s.whatsapp.net`,
+        memberJid,
         displayName: rec.displayName || k,
         action: 'unmuted',
         reason: params.reason,
         actorJid: params.actorJid,
         inGroupBefore: !rec.removedAt,
         timestamp: nowIso,
-        detail: 'Unmuted while socket offline (warnings cleared)',
+        detail: rec.removedAt
+          ? 'Unmuted while socket offline (warnings cleared); queued in MongoDB for re-add'
+          : 'Unmuted while socket offline (warnings cleared)',
       });
     }
     await this.persistGroupMutedMembers(params.groupJid, next);
+    if (pendingChanged) {
+      await this.persistGroupPendingReAdds(params.groupJid, pendingMap);
+    }
     void appendSharedGroupMuteAudit(params.groupJid, auditEntries).catch(() => undefined);
     return { text: '', mentions: [], informedTargets: [] };
   }
@@ -17101,16 +17206,27 @@ export class BaileysManager {
     // one-by-one (so WhatsApp accepts 30+ adds reliably), then greets them after adding.
     const pendingReAddJids: string[] = [];
     if (needReAdd.length > 0) {
-      const existingPending = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
+      const existingPending: Record<string, PendingMuteReAddRecord> = {
+        ...sanitizePendingMuteReAddsMap(shared.pendingReAdds),
+        ...sanitizePendingMuteReAddsMap(this.groupPendingReAdds[groupJid]),
+      };
       const executeAtMs = Date.now() + MUTE_READD_COUNTDOWN_SECONDS * 1000;
       const queuedAtIso = new Date().toISOString();
       for (const rec of needReAdd) {
+        const mappedPn = rec.lidJid ? this.lidToPn.get(rec.lidJid) ?? null : null;
+        const pnJid = normalizeMuteJid(rec.pnJid || mappedPn);
+        const lidJid = normalizeMuteJid(rec.lidJid);
         const jid =
-          resolveMuteReAddJid(rec) || rec.pnJid || rec.lidJid || `${rec.canonicalKey}@s.whatsapp.net`;
+          pnJid ||
+          resolveMuteReAddJid(rec) ||
+          lidJid ||
+          `${rec.canonicalKey}@s.whatsapp.net`;
         pendingReAddJids.push(jid);
         existingPending[rec.canonicalKey] = {
           canonicalKey: rec.canonicalKey,
           memberJid: jid,
+          ...(pnJid ? { pnJid } : {}),
+          ...(lidJid ? { lidJid } : {}),
           displayName: rec.displayName || jid,
           reason,
           actorJid,
@@ -17124,7 +17240,7 @@ export class BaileysManager {
       }
       await this.persistGroupPendingReAdds(groupJid, existingPending);
       console.log(
-        `[PHANTOM][re-add] Queued ${pendingReAddJids.length} user(s) in MongoDB for ${groupName} (${MUTE_READD_COUNTDOWN_SECONDS}s countdown before spaced add-back)`
+        `[PHANTOM][re-add] Queued ${pendingReAddJids.length} user(s) in MongoDB for ${groupName} (${MUTE_READD_COUNTDOWN_SECONDS}s countdown before spaced add-back): ${pendingReAddJids.join(', ')}`
       );
       this.pushGroupSecurityLog({
         groupJid,
@@ -17230,6 +17346,8 @@ export class BaileysManager {
           pendingMap[k] = {
             canonicalKey: k,
             memberJid,
+            pnJid: rec.pnJid,
+            lidJid: rec.lidJid,
             displayName: rec.displayName || k,
             reason,
             actorJid,
@@ -17306,44 +17424,83 @@ export class BaileysManager {
 
     this.muteReAddBusyGroups.add(groupJid);
     try {
-      // Refresh authoritative pending map from MongoDB before adding
-      const shared = await getSharedGroupState(groupJid);
-      const pendingMap = { ...sanitizePendingMuteReAddsMap(shared.pendingReAdds) };
+      // Merge authoritative MongoDB state + in-memory queue so a transient DB read miss NEVER drops queued users!
+      let remotePending: Record<string, PendingMuteReAddRecord> = {};
+      try {
+        const shared = await getSharedGroupState(groupJid);
+        remotePending = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
+      } catch {
+        remotePending = {};
+      }
+      const localPending = sanitizePendingMuteReAddsMap(this.groupPendingReAdds[groupJid]);
+      const pendingMap: Record<string, PendingMuteReAddRecord> = {
+        ...remotePending,
+        ...localPending,
+      };
       const stillDue = due.filter((d) => Boolean(pendingMap[d.canonicalKey]));
       if (stillDue.length === 0) return;
 
-      // Cross-bot election so two connected PHANTOM admin bots never double-add the same person
+      // Cross-bot election keyed by canonicalKey + queuedAt + attempt so retries and re-unmutes NEVER collide!
+      const claimKey = `readd:${stillDue
+        .map((d) => `${d.canonicalKey}@${d.queuedAt}#${d.attempts || 0}`)
+        .sort()
+        .join(',')}`;
       const won = await claimRandomGroupAction({
         groupJid,
         kind: 'mute',
-        eventKey: `readd:${stillDue.map((d) => d.canonicalKey).sort().join(',')}`,
+        eventKey: claimKey,
         ownerUid: this.ownerUid,
-        ttlMs: 3 * 60_000,
+        ttlMs: 45_000,
       });
-      if (!won) return;
+      if (!won) {
+        console.log(`[PHANTOM][re-add] ${groupName} · Another connected admin bot claimed ${claimKey}`);
+        return;
+      }
 
       // Check fresh live membership so we never call 'add' for someone who already rejoined
       let participants: GroupMetadata['participants'] = [];
       try {
         const meta = await this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true });
         participants = meta.participants || [];
-      } catch {
-        // Proceed with adding directly
+      } catch (err) {
+        console.warn('[PHANTOM][re-add] metadata refresh failed, proceeding with add:', {
+          groupJid,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
 
       const addedBack: PendingMuteReAddRecord[] = [];
       const alreadyBack: PendingMuteReAddRecord[] = [];
       const failedFinal: PendingMuteReAddRecord[] = [];
       const auditEntries: MuteAuditEntry[] = [];
+      let adminLostDuringAdd = false;
 
       // Add spaced one-by-one (MUTE_READD_SPACE_MS) so WhatsApp allows 30+ adds reliably
       for (let i = 0; i < stillDue.length; i += 1) {
         if (this.disposed || !this.isSocketLive()) break;
         const item = stillDue[i];
+        const mappedPn = item.lidJid
+          ? this.lidToPn.get(item.lidJid) ?? null
+          : item.memberJid.endsWith('@lid')
+            ? this.lidToPn.get(item.memberJid) ?? null
+            : null;
+        const pnCandidate = normalizeMuteJid(
+          item.pnJid ||
+            mappedPn ||
+            (item.memberJid.endsWith('@s.whatsapp.net') ? item.memberJid : null) ||
+            (/^\d{5,20}$/.test(item.canonicalKey) ? `${item.canonicalKey}@s.whatsapp.net` : null)
+        );
+        const lidCandidate = normalizeMuteJid(
+          item.lidJid || (item.memberJid.endsWith('@lid') ? item.memberJid : null)
+        );
+        const candidateJids = Array.from(
+          new Set([pnCandidate, item.memberJid, lidCandidate].filter((j): j is string => Boolean(j)))
+        );
+
         const fakeRec: MutedMemberRecord = {
           canonicalKey: item.canonicalKey,
-          pnJid: item.memberJid.endsWith('@s.whatsapp.net') ? item.memberJid : null,
-          lidJid: item.memberJid.endsWith('@lid') ? item.memberJid : null,
+          pnJid: pnCandidate,
+          lidJid: lidCandidate,
           displayName: item.displayName,
           mutedAt: item.queuedAt,
           mutedBy: item.actorJid,
@@ -17361,68 +17518,112 @@ export class BaileysManager {
 
         if (participants.length > 0 && isParticipantInGroupList(fakeRec, participants)) {
           delete pendingMap[item.canonicalKey];
-          alreadyBack.push(item);
+          alreadyBack.push({ ...item, memberJid: pnCandidate || item.memberJid });
           await this.persistGroupPendingReAdds(groupJid, pendingMap);
           continue;
         }
 
         const attemptNum = (item.attempts || 0) + 1;
-        console.log(
-          `[PHANTOM][re-add] ${groupName} · Adding back ${item.displayName} (${item.memberJid}) [attempt ${attemptNum}/${MUTE_READD_MAX_ATTEMPTS}] (${i + 1}/${stillDue.length})`
-        );
-
         let added = false;
         let permanentPrivacyBlock = false;
-        try {
-          const res = await sock.groupParticipantsUpdate(groupJid, [item.memberJid], 'add');
-          const status = Array.isArray(res)
-            ? Number((res[0] as { status?: unknown })?.status ?? 200)
-            : 200;
-          if (status >= 200 && status < 300) {
-            added = true;
-          } else if (status === 403 || status === 409) {
-            permanentPrivacyBlock = status === 403;
-            added = status === 409; // 409 = already a participant
+        let lastStatus: number | null = null;
+        let lastErrorMsg = '';
+        let addedJid = pnCandidate || item.memberJid;
+
+        for (const targetJid of candidateJids) {
+          console.log(
+            `[PHANTOM][re-add] ${groupName} · Adding back ${item.displayName} (${targetJid}) [attempt ${attemptNum}/${MUTE_READD_MAX_ATTEMPTS}] (${i + 1}/${stillDue.length})`
+          );
+          try {
+            const res = await sock.groupParticipantsUpdate(groupJid, [targetJid], 'add');
+            const first = Array.isArray(res) ? (res[0] as { status?: unknown; jid?: string }) : null;
+            const status = first?.status !== undefined ? Number(first.status) : 200;
+            lastStatus = Number.isFinite(status) ? status : 200;
+            console.log(
+              `[PHANTOM][re-add] ${groupName} · Add result for ${targetJid}: status=${lastStatus} raw=${JSON.stringify(res)}`
+            );
+            if (lastStatus >= 200 && lastStatus < 300) {
+              added = true;
+              addedJid = first?.jid || targetJid;
+              break;
+            }
+            if (lastStatus === 409) {
+              // Already a participant
+              added = true;
+              addedJid = first?.jid || targetJid;
+              break;
+            }
+            if (lastStatus === 403) {
+              permanentPrivacyBlock = true;
+              break;
+            }
+            if (lastStatus === 401) {
+              adminLostDuringAdd = true;
+              lastErrorMsg = 'Bot is no longer a WhatsApp group admin (401)';
+              break;
+            }
+          } catch (err) {
+            lastErrorMsg = err instanceof Error ? err.message : String(err);
+            console.warn(
+              `[PHANTOM][re-add] ${groupName} · Exception adding ${targetJid}: ${lastErrorMsg}`
+            );
+            if (/not-authorized|forbidden|admin/i.test(lastErrorMsg)) {
+              adminLostDuringAdd = true;
+            }
           }
-        } catch {
-          added = false;
         }
 
         if (added) {
           delete pendingMap[item.canonicalKey];
-          addedBack.push(item);
+          addedBack.push({ ...item, memberJid: addedJid });
           auditEntries.push({
             id: `ma_add_${item.canonicalKey}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             groupJid,
             canonicalKey: item.canonicalKey,
-            memberJid: item.memberJid,
+            memberJid: addedJid,
             displayName: item.displayName,
             action: 're_added',
             reason: item.reason,
             actorJid: item.actorJid,
             inGroupBefore: false,
             timestamp: new Date().toISOString(),
-            detail: `Added back automatically after countdown (spaced ${MUTE_READD_SPACE_MS}ms)`,
+            detail: `Added back automatically after countdown (status=${lastStatus ?? 200}, spaced ${MUTE_READD_SPACE_MS}ms)`,
           });
           await this.persistGroupPendingReAdds(groupJid, pendingMap);
-        } else if (permanentPrivacyBlock || attemptNum >= MUTE_READD_MAX_ATTEMPTS) {
+        } else if (permanentPrivacyBlock || attemptNum >= MUTE_READD_MAX_ATTEMPTS || adminLostDuringAdd) {
           delete pendingMap[item.canonicalKey];
-          failedFinal.push(item);
+          failedFinal.push({ ...item, memberJid: pnCandidate || item.memberJid });
           await this.persistGroupPendingReAdds(groupJid, pendingMap);
         } else {
-          // Transient error: keep in MongoDB and retry in 5 seconds!
+          // Transient error (e.g. 408 / network): keep in MongoDB and retry in 5 seconds!
           pendingMap[item.canonicalKey] = {
             ...item,
             attempts: attemptNum,
             executeAtMs: Date.now() + 5_000,
             lastLoggedSecond: 5,
           };
+          console.log(
+            `[PHANTOM][re-add] ${groupName} · Will retry ${item.displayName} in 5s (status=${lastStatus ?? 'err'} ${lastErrorMsg})`
+          );
           await this.persistGroupPendingReAdds(groupJid, pendingMap);
         }
 
         // Space out adds so WhatsApp never rejects bulk re-adds (e.g. 30+ members)
         if (i < stillDue.length - 1) {
           await new Promise((r) => setTimeout(r, MUTE_READD_SPACE_MS));
+        }
+      }
+
+      if (adminLostDuringAdd) {
+        const ownerDm = normalizeOwnerDmJid(sock.user?.id);
+        const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+        const dmTarget = ownerDm || ownerLid;
+        if (dmTarget) {
+          await sock
+            .sendMessage(dmTarget, {
+              text: `⚠️ Could not automatically add unmuted member(s) back to *${groupName}* because your account is missing WhatsApp group admin permission.`,
+            })
+            .catch(() => undefined);
         }
       }
 
@@ -17512,7 +17713,12 @@ export class BaileysManager {
       for (const gm of greetingMessages) {
         await sock
           .sendMessage(groupJid, { text: gm.text, mentions: gm.mentions })
-          .catch(() => undefined);
+          .catch((err) => {
+            console.warn('[PHANTOM][re-add] failed sending welcome-back greeting:', {
+              groupJid,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
       }
 
       const greetTargets = [...alreadyBack, ...addedBack];
@@ -17530,7 +17736,7 @@ export class BaileysManager {
         );
       }
 
-      if (addedBack.length > 0 || failedInviteSent.length > 0 || failedNoLink.length > 0) {
+      if (addedBack.length > 0 || alreadyBack.length > 0 || failedInviteSent.length > 0 || failedNoLink.length > 0) {
         this.pushGroupSecurityLog({
           groupJid,
           groupName,
@@ -17555,48 +17761,62 @@ export class BaileysManager {
 
       // 1) Tick expired mutes — unmute immediately, greet in-group users, queue out-of-group users in MongoDB
       for (const [groupJid, map] of Object.entries(this.groupMutedMembers)) {
-        if (!map || typeof map !== 'object') continue;
-        const expiredKeys: string[] = [];
-        let hasLate = false;
-        for (const [key, rec] of Object.entries(map)) {
-          if (!isMuteExpired(rec, nowMs)) continue;
-          expiredKeys.push(key);
-          const expMs = Date.parse(rec.expiresAt || '');
-          if (Number.isFinite(expMs) && nowMs - expMs > MUTE_LATE_APOLOGY_MS) {
-            hasLate = true;
+        try {
+          if (!map || typeof map !== 'object') continue;
+          const expiredKeys: string[] = [];
+          let hasLate = false;
+          for (const [key, rec] of Object.entries(map)) {
+            if (!isMuteExpired(rec, nowMs)) continue;
+            expiredKeys.push(key);
+            const expMs = Date.parse(rec.expiresAt || '');
+            if (Number.isFinite(expMs) && nowMs - expMs > MUTE_LATE_APOLOGY_MS) {
+              hasLate = true;
+            }
           }
-        }
-        if (expiredKeys.length === 0) continue;
+          if (expiredKeys.length === 0) continue;
 
-        const won = await claimRandomGroupAction({
-          groupJid,
-          kind: 'mute',
-          eventKey: `expire:${expiredKeys.sort().join(',')}`,
-          ownerUid: this.ownerUid,
-          ttlMs: 5 * 60_000,
-        });
-        if (!won) continue;
+          const won = await claimRandomGroupAction({
+            groupJid,
+            kind: 'mute',
+            eventKey: `expire:${expiredKeys.sort().join(',')}`,
+            ownerUid: this.ownerUid,
+            ttlMs: 5 * 60_000,
+          });
+          if (!won) continue;
 
-        const reply = await this.executeUnmuteByKeys({
-          sock,
-          groupJid,
-          groupName: this.groupNames.get(groupJid) || groupJid,
-          canonicalKeys: expiredKeys,
-          actorJid: 'system',
-          reason: 'time_expired',
-          wasLateSleep: hasLate,
-        });
-        if (reply.text) {
-          await sock
-            .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
-            .catch(() => undefined);
-          await this.recordMuteAuditInformed(groupJid, reply.informedTargets, 'system', 'time_expired');
+          const reply = await this.executeUnmuteByKeys({
+            sock,
+            groupJid,
+            groupName: this.groupNames.get(groupJid) || groupJid,
+            canonicalKeys: expiredKeys,
+            actorJid: 'system',
+            reason: 'time_expired',
+            wasLateSleep: hasLate,
+          });
+          if (reply.text) {
+            await sock
+              .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
+              .catch(() => undefined);
+            await this.recordMuteAuditInformed(groupJid, reply.informedTargets, 'system', 'time_expired');
+          }
+        } catch (err) {
+          console.error('[PHANTOM][mute] expiry tick failed for group:', {
+            groupJid,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       }
 
       // 2) Tick MongoDB pending re-add queue EVERY SECOND (countdown logs + spaced 1-by-1 add + greet after)
       for (const groupJid of Object.keys(this.groupPendingReAdds)) {
-        await this.processPendingMuteReAddsForGroup(sock, groupJid, nowMs);
+        try {
+          await this.processPendingMuteReAddsForGroup(sock, groupJid, nowMs);
+        } catch (err) {
+          console.error('[PHANTOM][re-add] tick failed for group:', {
+            groupJid,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     } finally {
       this.muteExpiryBusy = false;
