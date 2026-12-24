@@ -27,6 +27,10 @@ export interface GroupSecuritySettings {
   antiSpamEnabled: boolean;
   antiBotEnabled: boolean;
   antiStatusEnabled: boolean;
+  /** Toggle enforcing group member mutes (keeps saved muted list intact when paused) */
+  muteEnabled?: boolean;
+  /** Separate mute warning limit (2..20) before 10s removal countdown */
+  muteWarnLimit?: number;
   /** Kept in sync with unified policy maxWarnings for backwards compatibility */
   warnLimit: number;
   allowedDomains: string[];
@@ -81,7 +85,9 @@ export interface GroupSecurityLogEntry {
     | 'pin'
     | 'del'
     | 'admin'
-    | 'link';
+    | 'link'
+    | 'mute'
+    | 'unmute';
   detail: string;
 }
 
@@ -105,6 +111,8 @@ export const DEFAULT_GROUP_SECURITY_SETTINGS: GroupSecuritySettings = {
   antiSpamEnabled: false,
   antiBotEnabled: false,
   antiStatusEnabled: false,
+  muteEnabled: true,
+  muteWarnLimit: 3,
   warnLimit: 3,
   allowedDomains: [],
 };
@@ -167,11 +175,18 @@ export function sanitizeGroupSecuritySettings(
         )
       ).slice(0, 30)
     : [];
+  const muteWarnRaw = Number(raw?.muteWarnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.muteWarnLimit ?? 3);
+  const muteWarnLimit =
+    Number.isFinite(muteWarnRaw) && muteWarnRaw >= 2 && muteWarnRaw <= 20
+      ? Math.floor(muteWarnRaw)
+      : 3;
   return {
     antiLinkEnabled: Boolean(raw?.antiLinkEnabled),
     antiSpamEnabled: Boolean(raw?.antiSpamEnabled),
     antiBotEnabled: Boolean(raw?.antiBotEnabled),
     antiStatusEnabled: Boolean(raw?.antiStatusEnabled),
+    muteEnabled: raw?.muteEnabled === undefined ? true : Boolean(raw.muteEnabled),
+    muteWarnLimit,
     warnLimit,
     allowedDomains,
   };
@@ -1140,10 +1155,15 @@ export type ParsedUtilityCommand =
         | 'antiedit'
         | 'autowelcome'
         | 'autogoodbye'
-        | 'autoon';
+        | 'autoon'
+        | 'mute';
       enabled: boolean;
     }
   | { kind: 'warnlimit'; limit: number }
+  | { kind: 'mutelimit'; limit: number }
+  | { kind: 'mute'; rawArgs: string }
+  | { kind: 'unmute'; rawArgs: string }
+  | { kind: 'muted' }
   | { kind: 'anti_status' }
   | { kind: 'warn'; reason: string }
   | { kind: 'warns' }
@@ -1397,6 +1417,25 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
         return { kind: 'toggle_setting', setting: 'greetings', enabled: arg === 'on' };
       }
       return null;
+    }
+    case '.mute': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_security', feature: 'mute', enabled: arg === 'on' };
+      }
+      return { kind: 'mute', rawArgs: rest };
+    }
+    case '.unmute':
+      return { kind: 'unmute', rawArgs: rest };
+    case '.muted':
+    case '.mutelist':
+      return { kind: 'muted' };
+    case '.mutelimit': {
+      const n = Number.parseInt(parts[1] || '', 10);
+      if (Number.isFinite(n) && n >= 2 && n <= 20) {
+        return { kind: 'mutelimit', limit: n };
+      }
+      return { kind: 'anti_status' };
     }
     case '.stop':
       return { kind: 'stop_spam' };

@@ -4436,6 +4436,8 @@ async function bootstrap() {
       antiSpamEnabled?: boolean;
       antiBotEnabled?: boolean;
       antiStatusEnabled?: boolean;
+      muteEnabled?: boolean;
+      muteWarnLimit?: number;
       warnLimit?: number;
       allowedDomains?: string[];
     } = {};
@@ -4450,6 +4452,12 @@ async function bootstrap() {
     }
     if (typeof req.body?.antiStatusEnabled === 'boolean') {
       patch.antiStatusEnabled = req.body.antiStatusEnabled;
+    }
+    if (typeof req.body?.muteEnabled === 'boolean') {
+      patch.muteEnabled = req.body.muteEnabled;
+    }
+    if (req.body?.muteWarnLimit !== undefined) {
+      patch.muteWarnLimit = Number(req.body.muteWarnLimit);
     }
     if (req.body?.warnLimit !== undefined) {
       patch.warnLimit = Number(req.body.warnLimit);
@@ -4484,6 +4492,39 @@ async function bootstrap() {
       res.json(state);
     } catch (err) {
       sendKnownError(res, err, 'Failed to clear group warnings.');
+    }
+  });
+
+  app.post('/api/whatsapp/group-security/unmute/:jid', async (req, res) => {
+    const jid = decodeURIComponent(req.params.jid);
+    if (!jid.endsWith('@g.us')) {
+      res.status(400).json({ error: 'Valid group JID ending in @g.us is required.' });
+      return;
+    }
+    const canonicalKeys = Array.isArray(req.body?.canonicalKeys)
+      ? req.body.canonicalKeys.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+      : undefined;
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.unmuteGroupMembers(jid, canonicalKeys);
+      res.json(state);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to unmute group member(s).');
+    }
+  });
+
+  app.put('/api/whatsapp/status-privacy', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const state = await baileys.updateStatusPrivacyConfig({
+        mode: body.mode,
+        list: Array.isArray(body.list) ? body.list : undefined,
+        source: 'manual',
+      });
+      res.json(state);
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to update status privacy settings.');
     }
   });
 

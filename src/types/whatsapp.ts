@@ -40,7 +40,11 @@ import type {
   GroupSecurityConfig,
   GroupSecurityLogEntry,
 } from '../utils/groupSecurity.ts';
-import type { ScheduledStatusItem } from '../utils/statusScheduler.ts';
+import type {
+  ScheduledStatusItem,
+  StatusPrivacySettings,
+} from '../utils/statusScheduler.ts';
+import type { MutedMemberRecord } from '../utils/groupMute.ts';
 import type {
   LicenseConfig,
   SpamSettings,
@@ -203,6 +207,8 @@ export interface WhatsAppStateSnapshot {
   greetingLogs: GreetingLogEntry[];
   groupSecurityConfig: GroupSecurityConfig;
   groupSecurityLogs: GroupSecurityLogEntry[];
+  groupMutedMembers?: Record<string, MutedMemberRecord[]>;
+  statusPrivacyConfig?: StatusPrivacySettings;
   scheduledStatuses: ScheduledStatusItem[];
   spamSettings: SpamSettings;
   spamStatus: SpamStatusSnapshot;

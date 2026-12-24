@@ -65,6 +65,140 @@ export function resolveStatusBackgroundColor(raw?: number | string | null): stri
 
 export type StatusOwnerAddressing = 'both' | 'lid' | 'pn';
 
+export type StatusPrivacyMode = 'contacts' | 'blacklist' | 'whitelist';
+
+export interface StatusPrivacySettings {
+  mode: StatusPrivacyMode;
+  /** Disallowed JIDs when mode === 'blacklist'; allowed JIDs when mode === 'whitelist'. */
+  list: string[];
+  updatedAt: string | null;
+  source: 'default' | 'whatsapp_sync' | 'manual';
+}
+
+export const DEFAULT_STATUS_PRIVACY_SETTINGS: StatusPrivacySettings = {
+  mode: 'contacts',
+  list: [],
+  updatedAt: null,
+  source: 'default',
+};
+
+function normalizeStatusJidEntry(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const at = trimmed.indexOf('@');
+  if (at <= 0) {
+    const digits = trimmed.replace(/\D/g, '');
+    return digits.length >= 5 && digits.length <= 20 ? `${digits}@s.whatsapp.net` : null;
+  }
+  const userPart = trimmed.slice(0, at);
+  const serverPart = trimmed.slice(at + 1);
+  const cleanUser = userPart.split(':')[0];
+  if (!cleanUser || !/^\d{5,20}$/.test(cleanUser)) return null;
+  if (serverPart !== 's.whatsapp.net' && serverPart !== 'lid') return null;
+  return `${cleanUser}@${serverPart}`;
+}
+
+export function sanitizeStatusPrivacySettings(
+  raw: Partial<StatusPrivacySettings> | null | undefined
+): StatusPrivacySettings {
+  const modeRaw = String(raw?.mode || 'contacts').toLowerCase();
+  const mode: StatusPrivacyMode =
+    modeRaw === 'blacklist' || modeRaw === 'contacts_except' || modeRaw === 'contact_blacklist'
+      ? 'blacklist'
+      : modeRaw === 'whitelist' || modeRaw === 'only_share_with' || modeRaw === 'contact_whitelist'
+        ? 'whitelist'
+        : 'contacts';
+  const list = Array.isArray(raw?.list)
+    ? Array.from(
+        new Set(
+          raw.list
+            .map((v) => (typeof v === 'string' ? normalizeStatusJidEntry(v) : null))
+            .filter((v): v is string => Boolean(v))
+        )
+      ).slice(0, 5000)
+    : [];
+  const sourceRaw = String(raw?.source || 'default');
+  const source: StatusPrivacySettings['source'] =
+    sourceRaw === 'whatsapp_sync' || sourceRaw === 'manual' ? sourceRaw : 'default';
+  return {
+    mode,
+    list,
+    updatedAt:
+      typeof raw?.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : null,
+    source,
+  };
+}
+
+/**
+ * Parses Baileys `settings.update` `{ setting: 'statusPrivacy', value }` payloads.
+ * Supports both numeric protobuf enums (0=CONTACTS, 1=BLACKLIST, 2=WHITELIST)
+ * and string values.
+ */
+export function parseBaileysStatusPrivacyAction(raw: unknown): StatusPrivacySettings | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const modeVal = obj.mode ?? obj.privacyMode ?? obj.type;
+  let mode: StatusPrivacyMode | null = null;
+  if (typeof modeVal === 'number') {
+    if (modeVal === 0) mode = 'contacts';
+    else if (modeVal === 1) mode = 'blacklist';
+    else if (modeVal === 2) mode = 'whitelist';
+  } else if (typeof modeVal === 'string') {
+    const lower = modeVal.trim().toLowerCase();
+    if (lower.includes('blacklist') || lower.includes('except')) mode = 'blacklist';
+    else if (lower.includes('whitelist') || lower.includes('only') || lower.includes('allow')) {
+      mode = 'whitelist';
+    } else if (lower.includes('contact')) {
+      mode = 'contacts';
+    }
+  }
+  const rawList =
+    (Array.isArray(obj.userJid) && obj.userJid) ||
+    (Array.isArray(obj.userJids) && obj.userJids) ||
+    (Array.isArray(obj.defaultDisallowedList) && obj.defaultDisallowedList) ||
+    (Array.isArray(obj.list) && obj.list) ||
+    (Array.isArray(obj.jids) && obj.jids) ||
+    [];
+  if (!mode && rawList.length === 0) return null;
+  return sanitizeStatusPrivacySettings({
+    mode: mode ?? 'contacts',
+    list: rawList.filter((v): v is string => typeof v === 'string'),
+    updatedAt: new Date().toISOString(),
+    source: 'whatsapp_sync',
+  });
+}
+
+export function formatStatusPrivacySummary(privacy?: StatusPrivacySettings | null): string {
+  const clean = privacy ? sanitizeStatusPrivacySettings(privacy) : DEFAULT_STATUS_PRIVACY_SETTINGS;
+  if (clean.mode === 'blacklist') {
+    return `My contacts except ${clean.list.length}`;
+  }
+  if (clean.mode === 'whitelist') {
+    return `Only share with ${clean.list.length}`;
+  }
+  return 'My contacts';
+}
+
+export function chunkStatusAudience(
+  audience: string[],
+  ownerJid: string | null | undefined,
+  chunkSize = 180
+): string[][] {
+  const safeChunkSize = Math.max(10, Math.floor(chunkSize));
+  const ownerNorm = normalizeStatusJidEntry(ownerJid);
+  const others = audience.filter((j) => j !== ownerNorm);
+  if (others.length === 0) {
+    return ownerNorm ? [[ownerNorm]] : [];
+  }
+  const chunks: string[][] = [];
+  for (let i = 0; i < others.length; i += safeChunkSize) {
+    const slice = others.slice(i, i + safeChunkSize);
+    chunks.push(ownerNorm ? [ownerNorm, ...slice] : slice);
+  }
+  return chunks;
+}
+
 /**
  * Builds a deduplicated, safe `statusJidList` for `status@broadcast`.
  *
@@ -81,9 +215,10 @@ export function buildStatusJidList(params: {
   contactLids?: Iterable<string>;
   lidToPnValues?: Iterable<string>;
   lidToPnEntries?: Iterable<[string, string]>;
+  statusPrivacy?: StatusPrivacySettings | null;
   maxRecipients?: number;
 }): string[] {
-  const maxRecipients = Math.max(1, Math.min(500, params.maxRecipients ?? 500));
+  const maxRecipients = Math.max(1, Math.min(5000, params.maxRecipients ?? 5000));
   const mode: StatusOwnerAddressing = params.ownerAddressing ?? 'both';
   const out: string[] = [];
   const seen = new Set<string>();
@@ -123,13 +258,52 @@ export function buildStatusJidList(params: {
     }
   }
 
+  // Build privacy filter sets (resolved through LID<->PN aliases + digits)
+  const privacy = params.statusPrivacy
+    ? sanitizeStatusPrivacySettings(params.statusPrivacy)
+    : DEFAULT_STATUS_PRIVACY_SETTINGS;
+  const privacySet = new Set<string>();
+  const privacyDigits = new Set<string>();
+  for (const rawEntry of privacy.list) {
+    const norm = normalizeStatusJidEntry(rawEntry);
+    if (!norm) continue;
+    privacySet.add(norm);
+    privacyDigits.add(norm.split('@')[0]);
+    const alias = norm.endsWith('@lid') ? lidToPnMap.get(norm) : pnToLidMap.get(norm);
+    if (alias) {
+      privacySet.add(alias);
+      privacyDigits.add(alias.split('@')[0]);
+    }
+  }
+
+  const isAllowedByPrivacy = (normalized: string, isOwner: boolean): boolean => {
+    if (isOwner) return true;
+    const digits = normalized.split('@')[0];
+    const alias = normalized.endsWith('@lid')
+      ? lidToPnMap.get(normalized)
+      : pnToLidMap.get(normalized);
+    const inList =
+      privacySet.has(normalized) ||
+      privacyDigits.has(digits) ||
+      Boolean(alias && (privacySet.has(alias) || privacyDigits.has(alias.split('@')[0])));
+    if (privacy.mode === 'blacklist') {
+      return !inList;
+    }
+    if (privacy.mode === 'whitelist') {
+      return inList;
+    }
+    return true;
+  };
+
   const pushUnique = (
     raw: string | null | undefined,
     allowLid: boolean,
-    allowPn = true
+    allowPn = true,
+    isOwner = false
   ) => {
     const normalized = normalizeCandidate(raw, allowLid, allowPn);
     if (!normalized) return;
+    if (!isAllowedByPrivacy(normalized, isOwner)) return;
     if (seen.has(normalized) || seenUsers.has(normalized)) return;
     const alias = normalized.endsWith('@lid')
       ? lidToPnMap.get(normalized)
@@ -146,21 +320,37 @@ export function buildStatusJidList(params: {
   const ownerLidNorm = normalizeCandidate(params.ownerLid, true, false);
   if (mode === 'lid') {
     if (ownerLidNorm) {
-      pushUnique(ownerLidNorm, true, false);
+      pushUnique(ownerLidNorm, true, false, true);
       if (ownerPnNorm) seenUsers.add(ownerPnNorm);
     } else if (ownerPnNorm) {
-      pushUnique(ownerPnNorm, false, true);
+      pushUnique(ownerPnNorm, false, true, true);
     }
   } else if (mode === 'pn') {
     if (ownerPnNorm) {
-      pushUnique(ownerPnNorm, false, true);
+      pushUnique(ownerPnNorm, false, true, true);
       if (ownerLidNorm) seenUsers.add(ownerLidNorm);
     } else if (ownerLidNorm) {
-      pushUnique(ownerLidNorm, true, false);
+      pushUnique(ownerLidNorm, true, false, true);
     }
   } else {
-    pushUnique(ownerPnNorm, false, true);
-    pushUnique(ownerLidNorm, true, false);
+    pushUnique(ownerPnNorm, false, true, true);
+    pushUnique(ownerLidNorm, true, false, true);
+  }
+
+  // For whitelist mode, seed explicitly allowed contacts immediately even if not in contactDirectory
+  if (privacy.mode === 'whitelist') {
+    for (const allowed of privacy.list) {
+      if (out.length >= maxRecipients) break;
+      if (mode === 'lid') {
+        const pn = normalizeCandidate(allowed, false, true);
+        const mappedLid = pn ? pnToLidMap.get(pn) : undefined;
+        pushUnique(mappedLid || allowed, true, !mappedLid);
+      } else {
+        const lid = normalizeCandidate(allowed, true, false);
+        const mappedPn = lid ? lidToPnMap.get(lid) : undefined;
+        pushUnique(mappedPn || allowed, mode !== 'pn', true);
+      }
+    }
   }
 
   if (mode === 'lid' && params.contactLids) {

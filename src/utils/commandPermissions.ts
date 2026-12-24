@@ -125,6 +125,10 @@ export function isAdminOnlyCommand(cmd: ParsedUtilityCommand): boolean {
     case 'warns':
     case 'clearwarns':
     case 'resetwarns':
+    case 'mute':
+    case 'unmute':
+    case 'muted':
+    case 'mutelimit':
     case 'spam':
     case 'stop_spam':
       return true;

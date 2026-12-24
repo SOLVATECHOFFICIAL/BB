@@ -2902,6 +2902,37 @@ export default function App() {
     []
   );
 
+  const handleUnmuteGroupMembers = useCallback(
+    async (jid: string, canonicalKeys?: string[]): Promise<boolean> => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch(
+          `/api/whatsapp/group-security/unmute/${encodeURIComponent(jid)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              canonicalKeys && canonicalKeys.length > 0 ? { canonicalKeys } : {}
+            ),
+          }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to unmute member(s).');
+          return false;
+        }
+        setServerOnline(true);
+        setWhatsappState(data as WhatsAppStateSnapshot);
+        return true;
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while unmuting member(s).');
+        return false;
+      }
+    },
+    []
+  );
+
   const handleUpdateSpamDelay = useCallback(async (delayMs: number) => {
     setWhatsappActionError(null);
     try {
@@ -3652,6 +3683,7 @@ export default function App() {
               antiEditConfig={whatsappState.antiEditConfig}
               groupGreetingsConfig={whatsappState.groupGreetingsConfig}
               groupSecurityConfig={whatsappState.groupSecurityConfig}
+              groupMutedMembers={whatsappState.groupMutedMembers}
               autoReplyEnabled={whatsappState.autoReplyConfig.enabled}
               autoReplyRuleCount={whatsappState.autoReplyConfig.rules.filter((r) => r.enabled).length}
               actionError={whatsappActionError}
@@ -3668,6 +3700,7 @@ export default function App() {
               onUpdateGroupSecurity={handleUpdateGroupSecurity}
               onUpdateModerationPolicy={handleUpdateModerationPolicy}
               onClearGroupWarnings={handleClearGroupWarnings}
+              onUnmuteGroupMembers={handleUnmuteGroupMembers}
               onGoToPair={() => handleNavigateTab('pair')}
               selectedJid={groupsSelectedJid}
               onSelectJid={handleSelectGroupJid}

@@ -4,6 +4,9 @@ import {
   DEFAULT_STATUS_BACKGROUND_COLOR,
   MAX_STATUS_MEDIA_SECONDS,
   buildStatusJidList,
+  chunkStatusAudience,
+  formatStatusPrivacySummary,
+  parseBaileysStatusPrivacyAction,
   parseInstantStatusCommand,
   parseScheduleCommand,
   resolveStatusBackgroundColor,
@@ -123,4 +126,68 @@ test('parseInstantStatusCommand, parseScheduleCommand remainder, and 90s cap wor
   assert.equal(parseInstantStatusCommand('.status'), null);
   assert.equal(parseInstantStatusCommand('post'), null);
   assert.equal(parseInstantStatusCommand('.posts'), null);
+});
+
+test('parseBaileysStatusPrivacyAction and formatStatusPrivacySummary handle modes cleanly', () => {
+  const blacklist = parseBaileysStatusPrivacyAction({
+    mode: 1,
+    userJid: ['2348011111111@s.whatsapp.net', '2348022222222@s.whatsapp.net'],
+  });
+  assert.ok(blacklist);
+  assert.equal(blacklist?.mode, 'blacklist');
+  assert.equal(blacklist?.list.length, 2);
+  assert.equal(formatStatusPrivacySummary(blacklist), 'My contacts except 2');
+
+  const whitelist = parseBaileysStatusPrivacyAction({
+    mode: 'whitelist',
+    userJids: ['2348033333333@s.whatsapp.net'],
+  });
+  assert.ok(whitelist);
+  assert.equal(whitelist?.mode, 'whitelist');
+  assert.equal(formatStatusPrivacySummary(whitelist), 'Only share with 1');
+});
+
+test('buildStatusJidList enforces blacklist/whitelist with PN↔LID aliases and keeps >250 contacts', () => {
+  const manyContacts = Array.from(
+    { length: 320 },
+    (_, i) => `23480${String(10000000 + i)}@s.whatsapp.net`
+  );
+  const excludedPn = manyContacts[5];
+  const excludedLid = '999000111222@lid';
+
+  const blacklistAudience = buildStatusJidList({
+    ownerJid: '2348099998888@s.whatsapp.net',
+    contactJids: manyContacts,
+    lidToPnEntries: [[excludedLid, excludedPn]],
+    statusPrivacy: {
+      mode: 'blacklist',
+      list: [excludedLid],
+      updatedAt: null,
+      source: 'whatsapp_sync',
+    },
+  });
+  assert.equal(blacklistAudience.includes(excludedPn), false);
+  assert.equal(blacklistAudience.length, 320); // owner + 319 contacts (no 250 cap!)
+
+  const whitelistAudience = buildStatusJidList({
+    ownerJid: '2348099998888@s.whatsapp.net',
+    contactJids: manyContacts,
+    statusPrivacy: {
+      mode: 'whitelist',
+      list: [manyContacts[2], '2348077771111@s.whatsapp.net'],
+      updatedAt: null,
+      source: 'whatsapp_sync',
+    },
+  });
+  assert.deepEqual(whitelistAudience, [
+    '2348099998888@s.whatsapp.net',
+    manyContacts[2],
+    '2348077771111@s.whatsapp.net',
+  ]);
+
+  const chunks = chunkStatusAudience(blacklistAudience, '2348099998888@s.whatsapp.net', 150);
+  assert.equal(chunks.length, 3);
+  for (const ch of chunks) {
+    assert.equal(ch[0], '2348099998888@s.whatsapp.net');
+  }
 });

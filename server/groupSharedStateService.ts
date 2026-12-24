@@ -36,7 +36,15 @@ import {
   sanitizeOfflineBackupConfig,
   type OfflineBackupConfig,
 } from '../src/utils/offlineBackup.ts';
-import type { ScheduledStatusItem } from '../src/utils/statusScheduler.ts';
+import {
+  sanitizeStatusPrivacySettings,
+  type ScheduledStatusItem,
+  type StatusPrivacySettings,
+} from '../src/utils/statusScheduler.ts';
+import {
+  sanitizeMutedMembersMap,
+  type MutedMemberRecord,
+} from '../src/utils/groupMute.ts';
 import {
   capWarningHistoryForMongo,
   isFirestoreQuotaLikeError,
@@ -64,6 +72,7 @@ export interface SharedGroupState {
   };
   warnings: Record<string, number>;
   warningHistory: WarningHistoryEntry[];
+  mutedMembers: Record<string, MutedMemberRecord>;
   updatedAt: string;
 }
 
@@ -75,6 +84,7 @@ export interface PersistedUserBotConfig {
   channelAutoReactConfig?: ChannelAutoReactConfig;
   statusAutomationConfig?: StatusAutomationConfig;
   statusHiddenExemptions?: string[];
+  statusPrivacy?: StatusPrivacySettings;
   autoReplyConfig?: AutoReplyConfig;
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
@@ -89,6 +99,7 @@ export type SharedEventKind =
   | 'welcome'
   | 'goodbye'
   | 'moderate'
+  | 'mute'
   | 'autoreact'
   | 'antidelete'
   | 'antiedit'
@@ -118,6 +129,7 @@ function createEmptySharedGroupState(groupJid: string): SharedGroupState {
     autoReact: { enabled: false, mode: 'all' },
     warnings: {},
     warningHistory: [],
+    mutedMembers: {},
     updatedAt: new Date().toISOString(),
   };
 }
@@ -159,6 +171,7 @@ function mapSharedGroupDoc(groupJid: string, data: Record<string, unknown>): Sha
     },
     warnings: sanitizeWarningsMap(data.warnings),
     warningHistory: normalizeWarningHistory(data.warningHistory, groupJid),
+    mutedMembers: sanitizeMutedMembersMap(data.mutedMembers),
     updatedAt:
       typeof data.updatedAt === 'string'
         ? data.updatedAt
@@ -371,6 +384,7 @@ function sharedGroupStateToRecord(state: SharedGroupState): Record<string, unkno
     autoReact: state.autoReact,
     warnings: sanitizeWarningsMap(state.warnings),
     warningHistory: capWarningHistoryForMongo(state.warningHistory),
+    mutedMembers: sanitizeMutedMembersMap(state.mutedMembers),
     updatedAt: state.updatedAt,
   };
 }
@@ -579,6 +593,7 @@ export async function saveSharedGroupPatchDetailed(
     antiDeleteEnabled: boolean;
     antiEditEnabled: boolean;
     autoReact: { enabled: boolean; mode: AutoReactMode };
+    mutedMembers: Record<string, MutedMemberRecord>;
   }>
 ): Promise<SharedGroupPatchResult> {
   if (!groupJid || !groupJid.endsWith('@g.us')) {
@@ -608,6 +623,10 @@ export async function saveSharedGroupPatchDetailed(
           mode: (patch.autoReact.mode === 'reply_or_mention' ? 'reply_or_mention' : 'all') as AutoReactMode,
         }
       : current.autoReact;
+  const nextMutedMembers =
+    patch.mutedMembers !== undefined
+      ? sanitizeMutedMembersMap(patch.mutedMembers)
+      : current.mutedMembers;
 
   // Skip no-op writes to minimize Firestore write costs and unnecessary cross-admin broadcasts
   const changed =
@@ -615,7 +634,8 @@ export async function saveSharedGroupPatchDetailed(
     (patch.greetings !== undefined && !stableJsonEqual(nextGreetings, current.greetings)) ||
     (patch.antiDeleteEnabled !== undefined && nextAntiDelete !== current.antiDeleteEnabled) ||
     (patch.antiEditEnabled !== undefined && nextAntiEdit !== current.antiEditEnabled) ||
-    (patch.autoReact !== undefined && !stableJsonEqual(nextAutoReact, current.autoReact));
+    (patch.autoReact !== undefined && !stableJsonEqual(nextAutoReact, current.autoReact)) ||
+    (patch.mutedMembers !== undefined && !stableJsonEqual(nextMutedMembers, current.mutedMembers));
 
   if (!changed) {
     costMetrics.skippedNoOpWrites += 1;
@@ -629,6 +649,7 @@ export async function saveSharedGroupPatchDetailed(
     antiDeleteEnabled: nextAntiDelete,
     antiEditEnabled: nextAntiEdit,
     autoReact: nextAutoReact,
+    mutedMembers: nextMutedMembers,
     updatedAt: new Date().toISOString(),
   };
 
@@ -667,6 +688,7 @@ export async function saveSharedGroupPatchDetailed(
     if (patch.antiDeleteEnabled !== undefined) payload.antiDeleteEnabled = next.antiDeleteEnabled;
     if (patch.antiEditEnabled !== undefined) payload.antiEditEnabled = next.antiEditEnabled;
     if (patch.autoReact !== undefined) payload.autoReact = next.autoReact;
+    if (patch.mutedMembers !== undefined) payload.mutedMembers = next.mutedMembers;
 
     await db.collection('groupSharedConfigs').doc(docId).set(payload, { merge: true });
     costMetrics.firestoreWrites += 1;
@@ -690,6 +712,7 @@ export async function saveSharedGroupPatch(
     antiDeleteEnabled: boolean;
     antiEditEnabled: boolean;
     autoReact: { enabled: boolean; mode: AutoReactMode };
+    mutedMembers: Record<string, MutedMemberRecord>;
   }>
 ): Promise<SharedGroupState> {
   const result = await saveSharedGroupPatchDetailed(groupJid, patch);
@@ -1685,6 +1708,13 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
       : {}),
     ...(data.notificationPreferences && typeof data.notificationPreferences === 'object'
       ? { notificationPreferences: data.notificationPreferences as Record<string, unknown> }
+      : {}),
+    ...(data.statusPrivacy && typeof data.statusPrivacy === 'object'
+      ? {
+          statusPrivacy: sanitizeStatusPrivacySettings(
+            data.statusPrivacy as Partial<StatusPrivacySettings>
+          ),
+        }
       : {}),
     ...(typeof data.vivAutoSendToDm === 'boolean'
       ? { vivAutoSendToDm: data.vivAutoSendToDm }

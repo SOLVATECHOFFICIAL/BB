@@ -22,6 +22,7 @@ import {
   User,
   UserPlus,
   Users,
+  VolumeX,
 } from 'lucide-react';
 import {
   type AutoReactConfig,
@@ -46,6 +47,14 @@ import {
   formatGroupAge,
   normalizeWarningHistory,
 } from '../utils/groupSecurity';
+import {
+  DEFAULT_MUTE_WARN_LIMIT,
+  MAX_MUTE_WARN_LIMIT,
+  MIN_MUTE_WARN_LIMIT,
+  type MutedMemberRecord,
+  formatMuteRemainingMs,
+  getMuteRemainingMs,
+} from '../utils/groupMute';
 import { formatReadablePhone, formatShortTime, getUserInitials } from '../types/whatsapp';
 import { ToggleSwitch } from './ToggleSwitch';
 import { PageRefChip } from './PageRefChip';
@@ -75,6 +84,7 @@ interface GroupsTabViewProps {
   antiEditConfig: AntiEditConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
   groupSecurityConfig: GroupSecurityConfig;
+  groupMutedMembers?: Record<string, MutedMemberRecord[]>;
   autoReplyEnabled?: boolean;
   autoReplyRuleCount?: number;
   actionError: string | null;
@@ -101,6 +111,7 @@ interface GroupsTabViewProps {
   onUpdateGroupSecurity: (jid: string, patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearGroupWarnings: (jid: string, member?: string) => Promise<void>;
+  onUnmuteGroupMembers?: (jid: string, canonicalKeys?: string[]) => Promise<boolean>;
   onGoToPair: () => void;
   selectedJid?: string | null;
   onSelectJid?: (jid: string | null) => void;
@@ -182,6 +193,7 @@ export function GroupsTabView({
   antiEditConfig,
   groupGreetingsConfig,
   groupSecurityConfig,
+  groupMutedMembers,
   autoReplyEnabled = false,
   autoReplyRuleCount = 0,
   actionError,
@@ -194,6 +206,7 @@ export function GroupsTabView({
   onUpdateGroupSecurity,
   onUpdateModerationPolicy,
   onClearGroupWarnings,
+  onUnmuteGroupMembers,
   onGoToPair,
   selectedJid: controlledSelectedJid,
   onSelectJid,
@@ -400,6 +413,7 @@ export function GroupsTabView({
         antiEditOn={Boolean(antiEditConfig.groups[group.jid])}
         groupGreetingsConfig={groupGreetingsConfig}
         groupSecurityConfig={groupSecurityConfig}
+        mutedMembers={groupMutedMembers?.[group.jid] ?? []}
         actionError={actionError}
         onBack={() => setSelectedJid(null)}
         onRefreshDetails={async () => {
@@ -418,6 +432,9 @@ export function GroupsTabView({
         onUpdateSecurity={(patch) => onUpdateGroupSecurity(group.jid, patch)}
         onUpdateModerationPolicy={onUpdateModerationPolicy}
         onClearWarnings={(member) => onClearGroupWarnings(group.jid, member)}
+        onUnmuteMembers={(canonicalKeys) =>
+          onUnmuteGroupMembers ? onUnmuteGroupMembers(group.jid, canonicalKeys) : Promise.resolve(false)
+        }
       />
     );
   }
@@ -704,6 +721,7 @@ interface GroupDetailsPageProps {
   antiEditOn: boolean;
   groupGreetingsConfig: GroupGreetingsConfig;
   groupSecurityConfig: GroupSecurityConfig;
+  mutedMembers: MutedMemberRecord[];
   actionError: string | null;
   onBack: () => void;
   onRefreshDetails: () => Promise<void>;
@@ -714,6 +732,7 @@ interface GroupDetailsPageProps {
   onUpdateSecurity: (patch: Partial<GroupSecuritySettings>) => Promise<boolean>;
   onUpdateModerationPolicy: (patch: Partial<UnifiedModerationPolicy>) => Promise<void>;
   onClearWarnings: (member?: string) => Promise<void>;
+  onUnmuteMembers: (canonicalKeys?: string[]) => Promise<boolean>;
 }
 
 function GroupDetailsPage({
@@ -727,6 +746,7 @@ function GroupDetailsPage({
   antiEditOn,
   groupGreetingsConfig,
   groupSecurityConfig,
+  mutedMembers,
   actionError,
   onBack,
   onRefreshDetails,
@@ -737,6 +757,7 @@ function GroupDetailsPage({
   onUpdateSecurity,
   onUpdateModerationPolicy,
   onClearWarnings,
+  onUnmuteMembers,
 }: GroupDetailsPageProps) {
   const sec = groupSecurityConfig.groups[group.jid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
   const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
@@ -763,6 +784,13 @@ function GroupDetailsPage({
   const [savingWarnLimit, setSavingWarnLimit] = useState(false);
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
   const warnSyncTimerRef = useRef<number | null>(null);
+  const [muteLimitDraft, setMuteLimitDraft] = useState(
+    Math.max(MIN_MUTE_WARN_LIMIT, Math.min(MAX_MUTE_WARN_LIMIT, sec.muteWarnLimit ?? DEFAULT_MUTE_WARN_LIMIT))
+  );
+  const [savingMuteLimit, setSavingMuteLimit] = useState(false);
+  const [muteLimitSaved, setMuteLimitSaved] = useState(false);
+  const muteSyncTimerRef = useRef<number | null>(null);
+  const [unmutingKey, setUnmutingKey] = useState<string | null>(null);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
   const [welcomeOnDraft, setWelcomeOnDraft] = useState(
@@ -783,9 +811,18 @@ function GroupDetailsPage({
   }, [group.jid, sec.warnLimit]);
 
   useEffect(() => {
+    setMuteLimitDraft(
+      Math.max(MIN_MUTE_WARN_LIMIT, Math.min(MAX_MUTE_WARN_LIMIT, sec.muteWarnLimit ?? DEFAULT_MUTE_WARN_LIMIT))
+    );
+  }, [group.jid, sec.muteWarnLimit]);
+
+  useEffect(() => {
     return () => {
       if (warnSyncTimerRef.current !== null) {
         window.clearTimeout(warnSyncTimerRef.current);
+      }
+      if (muteSyncTimerRef.current !== null) {
+        window.clearTimeout(muteSyncTimerRef.current);
       }
     };
   }, []);
@@ -1191,6 +1228,13 @@ function GroupDetailsPage({
                 on: sec.antiStatusEnabled,
                 adminOnly: true,
               },
+              {
+                key: 'muteEnabled' as const,
+                title: 'Mute System',
+                desc: 'Pauses or resumes .mute enforcement without clearing the saved muted list.',
+                on: sec.muteEnabled !== false,
+                adminOnly: true,
+              },
             ]
           ).map((item) => (
             <div
@@ -1432,6 +1476,164 @@ function GroupDetailsPage({
               ))}
             </div>
           </div>
+        )}
+      </section>
+
+      {/* Group Mute Controls */}
+      <section className="rounded-2xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <VolumeX className="w-4 h-4 text-[#A78BFA]" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Group Mute Controls
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                Separate warning limit for .mute (1–1000 min or indefinite). Admins are never muted.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto sm:min-w-[260px]">
+            <div className="flex items-center justify-between gap-2 text-xs font-mono text-zinc-300">
+              <span>Mute Warns</span>
+              <span className="inline-flex items-center gap-1.5">
+                <strong className="text-sm text-[#C4B5FD] tabular-nums">{muteLimitDraft}</strong>
+                {savingMuteLimit && (
+                  <span className="text-[10px] text-zinc-400">Syncing…</span>
+                )}
+                {!savingMuteLimit && muteLimitSaved && (
+                  <span className="text-[10px] text-emerald-400">Synced</span>
+                )}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={MIN_MUTE_WARN_LIMIT}
+              max={MAX_MUTE_WARN_LIMIT}
+              step={1}
+              aria-label="Mute warning limit (2 to 20)"
+              disabled={!group.isAdmin}
+              value={muteLimitDraft}
+              onChange={(e) => {
+                const next = Math.max(
+                  MIN_MUTE_WARN_LIMIT,
+                  Math.min(MAX_MUTE_WARN_LIMIT, Math.floor(Number(e.target.value) || DEFAULT_MUTE_WARN_LIMIT))
+                );
+                setMuteLimitDraft(next);
+                setMuteLimitSaved(false);
+                if (!group.isAdmin) return;
+                if (muteSyncTimerRef.current !== null) {
+                  window.clearTimeout(muteSyncTimerRef.current);
+                }
+                muteSyncTimerRef.current = window.setTimeout(() => {
+                  setSavingMuteLimit(true);
+                  void onUpdateSecurity({ muteWarnLimit: next })
+                    .then((ok) => {
+                      if (ok) {
+                        setMuteLimitSaved(true);
+                        window.setTimeout(() => setMuteLimitSaved(false), 1800);
+                      }
+                    })
+                    .finally(() => setSavingMuteLimit(false));
+                }, 260);
+              }}
+              className="w-full sm:w-44 h-2 rounded-full bg-zinc-800 accent-[#8B5CF6] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            />
+          </div>
+        </div>
+
+        <div className="rounded-xl bg-[#0E0E15] border border-white/[0.07] p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-zinc-300">
+            Muted members: <strong className="font-mono text-[#C4B5FD]">{mutedMembers.length}</strong>
+            {sec.muteEnabled === false && (
+              <span className="ml-2 text-amber-300 font-medium">(Paused)</span>
+            )}
+          </span>
+          {mutedMembers.length > 0 && group.isAdmin && (
+            <button
+              type="button"
+              disabled={unmutingKey !== null}
+              onClick={() => {
+                setUnmutingKey('__all__');
+                void onUnmuteMembers().finally(() => setUnmutingKey(null));
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6]/15 text-[#C4B5FD] border border-[#8B5CF6]/35 hover:bg-[#8B5CF6]/25 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <RotateCcw className="w-3 h-3" aria-hidden="true" />
+              {unmutingKey === '__all__' ? 'Unmuting…' : 'Unmute All'}
+            </button>
+          )}
+        </div>
+
+        {mutedMembers.length > 0 ? (
+          <div className="divide-y divide-white/[0.06] rounded-xl bg-[#0E0E15] border border-white/[0.07] overflow-hidden">
+            {mutedMembers.map((member) => {
+              const remMs = getMuteRemainingMs(member);
+              const durationText =
+                member.durationMinutes === null
+                  ? 'Indefinite'
+                  : remMs !== null
+                  ? member.frozenAsAdmin
+                    ? `${formatMuteRemainingMs(remMs)} left (paused)`
+                    : `${formatMuteRemainingMs(remMs)} left`
+                  : `${member.durationMinutes} min`;
+              const statusLabel = member.frozenAsAdmin
+                ? 'Frozen (Admin)'
+                : member.removedAt
+                ? 'Removed'
+                : 'In group';
+              const statusClass = member.frozenAsAdmin
+                ? 'text-sky-300 bg-sky-500/10 border-sky-500/25'
+                : member.removedAt
+                ? 'text-rose-300 bg-rose-500/10 border-rose-500/25'
+                : 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25';
+              const label = member.displayName || formatReadablePhone(member.pnJid || member.lidJid);
+              const phoneSub = member.pnJid ? formatReadablePhone(member.pnJid) : member.lidJid || member.canonicalKey;
+
+              return (
+                <div
+                  key={member.canonicalKey}
+                  className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-medium text-zinc-200 truncate">{label}</p>
+                      <span className={`px-1.5 py-0.5 text-[10px] font-medium rounded border ${statusClass}`}>
+                        {statusLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono text-zinc-400 tabular-nums truncate">
+                      {phoneSub} · {durationText} · {member.warnings}/{muteLimitDraft} warns
+                    </p>
+                  </div>
+                  {group.isAdmin ? (
+                    <button
+                      type="button"
+                      disabled={unmutingKey !== null}
+                      onClick={() => {
+                        setUnmutingKey(member.canonicalKey);
+                        void onUnmuteMembers([member.canonicalKey]).finally(() => setUnmutingKey(null));
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-medium rounded-lg bg-[#181824] hover:bg-[#222233] text-[#C4B5FD] border border-white/[0.12] disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      {unmutingKey === member.canonicalKey ? 'Unmuting…' : 'Unmute'}
+                    </button>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[10.5px] text-zinc-500 shrink-0">
+                      <Lock className="w-3 h-3" aria-hidden="true" />
+                      Admin only
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="text-xs text-zinc-500 flex items-center gap-1.5">
+            <Info className="w-3.5 h-3.5" aria-hidden="true" />
+            No muted members in this group. Use .mute @user or .mute 30 @user in WhatsApp.
+          </p>
         )}
       </section>
     </div>
