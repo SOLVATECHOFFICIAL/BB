@@ -1563,3 +1563,43 @@ export async function getEmailVerifiedByUidMap(
   return result;
 }
 
+/**
+ * Reconciles a list of UIDs against Firebase Auth in batches of 100.
+ * Returns authoritative emailVerified flags AND any ghost UIDs that no longer exist
+ * in Firebase Auth (e.g. deleted directly in Firebase Console).
+ */
+export async function reconcileAuthWithFirebase(uids: string[]): Promise<{
+  available: boolean;
+  verifiedMap: Map<string, boolean>;
+  missingUids: string[];
+}> {
+  const verifiedMap = new Map<string, boolean>();
+  const missingUids: string[] = [];
+  const uniqueUids = Array.from(new Set(uids.map((u) => u.trim()).filter(Boolean)));
+  if (uniqueUids.length === 0) {
+    return { available: false, verifiedMap, missingUids };
+  }
+
+  try {
+    initAdminResources();
+    if (!adminApp) return { available: false, verifiedMap, missingUids };
+    const adminAuth = getAuth(adminApp);
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < uniqueUids.length; i += BATCH_SIZE) {
+      const slice = uniqueUids.slice(i, i + BATCH_SIZE).map((uid) => ({ uid }));
+      const batch = await adminAuth.getUsers(slice);
+      for (const user of batch.users) {
+        verifiedMap.set(user.uid, Boolean(user.emailVerified));
+      }
+      for (const notFound of batch.notFound) {
+        if ('uid' in notFound && typeof notFound.uid === 'string' && notFound.uid.trim()) {
+          missingUids.push(notFound.uid.trim());
+        }
+      }
+    }
+    return { available: true, verifiedMap, missingUids };
+  } catch {
+    return { available: false, verifiedMap, missingUids };
+  }
+}
+

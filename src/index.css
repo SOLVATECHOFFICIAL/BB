@@ -248,6 +248,62 @@
 .season-garland-sway { animation: seasonGarlandSway 4.4s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
 .season-gift-bounce { animation: seasonGiftBounce 2.5s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
 
+@keyframes licenseSlowMoGradient {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes licenseBlinkPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.62; }
+}
+
+.license-bar-slowmo-active {
+  background: linear-gradient(
+    90deg,
+    #10B981,
+    #06B6D4,
+    #8B5CF6,
+    #EC4899,
+    #F59E0B,
+    #10B981
+  );
+  background-size: 320% 320%;
+  animation: licenseSlowMoGradient 11s ease-in-out infinite;
+}
+
+.license-bar-slowmo-trial {
+  background: linear-gradient(
+    90deg,
+    #7C3AED,
+    #EC4899,
+    #06B6D4,
+    #8B5CF6,
+    #F59E0B,
+    #7C3AED
+  );
+  background-size: 320% 320%;
+  animation: licenseSlowMoGradient 9s ease-in-out infinite;
+}
+
+.license-bar-slowmo-expiring {
+  background: linear-gradient(
+    90deg,
+    #F59E0B,
+    #EF4444,
+    #EC4899,
+    #F97316,
+    #F59E0B
+  );
+  background-size: 300% 300%;
+  animation: licenseSlowMoGradient 6.5s ease-in-out infinite;
+}
+
+.license-blink-soft {
+  animation: licenseBlinkPulse 1.35s ease-in-out infinite;
+}
+
 .season-top-rainbow-bar {
   background: linear-gradient(
     90deg,

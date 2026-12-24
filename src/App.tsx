@@ -19,7 +19,6 @@ import { ChannelCheckView } from './components/ChannelCheckView';
 import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { ModalPortal } from './components/ModalPortal';
 import { PhantomLogo } from './components/PhantomBrand';
-import { AiHelpBanner } from './components/AiHelpBanner';
 import { PhantomAiFloat } from './components/PhantomAiFloat';
 import { SeasonalOverlay } from './components/SeasonalOverlay';
 import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
@@ -492,6 +491,25 @@ export default function App() {
 
   const isAdmin = Boolean(serverIsAdmin || profile?.role === 'admin');
   const [companyAttentionCount, setCompanyAttentionCount] = useState(0);
+  const activeToastNotif =
+    notifications.find(
+      (n) =>
+        !n.read &&
+        n.severity === 'important' &&
+        !dismissedBannerNotifIds.includes(n.id) &&
+        n.type !== 'account_suspended'
+    ) || null;
+  const activeToastNotifId = activeToastNotif?.id ?? null;
+
+  useEffect(() => {
+    if (!activeToastNotifId) return;
+    const timer = window.setTimeout(() => {
+      setDismissedBannerNotifIds((prev) =>
+        prev.includes(activeToastNotifId) ? prev : [...prev, activeToastNotifId]
+      );
+    }, 5_000);
+    return () => window.clearTimeout(timer);
+  }, [activeToastNotifId]);
   const effectivelySuspended =
     !isAdmin && Boolean(accountSuspended || profile?.accountStatus === 'suspended');
   const effectiveSuspensionReason =
@@ -3147,7 +3165,6 @@ export default function App() {
 
         <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-5 pb-24 lg:pb-10 overflow-x-clip">
           {!emailVerified && <VerifyEmailBanner variant="banner" />}
-          <AiHelpBanner />
 
           {isAdmin && adminBroadcastJob && (
             <div
@@ -3292,81 +3309,47 @@ export default function App() {
             </div>
           )}
 
-          {(() => {
-            const importantNotif = notifications.find(
-              (n) =>
-                !n.read &&
-                n.severity === 'important' &&
-                !dismissedBannerNotifIds.includes(n.id) &&
-                n.type !== 'account_suspended'
-            );
-            if (!importantNotif) return null;
-            return (
-              <div
-                role="status"
-                className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/55 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-100"
-              >
-                <div className="min-w-0 flex-1 break-words">
-                  <p className="font-semibold text-white">{importantNotif.title}</p>
-                  <p className="text-zinc-300 mt-0.5">{importantNotif.message}</p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {importantNotif.linkTab && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void handleMarkNotificationRead(importantNotif.id);
-                        setActiveTab(importantNotif.linkTab! as AppTabId);
-                      }}
-                      className="min-h-[32px] px-3 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white font-semibold"
-                    >
-                      Open
-                    </button>
-                  )}
+          {activeToastNotif && (
+            <div
+              role="status"
+              data-testid="floating-notification-toast"
+              className="fixed top-28 right-3 sm:right-6 z-50 w-[min(360px,calc(100vw-1.5rem))] rounded-xl bg-[#19142B]/95 backdrop-blur-md border border-[#8B5CF6]/65 px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-zinc-100 shadow-[0_12px_36px_rgba(0,0,0,0.55)]"
+            >
+              <div className="min-w-0 flex-1">
+                <p className="font-bold text-white truncate">{activeToastNotif.title}</p>
+                <p className="text-[11px] text-zinc-300 truncate mt-0.5">{activeToastNotif.message}</p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {activeToastNotif.linkTab && (
                   <button
                     type="button"
                     onClick={() => {
-                      setDismissedBannerNotifIds((prev) => [...prev, importantNotif.id]);
-                      void handleMarkNotificationRead(importantNotif.id);
+                      void handleMarkNotificationRead(activeToastNotif.id);
+                      setDismissedBannerNotifIds((prev) =>
+                        prev.includes(activeToastNotif.id) ? prev : [...prev, activeToastNotif.id]
+                      );
+                      setActiveTab(activeToastNotif.linkTab! as AppTabId);
                     }}
-                    className="min-h-[32px] px-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                    className="min-h-[28px] px-2.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white text-[11px] font-semibold cursor-pointer"
                   >
-                    Dismiss
+                    Open
                   </button>
-                </div>
-              </div>
-            );
-          })()}
-          {activeTab !== 'subscription' &&
-            activeTab !== 'admin' &&
-            !isAdmin &&
-            subscriptionStatus === 'trial_active' && (
-              <div
-                data-testid="global-trial-banner"
-                className="mb-4 rounded-xl bg-[#19142B] border border-[#8B5CF6]/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-              >
-                <div className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-200 min-w-0 flex-1">
-                  <Clock3 className="w-4 h-4 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <span className="break-words min-w-0">
-                    Free trial active ·{' '}
-                    <span className="font-mono font-semibold text-[#C4B5FD] tabular-nums">
-                      {formatCountdownMMSS(
-                        subscription?.trialExpiresAt || subscription?.expiresAt || null,
-                        serverTickNow
-                      )}
-                    </span>{' '}
-                    remaining
-                  </span>
-                </div>
+                )}
                 <button
                   type="button"
-                  onClick={() => setActiveTab('subscription')}
-                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors shrink-0"
+                  onClick={() => {
+                    setDismissedBannerNotifIds((prev) =>
+                      prev.includes(activeToastNotif.id) ? prev : [...prev, activeToastNotif.id]
+                    );
+                    void handleMarkNotificationRead(activeToastNotif.id);
+                  }}
+                  className="min-h-[28px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] cursor-pointer"
                 >
-                  Activate Licence
+                  Dismiss
                 </button>
               </div>
-            )}
+            </div>
+          )}
 
           {activeTab !== 'subscription' &&
             activeTab !== 'admin' &&

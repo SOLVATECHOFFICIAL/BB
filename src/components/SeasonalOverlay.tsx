@@ -1,6 +1,10 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Bell, CandyCane, Gift, Snowflake, Sparkles, Star } from 'lucide-react';
-import { ACTIVE_SEASON_UPDATE, type SeasonUpdateConfig } from '../config/update';
+import {
+  ACTIVE_SEASON_UPDATE,
+  resolveEffectiveSeasonConfig,
+  type SeasonUpdateConfig,
+} from '../config/update';
 
 interface FloatingPiece {
   id: number;
@@ -474,6 +478,54 @@ export function SeasonalOverlay({ enabled, config = ACTIVE_SEASON_UPDATE }: Seas
           </span>
         ))}
       </div>
+
+      {/* Shiny vertical twinkling fairy lights running down both left & right edges */}
+      {config.decorations.showLightRope && (
+        <>
+          {(['left', 'right'] as const).map((side) => (
+            <div
+              key={side}
+              data-testid={`seasonal-side-lights-${side}`}
+              aria-hidden="true"
+              className={`season-layer-gpu pointer-events-none fixed top-0 bottom-0 z-30 flex flex-col justify-between py-12 ${
+                side === 'left' ? 'left-1 sm:left-1.5' : 'right-1 sm:right-1.5'
+              }`}
+            >
+              <div
+                className={`absolute top-0 bottom-0 w-px opacity-45 ${
+                  side === 'left' ? 'left-1.5' : 'right-1.5'
+                }`}
+                style={{
+                  background:
+                    'linear-gradient(to bottom, transparent, rgba(251,191,36,0.75) 12%, rgba(255,46,76,0.65) 50%, rgba(34,229,122,0.75) 88%, transparent)',
+                }}
+              />
+              {Array.from({ length: 14 }, (_, i) => {
+                const col = bulbColors[(i + (side === 'right' ? 3 : 0)) % bulbColors.length];
+                const anim =
+                  (i + (side === 'right' ? 1 : 0)) % 3 === 0
+                    ? 'season-bulb-a'
+                    : (i + (side === 'right' ? 1 : 0)) % 3 === 1
+                    ? 'season-bulb-b'
+                    : 'season-bulb-c';
+                return (
+                  <span
+                    key={i}
+                    className={`relative block rounded-full ${anim}`}
+                    style={{
+                      width: i % 2 === 0 ? '7px' : '5.5px',
+                      height: i % 2 === 0 ? '7px' : '5.5px',
+                      backgroundColor: col,
+                      boxShadow: `0 0 8px 2px ${col}AA`,
+                      animationDelay: `${((i % 5) * 0.22).toFixed(2)}s`,
+                    }}
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </>
+      )}
     </>
   );
 }
@@ -488,7 +540,7 @@ interface SeasonalBannerProps {
 
 /**
  * Bright, ultra-colorful Christmas promo banner with blinking mini bulb strip,
- * crisp rainbow border, shimmering sweep, bouncing gift, and 20% OFF badge.
+ * crisp rainbow border, shimmering sweep, bouncing gift, and live date-based OFF badge.
  * 100% GPU-composited for instant smooth transitions.
  */
 export function SeasonalBanner({
@@ -498,10 +550,19 @@ export function SeasonalBanner({
   onAction,
   actionLabel,
 }: SeasonalBannerProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, [enabled]);
+
   if (!enabled) return null;
 
-  const bulbColors = config.decorations.bulbColors?.length
-    ? config.decorations.bulbColors
+  const liveConfig = resolveEffectiveSeasonConfig(config, nowMs);
+
+  const bulbColors = liveConfig.decorations.bulbColors?.length
+    ? liveConfig.decorations.bulbColors
     : ['#FF2E4C', '#FFD93D', '#22E57A', '#38BDF8', '#FF69B4', '#C084FC'];
 
   const miniBulbs = compact ? 10 : 16;
@@ -558,21 +619,21 @@ export function SeasonalBanner({
                     compact ? 'text-sm' : 'text-base sm:text-lg'
                   } font-extrabold tracking-tight bg-gradient-to-r from-amber-200 via-pink-200 to-emerald-200 bg-clip-text text-transparent`}
                 >
-                  {config.bannerTitle}
+                  {liveConfig.bannerTitle}
                 </p>
-                {config.discountPercent > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-gradient-to-r from-red-600 via-pink-500 to-amber-500 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white tabular-nums">
+                {liveConfig.discountPercent > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-gradient-to-r from-red-600 via-pink-500 to-amber-500 px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-white tabular-nums season-bulb-a">
                     <Sparkles className="w-3 h-3" aria-hidden="true" />
-                    {config.discountPercent}% OFF
+                    {liveConfig.discountPercent}% OFF
                   </span>
                 )}
               </div>
               <p className={`${compact ? 'text-[11px]' : 'text-xs sm:text-sm'} text-amber-50/95 mt-0.5`}>
-                {config.bannerSubtitle}
+                {liveConfig.bannerSubtitle}
               </p>
-              {!compact && config.bannerTagline && (
+              {!compact && liveConfig.bannerTagline && (
                 <p className="text-[11px] font-medium text-emerald-300 mt-0.5">
-                  {config.bannerTagline}
+                  {liveConfig.bannerTagline}
                 </p>
               )}
             </div>

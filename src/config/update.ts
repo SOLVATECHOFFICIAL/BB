@@ -132,6 +132,123 @@ export const ACTIVE_SEASON_UPDATE: SeasonUpdateConfig = {
   },
 };
 
+export interface ChristmasPhaseInfo {
+  phase: 'countdown' | 'eve' | 'day' | 'after' | 'wrapup' | 'other';
+  badgeText: string;
+  bannerTitle: string;
+  bannerSubtitle: string;
+  bannerTagline: string;
+  discountPercent: number;
+  isChristmasDay: boolean;
+}
+
+/**
+ * Resolves live Christmas copy & discount using the real calendar date:
+ * - Before Dec 24: "Christmas is in X days!" (base discount, 20%)
+ * - Dec 24: "Christmas is in a day!" (base discount, 20%)
+ * - Dec 25 (00:00–23:59): "Merry Christmas! Christmas is NOW!" (25% off!)
+ * - Dec 26: "Christmas was yesterday — enjoy the holiday period!" (base discount, 20%)
+ * - Dec 27+: "Hope you had a great Christmas!" (stays on until toggled OFF in Admin)
+ */
+export function resolveChristmasSchedule(
+  nowMs: number = Date.now(),
+  baseDiscountPercent = 20
+): ChristmasPhaseInfo {
+  const safeBase = Number.isFinite(baseDiscountPercent)
+    ? Math.max(0, Math.min(90, Math.round(baseDiscountPercent)))
+    : 20;
+  const now = new Date(nowMs);
+  const month = now.getMonth(); // 11 = December
+  const day = now.getDate();
+
+  if (month === 11 && day === 25) {
+    return {
+      phase: 'day',
+      badgeText: 'Christmas Day · 25% Off',
+      bannerTitle: 'Merry Christmas! Christmas is NOW!',
+      bannerSubtitle: 'Today only (Dec 25): enjoy 25% off every plan automatically while the lights shine.',
+      bannerTagline: 'Christmas Day Special · 25% Off Ends at Midnight',
+      discountPercent: 25,
+      isChristmasDay: true,
+    };
+  }
+
+  if (month === 11 && day === 24) {
+    return {
+      phase: 'eve',
+      badgeText: `Christmas Eve · ${safeBase}% Off`,
+      bannerTitle: 'Christmas is in a day!',
+      bannerSubtitle: `Enjoy ${safeBase}% off today — 25% Christmas Day discount unlocks at midnight (Dec 25).`,
+      bannerTagline: 'Christmas Eve Countdown · Holiday Lights Live',
+      discountPercent: safeBase,
+      isChristmasDay: false,
+    };
+  }
+
+  if (month === 11 && day === 26) {
+    return {
+      phase: 'after',
+      badgeText: `Holiday Period · ${safeBase}% Off`,
+      bannerTitle: 'Christmas was yesterday!',
+      bannerSubtitle: `Hope you had a wonderful Christmas! Enjoy ${safeBase}% off during the holiday period.`,
+      bannerTagline: 'Boxing Day · Festive Lights Still Glowing',
+      discountPercent: safeBase,
+      isChristmasDay: false,
+    };
+  }
+
+  if (month === 11 && day >= 27) {
+    return {
+      phase: 'wrapup',
+      badgeText: `Holiday Wrap-Up · ${safeBase}% Off`,
+      bannerTitle: 'Season’s Greetings & Happy Holidays!',
+      bannerSubtitle: `Christmas was a few days ago — festive ${safeBase}% off stays active until Admin turns it off.`,
+      bannerTagline: 'Festive Period · Enjoy the Lights',
+      discountPercent: safeBase,
+      isChristmasDay: false,
+    };
+  }
+
+  if (month === 11 && day < 24) {
+    const daysLeft = 25 - day;
+    return {
+      phase: 'countdown',
+      badgeText: `Christmas in ${daysLeft}d · ${safeBase}% Off`,
+      bannerTitle: daysLeft === 1 ? 'Christmas is in a day!' : `Christmas is in ${daysLeft} days!`,
+      bannerSubtitle: `Enjoy ${safeBase}% off right now — 25% Christmas Day special unlocks on Dec 25.`,
+      bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
+      discountPercent: safeBase,
+      isChristmasDay: false,
+    };
+  }
+
+  return {
+    phase: 'other',
+    badgeText: `Christmas Special · ${safeBase}% Off`,
+    bannerTitle: 'Merry Christmas & Happy Holidays!',
+    bannerSubtitle: `Enjoy ${safeBase}% off every plan while the lights are on this festive season.`,
+    bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
+    discountPercent: safeBase,
+    isChristmasDay: false,
+  };
+}
+
+export function resolveEffectiveSeasonConfig(
+  config: SeasonUpdateConfig = ACTIVE_SEASON_UPDATE,
+  nowMs: number = Date.now()
+): SeasonUpdateConfig {
+  if (config.style !== 'christmas') return config;
+  const schedule = resolveChristmasSchedule(nowMs, config.discountPercent);
+  return {
+    ...config,
+    badgeText: schedule.badgeText,
+    bannerTitle: schedule.bannerTitle,
+    bannerSubtitle: schedule.bannerSubtitle,
+    bannerTagline: schedule.bannerTagline,
+    discountPercent: schedule.discountPercent,
+  };
+}
+
 export interface DiscountedPriceResult {
   basePrice: number;
   finalPrice: number;
@@ -142,17 +259,19 @@ export interface DiscountedPriceResult {
 
 /**
  * Computes the effective price for a plan without ever mutating its base price.
- * Example: basePrice 200 with 20% off => finalPrice 160 (discountAmount 40).
+ * Applies 25% strictly on December 25 when Christmas theme is active; otherwise config.discountPercent.
  */
 export function computeSeasonalPrice(
   basePrice: number,
   seasonEnabled: boolean,
-  config: SeasonUpdateConfig = ACTIVE_SEASON_UPDATE
+  config: SeasonUpdateConfig = ACTIVE_SEASON_UPDATE,
+  nowMs: number = Date.now()
 ): DiscountedPriceResult {
   const safeBase = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 0;
+  const effectiveConfig = seasonEnabled ? resolveEffectiveSeasonConfig(config, nowMs) : config;
   const pct =
-    seasonEnabled && Number.isFinite(config.discountPercent)
-      ? Math.max(0, Math.min(90, Math.round(config.discountPercent)))
+    seasonEnabled && Number.isFinite(effectiveConfig.discountPercent)
+      ? Math.max(0, Math.min(90, Math.round(effectiveConfig.discountPercent)))
       : 0;
 
   if (safeBase <= 0 || pct <= 0) {

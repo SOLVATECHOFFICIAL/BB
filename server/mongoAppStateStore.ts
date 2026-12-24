@@ -19,7 +19,8 @@ export interface MongoAppStateDoc {
     | 'offline_review_done'
     | 'connecting_queue'
     | 'swap_state'
-    | 'user_mirror';
+    | 'user_mirror'
+    | 'email_verified_cache';
   data: Record<string, unknown>;
   updatedAt: string;
 }

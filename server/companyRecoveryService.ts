@@ -702,18 +702,27 @@ export async function getCompanyHubSnapshot(params: {
     const doNotRemind = Boolean(track?.doNotRemind);
 
     const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
+    const lockedNextMs =
+      sameGroupActive && track?.nextReminderAt ? Date.parse(track.nextReminderAt) : NaN;
+    const hasLockedTimer = Number.isFinite(lockedNextMs);
     const elapsedSinceLast = Number.isFinite(effectiveLastSentMs) ? nowMs - effectiveLastSentMs : Infinity;
-    const recentlyMessaged = Number.isFinite(effectiveLastSentMs) && elapsedSinceLast < cooldownMs;
+    const targetNextMs = hasLockedTimer
+      ? lockedNextMs
+      : Number.isFinite(effectiveLastSentMs)
+      ? effectiveLastSentMs + cooldownMs
+      : NaN;
+    const waitingOnTimer = Number.isFinite(targetNextMs) && nowMs < targetNextMs;
+    const recentlyMessaged = waitingOnTimer && Number.isFinite(effectiveLastSentMs);
     const reminderCount = rawReminderCount > 0 ? rawReminderCount : recentlyMessaged ? 1 : 0;
     const dueForReminder =
       reminderCount > 0 &&
       reminderCount < rule.maxReminders &&
       !doNotRemind &&
       !snoozedActive &&
-      elapsedSinceLast >= cooldownMs;
+      (!Number.isFinite(targetNextMs) || nowMs >= targetNextMs);
     const nextReminderInHours =
-      reminderCount > 0 && (reminderCount < rule.maxReminders || recentlyMessaged) && elapsedSinceLast < cooldownMs
-        ? Math.max(1, Math.ceil((cooldownMs - elapsedSinceLast) / 3_600_000))
+      reminderCount > 0 && waitingOnTimer
+        ? Math.max(1, Math.ceil((targetNextMs - nowMs) / 3_600_000))
         : null;
 
     const item: RecoveryUserItem = {
@@ -733,6 +742,8 @@ export async function getCompanyHubSnapshot(params: {
       lastSentLabel: lastSentAt ? formatRelativeDuration(lastSentAt, nowMs) : null,
       dueForReminder,
       nextReminderInHours,
+      nextReminderAt: Number.isFinite(targetNextMs) ? new Date(targetNextMs).toISOString() : null,
+      lockedCooldownHours: sameGroupActive ? track?.lockedCooldownHours ?? rule.cooldownHours : rule.cooldownHours,
       snoozedUntil: snoozedActive ? snoozedUntil : null,
       doNotRemind,
       inPendingQueue: queuedUidSet.has(customer.uid),
@@ -874,11 +885,18 @@ function recordMessageSent(
   groupId: RecoveryGroupId,
   incidentKey: string,
   incidentStartedAt: string,
-  phoneDigits?: string
+  phoneDigits?: string,
+  cooldownHoursOverride?: number
 ): void {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const prev = state.tracking[uid];
   const sameGroup = prev && prev.groupId === groupId && !prev.resolvedAt;
+  const effectiveHours = Math.max(
+    1,
+    Math.min(720, Math.round(cooldownHoursOverride ?? state.rules[groupId]?.cooldownHours ?? 24))
+  );
+  const nextReminderAt = new Date(nowMs + effectiveHours * 3_600_000).toISOString();
   const lastSentByGroup: Partial<Record<RecoveryGroupId, string>> = {
     ...(prev?.lastSentByGroup ?? {}),
     [groupId]: nowIso,
@@ -892,6 +910,8 @@ function recordMessageSent(
     lastAnySentAt: nowIso,
     lastSentByGroup,
     reminderCount: sameGroup ? prev.reminderCount + 1 : 1,
+    nextReminderAt,
+    lockedCooldownHours: effectiveHours,
     snoozedUntil: null,
     doNotRemind: Boolean(prev?.doNotRemind),
     resolvedAt: null,
@@ -1017,8 +1037,17 @@ export async function dispatchCompanyRecoveryMessages(params: {
       phoneDigits,
       state.sentByPhone
     );
+    const lockedNextMs =
+      track && track.groupId === result.groupId && !track.resolvedAt && track.nextReminderAt
+        ? Date.parse(track.nextReminderAt)
+        : NaN;
     const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
-    if (!params.forceResend && Number.isFinite(effectiveLastSentMs) && nowMs - effectiveLastSentMs < cooldownMs) {
+    const blockedByTimer = Number.isFinite(lockedNextMs)
+      ? nowMs < lockedNextMs
+      : Number.isFinite(effectiveLastSentMs) && nowMs - effectiveLastSentMs < cooldownMs;
+    // Manual Remind / Send ALWAYS bypasses the timer and resets only THAT person to rule.cooldownHours.
+    // Pending queue auto-flushes still respect the locked timer unless forceResend is explicitly true.
+    if (params.fromPendingQueue && !params.forceResend && blockedByTimer) {
       state.pendingQueue = state.pendingQueue.filter((q) => q.uid !== uid);
       skipped += 1;
       skippedCooldown += 1;
@@ -1074,7 +1103,8 @@ export async function dispatchCompanyRecoveryMessages(params: {
         result.groupId,
         result.incidentKey,
         result.incidentStartedAt,
-        phoneDigits
+        phoneDigits,
+        rule.cooldownHours
       );
       await persistStateNow(state);
       sent += 1;
@@ -1187,10 +1217,21 @@ export async function runCompanyAutoSendTick(params: {
       const phoneDigits = cleanPhoneDigits(customer.phoneNumberNormalized || '');
       if (phoneDigits.length < 7 || phoneDigits.length > 16) continue;
 
-      // STRICT cross-group + phone-level cooldown check using durable MongoDB history!
+      // STRICT locked per-user timer: changing rule cooldownHours (e.g. 24h -> 2h) NEVER cuts
+      // short an existing user's locked nextReminderAt. The new interval applies only to brand-new
+      // members or after the current locked timer expires and the next message sends.
+      const lockedNextMs =
+        sameGroupActive && track?.nextReminderAt ? Date.parse(track.nextReminderAt) : NaN;
       const lastSentMs = getEffectiveLastSentMs(track, result.groupId, phoneDigits, state.sentByPhone);
       const cooldownMs = Math.max(1, rule.cooldownHours) * 60 * 60_000;
-      if (Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) continue;
+      if (Number.isFinite(lockedNextMs)) {
+        if (nowMs < lockedNextMs) continue;
+      } else if (sameGroupActive && Number.isFinite(lastSentMs) && nowMs - lastSentMs < cooldownMs) {
+        continue;
+      } else if (!sameGroupActive && Number.isFinite(lastSentMs) && nowMs - lastSentMs < 5 * 60_000) {
+        // Brief 5-minute anti-flap guard for category switches, while still messaging brand-new entrants immediately.
+        continue;
+      }
 
       const template = reminderCount > 0 ? rule.followUpMessage : rule.message;
       const finalText = renderRecoveryMessage({
@@ -1234,7 +1275,8 @@ export async function runCompanyAutoSendTick(params: {
           result.groupId,
           result.incidentKey,
           result.incidentStartedAt,
-          phoneDigits
+          phoneDigits,
+          rule.cooldownHours
         );
         // Persist immediately after EVERY sent message so restarts can NEVER re-spam!
         await persistStateNow(state);

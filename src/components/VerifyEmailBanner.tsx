@@ -162,11 +162,19 @@ export function VerifyEmailBanner({
     >
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex items-start gap-2.5 text-xs sm:text-sm text-amber-100 min-w-0">
-          <MailCheck className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="relative flex h-3 w-3 shrink-0 mt-1" aria-hidden="true">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-300 opacity-85" />
+            <span className="relative inline-flex rounded-full h-3 w-3 bg-amber-400" />
+          </span>
           <div className="space-y-0.5 min-w-0">
-            <p className="font-semibold text-amber-200">
-              Verify your email to unlock WhatsApp linking, payments &amp; your 30-min free trial
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="font-bold text-amber-200">
+                Email not verified — verify now to unlock WhatsApp linking, payments &amp; your 30-min trial
+              </p>
+              <span className="license-blink-soft inline-flex items-center rounded bg-amber-400/20 border border-amber-400/50 px-1.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-amber-200">
+                Action needed
+              </span>
+            </div>
             <p className="text-[11px] sm:text-xs text-amber-100/85 break-all">
               Sent to <span className="font-mono text-white">{user?.email}</span> — check your{' '}
               <strong>Spam / Junk</strong> folder too.

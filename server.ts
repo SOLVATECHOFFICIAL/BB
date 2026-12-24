@@ -13,6 +13,7 @@ import {
   getEmailVerifiedByUidMap,
   isUserAdmin,
   probeFirestoreConnectivity,
+  reconcileAuthWithFirebase,
   registerCustomerAccount,
   requireAdminUser,
   requireAuthenticatedUser,
@@ -78,6 +79,13 @@ import {
   runMongoRecycleBinCleanup,
   startMongoCleanupScheduler,
 } from './server/mongoCleanupService.ts';
+import {
+  deleteUserMongoState,
+  isMongoAppStateConfigured,
+  mongoDeleteCollectionDoc,
+  mongoGetAppStateDoc,
+  mongoUpsertAppStateDoc,
+} from './server/mongoAppStateStore.ts';
 import {
   getSwapStatus,
   isFirebaseToMongoSwapCompleted,
@@ -411,6 +419,80 @@ async function bootstrap() {
     }),
   ]);
 
+  // Automatic one-time Firebase -> MongoDB swap on boot (gentle 100-doc batches, no button needed).
+  // Once completed, system:firebase_to_mongo_swap === 'completed' in MongoDB stops it permanently.
+  if (isMongoAppStateConfigured() && !isFirebaseToMongoSwapCompleted()) {
+    void startFirebaseToMongoSwap('system-auto-boot')
+      .then((res) => {
+        if (res.ok && !res.alreadyCompleted && !res.alreadyRunning) {
+          console.log('[PHANTOM][auto-swap] Automatic one-time Firebase -> MongoDB swap finished.');
+        }
+      })
+      .catch((err) => {
+        console.warn(
+          '[PHANTOM][auto-swap] Background auto-swap deferred:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+  }
+
+  // Persistent MongoDB emailVerified cache with one-way latch (true never re-queries Firebase Auth).
+  const EMAIL_VERIFIED_DOC_ID = 'system:email_verified_cache';
+  const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
+  const EMAIL_VERIFIED_CACHE_TTL_MS = 30 * 60_000;
+  let emailVerifiedPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  const loadEmailVerifiedCacheFromMongo = async () => {
+    if (!isMongoAppStateConfigured()) return;
+    try {
+      const data = await mongoGetAppStateDoc(EMAIL_VERIFIED_DOC_ID);
+      if (!data) return;
+      for (const [uid, entry] of Object.entries(data)) {
+        if (!uid || !entry || typeof entry !== 'object') continue;
+        const e = entry as { verified?: unknown; atMs?: unknown };
+        if (typeof e.verified === 'boolean') {
+          emailVerifiedCache.set(uid, {
+            verified: e.verified,
+            atMs: typeof e.atMs === 'number' && Number.isFinite(e.atMs) ? e.atMs : Date.now(),
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+  const persistEmailVerifiedCacheSoon = () => {
+    if (!isMongoAppStateConfigured() || emailVerifiedPersistTimer) return;
+    emailVerifiedPersistTimer = setTimeout(() => {
+      emailVerifiedPersistTimer = null;
+      const payload: Record<string, unknown> = {};
+      for (const [uid, entry] of emailVerifiedCache.entries()) {
+        payload[uid] = entry;
+      }
+      void mongoUpsertAppStateDoc(EMAIL_VERIFIED_DOC_ID, 'email_verified_cache', payload).catch(
+        () => undefined
+      );
+    }, 1500);
+    if (typeof emailVerifiedPersistTimer.unref === 'function') {
+      emailVerifiedPersistTimer.unref();
+    }
+  };
+  const recordEmailVerifiedState = (uid: string, verified: boolean, nowMs = Date.now()): boolean => {
+    const prev = emailVerifiedCache.get(uid);
+    // One-way latch: once verified is true, never flip back unless explicit Sync Auth forces it
+    const nextVerified = prev?.verified ? true : verified;
+    const changed = !prev || prev.verified !== nextVerified;
+    emailVerifiedCache.set(uid, { verified: nextVerified, atMs: nowMs });
+    if (changed) persistEmailVerifiedCacheSoon();
+    return changed;
+  };
+  await Promise.race([
+    loadEmailVerifiedCacheFromMongo(),
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 4_000);
+      if (typeof t.unref === 'function') t.unref();
+    }),
+  ]);
+
   const sessionBackups = getSessionBackupService();
   const sessionManager = new MultiCustomerSessionManager({
     sessionBackups,
@@ -720,6 +802,12 @@ async function bootstrap() {
     const authUser = req.authUser!;
     try {
       const { profile, adminConfigured } = await syncAndGetServerProfile(authUser);
+      // Free real-time update straight from verified Firebase ID token — zero adminAuth.getUsers calls!
+      const changed = recordEmailVerifiedState(authUser.uid, Boolean(authUser.emailVerified));
+      if (changed && authUser.emailVerified) {
+        invalidateAdminPaymentOrdersCache({ hard: true });
+        bumpAdminSyncVersion();
+      }
       res.json({
         user: {
           uid: authUser.uid,
@@ -1675,9 +1763,6 @@ async function bootstrap() {
     }
   });
 
-  const emailVerifiedCache = new Map<string, { verified: boolean; atMs: number }>();
-  const EMAIL_VERIFIED_CACHE_TTL_MS = 5 * 60_000;
-
   app.get('/api/admin/users', async (req, res) => {
     try {
       const forceRefresh = req.query?.force === '1';
@@ -1686,20 +1771,21 @@ async function bootstrap() {
         Promise.resolve(sessionManager.getAdminWorkersOverview()),
       ]);
       const nowMs = Date.now();
-      const uidsToLookup = forceRefresh
-        ? data.customers.map((c) => c.uid)
-        : data.customers
-            .filter((c) => {
-              const hit = emailVerifiedCache.get(c.uid);
-              return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
-            })
-            .map((c) => c.uid);
+      // Only check Firebase Auth for users NOT already latched as verified: true
+      const uidsToLookup = data.customers
+        .filter((c) => {
+          const hit = emailVerifiedCache.get(c.uid);
+          if (hit?.verified) return false;
+          if (forceRefresh) return true;
+          return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
+        })
+        .map((c) => c.uid);
       if (uidsToLookup.length > 0) {
         const freshMap = await getEmailVerifiedByUidMap(uidsToLookup).catch(
           () => new Map<string, boolean>()
         );
         for (const [uid, verified] of freshMap.entries()) {
-          emailVerifiedCache.set(uid, { verified, atMs: nowMs });
+          recordEmailVerifiedState(uid, verified, nowMs);
         }
       }
       const workerByUid = new Map(workersOverview.workers.map((w) => [w.uid, w]));
@@ -1881,26 +1967,30 @@ async function bootstrap() {
 
   // --- Admin Company Recovery & Follow-Up Hub (MongoDB single doc / Zero Firestore!) ---
   const getCompanyCustomers = async (forceRefresh = false): Promise<CompanyCustomerRecord[]> => {
-    const cached = !forceRefresh ? getCachedAdminCustomers() : [];
+    // When MongoDB swap is active, always pull live from MongoDB (zero wasted Firestore reads!)
+    const liveFromMongo = isMongoAppStateConfigured() && isFirebaseToMongoSwapCompleted();
+    const cached = !forceRefresh && !liveFromMongo ? getCachedAdminCustomers() : [];
     const baseCustomers =
-      cached.length > 0 && !forceRefresh
+      cached.length > 0 && !forceRefresh && !liveFromMongo
         ? cached
-        : (await getAdminPaymentOrdersAndSuspensions({ forceRefresh })).customers;
+        : (await getAdminPaymentOrdersAndSuspensions({ forceRefresh: forceRefresh || liveFromMongo }))
+            .customers;
     const nowMs = Date.now();
-    const uidsToLookup = forceRefresh
-      ? baseCustomers.map((c) => c.uid)
-      : baseCustomers
-          .filter((c) => {
-            const hit = emailVerifiedCache.get(c.uid);
-            return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
-          })
-          .map((c) => c.uid);
-    if (uidsToLookup.length > 0) {
+    // Persistent one-way latch: never re-query Firebase Auth for users already verified: true
+    const uidsToLookup = baseCustomers
+      .filter((c) => {
+        const hit = emailVerifiedCache.get(c.uid);
+        if (hit?.verified) return false;
+        if (forceRefresh) return true;
+        return !hit || nowMs - hit.atMs > EMAIL_VERIFIED_CACHE_TTL_MS;
+      })
+      .map((c) => c.uid);
+    if (uidsToLookup.length > 0 && forceRefresh) {
       const freshMap = await getEmailVerifiedByUidMap(uidsToLookup).catch(
         () => new Map<string, boolean>()
       );
       for (const [uid, verified] of freshMap.entries()) {
-        emailVerifiedCache.set(uid, { verified, atMs: nowMs });
+        recordEmailVerifiedState(uid, verified, nowMs);
       }
     }
     return baseCustomers.map((c) => {
@@ -1966,9 +2056,89 @@ async function bootstrap() {
         followUpMessage:
           typeof req.body?.followUpMessage === 'string' ? req.body.followUpMessage : undefined,
       });
+      // Immediately trigger a safe background auto-send sweep when a group is switched ON
+      if (req.body?.autoSend === true) {
+        void (async () => {
+          try {
+            const [customers, workersOverview] = await Promise.all([
+              getCompanyCustomers(false),
+              Promise.resolve(sessionManager.getAdminWorkersOverview()),
+            ]);
+            const { sendTextMessage } = resolveAdminSender(req.authUser!.uid);
+            await runCompanyAutoSendTick({
+              customers,
+              workers: workersOverview.workers,
+              siteUrl: resolvePublicSiteUrl(req),
+              sendTextMessage,
+              queueContext: connectingQueue.getCompanyQueueContext(),
+            });
+            bumpAdminSyncVersion();
+          } catch {
+            // Non-fatal
+          }
+        })();
+      }
       res.json({ rule });
     } catch (err) {
       sendKnownError(res, err, 'Failed to update group rule.', 'COMPANY_RULE_ERROR');
+    }
+  });
+
+  // Explicit Sync Auth & Ghost Cleanup button: checks Firebase Auth in batches of 100,
+  // updates newly-verified emails, and cleans up ghost accounts deleted directly inside Firebase Console.
+  app.post('/api/admin/company/sync-auth', async (_req, res) => {
+    try {
+      const overview = await getAdminPaymentOrdersAndSuspensions({ forceRefresh: true });
+      const allUids = overview.customers
+        .filter((c) => c.role !== 'admin' && c.role !== 'super_admin')
+        .map((c) => c.uid);
+      const result = await reconcileAuthWithFirebase(allUids);
+      if (!result.available) {
+        res.status(503).json({
+          error: 'Firebase Auth Admin is unavailable right now.',
+          code: 'AUTH_ADMIN_UNAVAILABLE',
+        });
+        return;
+      }
+      const nowMs = Date.now();
+      let newlyVerified = 0;
+      let updatedFlags = 0;
+      for (const [uid, verified] of result.verifiedMap.entries()) {
+        const prev = emailVerifiedCache.get(uid);
+        if (!prev?.verified && verified) newlyVerified += 1;
+        if (!prev || prev.verified !== verified) {
+          emailVerifiedCache.set(uid, { verified, atMs: nowMs });
+          updatedFlags += 1;
+        }
+      }
+      let ghostsRemoved = 0;
+      for (const ghostUid of result.missingUids) {
+        emailVerifiedCache.delete(ghostUid);
+        await Promise.all([
+          mongoDeleteCollectionDoc('fs_users_mirror', ghostUid).catch(() => false),
+          mongoDeleteCollectionDoc('fs_subscriptions', ghostUid).catch(() => false),
+          mongoDeleteCollectionDoc('fs_whatsapp_sessions', ghostUid).catch(() => false),
+          mongoDeleteCollectionDoc('fs_user_bot_configs', ghostUid).catch(() => false),
+          mongoDeleteCollectionDoc('fs_notification_states', ghostUid).catch(() => false),
+          deleteUserMongoState(ghostUid).catch(() => undefined),
+        ]);
+        ghostsRemoved += 1;
+      }
+      if (updatedFlags > 0 || ghostsRemoved > 0) {
+        persistEmailVerifiedCacheSoon();
+        invalidateAdminPaymentOrdersCache({ hard: true });
+        invalidateAdminOverviewCache({ hard: true });
+        bumpAdminSyncVersion();
+      }
+      res.json({
+        ok: true,
+        checked: allUids.length,
+        newlyVerified,
+        updatedFlags,
+        ghostsRemoved,
+      });
+    } catch (err) {
+      sendKnownError(res, err, 'Failed to sync Firebase Auth.', 'COMPANY_SYNC_AUTH_ERROR');
     }
   });
 
@@ -4415,8 +4585,8 @@ async function bootstrap() {
   }
   const reconnectTimer = setInterval(() => {
     // Only auto-send recovery ticks run here — NEVER bulk reconnect users!
-    // Wait 3 minutes after server boot so bots finish connecting sequentially before firing any messages.
-    if (process.uptime() < 180) return;
+    // Wait 30s after server boot so new joiners get messaged promptly once admin WhatsApp connects.
+    if (process.uptime() < 30) return;
     void (async () => {
       try {
         const anyAuto = await hasAnyCompanyAutoSendEnabled();
@@ -4434,18 +4604,21 @@ async function bootstrap() {
           adminWorker && typeof adminWorker.sendDirectTextMessage === 'function'
             ? (phoneDigits: string, text: string) => adminWorker.sendDirectTextMessage!(phoneDigits, text)
             : null;
-        await runCompanyAutoSendTick({
+        const tickRes = await runCompanyAutoSendTick({
           customers: companyCustomers,
           workers: workersOverview.workers,
           siteUrl: resolvePublicSiteUrl(),
           sendTextMessage: sendFn,
           queueContext: connectingQueue.getCompanyQueueContext(),
         });
+        if (tickRes.sent > 0 || tickRes.queued > 0) {
+          bumpAdminSyncVersion();
+        }
       } catch {
         // Non-fatal background check
       }
     })();
-  }, 30_000);
+  }, 20_000);
   if (typeof reconnectTimer.unref === 'function') {
     reconnectTimer.unref();
   }

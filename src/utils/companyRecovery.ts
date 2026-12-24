@@ -424,6 +424,9 @@ export interface RecoveryTrackingEntry {
   /** Durable per-group last-sent timestamps so a flapping status can never bypass cooldownHours. */
   lastSentByGroup?: Partial<Record<RecoveryGroupId, string>>;
   reminderCount: number;
+  /** Locked timestamp when the next automatic reminder is allowed (changing rule hours never cuts this short). */
+  nextReminderAt?: string | null;
+  lockedCooldownHours?: number | null;
   snoozedUntil: string | null;
   doNotRemind: boolean;
   resolvedAt: string | null;
@@ -464,6 +467,8 @@ export interface RecoveryUserItem {
   lastSentLabel: string | null;
   dueForReminder: boolean;
   nextReminderInHours: number | null;
+  nextReminderAt?: string | null;
+  lockedCooldownHours?: number | null;
   snoozedUntil: string | null;
   doNotRemind: boolean;
   inPendingQueue: boolean;
