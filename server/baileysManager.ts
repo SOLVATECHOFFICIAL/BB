@@ -386,7 +386,6 @@ import {
   type ScheduledStatusMediaType,
   type StatusPrivacySettings,
   buildStatusJidList,
-  chunkStatusAudience,
   formatCountdown,
   formatStatusPrivacySummary,
   isScheduleLocked,
@@ -1043,6 +1042,7 @@ export class BaileysManager {
   private groupSecurityConfig: GroupSecurityConfig = createDefaultGroupSecurityConfig();
   private groupSecurityLogs: GroupSecurityLogEntry[] = [];
   private scheduledStatuses: ScheduledStatusItem[] = [];
+  private statusPostInFlight = false;
   private statusSchedulerTimer: NodeJS.Timeout | null = null;
   private statusSchedulerBusy = false;
   private statusCommandProcessedIds = new Set<string>();
@@ -13197,23 +13197,30 @@ export class BaileysManager {
       }
     )?.signalRepository?.lidMapping;
 
-    if (ownerLid && lidMapping?.getLIDsForPNs && contactPns.length > 0) {
-      try {
-        const pnSample = contactPns.slice(0, 300);
-        const mapped = await lidMapping.getLIDsForPNs(pnSample, { useUSync: false });
-        if (Array.isArray(mapped)) {
-          for (const pair of mapped) {
-            const lidNorm = normalizeOwnerDmJid(pair?.lid);
-            const pnNorm = normalizeOwnerDmJid(pair?.pn);
-            if (lidNorm && pnNorm && lidNorm.endsWith('@lid') && pnNorm.endsWith('@s.whatsapp.net')) {
-              mergedLidToPn.push([lidNorm, pnNorm]);
+    if (this.statusPostInFlight) {
+      throw new Error('Another status post is already in progress. Please wait a few seconds and try again.');
+    }
+    this.statusPostInFlight = true;
+    try {
+      if (ownerLid && lidMapping?.getLIDsForPNs && contactPns.length > 0) {
+        for (let i = 0; i < Math.min(contactPns.length, 5000); i += 300) {
+          const pnBatch = contactPns.slice(i, i + 300);
+          try {
+            const mapped = await lidMapping.getLIDsForPNs(pnBatch, { useUSync: false });
+            if (Array.isArray(mapped)) {
+              for (const pair of mapped) {
+                const lidNorm = normalizeOwnerDmJid(pair?.lid);
+                const pnNorm = normalizeOwnerDmJid(pair?.pn);
+                if (lidNorm && pnNorm && lidNorm.endsWith('@lid') && pnNorm.endsWith('@s.whatsapp.net')) {
+                  mergedLidToPn.push([lidNorm, pnNorm]);
+                }
+              }
             }
+          } catch {
+            // Non-fatal: continue with cached LID mappings
           }
         }
-      } catch {
-        // Non-fatal: continue with cached LID mappings
       }
-    }
 
     // Full contact list respecting live WhatsApp Status Privacy (no 150/250 hard cutoff!)
     const activePrivacy = this.statusPrivacyConfig;
@@ -13305,7 +13312,7 @@ export class BaileysManager {
           label: 'pn-audience',
           jids: pnAudience,
           ownerFirst: ownerJid,
-          useUserDevicesCache: false,
+          useUserDevicesCache: true,
           selfOnly: pnAudience.length <= 1,
         });
       }
@@ -13339,6 +13346,31 @@ export class BaileysManager {
       if (tiers.length === 0) {
         throw new Error('Linked account JID is missing — cannot post status.');
       }
+
+      const isUnknownOutcomeError = (err: unknown): boolean => {
+        const code =
+          (err as { output?: { statusCode?: number }; data?: { statusCode?: number } } | null)
+            ?.output?.statusCode ??
+          (err as { data?: { statusCode?: number } } | null)?.data?.statusCode;
+        if (code === 408 || code === 428 || code === 503 || code === 504) return true;
+        const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+        return (
+          msg.includes('timed out') ||
+          msg.includes('timeout') ||
+          msg.includes('connection closed') ||
+          msg.includes('socket') ||
+          msg.includes('stream errored') ||
+          msg.includes('not open')
+        );
+      };
+
+      const isDefinitiveServerReject = (err: unknown): boolean => {
+        const code =
+          (err as { output?: { statusCode?: number }; data?: { statusCode?: number } } | null)
+            ?.output?.statusCode ??
+          (err as { data?: { statusCode?: number } } | null)?.data?.statusCode;
+        return code === 400 || code === 401 || code === 403 || code === 406 || code === 479 || code === 500;
+      };
 
       let lastErr: unknown = null;
       let firstFailureReason: string | undefined;
@@ -13390,38 +13422,12 @@ export class BaileysManager {
             reason,
           });
 
-          // If a large audience batch was rejected, try safe chunks BEFORE ever dropping to self-only!
-          if (!tier.selfOnly && tier.jids.length > 150) {
-            const chunks = chunkStatusAudience(tier.jids, tier.ownerFirst, 150);
-            const deliveredSet = new Set<string>();
-            let lastChunkMsgId = msgId;
-            for (const chunk of chunks) {
-              const chunkMsgId = generateMessageIDV2(statusUserJid);
-              try {
-                await sock.relayMessage('status@broadcast', fullMsg.message, {
-                  messageId: chunkMsgId,
-                  statusJidList: chunk,
-                  useUserDevicesCache: tier.useUserDevicesCache,
-                  awaitServerAck: true,
-                } as MessageRelayOptions & { awaitServerAck?: boolean });
-                lastChunkMsgId = chunkMsgId;
-                for (const j of chunk) deliveredSet.add(j);
-              } catch (chunkErr) {
-                lastErr = chunkErr;
-              }
-            }
-            if (deliveredSet.size > 1) {
-              const sentMsg: WAMessage = {
-                ...fullMsg,
-                key: { ...fullMsg.key, remoteJid: 'status@broadcast', fromMe: true, id: lastChunkMsgId },
-              };
-              this.indexStoredMessage(sentMsg, false, false);
-              return {
-                sent: sentMsg,
-                recipients: deliveredSet.size,
-                usedFallback: false,
-              };
-            }
+          // CRITICAL: NEVER retry after a timeout or connection drop (WhatsApp may already have published it),
+          // and NEVER chunk status@broadcast into multiple relayMessage calls (each call creates a duplicate status!).
+          if (isUnknownOutcomeError(err) || !isDefinitiveServerReject(err)) {
+            throw new Error(
+              `WhatsApp did not confirm in time (${reason}). Stopped without retrying to prevent duplicate statuses — please check your Status tab first.`
+            );
           }
         }
       }
@@ -13567,6 +13573,9 @@ export class BaileysManager {
       { backgroundColor, font }
     );
     return { ...sentResult, trimmed: false, mediaType: 'text' };
+    } finally {
+      this.statusPostInFlight = false;
+    }
   }
 
   private async executeScheduledStatus(sock: WASocket, id: string): Promise<void> {
@@ -13747,6 +13756,10 @@ export class BaileysManager {
       }
     }
 
+    // Strict 100% private bot rule: NEVER send a command reply to another user's or another bot's message
+    if (!key?.fromMe && options?.fallbackSend !== true) {
+      return undefined;
+    }
     if (options?.fallbackSend === false) {
       return undefined;
     }
@@ -13762,8 +13775,15 @@ export class BaileysManager {
     remainderText = ''
   ): Promise<void> {
     if (!this.isOwnerCommand(msg)) return;
+    const msgId = msg.key?.id;
     const chatJid = msg.key?.remoteJid || '';
-    if (!chatJid) return;
+    if (!chatJid || !msgId) return;
+    if (this.statusCommandProcessedIds.has(msgId)) return;
+    this.statusCommandProcessedIds.add(msgId);
+    if (this.statusCommandProcessedIds.size > 500) {
+      const oldest = this.statusCommandProcessedIds.values().next().value;
+      if (oldest) this.statusCommandProcessedIds.delete(oldest);
+    }
 
     const ownerJidNorm = normalizeOwnerDmJid(sock.user?.id);
     const ownerLidNorm = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
@@ -14976,24 +14996,22 @@ export class BaileysManager {
     );
     const fromOwner = this.isOwnerCommand(msg);
     if (!fromOwner) return;
-    const actorJid = fromOwner
-      ? ownerDmJid || ownerLidJid || chatJid
-      : normalizeOwnerDmJid(msg.key?.participant ?? undefined) || msg.key?.participant || chatJid;
-    const ownerJid = ownerDmJid || ownerLidJid || chatJid;
+    const actorJid = ownerDmJid || ownerLidJid || chatJid;
+    const ownerJid = actorJid;
     const groupName = isGroup ? this.groupNames.get(chatJid) || chatJid : chatJid;
 
     // Fresh live WhatsApp group role lookup BEFORE any action, DB write, warning, or deletion
     let roles: LiveGroupRoleSnapshot = {
       metadataOk: !isGroup,
-      senderIsAdmin: !isGroup && fromOwner,
-      senderIsSuperAdmin: !isGroup && fromOwner,
-      botIsAdmin: !isGroup && fromOwner,
-      botIsSuperAdmin: !isGroup && fromOwner,
+      senderIsAdmin: !isGroup,
+      senderIsSuperAdmin: !isGroup,
+      botIsAdmin: !isGroup,
+      botIsSuperAdmin: !isGroup,
     };
     if (isGroup) {
       roles = await resolveLiveGroupRoles({
         fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
-        senderJids: fromOwner ? [ownerDmJid, ownerLidJid] : [msg.key?.participant],
+        senderJids: [ownerDmJid, ownerLidJid],
         botJids: [ownerDmJid, ownerLidJid],
       });
     }
@@ -15008,20 +15026,6 @@ export class BaileysManager {
     const perm = evaluateGroupCommandPermission({ cmd, isGroup, roles });
     if (!perm.allowed) {
       await editReply(perm.message).catch(() => undefined);
-      return;
-    }
-
-    // Protect owner-private scheduled status queue & spam burst controls from non-owner callers
-    if (
-      !fromOwner &&
-      (cmd.kind === 'schedules' ||
-        cmd.kind === 'cancel_schedule' ||
-        cmd.kind === 'spam' ||
-        cmd.kind === 'stop_spam')
-    ) {
-      await editReply(
-        '🚫 Only the connected PHANTOM account owner can manage private scheduled statuses or burst controls.'
-      ).catch(() => undefined);
       return;
     }
 
@@ -15767,7 +15771,11 @@ export class BaileysManager {
 
         case 'mutelimit': {
           if (!isGroup) {
-            await editReply('⚠️ Use *.mutelimit <2-20>* inside a group chat.');
+            await editReply('⚠️ Use *.mutelimit <2-20>* (or *.mutewarn <2-20>*) inside a group chat.');
+            return;
+          }
+          if (!Number.isFinite(cmd.limit) || cmd.limit < 2 || cmd.limit > 20) {
+            await editReply('⚠️ Mute warning limit must be a whole number from *2 to 20*.\nExample: *.mutelimit 3* or *.mutewarn 5*');
             return;
           }
           await this.updateGroupSecurity(chatJid, { muteWarnLimit: cmd.limit });
@@ -16482,15 +16490,17 @@ export class BaileysManager {
     });
     if (!won) return true;
 
-    await this.safeDeleteMessage(sock, msg.key);
-
-    // Refresh record & update separate mute warning counter
+    // Refresh record & read authoritative shared muteEnabled/muteWarnLimit from MongoDB BEFORE deleting
     const latestShared = await getSharedGroupState(groupJid);
+    if (latestShared.security?.muteEnabled === false) return false;
     const latestMap = { ...sanitizeMutedMembersMap(latestShared.mutedMembers) };
     const current = latestMap[key];
     if (!current || current.frozenAsAdmin) return true;
 
-    const limit = clampMuteWarnLimit(sec.muteWarnLimit, DEFAULT_MUTE_WARN_LIMIT);
+    await this.safeDeleteMessage(sock, msg.key);
+
+    const effectiveLimitRaw = latestShared.security?.muteWarnLimit ?? sec.muteWarnLimit;
+    const limit = clampMuteWarnLimit(effectiveLimitRaw, DEFAULT_MUTE_WARN_LIMIT);
     const nextWarnings = current.warnings + 1;
     const mentionJid = current.pnJid || current.lidJid || senderJid;
     const remainingMs = getMuteRemainingMs(current, nowMs);
@@ -16523,7 +16533,9 @@ export class BaileysManager {
     }
 
     // Limit reached — start EXACTLY ONE 10-second removal countdown!
-    if (updated.kickScheduledAt) {
+    // Expire stale lock (>20s) if a previous disconnect aborted removal.
+    const scheduledMs = updated.kickScheduledAt ? Date.parse(updated.kickScheduledAt) : NaN;
+    if (Number.isFinite(scheduledMs) && nowMs - scheduledMs < 20_000) {
       latestMap[key] = updated;
       await this.persistGroupMutedMembers(groupJid, latestMap);
       return true;
@@ -16567,9 +16579,10 @@ export class BaileysManager {
     // Re-check live admin role before removing (never remove an admin!)
     const ownerDm = normalizeOwnerDmJid(sock.user?.id);
     const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    const metadata = await this.getCachedGroupMetadata(sock, groupJid).catch(() => null);
     const roles = await resolveLiveGroupRoles({
-      fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
-      senderJids: [targetJid],
+      fetchMetadata: async () => metadata,
+      senderJids: [record.pnJid, record.lidJid].filter((v): v is string => Boolean(v)),
       botJids: [ownerDm, ownerLid],
     });
     if (!roles.metadataOk || !roles.botIsAdmin) return;
@@ -16579,8 +16592,24 @@ export class BaileysManager {
       return;
     }
 
+    // Match the exact participant ID used by this group's addressing mode (LID or PN)
+    const targetDigits = new Set(
+      [record.pnJid, record.lidJid]
+        .filter((v): v is string => Boolean(v))
+        .map((j) => j.split('@')[0]?.split(':')[0])
+        .filter(Boolean)
+    );
+    const liveParticipant = metadata?.participants?.find((p) => {
+      const ids = [p.id, (p as { jid?: string }).jid, (p as { phoneNumber?: string }).phoneNumber];
+      return ids.some((raw) => {
+        const d = raw?.split('@')[0]?.split(':')[0];
+        return Boolean(d && targetDigits.has(d));
+      });
+    });
+    const removeJid = liveParticipant?.id || targetJid;
+
     try {
-      await sock.groupParticipantsUpdate(groupJid, [targetJid], 'remove');
+      await sock.groupParticipantsUpdate(groupJid, [removeJid], 'remove');
       map[canonicalKey] = {
         ...record,
         removedAt: new Date().toISOString(),

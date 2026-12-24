@@ -1227,6 +1227,10 @@ export async function convertAudioForStatusVoiceNote(
       '-y',
       '-i',
       inputPath,
+      '-map_metadata',
+      '-1',
+      '-fflags',
+      '+genpts',
       '-vn',
       '-t',
       targetSec.toFixed(3),
@@ -1261,10 +1265,49 @@ export async function convertAudioForStatusVoiceNote(
   }
 }
 
+async function probeStatusVideoCompatibility(filePath: string): Promise<{
+  isWhatsAppCompatible: boolean;
+  durationSec: number | null;
+}> {
+  try {
+    const { stdout } = await runFfprobe([
+      '-v',
+      'error',
+      '-show_entries',
+      'format=format_name,duration:stream=codec_type,codec_name,pix_fmt',
+      '-of',
+      'json',
+      filePath,
+    ]);
+    const parsed = JSON.parse(stdout || '{}') as {
+      format?: { format_name?: string; duration?: string };
+      streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+    };
+    const fmt = String(parsed.format?.format_name || '').toLowerCase();
+    const rawDur = Number(parsed.format?.duration);
+    const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : null;
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const audioStream = streams.find((s) => s.codec_type === 'audio');
+    const isMp4Container = fmt.includes('mp4') || fmt.includes('isom') || fmt.includes('mov');
+    const videoOk =
+      Boolean(videoStream) &&
+      String(videoStream?.codec_name || '').toLowerCase() === 'h264' &&
+      String(videoStream?.pix_fmt || '').toLowerCase() === 'yuv420p';
+    const audioOk =
+      !audioStream || String(audioStream.codec_name || '').toLowerCase() === 'aac';
+    return {
+      isWhatsAppCompatible: isMp4Container && videoOk && audioOk,
+      durationSec,
+    };
+  } catch {
+    return { isWhatsAppCompatible: false, durationSec: null };
+  }
+}
+
 /**
- * Enforces WhatsApp's 90-second video status rule.
- * Returns the original buffer untouched when already <= maxSeconds (or if duration probe passes).
- * Trims quickly with stream copy first, falling back to H.264/AAC re-encode if needed.
+ * Enforces WhatsApp's 90-second video status rule AND guarantees H.264/yuv420p/AAC MP4 playback.
+ * Returns the original buffer untouched when already <= maxSeconds and WhatsApp-compatible.
  */
 export async function trimVideoForStatus(
   inputBuffer: Buffer,
@@ -1287,8 +1330,13 @@ export async function trimVideoForStatus(
 
   try {
     await fs.writeFile(inputPath, inputBuffer);
-    const sourceDuration = await probeDurationSec(inputPath);
-    if (sourceDuration !== null && sourceDuration <= safeMax) {
+    const compat = await probeStatusVideoCompatibility(inputPath);
+    const sourceDuration = compat.durationSec ?? (await probeDurationSec(inputPath));
+    if (
+      compat.isWhatsAppCompatible &&
+      sourceDuration !== null &&
+      sourceDuration <= safeMax
+    ) {
       return {
         buffer: inputBuffer,
         mimetype: 'video/mp4',
@@ -1298,73 +1346,83 @@ export async function trimVideoForStatus(
     }
     const confirmedOverLimit = sourceDuration !== null && sourceDuration > safeMax;
 
-    // Fast lossless trim capped at safeMax (90s) even when container metadata duration is missing
-    let trimmedOk = false;
-    try {
-      await runFfmpeg([
-        '-y',
-        '-i',
-        inputPath,
-        '-t',
-        safeMax.toFixed(3),
-        '-c',
-        'copy',
-        '-movflags',
-        '+faststart',
-        outputPath,
-      ]);
-      const probeOut = await fs.readFile(outputPath);
-      if (probeOut.byteLength > 0) {
-        const outDuration = await probeDurationSec(outputPath);
-        return {
-          buffer: probeOut,
-          mimetype: 'video/mp4',
-          seconds: outDuration
-            ? Math.max(1, Math.min(safeMax, Math.round(outDuration)))
-            : safeMax,
-          trimmed:
-            confirmedOverLimit ||
-            Boolean(outDuration !== null && outDuration >= safeMax - 0.5),
-        };
+    // Only attempt fast lossless stream copy if codecs/pixel format are already WhatsApp-compatible
+    if (compat.isWhatsAppCompatible) {
+      try {
+        await runFfmpeg([
+          '-y',
+          '-i',
+          inputPath,
+          '-t',
+          safeMax.toFixed(3),
+          '-c',
+          'copy',
+          '-movflags',
+          '+faststart',
+          outputPath,
+        ]);
+        const probeOut = await fs.readFile(outputPath);
+        if (probeOut.byteLength > 0) {
+          const outDuration = await probeDurationSec(outputPath);
+          return {
+            buffer: probeOut,
+            mimetype: 'video/mp4',
+            seconds: outDuration
+              ? Math.max(1, Math.min(safeMax, Math.round(outDuration)))
+              : safeMax,
+            trimmed:
+              confirmedOverLimit ||
+              Boolean(outDuration !== null && outDuration >= safeMax - 0.5),
+          };
+        }
+      } catch {
+        // Fall through to full H.264/AAC re-encode below
       }
-    } catch {
-      trimmedOk = false;
     }
 
-    if (!trimmedOk) {
-      await runFfmpeg([
-        '-y',
-        '-i',
-        inputPath,
-        '-t',
-        safeMax.toFixed(3),
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '24',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        outputPath,
-      ]);
-    }
+    await runFfmpeg([
+      '-y',
+      '-i',
+      inputPath,
+      '-map_metadata',
+      '-1',
+      '-fflags',
+      '+genpts',
+      '-t',
+      safeMax.toFixed(3),
+      '-c:v',
+      'libx264',
+      '-profile:v',
+      'main',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '24',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ]);
 
     const out = await fs.readFile(outputPath);
     if (out.byteLength === 0) {
       throw new Error('Could not trim video for WhatsApp Status.');
     }
+    const outDuration = await probeDurationSec(outputPath);
     return {
       buffer: out,
       mimetype: 'video/mp4',
-      seconds: safeMax,
-      trimmed: true,
+      seconds: outDuration
+        ? Math.max(1, Math.min(safeMax, Math.round(outDuration)))
+        : sourceDuration
+        ? Math.max(1, Math.min(safeMax, Math.round(sourceDuration)))
+        : safeMax,
+      trimmed: confirmedOverLimit,
     };
   } finally {
     await cleanupDir(dir);

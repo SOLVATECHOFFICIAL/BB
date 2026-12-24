@@ -235,11 +235,18 @@ test('SpamIncidentTracker ignores duplicate IDs, allows 5-item media albums, blo
   assert.equal(afterClear.isSpam, false);
 });
 
-test('parseExtendedCommand supports antispam, antidelete, antiedit, and warnlimit', () => {
+test('parseExtendedCommand supports antispam, antidelete, antiedit, warnlimit, and mutelimit aliases', () => {
   assert.deepEqual(parseExtendedCommand('.antispam on'), { kind: 'toggle_security', feature: 'antispam', enabled: true });
   assert.deepEqual(parseExtendedCommand('.antidelete off'), { kind: 'toggle_security', feature: 'antidelete', enabled: false });
   assert.deepEqual(parseExtendedCommand('.antiedit on'), { kind: 'toggle_security', feature: 'antiedit', enabled: true });
   assert.deepEqual(parseExtendedCommand('.warnlimit 5'), { kind: 'warnlimit', limit: 5 });
+  assert.deepEqual(parseExtendedCommand('.mutelimit 4'), { kind: 'mutelimit', limit: 4 });
+  assert.deepEqual(parseExtendedCommand('.mutewarn 6'), { kind: 'mutelimit', limit: 6 });
+  assert.deepEqual(parseExtendedCommand('.mutewarns 8'), { kind: 'mutelimit', limit: 8 });
+  assert.deepEqual(parseExtendedCommand('.mute warn 5'), { kind: 'mutelimit', limit: 5 });
+  assert.deepEqual(parseExtendedCommand('.mute limit 10'), { kind: 'mutelimit', limit: 10 });
+  assert.deepEqual(parseExtendedCommand('.mutewarn 1'), { kind: 'mutelimit', limit: -1 });
+  assert.deepEqual(parseExtendedCommand('.mutelimit 25'), { kind: 'mutelimit', limit: -1 });
 });
 
 test('formatGroupAge formats elapsed time cleanly', () => {

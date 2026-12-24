@@ -525,18 +525,19 @@ test('15. dynamic menu hides admin commands from non-admins, live role changes a
   });
   assert.equal(afterDemote.senderIsAdmin, false);
 
-  // Verify server/baileysManager.ts runs permission gate BEFORE react/delete and switch/case actions
+  // Verify server/baileysManager.ts enforces owner-only gate, live role check, permission gate before switch, and never deletes triggers
   const serverSrc = await fs.readFile(path.join(process.cwd(), 'server/baileysManager.ts'), 'utf8');
   const handlerStart = serverSrc.indexOf('private async handleExtendedCommand(');
   assert.ok(handlerStart > 0);
   const handlerSlice = serverSrc.slice(handlerStart, handlerStart + 4000);
+  const ownerIdx = handlerSlice.indexOf('if (!fromOwner) return;');
   const resolveIdx = handlerSlice.indexOf('resolveLiveGroupRoles(');
   const gateIdx = handlerSlice.indexOf('evaluateGroupCommandPermission(');
   const deleteIdx = handlerSlice.indexOf('reactAndDeleteCommand(');
   const switchIdx = handlerSlice.indexOf('switch (cmd.kind)');
   assert.ok(
-    resolveIdx > 0 && gateIdx > resolveIdx && deleteIdx > gateIdx && switchIdx > gateIdx,
-    'Live role check and permission gate must precede command deletion and switch'
+    ownerIdx > 0 && resolveIdx > ownerIdx && gateIdx > resolveIdx && switchIdx > gateIdx && deleteIdx === -1,
+    'Owner-only gate, live role check, and permission gate must precede switch with no trigger deletion'
   );
 
   // Verify non-admin allowed public commands remain allowed
