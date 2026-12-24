@@ -400,6 +400,15 @@ test('buildMuteInGroupGreetingMessages chunks 30 users into 20 + 10 and includes
   assert.ok(!msgs[1].text.includes('Only 30 muted members exist.'));
   assert.ok(msgs[0].text.includes('talk and type'));
   assert.ok(msgs[0].text.includes('👄'));
+
+  const lateMsgs = buildMuteInGroupGreetingMessages({
+    memberJids: users.slice(0, 2),
+    wasLateSleep: true,
+  });
+  assert.equal(lateMsgs.length, 1);
+  assert.ok(lateMsgs[0].text.includes('fell fast asleep'));
+  assert.ok(lateMsgs[0].text.includes('talk and type'));
+  assert.ok(!lateMsgs[0].text.includes('add you back'));
 });
 
 test('buildMuteUnmutedBatchMessages returns separate chunked messages for in-group, added-back, invite-sent, and failed', () => {

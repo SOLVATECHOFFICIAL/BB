@@ -1160,7 +1160,6 @@ export type ParsedUtilityCommand =
       enabled: boolean;
     }
   | { kind: 'warnlimit'; limit: number }
-  | { kind: 'mutelimit'; limit: number }
   | { kind: 'mute'; rawArgs: string }
   | { kind: 'unmute'; rawArgs: string }
   | { kind: 'muted' }
@@ -1423,14 +1422,6 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       if (arg === 'on' || arg === 'off') {
         return { kind: 'toggle_security', feature: 'mute', enabled: arg === 'on' };
       }
-      const subMatch = rest.match(/^(?:limit|warn|warns)\s+(-?\d+)?$/i);
-      if (subMatch) {
-        const n = Number.parseInt(subMatch[1] || '', 10);
-        if (Number.isFinite(n) && n >= 2 && n <= 20) {
-          return { kind: 'mutelimit', limit: n };
-        }
-        return { kind: 'mutelimit', limit: -1 };
-      }
       return { kind: 'mute', rawArgs: rest };
     }
     case '.unmute':
@@ -1438,16 +1429,6 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
     case '.muted':
     case '.mutelist':
       return { kind: 'muted' };
-    case '.mutelimit':
-    case '.mutewarn':
-    case '.mutewarns':
-    case '.mutewarnlimit': {
-      const n = Number.parseInt(parts[1] || '', 10);
-      if (Number.isFinite(n) && n >= 2 && n <= 20) {
-        return { kind: 'mutelimit', limit: n };
-      }
-      return { kind: 'mutelimit', limit: -1 };
-    }
     case '.stop':
       return { kind: 'stop_spam' };
     case '.schedules':

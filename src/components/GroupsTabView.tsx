@@ -48,9 +48,6 @@ import {
   normalizeWarningHistory,
 } from '../utils/groupSecurity';
 import {
-  DEFAULT_MUTE_WARN_LIMIT,
-  MAX_MUTE_WARN_LIMIT,
-  MIN_MUTE_WARN_LIMIT,
   type MutedMemberRecord,
   formatMuteRemainingMs,
   getMuteRemainingMs,
@@ -784,12 +781,6 @@ function GroupDetailsPage({
   const [savingWarnLimit, setSavingWarnLimit] = useState(false);
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
   const warnSyncTimerRef = useRef<number | null>(null);
-  const [muteLimitDraft, setMuteLimitDraft] = useState(
-    Math.max(MIN_MUTE_WARN_LIMIT, Math.min(MAX_MUTE_WARN_LIMIT, sec.muteWarnLimit ?? DEFAULT_MUTE_WARN_LIMIT))
-  );
-  const [savingMuteLimit, setSavingMuteLimit] = useState(false);
-  const [muteLimitSaved, setMuteLimitSaved] = useState(false);
-  const muteSyncTimerRef = useRef<number | null>(null);
   const [unmutingKey, setUnmutingKey] = useState<string | null>(null);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
@@ -811,18 +802,9 @@ function GroupDetailsPage({
   }, [group.jid, sec.warnLimit]);
 
   useEffect(() => {
-    setMuteLimitDraft(
-      Math.max(MIN_MUTE_WARN_LIMIT, Math.min(MAX_MUTE_WARN_LIMIT, sec.muteWarnLimit ?? DEFAULT_MUTE_WARN_LIMIT))
-    );
-  }, [group.jid, sec.muteWarnLimit]);
-
-  useEffect(() => {
     return () => {
       if (warnSyncTimerRef.current !== null) {
         window.clearTimeout(warnSyncTimerRef.current);
-      }
-      if (muteSyncTimerRef.current !== null) {
-        window.clearTimeout(muteSyncTimerRef.current);
       }
     };
   }, []);
@@ -1489,57 +1471,9 @@ function GroupDetailsPage({
                 Group Mute Controls
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Separate warning limit for .mute (1–1000 min or indefinite). Admins are never muted.
+                Timer-only mute (.mute @user 1–1000 min or indefinite). Messages are deleted instantly with no warning limit until unmuted or anti-spam steps in. Admins are never muted.
               </p>
             </div>
-          </div>
-
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 w-full sm:w-auto sm:min-w-[260px]">
-            <div className="flex items-center justify-between gap-2 text-xs font-mono text-zinc-300">
-              <span>Mute Warns</span>
-              <span className="inline-flex items-center gap-1.5">
-                <strong className="text-sm text-[#C4B5FD] tabular-nums">{muteLimitDraft}</strong>
-                {savingMuteLimit && (
-                  <span className="text-[10px] text-zinc-400">Syncing…</span>
-                )}
-                {!savingMuteLimit && muteLimitSaved && (
-                  <span className="text-[10px] text-emerald-400">Synced</span>
-                )}
-              </span>
-            </div>
-            <input
-              type="range"
-              min={MIN_MUTE_WARN_LIMIT}
-              max={MAX_MUTE_WARN_LIMIT}
-              step={1}
-              aria-label="Mute warning limit (2 to 20)"
-              disabled={!group.isAdmin}
-              value={muteLimitDraft}
-              onChange={(e) => {
-                const next = Math.max(
-                  MIN_MUTE_WARN_LIMIT,
-                  Math.min(MAX_MUTE_WARN_LIMIT, Math.floor(Number(e.target.value) || DEFAULT_MUTE_WARN_LIMIT))
-                );
-                setMuteLimitDraft(next);
-                setMuteLimitSaved(false);
-                if (!group.isAdmin) return;
-                if (muteSyncTimerRef.current !== null) {
-                  window.clearTimeout(muteSyncTimerRef.current);
-                }
-                muteSyncTimerRef.current = window.setTimeout(() => {
-                  setSavingMuteLimit(true);
-                  void onUpdateSecurity({ muteWarnLimit: next })
-                    .then((ok) => {
-                      if (ok) {
-                        setMuteLimitSaved(true);
-                        window.setTimeout(() => setMuteLimitSaved(false), 1800);
-                      }
-                    })
-                    .finally(() => setSavingMuteLimit(false));
-                }, 260);
-              }}
-              className="w-full sm:w-44 h-2 rounded-full bg-zinc-800 accent-[#8B5CF6] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-            />
           </div>
         </div>
 
@@ -1604,7 +1538,7 @@ function GroupDetailsPage({
                       </span>
                     </div>
                     <p className="text-[11px] font-mono text-zinc-400 tabular-nums truncate">
-                      {phoneSub} · {durationText} · {member.warnings}/{muteLimitDraft} warns
+                      {phoneSub} · {durationText}
                     </p>
                   </div>
                   {group.isAdmin ? (

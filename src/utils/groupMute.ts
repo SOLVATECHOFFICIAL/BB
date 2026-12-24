@@ -828,7 +828,7 @@ export function buildFunnySleepingApology(memberJids: string[]): {
   const unique = Array.from(new Set(memberJids.filter(Boolean)));
   const tags = unique.map(formatMentionTag).join(' ');
   return {
-    text: `😴😅 Oops ${tags}! I fell fast asleep while disconnected and totally forgot to add you back on time. Please forgive me — you’re unmuted and back now, you can now talk/type freely 👄🙏😂`,
+    text: `😴😅 Oops ${tags}! I fell fast asleep while disconnected and missed unmuting you on time. Please forgive me — you’re unmuted now, you can talk and type freely! 👄🙏😂`,
     mentions: unique,
   };
 }
@@ -926,6 +926,7 @@ export function buildMuteReAddCountdownMessages(params: {
 export function buildMuteInGroupGreetingMessages(params: {
   memberJids: string[];
   remainder?: string;
+  wasLateSleep?: boolean;
 }): Array<{ text: string; mentions: string[] }> {
   const unique = Array.from(new Set(params.memberJids.filter(Boolean)));
   if (unique.length === 0) return [];
@@ -933,8 +934,11 @@ export function buildMuteInGroupGreetingMessages(params: {
   return chunks.map((chunk, idx) => {
     const tags = chunk.map(formatMentionTag).join(' ');
     const prefix = idx === 0 && params.remainder?.trim() ? `${params.remainder.trim()}\n\n` : '';
+    const body = params.wasLateSleep
+      ? buildFunnySleepingApology(chunk).text
+      : `🔊 ${tags} ${chunk.length === 1 ? 'has' : 'have'} been unmuted — you can now talk and type in this group! 👄`;
     return {
-      text: `${prefix}🔊 ${tags} ${chunk.length === 1 ? 'has' : 'have'} been unmuted — you can now talk and type in this group! 👄`,
+      text: `${prefix}${body}`,
       mentions: chunk,
     };
   });
