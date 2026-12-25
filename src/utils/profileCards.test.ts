@@ -4,6 +4,7 @@ import {
   MAX_FORMER_ADMINS_PER_GROUP,
   buildLocalGroupReport,
   buildLocalProfileAssessment,
+  buildProfileGroupBatches,
   buildSafetyTrustNote,
   computeGenderConfidence,
   computeModerationRatio,
@@ -685,10 +686,11 @@ test('honest profile location clues, timezone, persona, activity, and full profi
   assert.match(fullProfile, /Full Profile Report/);
   assert.match(fullProfile, /▸ \*LOCATION\*/);
   assert.doesNotMatch(fullProfile, /never exposes IP address/i);
-  assert.match(fullProfile, /Ibadan Tech Hub _\(Admin\)_/);
+  assert.match(fullProfile, /Use \.profile group to list all groups/);
   assert.match(fullProfile, /Sticker lover/);
   assert.match(fullProfile, /\*Map Pins:\* \*1\*/);
   assert.match(fullProfile, /Complete public Business profile/);
+  assert.match(compactCard, /Use \.profile group to list all groups/);
 });
 
 test('resolveCarrierFromPhone detects SIM network cleanly', () => {
@@ -792,5 +794,118 @@ test('expanded Nigerian states, shared map pins, carrier display, and verdict ri
   assert.ok(fullVerdictIdx > 0 && fullVerdictIdx < fullIdentityIdx, 'full report verdict must appear right under banner');
   assert.match(full, /\*Network:\* \*MTN Nigeria\*/);
   assert.doesNotMatch(full, /porting possible/i);
+});
+
+test('parseExtendedCommand and buildProfileGroupBatches support A-Z global numbering and invite links', () => {
+  assert.deepEqual(parseExtendedCommand('.profile group'), { kind: 'profile_groups' });
+  assert.deepEqual(parseExtendedCommand('.profile groups'), { kind: 'profile_groups' });
+  assert.deepEqual(parseExtendedCommand('.profile group @2348012345678'), { kind: 'profile_groups' });
+  assert.deepEqual(parseExtendedCommand('.profile group 1'), { kind: 'profile_group_item', index: 1 });
+  assert.deepEqual(parseExtendedCommand('.profile group 205'), { kind: 'profile_group_item', index: 205 });
+  assert.deepEqual(parseExtendedCommand('.profile group 4 full'), {
+    kind: 'profile_group_item',
+    index: 4,
+    full: true,
+  });
+
+  // 450 groups + 1 duplicate JID -> 450 unique, sorted A-Z, split 1-200, 201-400, 401-450
+  const groups = Array.from({ length: 450 }, (_, i) => ({
+    groupJid: `${1000 + i}@g.us`,
+    subject: `Group ${String(450 - i).padStart(3, '0')}`,
+    role: (i === 0 ? 'Admin' : 'Member') as 'Owner' | 'Admin' | 'Member',
+  }));
+  groups.push({ groupJid: '1000@g.us', subject: 'Duplicate Should Skip', role: 'Owner' });
+
+  const batches = buildProfileGroupBatches({ targetLabel: 'Tunde', groups });
+  assert.equal(batches.length, 3);
+  assert.equal(batches[0].startNumber, 1);
+  assert.equal(batches[0].endNumber, 200);
+  assert.equal(batches[1].startNumber, 201);
+  assert.equal(batches[1].endNumber, 400);
+  assert.equal(batches[2].startNumber, 401);
+  assert.equal(batches[2].endNumber, 450);
+
+  // Names only (no role suffix inside batch lines)
+  assert.match(batches[0].text, /^1\. Group 001$/m);
+  assert.match(batches[1].text, /^201\. Group 201$/m);
+  assert.match(batches[2].text, /^450\. Group 450$/m);
+  assert.doesNotMatch(batches[0].text, /\(Admin\)|\(Owner\)|\(Member\)/);
+  assert.match(batches[0].text, /Batch 1\/3 \(1–200 of 450\)/);
+  assert.match(batches[1].text, /Batch 2\/3 \(201–400 of 450\)/);
+  assert.match(batches[2].text, /Batch 3\/3 \(401–450 of 450\)/);
+
+  // Fresh lookup for another user always resets at #1
+  const friendBatches = buildProfileGroupBatches({
+    targetLabel: 'Ada',
+    groups: [
+      { groupJid: '2@g.us', subject: 'Zebra Club', role: 'Member' },
+      { groupJid: '1@g.us', subject: 'Alpha Circle', role: 'Admin' },
+    ],
+  });
+  assert.equal(friendBatches.length, 1);
+  assert.equal(friendBatches[0].items[0].number, 1);
+  assert.equal(friendBatches[0].items[0].subject, 'Alpha Circle');
+  assert.equal(friendBatches[0].items[1].number, 2);
+  assert.equal(friendBatches[0].items[1].subject, 'Zebra Club');
+
+  const cardWithLink = formatGroupInfoCard({
+    subject: 'Alpha Circle',
+    id: '1@g.us',
+    createdDate: '1/1/2025',
+    age: '1y',
+    totalMembers: 20,
+    adminCount: 2,
+    adminTags: ['@234801'],
+    extraAdminsCount: 0,
+    formerAdminTags: [],
+    messagingAdminsOnly: false,
+    editInfoAdminsOnly: false,
+    joinApproval: false,
+    ephemeralLabel: 'OFF',
+    showPhantomStatus: false,
+    antiLink: false,
+    antiSpam: false,
+    antiBot: false,
+    antiStatus: false,
+    antiDelete: false,
+    antiEdit: false,
+    activeWarnings: 0,
+    warnLimit: 3,
+    mutedCount: 0,
+    usingFallbackAvatar: false,
+    communityLabel: 'Linked to a WhatsApp Community',
+    inviteLink: 'https://chat.whatsapp.com/ABC123XYZ',
+  });
+  assert.match(cardWithLink, /Link: https:\/\/chat\.whatsapp\.com\/ABC123XYZ/);
+  assert.match(cardWithLink, /Community: \*Linked to a WhatsApp Community\*/);
+
+  const cardRestricted = formatGroupInfoCard({
+    subject: 'Private Circle',
+    id: '2@g.us',
+    createdDate: '1/1/2025',
+    age: '1y',
+    totalMembers: 10,
+    adminCount: 1,
+    adminTags: ['@234801'],
+    extraAdminsCount: 0,
+    formerAdminTags: [],
+    messagingAdminsOnly: true,
+    editInfoAdminsOnly: true,
+    joinApproval: true,
+    ephemeralLabel: 'OFF',
+    showPhantomStatus: false,
+    antiLink: false,
+    antiSpam: false,
+    antiBot: false,
+    antiStatus: false,
+    antiDelete: false,
+    antiEdit: false,
+    activeWarnings: 0,
+    warnLimit: 3,
+    mutedCount: 0,
+    usingFallbackAvatar: false,
+    inviteLinkUnavailable: true,
+  });
+  assert.match(cardRestricted, /Link: _Restricted by group settings_/);
 });
 

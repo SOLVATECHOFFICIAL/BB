@@ -1126,6 +1126,8 @@ export type ParsedUtilityCommand =
   | { kind: 'link' }
   | { kind: 'groupinfo'; full?: boolean }
   | { kind: 'profile'; full?: boolean }
+  | { kind: 'profile_groups' }
+  | { kind: 'profile_group_item'; index: number; full?: boolean }
   | { kind: 'pin'; durationSeconds: number }
   | { kind: 'del'; count: number }
   | { kind: 'admins' }
@@ -1219,7 +1221,20 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
     case '.groupreport':
       return { kind: 'groupinfo', full: true };
     case '.profile': {
-      const tokens = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      const rawTokens = rest.split(/\s+/).filter(Boolean);
+      const tokens = rawTokens.map((t) => t.toLowerCase());
+      if (tokens[0] === 'group' || tokens[0] === 'groups') {
+        if (tokens[1] && /^\d+$/.test(tokens[1])) {
+          const num = Number.parseInt(tokens[1], 10);
+          if (Number.isFinite(num) && num >= 1) {
+            const isFull = tokens.slice(2).some((t) => t === 'full' || t === 'report' || t === 'deep');
+            return isFull
+              ? { kind: 'profile_group_item', index: num, full: true }
+              : { kind: 'profile_group_item', index: num };
+          }
+        }
+        return { kind: 'profile_groups' };
+      }
       const isFull = tokens.some((t) => t === 'full' || t === 'report' || t === 'deep');
       return isFull ? { kind: 'profile', full: true } : { kind: 'profile' };
     }

@@ -431,6 +431,7 @@ export function buildBotMenuText(params: {
     '┃ `.link` — _Fetch group invite link_',
     '┃ `.groupinfo` / `.groupreport` — _Live card + full report_',
     '┃ `.profile` / `.profilereport` — _Live card + full report_',
+    '┃ `.profile group` _[no.]_ — _All groups A–Z & group info + link_',
     '┃ `.add` _<phone>_ — _Add member by phone number_',
     '┃ `.anti` — _Active protection status_',
   ];

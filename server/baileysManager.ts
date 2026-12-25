@@ -404,8 +404,11 @@ import {
   type GroupReportAssessment,
   type MutualGroupSummary,
   type ProfileAssessment,
+  type ProfileGroupBatchItem,
+  type ProfileGroupEntry,
   buildLocalGroupReport,
   buildLocalProfileAssessment,
+  buildProfileGroupBatches,
   buildSafetyTrustNote,
   computeGenderConfidence,
   computeModerationRatio,
@@ -1441,6 +1444,25 @@ export class BaileysManager {
   private extCommandSentIds = new Set<string>();
   private extReportInFlight = new Set<string>();
   private extReportCooldownUntil = new Map<string, number>();
+  private readonly profileGroupBatches = new Map<
+    string,
+    {
+      chatJid: string;
+      targetJid: string;
+      targetLabel: string;
+      batchIndex: number;
+      totalBatches: number;
+      startNumber: number;
+      endNumber: number;
+      items: ProfileGroupBatchItem[];
+      createdAt: number;
+    }
+  >();
+  private participatingGroupsCache: {
+    fetchedAt: number;
+    groups: Map<string, GroupMetadata>;
+  } | null = null;
+  private participatingGroupsInFlight: Promise<Map<string, GroupMetadata>> | null = null;
   private botDeletedIds = new Set<string>();
   private botEditedIds = new Set<string>();
   private antiDeleteProcessedIds = new Set<string>();
@@ -3833,6 +3855,9 @@ export class BaileysManager {
     this.extCommandSentIds.clear();
     this.extReportInFlight.clear();
     this.extReportCooldownUntil.clear();
+    this.profileGroupBatches.clear();
+    this.participatingGroupsCache = null;
+    this.participatingGroupsInFlight = null;
     this.botDeletedIds.clear();
     this.botEditedIds.clear();
     this.antiDeleteProcessedIds.clear();
@@ -6053,6 +6078,8 @@ export class BaileysManager {
             'ocr',
             'read',
             'profile',
+            'profile_groups',
+            'profile_group_item',
             'groupinfo',
             'link',
             'admins',
@@ -16016,6 +16043,689 @@ export class BaileysManager {
     return Array.from(replied);
   }
 
+  private trackSentExtId(sentId: string | null | undefined): void {
+    if (!sentId) return;
+    this.menuSentIds.add(sentId);
+    this.extCommandSentIds.add(sentId);
+    if (this.menuSentIds.size > 1000) {
+      const oldest = this.menuSentIds.values().next().value;
+      if (oldest) this.menuSentIds.delete(oldest);
+    }
+    if (this.extCommandSentIds.size > 1500) {
+      const oldest = this.extCommandSentIds.values().next().value;
+      if (oldest) this.extCommandSentIds.delete(oldest);
+    }
+  }
+
+  private recordProfileGroupBatch(
+    stanzaId: string,
+    entry: {
+      chatJid: string;
+      targetJid: string;
+      targetLabel: string;
+      batchIndex: number;
+      totalBatches: number;
+      startNumber: number;
+      endNumber: number;
+      items: ProfileGroupBatchItem[];
+    }
+  ): void {
+    const now = Date.now();
+    const maxAgeMs = 24 * 60 * 60 * 1000;
+    for (const [id, rec] of this.profileGroupBatches.entries()) {
+      if (now - rec.createdAt > maxAgeMs) {
+        this.profileGroupBatches.delete(id);
+      }
+    }
+    if (this.profileGroupBatches.has(stanzaId)) {
+      this.profileGroupBatches.delete(stanzaId);
+    }
+    this.profileGroupBatches.set(stanzaId, { ...entry, createdAt: now });
+    while (this.profileGroupBatches.size > 120) {
+      const oldest = this.profileGroupBatches.keys().next().value;
+      if (!oldest) break;
+      this.profileGroupBatches.delete(oldest);
+    }
+  }
+
+  private extractProfileGroupTarget(
+    msg: WAMessage,
+    chatJid: string,
+    isGroup: boolean,
+    ownerJid: string
+  ): string {
+    const unwrapped = unwrapContainer(msg.message as Record<string, unknown>);
+    const mentioned: string[] = [];
+    if (unwrapped) {
+      for (const node of Object.values(unwrapped)) {
+        if (!node || typeof node !== 'object') continue;
+        const ctx = (node as { contextInfo?: { mentionedJid?: string[] } }).contextInfo;
+        if (Array.isArray(ctx?.mentionedJid)) {
+          for (const j of ctx.mentionedJid) {
+            if (typeof j === 'string' && j.trim() && j.trim() !== 'status@broadcast') {
+              mentioned.push(j.trim());
+            }
+          }
+        }
+      }
+    }
+    if (mentioned.length > 0) return mentioned[0];
+
+    const quotedCtx = extractQuotedContext(msg.message);
+    if (quotedCtx.participant && quotedCtx.participant !== 'status@broadcast') {
+      return quotedCtx.participant;
+    }
+    if (!isGroup && quotedCtx.stanzaId) {
+      const stored = this.getStoredMessage(chatJid, quotedCtx.stanzaId);
+      if (stored?.key?.fromMe) return ownerJid;
+      return chatJid;
+    }
+    return ownerJid;
+  }
+
+  private async fetchAllGroupsForLookup(
+    sock: WASocket,
+    options?: { forceRefresh?: boolean; maxAgeMs?: number }
+  ): Promise<Map<string, GroupMetadata>> {
+    const maxAgeMs = options?.maxAgeMs ?? 45_000;
+    const now = Date.now();
+    if (
+      !options?.forceRefresh &&
+      this.participatingGroupsCache &&
+      now - this.participatingGroupsCache.fetchedAt <= maxAgeMs
+    ) {
+      return this.participatingGroupsCache.groups;
+    }
+    if (this.participatingGroupsInFlight) {
+      return this.participatingGroupsInFlight;
+    }
+
+    const fetchPromise = (async () => {
+      let participating: Awaited<ReturnType<WASocket['groupFetchAllParticipating']>> = {};
+      try {
+        try {
+          participating = await sock.groupFetchAllParticipating();
+        } catch (firstErr) {
+          const firstCode = (firstErr as { output?: { statusCode?: number } } | undefined)?.output
+            ?.statusCode;
+          const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+          const isTimeout =
+            firstCode === DisconnectReason.timedOut ||
+            firstCode === 408 ||
+            /timed out waiting for response to query/i.test(firstMsg);
+          if (isTimeout && this.sock === sock && this.isSocketLive()) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            if (this.sock === sock && this.isSocketLive()) {
+              participating = await sock.groupFetchAllParticipating();
+            }
+          } else {
+            throw firstErr;
+          }
+        }
+      } catch {
+        // Fall back to any cached group metadata snapshots if WhatsApp temporarily rejects query
+      }
+
+      const merged = new Map<string, GroupMetadata>();
+      for (const meta of Object.values(participating)) {
+        if (!meta?.id || !meta.id.endsWith('@g.us')) continue;
+        merged.set(meta.id, meta);
+        this.groupMetadataCache.set(meta.id, meta);
+        if (meta.subject?.trim()) {
+          this.groupNames.set(meta.id, meta.subject.trim());
+        }
+        const participants = Array.isArray(meta.participants) ? meta.participants : [];
+        for (const p of participants) {
+          this.recordLidPnMapping(p?.lid, p?.phoneNumber);
+        }
+      }
+      // Include any extra group snapshots already cached (without fabricating unavailable groups)
+      for (const cached of this.groupMetadataCache.values()) {
+        if (cached?.id && cached.id.endsWith('@g.us') && !merged.has(cached.id)) {
+          merged.set(cached.id, cached);
+        }
+      }
+
+      this.participatingGroupsCache = { fetchedAt: Date.now(), groups: merged };
+      return merged;
+    })().finally(() => {
+      if (this.participatingGroupsInFlight === fetchPromise) {
+        this.participatingGroupsInFlight = null;
+      }
+    });
+
+    this.participatingGroupsInFlight = fetchPromise;
+    return fetchPromise;
+  }
+
+  private async sendGroupInfoReport(params: {
+    sock: WASocket;
+    msg: WAMessage;
+    chatJid: string;
+    targetGroupJid: string;
+    isFullReport: boolean;
+    showPhantomStatus: boolean;
+    includeInviteLink: boolean;
+    skipCrossChatMentions: boolean;
+    editReply: (text: string, mentions?: string[]) => Promise<unknown>;
+  }): Promise<void> {
+    const {
+      sock,
+      msg,
+      chatJid,
+      targetGroupJid,
+      isFullReport,
+      showPhantomStatus,
+      includeInviteLink,
+      skipCrossChatMentions,
+      editReply,
+    } = params;
+
+    const [meta, liveGroupPic, inviteCodeRes] = await Promise.all([
+      this.getCachedGroupMetadata(sock, targetGroupJid, { forceRefresh: true }),
+      this.fetchLivePictureBuffer(sock, [targetGroupJid]),
+      includeInviteLink
+        ? sock.groupInviteCode(targetGroupJid).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const inviteLink =
+      typeof inviteCodeRes === 'string' && inviteCodeRes.trim()
+        ? `https://chat.whatsapp.com/${inviteCodeRes.trim()}`
+        : null;
+    const inviteLinkUnavailable = includeInviteLink && !inviteLink;
+
+    const admins = meta.participants.filter(
+      (p) => p.admin === 'admin' || p.admin === 'superadmin'
+    );
+    const ownerParticipant = meta.participants.find((p) => p.admin === 'superadmin');
+    const ownerRaw = meta.owner || ownerParticipant?.id || null;
+    const sec = this.groupSecurityConfig.groups[targetGroupJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+    const delOn = Boolean(this.antiDeleteConfig.groups[targetGroupJid]);
+    const editOn = Boolean(this.antiEditConfig.groups[targetGroupJid]);
+    const warnLimit = sec.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
+    const warnTotal = Object.values(
+      this.groupSecurityConfig.warnings[targetGroupJid] || {}
+    ).reduce((sum, n) => sum + n, 0);
+    const muteMap = this.groupMutedMembers[targetGroupJid] || {};
+    const activeMutedCount = Object.values(muteMap).filter(
+      (rec) => !isMuteExpired(rec, Date.now())
+    ).length;
+    const created = meta.creation
+      ? new Date(meta.creation * 1000).toLocaleDateString()
+      : 'Unknown';
+    const age = formatGroupAge(meta.creation);
+    const shownAdmins = admins.slice(0, 12);
+    const adminTags = shownAdmins.map((p) => {
+      const pnField = (p as { phoneNumber?: string }).phoneNumber;
+      const best =
+        skipCrossChatMentions && pnField && pnField.endsWith('@s.whatsapp.net')
+          ? pnField
+          : p.id;
+      return `@${best.split('@')[0].split(':')[0]}`;
+    });
+    const ephemeralSec =
+      typeof meta.ephemeralDuration === 'number' && meta.ephemeralDuration > 0
+        ? `${Math.round(meta.ephemeralDuration / 86400)}d`
+        : 'OFF';
+    const joinApproval = Boolean(
+      (meta as { joinApprovalMode?: boolean }).joinApprovalMode
+    );
+    const memberAddRaw = (meta as { memberAddMode?: boolean }).memberAddMode;
+    const memberAddMode =
+      typeof memberAddRaw === 'boolean'
+        ? memberAddRaw
+          ? 'All members'
+          : 'Admins only'
+        : null;
+    const currentAdminKeys = new Set(
+      admins.map((p) => p.id.split('@')[0].split(':')[0])
+    );
+    const formerAdminTags = (this.formerAdminsByGroup.get(targetGroupJid) || [])
+      .filter((entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0]))
+      .slice(0, 5)
+      .map((entry) => entry.label);
+
+    const countryCounts = new Map<string, { name: string; flag: string; count: number }>();
+    let maleCount = 0;
+    let femaleCount = 0;
+    let namedMembersCount = 0;
+    const sampleMemberNames: string[] = [];
+    const seenNames = new Set<string>();
+
+    for (const p of meta.participants) {
+      const pnField = (p as { phoneNumber?: string }).phoneNumber;
+      const rawPn =
+        pnField && pnField.endsWith('@s.whatsapp.net')
+          ? pnField
+          : p.id.endsWith('@s.whatsapp.net')
+          ? p.id
+          : this.lidToPn.get(p.id) || null;
+      const pnDigits = rawPn ? rawPn.split('@')[0].split(':')[0] : '';
+      const memberCountry = pnDigits ? resolveCountryFromPhone(pnDigits) : null;
+      if (memberCountry) {
+        const existing = countryCounts.get(memberCountry.name);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          countryCounts.set(memberCountry.name, {
+            name: memberCountry.name,
+            flag: memberCountry.flag,
+            count: 1,
+          });
+        }
+      }
+
+      const mContact = this.lookupContactForSender(p.id, rawPn || p.id);
+      const mName = (
+        mContact?.notify?.trim() ||
+        mContact?.name?.trim() ||
+        ''
+      ).trim();
+      if (mName && !/^\+?\d{6,}$/.test(mName.replace(/\s+/g, ''))) {
+        namedMembersCount += 1;
+        const nameKey = mName.toLowerCase();
+        if (!seenNames.has(nameKey) && sampleMemberNames.length < 35) {
+          seenNames.add(nameKey);
+          sampleMemberNames.push(mName.slice(0, 32));
+        }
+        const guess = inferAvatarGenderHeuristic({
+          name: mName,
+          country: memberCountry?.name || null,
+        });
+        if (guess === 'male') maleCount += 1;
+        else if (guess === 'female') femaleCount += 1;
+      }
+    }
+
+    const totalCountryMatched = Array.from(countryCounts.values()).reduce(
+      (sum, item) => sum + item.count,
+      0
+    );
+    const topCountries: GroupCountryStat[] = Array.from(countryCounts.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3)
+      .map((c) => ({
+        name: c.name,
+        flag: c.flag,
+        count: c.count,
+        percent:
+          totalCountryMatched > 0 ? Math.round((c.count / totalCountryMatched) * 100) : 0,
+      }));
+
+    const metaExtra = meta as {
+      joinApprovalMode?: boolean;
+      memberAddMode?: boolean;
+      subjectTime?: number;
+      descTime?: number;
+      isCommunity?: boolean;
+      linkedParent?: string;
+    };
+    const nameUpdatedLabel = formatRelativeUpdateAge(metaExtra.subjectTime);
+    const descUpdatedLabel = formatRelativeUpdateAge(metaExtra.descTime);
+    const communityLabel = metaExtra.isCommunity
+      ? 'Community parent group'
+      : metaExtra.linkedParent
+      ? 'Linked to a WhatsApp Community'
+      : null;
+    const allFormerAdmins = (this.formerAdminsByGroup.get(targetGroupJid) || []).filter(
+      (entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0])
+    );
+    const formerAdminsCount = allFormerAdmins.length;
+
+    const moderationRatioLabel = computeModerationRatio(
+      meta.participants.length,
+      admins.length
+    );
+    const strictnessLabel = computeStrictnessProfile({
+      messagingAdminsOnly: Boolean(meta.announce),
+      editInfoAdminsOnly: Boolean(meta.restrict),
+      joinApproval,
+      memberAddMode,
+      ephemeralLabel: ephemeralSec,
+      antiLink: sec.antiLinkEnabled,
+      antiSpam: sec.antiSpamEnabled,
+    });
+    const extractedRules = extractRulesFromDescription(meta.desc);
+
+    const recentGroupMsgs: Array<{ ts: number; msg: WAMessage }> = [];
+    for (const stored of this.msgStore.values()) {
+      if (stored?.key?.remoteJid !== targetGroupJid || !stored.message) continue;
+      const rawTs = stored.messageTimestamp;
+      const tsNum =
+        typeof rawTs === 'number'
+          ? rawTs
+          : rawTs && typeof rawTs === 'object' && 'toNumber' in rawTs
+          ? (rawTs as { toNumber: () => number }).toNumber()
+          : Number(rawTs || 0);
+      recentGroupMsgs.push({ ts: Number.isFinite(tsNum) ? tsNum : 0, msg: stored });
+    }
+    recentGroupMsgs.sort((a, b) => b.ts - a.ts);
+
+    const activity: GroupActivityStats = {
+      totalMessages: 0,
+      uniqueSenders: 0,
+      textCount: 0,
+      stickerCount: 0,
+      mediaCount: 0,
+      voiceCount: 0,
+      linkCount: 0,
+      docCount: 0,
+    };
+    const senderSet = new Set<string>();
+    const sampleSnippets: string[] = [];
+    const msgTimestamps: number[] = [];
+
+    for (const entry of recentGroupMsgs.slice(0, 160)) {
+      const inner = unwrapContainer(entry.msg.message as Record<string, unknown>) as
+        | Record<string, unknown>
+        | null;
+      if (!inner) continue;
+      const keys = Object.keys(inner).filter((k) => k !== 'messageContextInfo');
+      if (keys.length === 0) continue;
+      if (
+        keys.every(
+          (k) =>
+            k === 'protocolMessage' ||
+            k === 'reactionMessage' ||
+            k === 'senderKeyDistributionMessage'
+        )
+      ) {
+        continue;
+      }
+
+      activity.totalMessages += 1;
+      if (entry.ts > 0) msgTimestamps.push(entry.ts);
+      const sender = entry.msg.key?.participant || (entry.msg.key?.fromMe ? 'self' : '');
+      if (sender) senderSet.add(sender.split('@')[0].split(':')[0]);
+
+      const text = extractMessageText(entry.msg.message).trim();
+      if (inner.stickerMessage) {
+        activity.stickerCount += 1;
+      } else if (inner.imageMessage || inner.videoMessage || inner.ptvMessage) {
+        activity.mediaCount += 1;
+      } else if (inner.audioMessage) {
+        activity.voiceCount += 1;
+      } else if (inner.documentMessage || inner.documentWithCaptionMessage) {
+        activity.docCount += 1;
+      } else if (text) {
+        activity.textCount += 1;
+      }
+
+      if (text && /https?:\/\/|chat\.whatsapp\.com|t\.me\//i.test(text)) {
+        activity.linkCount += 1;
+      }
+      if (
+        text &&
+        !text.startsWith('.') &&
+        text.length >= 4 &&
+        sampleSnippets.length < 30
+      ) {
+        sampleSnippets.push(text.replace(/\s+/g, ' ').slice(0, 95));
+      }
+    }
+    activity.uniqueSenders = senderSet.size;
+    const linkSharePercent =
+      activity.totalMessages > 0
+        ? Math.round((activity.linkCount / activity.totalMessages) * 100)
+        : 0;
+    const { peakWindow, energyLabel } = computePeakWindowAndEnergy(
+      msgTimestamps,
+      activity.uniqueSenders,
+      meta.participants.length
+    );
+    const topKeywords = extractTopKeywords(sampleSnippets, meta.subject, meta.desc);
+    activity.peakWindow = peakWindow;
+    activity.energyLabel = energyLabel;
+    activity.linkSharePercent = linkSharePercent;
+    activity.topKeywords = topKeywords;
+
+    const activityLine = formatActivityBreakdownLine(activity);
+    const topCountriesText =
+      topCountries.length > 0
+        ? topCountries.map((c) => `${c.flag} ${c.name} ${c.percent}% (${c.count})`).join(', ')
+        : null;
+    const combinedForLang = [meta.subject, meta.desc || '', ...sampleSnippets].join(' ');
+    const languageRegionHint = inferLanguageRegionHint(topCountries, combinedForLang);
+    const knownGenderTotal = maleCount + femaleCount;
+    const confidenceBaseline = computeGenderConfidence({
+      namedMembersCount,
+      knownGenderTotal,
+      totalMembers: meta.participants.length,
+      hasPhoto: Boolean(liveGroupPic),
+    });
+    const localSafetyNote = buildSafetyTrustNote({
+      desc: meta.desc,
+      linkSharePercent,
+      totalMessages: activity.totalMessages,
+      antiLink: sec.antiLinkEnabled,
+      antiSpam: sec.antiSpamEnabled,
+      joinApproval,
+      messagingAdminsOnly: Boolean(meta.announce),
+      isAdminView: showPhantomStatus,
+    });
+    const analysisMode: 'profile+chats' | 'profile_only' =
+      activity.totalMessages >= 3 ? 'profile+chats' : 'profile_only';
+
+    const aiGroupReport = await assessGroupReportWithAi({
+      imageBuffer: liveGroupPic,
+      subject: meta.subject,
+      desc: meta.desc,
+      totalMembers: meta.participants.length,
+      adminCount: admins.length,
+      age,
+      nameUpdatedLabel,
+      descUpdatedLabel,
+      strictnessLabel,
+      moderationRatioLabel,
+      communityLabel,
+      formerAdminsCount,
+      hasPhantomShields: Boolean(sec.antiLinkEnabled || sec.antiSpamEnabled),
+      maleCount,
+      femaleCount,
+      namedMembersCount,
+      confidenceBaseline,
+      sampleMemberNames,
+      topCountriesText,
+      languageRegionHint,
+      extractedRules,
+      activitySummary: activity.totalMessages > 0 ? activityLine : null,
+      energyLabel,
+      peakWindow,
+      activeSenders: activity.uniqueSenders,
+      totalRecentMessages: activity.totalMessages,
+      linkSharePercent,
+      topKeywords,
+      sampleSnippets,
+      isFullReport,
+    });
+
+    const mergedRules = Array.from(
+      new Set([...(aiGroupReport?.extractedRules || []), ...extractedRules])
+    ).slice(0, 6);
+    const mergedTopics =
+      aiGroupReport?.topics && aiGroupReport.topics.length > 0
+        ? aiGroupReport.topics
+        : topKeywords;
+
+    const report: GroupReportAssessment = aiGroupReport
+      ? {
+          source: 'ai',
+          analysisMode,
+          category: aiGroupReport.category,
+          purpose: aiGroupReport.purpose,
+          audienceLabel: aiGroupReport.audienceLabel,
+          malePercent: aiGroupReport.malePercent,
+          femalePercent: aiGroupReport.femalePercent,
+          confidence: aiGroupReport.confidence,
+          namedMembersCount,
+          topCountries,
+          languageRegionHint: aiGroupReport.languageRegionHint || languageRegionHint,
+          activityLine:
+            activity.totalMessages > 0 ? activityLine : aiGroupReport.activityStyle,
+          activityStyle: aiGroupReport.activityStyle,
+          energyLabel,
+          peakWindow,
+          uniqueSenders: activity.uniqueSenders,
+          totalMessages: activity.totalMessages,
+          topics: mergedTopics,
+          extractedRules: mergedRules,
+          photoMatch: aiGroupReport.photoMatch,
+          photoNote: aiGroupReport.photoNote,
+          strictnessLabel,
+          moderationRatioLabel,
+          nameUpdatedLabel,
+          descUpdatedLabel,
+          communityLabel,
+          safetyNote: aiGroupReport.safetyNote || localSafetyNote,
+          reportSummary: aiGroupReport.reportSummary,
+          deepSummary: aiGroupReport.deepSummary,
+          recommendation: aiGroupReport.recommendation,
+          checkedSignals: aiGroupReport.checkedSignals,
+        }
+      : buildLocalGroupReport({
+          subject: meta.subject,
+          desc: meta.desc,
+          totalMembers: meta.participants.length,
+          adminCount: admins.length,
+          maleCount,
+          femaleCount,
+          namedMembersCount,
+          topCountries,
+          activity,
+          sampleSnippets,
+          hasPhoto: Boolean(liveGroupPic),
+          messagingAdminsOnly: Boolean(meta.announce),
+          editInfoAdminsOnly: Boolean(meta.restrict),
+          joinApproval,
+          memberAddMode,
+          ephemeralLabel: ephemeralSec,
+          nameUpdatedLabel,
+          descUpdatedLabel,
+          communityLabel,
+          antiLink: sec.antiLinkEnabled,
+          antiSpam: sec.antiSpamEnabled,
+          isAdminView: showPhantomStatus,
+        });
+
+    const caption = formatGroupInfoCard({
+      subject: meta.subject,
+      id: meta.id,
+      desc: meta.desc,
+      createdDate: created,
+      age,
+      totalMembers: meta.participants.length,
+      adminCount: admins.length,
+      ownerTag: ownerRaw ? `@${ownerRaw.split('@')[0].split(':')[0]}` : null,
+      adminTags,
+      extraAdminsCount: Math.max(0, admins.length - shownAdmins.length),
+      formerAdminTags,
+      messagingAdminsOnly: Boolean(meta.announce),
+      editInfoAdminsOnly: Boolean(meta.restrict),
+      joinApproval,
+      ephemeralLabel: ephemeralSec,
+      memberAddMode,
+      showPhantomStatus,
+      antiLink: sec.antiLinkEnabled,
+      antiSpam: sec.antiSpamEnabled,
+      antiBot: sec.antiBotEnabled,
+      antiStatus: sec.antiStatusEnabled,
+      antiDelete: delOn,
+      antiEdit: editOn,
+      activeWarnings: warnTotal,
+      warnLimit,
+      mutedCount: activeMutedCount,
+      usingFallbackAvatar: !liveGroupPic,
+      communityLabel,
+      inviteLink,
+      inviteLinkUnavailable,
+      report,
+    });
+
+    const mentions = skipCrossChatMentions
+      ? []
+      : Array.from(
+          new Set([
+            ...(ownerRaw ? [ownerRaw] : []),
+            ...shownAdmins.map((p) => p.id),
+          ])
+        );
+    const photoBuf = liveGroupPic ?? (await this.loadFallbackAvatarBuffer('group'));
+    let quotedTarget: WAMessage = msg;
+    let sentPhotoCard = false;
+    if (photoBuf) {
+      try {
+        const sent = await sock.sendMessage(
+          chatJid,
+          mentions.length > 0
+            ? { image: photoBuf, caption, mentions }
+            : { image: photoBuf, caption },
+          { quoted: msg }
+        );
+        this.trackSentExtId(sent?.key?.id);
+        if (sent) quotedTarget = sent;
+        sentPhotoCard = true;
+      } catch {
+        // Fall back to plain edit/text only if WhatsApp rejects image caption send
+      }
+    }
+    if (!sentPhotoCard && !this.disposed && this.sock === sock && this.isSocketLive()) {
+      await editReply(caption, mentions);
+    }
+
+    if (isFullReport && !this.disposed && this.sock === sock && this.isSocketLive()) {
+      const fullText = formatFullGroupReportMessage({
+        subject: meta.subject,
+        desc: meta.desc,
+        createdDate: created,
+        age,
+        totalMembers: meta.participants.length,
+        adminCount: admins.length,
+        formerAdminCount: formerAdminsCount,
+        report,
+        showPhantomStatus,
+        antiLink: sec.antiLinkEnabled,
+        antiSpam: sec.antiSpamEnabled,
+        antiBot: sec.antiBotEnabled,
+        antiStatus: sec.antiStatusEnabled,
+        antiDelete: delOn,
+        antiEdit: editOn,
+        linkSharePercent,
+        inviteLink,
+        inviteLinkUnavailable,
+      });
+      try {
+        const sentFull = await sock.sendMessage(
+          chatJid,
+          { text: fullText },
+          { quoted: quotedTarget }
+        );
+        this.trackSentExtId(sentFull?.key?.id);
+      } catch {
+        if (!this.disposed && this.sock === sock && this.isSocketLive()) {
+          await editReply(fullText);
+        }
+      }
+    } else if (
+      inviteLink &&
+      !caption.includes(inviteLink) &&
+      !this.disposed &&
+      this.sock === sock &&
+      this.isSocketLive()
+    ) {
+      try {
+        const sentLink = await sock.sendMessage(
+          chatJid,
+          { text: `🔗 *${meta.subject}*\n${inviteLink}` },
+          { quoted: quotedTarget }
+        );
+        this.trackSentExtId(sentLink?.key?.id);
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
   private async verifiedGroupParticipantsUpdate(
     sock: WASocket,
     groupJid: string,
@@ -17286,496 +17996,18 @@ export class BaileysManager {
           }
           this.extReportInFlight.add(grpReportKey);
           try {
-          // Always fetch fresh live metadata & live group picture (zero cache)
-          const [meta, liveGroupPic] = await Promise.all([
-            this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true }),
-            this.fetchLivePictureBuffer(sock, [chatJid]),
-          ]);
-          const admins = meta.participants.filter(
-            (p) => p.admin === 'admin' || p.admin === 'superadmin'
-          );
-          const ownerParticipant = meta.participants.find((p) => p.admin === 'superadmin');
-          const ownerRaw = meta.owner || ownerParticipant?.id || null;
-          const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
-          const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
-          const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
-          const warnLimit = sec.warnLimit ?? DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
-          const warnTotal = Object.values(
-            this.groupSecurityConfig.warnings[chatJid] || {}
-          ).reduce((sum, n) => sum + n, 0);
-          const muteMap = this.groupMutedMembers[chatJid] || {};
-          const activeMutedCount = Object.values(muteMap).filter(
-            (rec) => !isMuteExpired(rec, Date.now())
-          ).length;
-          const created = meta.creation
-            ? new Date(meta.creation * 1000).toLocaleDateString()
-            : 'Unknown';
-          const age = formatGroupAge(meta.creation);
-          const shownAdmins = admins.slice(0, 12);
-          const adminTags = shownAdmins.map((p) => `@${p.id.split('@')[0]}`);
-          const ephemeralSec =
-            typeof meta.ephemeralDuration === 'number' && meta.ephemeralDuration > 0
-              ? `${Math.round(meta.ephemeralDuration / 86400)}d`
-              : 'OFF';
-          const joinApproval = Boolean(
-            (meta as { joinApprovalMode?: boolean }).joinApprovalMode
-          );
-          const memberAddRaw = (meta as { memberAddMode?: boolean }).memberAddMode;
-          const memberAddMode =
-            typeof memberAddRaw === 'boolean'
-              ? memberAddRaw
-                ? 'All members'
-                : 'Admins only'
-              : null;
-          const currentAdminKeys = new Set(
-            admins.map((p) => p.id.split('@')[0].split(':')[0])
-          );
-          const formerAdminTags = (this.formerAdminsByGroup.get(chatJid) || [])
-            .filter((entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0]))
-            .slice(0, 5)
-            .map((entry) => entry.label);
-
-          // Build full member country & gender tally across all participants
-          const countryCounts = new Map<string, { name: string; flag: string; count: number }>();
-          let maleCount = 0;
-          let femaleCount = 0;
-          let namedMembersCount = 0;
-          const sampleMemberNames: string[] = [];
-          const seenNames = new Set<string>();
-
-          for (const p of meta.participants) {
-            const pnField = (p as { phoneNumber?: string }).phoneNumber;
-            const rawPn =
-              pnField && pnField.endsWith('@s.whatsapp.net')
-                ? pnField
-                : p.id.endsWith('@s.whatsapp.net')
-                ? p.id
-                : this.lidToPn.get(p.id) || null;
-            const pnDigits = rawPn ? rawPn.split('@')[0].split(':')[0] : '';
-            const memberCountry = pnDigits ? resolveCountryFromPhone(pnDigits) : null;
-            if (memberCountry) {
-              const existing = countryCounts.get(memberCountry.name);
-              if (existing) {
-                existing.count += 1;
-              } else {
-                countryCounts.set(memberCountry.name, {
-                  name: memberCountry.name,
-                  flag: memberCountry.flag,
-                  count: 1,
-                });
-              }
-            }
-
-            const mContact = this.lookupContactForSender(p.id, rawPn || p.id);
-            const mName = (
-              mContact?.notify?.trim() ||
-              mContact?.name?.trim() ||
-              ''
-            ).trim();
-            if (mName && !/^\+?\d{6,}$/.test(mName.replace(/\s+/g, ''))) {
-              namedMembersCount += 1;
-              const nameKey = mName.toLowerCase();
-              if (!seenNames.has(nameKey) && sampleMemberNames.length < 35) {
-                seenNames.add(nameKey);
-                sampleMemberNames.push(mName.slice(0, 32));
-              }
-              const guess = inferAvatarGenderHeuristic({
-                name: mName,
-                country: memberCountry?.name || null,
-              });
-              if (guess === 'male') maleCount += 1;
-              else if (guess === 'female') femaleCount += 1;
-            }
-          }
-
-          const totalCountryMatched = Array.from(countryCounts.values()).reduce(
-            (sum, item) => sum + item.count,
-            0
-          );
-          const topCountries: GroupCountryStat[] = Array.from(countryCounts.values())
-            .sort((a, b) => b.count - a.count)
-            .slice(0, 3)
-            .map((c) => ({
-              name: c.name,
-              flag: c.flag,
-              count: c.count,
-              percent:
-                totalCountryMatched > 0 ? Math.round((c.count / totalCountryMatched) * 100) : 0,
-            }));
-
-          const isFullReport = Boolean(cmd.full);
-          const metaExtra = meta as {
-            joinApprovalMode?: boolean;
-            memberAddMode?: boolean;
-            subjectTime?: number;
-            descTime?: number;
-            isCommunity?: boolean;
-            linkedParent?: string;
-          };
-          const nameUpdatedLabel = formatRelativeUpdateAge(metaExtra.subjectTime);
-          const descUpdatedLabel = formatRelativeUpdateAge(metaExtra.descTime);
-          const communityLabel = metaExtra.isCommunity
-            ? 'Community parent group'
-            : metaExtra.linkedParent
-            ? 'Linked to a WhatsApp Community'
-            : null;
-          const allFormerAdmins = (this.formerAdminsByGroup.get(chatJid) || []).filter(
-            (entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0])
-          );
-          const formerAdminsCount = allFormerAdmins.length;
-
-          const moderationRatioLabel = computeModerationRatio(
-            meta.participants.length,
-            admins.length
-          );
-          const strictnessLabel = computeStrictnessProfile({
-            messagingAdminsOnly: Boolean(meta.announce),
-            editInfoAdminsOnly: Boolean(meta.restrict),
-            joinApproval,
-            memberAddMode,
-            ephemeralLabel: ephemeralSec,
-            antiLink: sec.antiLinkEnabled,
-            antiSpam: sec.antiSpamEnabled,
-          });
-          const extractedRules = extractRulesFromDescription(meta.desc);
-
-          // Collect real recent group activity stats from in-memory msgStore (zero network cost)
-          const recentGroupMsgs: Array<{ ts: number; msg: WAMessage }> = [];
-          for (const stored of this.msgStore.values()) {
-            if (stored?.key?.remoteJid !== chatJid || !stored.message) continue;
-            const rawTs = stored.messageTimestamp;
-            const tsNum =
-              typeof rawTs === 'number'
-                ? rawTs
-                : rawTs && typeof rawTs === 'object' && 'toNumber' in rawTs
-                ? (rawTs as { toNumber: () => number }).toNumber()
-                : Number(rawTs || 0);
-            recentGroupMsgs.push({ ts: Number.isFinite(tsNum) ? tsNum : 0, msg: stored });
-          }
-          recentGroupMsgs.sort((a, b) => b.ts - a.ts);
-
-          const activity: GroupActivityStats = {
-            totalMessages: 0,
-            uniqueSenders: 0,
-            textCount: 0,
-            stickerCount: 0,
-            mediaCount: 0,
-            voiceCount: 0,
-            linkCount: 0,
-            docCount: 0,
-          };
-          const senderSet = new Set<string>();
-          const sampleSnippets: string[] = [];
-          const msgTimestamps: number[] = [];
-
-          for (const entry of recentGroupMsgs.slice(0, 160)) {
-            const inner = unwrapContainer(entry.msg.message as Record<string, unknown>) as
-              | Record<string, unknown>
-              | null;
-            if (!inner) continue;
-            const keys = Object.keys(inner).filter((k) => k !== 'messageContextInfo');
-            if (keys.length === 0) continue;
-            if (
-              keys.every(
-                (k) =>
-                  k === 'protocolMessage' ||
-                  k === 'reactionMessage' ||
-                  k === 'senderKeyDistributionMessage'
-              )
-            ) {
-              continue;
-            }
-
-            activity.totalMessages += 1;
-            if (entry.ts > 0) msgTimestamps.push(entry.ts);
-            const sender = entry.msg.key?.participant || (entry.msg.key?.fromMe ? 'self' : '');
-            if (sender) senderSet.add(sender.split('@')[0].split(':')[0]);
-
-            const text = extractMessageText(entry.msg.message).trim();
-            if (inner.stickerMessage) {
-              activity.stickerCount += 1;
-            } else if (inner.imageMessage || inner.videoMessage || inner.ptvMessage) {
-              activity.mediaCount += 1;
-            } else if (inner.audioMessage) {
-              activity.voiceCount += 1;
-            } else if (inner.documentMessage || inner.documentWithCaptionMessage) {
-              activity.docCount += 1;
-            } else if (text) {
-              activity.textCount += 1;
-            }
-
-            if (text && /https?:\/\/|chat\.whatsapp\.com|t\.me\//i.test(text)) {
-              activity.linkCount += 1;
-            }
-            if (
-              text &&
-              !text.startsWith('.') &&
-              text.length >= 4 &&
-              sampleSnippets.length < 30
-            ) {
-              sampleSnippets.push(text.replace(/\s+/g, ' ').slice(0, 95));
-            }
-          }
-          activity.uniqueSenders = senderSet.size;
-          const linkSharePercent =
-            activity.totalMessages > 0
-              ? Math.round((activity.linkCount / activity.totalMessages) * 100)
-              : 0;
-          const { peakWindow, energyLabel } = computePeakWindowAndEnergy(
-            msgTimestamps,
-            activity.uniqueSenders,
-            meta.participants.length
-          );
-          const topKeywords = extractTopKeywords(sampleSnippets, meta.subject, meta.desc);
-          activity.peakWindow = peakWindow;
-          activity.energyLabel = energyLabel;
-          activity.linkSharePercent = linkSharePercent;
-          activity.topKeywords = topKeywords;
-
-          const activityLine = formatActivityBreakdownLine(activity);
-          const topCountriesText =
-            topCountries.length > 0
-              ? topCountries.map((c) => `${c.flag} ${c.name} ${c.percent}% (${c.count})`).join(', ')
-              : null;
-          const combinedForLang = [meta.subject, meta.desc || '', ...sampleSnippets].join(' ');
-          const languageRegionHint = inferLanguageRegionHint(topCountries, combinedForLang);
-          const knownGenderTotal = maleCount + femaleCount;
-          const confidenceBaseline = computeGenderConfidence({
-            namedMembersCount,
-            knownGenderTotal,
-            totalMembers: meta.participants.length,
-            hasPhoto: Boolean(liveGroupPic),
-          });
-          const localSafetyNote = buildSafetyTrustNote({
-            desc: meta.desc,
-            linkSharePercent,
-            totalMessages: activity.totalMessages,
-            antiLink: sec.antiLinkEnabled,
-            antiSpam: sec.antiSpamEnabled,
-            joinApproval,
-            messagingAdminsOnly: Boolean(meta.announce),
-            isAdminView: roles.senderIsAdmin,
-          });
-          const analysisMode: 'profile+chats' | 'profile_only' =
-            activity.totalMessages >= 3 ? 'profile+chats' : 'profile_only';
-
-          const aiGroupReport = await assessGroupReportWithAi({
-            imageBuffer: liveGroupPic,
-            subject: meta.subject,
-            desc: meta.desc,
-            totalMembers: meta.participants.length,
-            adminCount: admins.length,
-            age,
-            nameUpdatedLabel,
-            descUpdatedLabel,
-            strictnessLabel,
-            moderationRatioLabel,
-            communityLabel,
-            formerAdminsCount,
-            hasPhantomShields: Boolean(sec.antiLinkEnabled || sec.antiSpamEnabled),
-            maleCount,
-            femaleCount,
-            namedMembersCount,
-            confidenceBaseline,
-            sampleMemberNames,
-            topCountriesText,
-            languageRegionHint,
-            extractedRules,
-            activitySummary: activity.totalMessages > 0 ? activityLine : null,
-            energyLabel,
-            peakWindow,
-            activeSenders: activity.uniqueSenders,
-            totalRecentMessages: activity.totalMessages,
-            linkSharePercent,
-            topKeywords,
-            sampleSnippets,
-            isFullReport,
-          });
-
-          const mergedRules = Array.from(
-            new Set([...(aiGroupReport?.extractedRules || []), ...extractedRules])
-          ).slice(0, 6);
-          const mergedTopics =
-            aiGroupReport?.topics && aiGroupReport.topics.length > 0
-              ? aiGroupReport.topics
-              : topKeywords;
-
-          const report: GroupReportAssessment = aiGroupReport
-            ? {
-                source: 'ai',
-                analysisMode,
-                category: aiGroupReport.category,
-                purpose: aiGroupReport.purpose,
-                audienceLabel: aiGroupReport.audienceLabel,
-                malePercent: aiGroupReport.malePercent,
-                femalePercent: aiGroupReport.femalePercent,
-                confidence: aiGroupReport.confidence,
-                namedMembersCount,
-                topCountries,
-                languageRegionHint: aiGroupReport.languageRegionHint || languageRegionHint,
-                activityLine:
-                  activity.totalMessages > 0
-                    ? activityLine
-                    : aiGroupReport.activityStyle,
-                activityStyle: aiGroupReport.activityStyle,
-                energyLabel,
-                peakWindow,
-                uniqueSenders: activity.uniqueSenders,
-                totalMessages: activity.totalMessages,
-                topics: mergedTopics,
-                extractedRules: mergedRules,
-                photoMatch: aiGroupReport.photoMatch,
-                photoNote: aiGroupReport.photoNote,
-                strictnessLabel,
-                moderationRatioLabel,
-                nameUpdatedLabel,
-                descUpdatedLabel,
-                communityLabel,
-                safetyNote: aiGroupReport.safetyNote || localSafetyNote,
-                reportSummary: aiGroupReport.reportSummary,
-                deepSummary: aiGroupReport.deepSummary,
-                recommendation: aiGroupReport.recommendation,
-                checkedSignals: aiGroupReport.checkedSignals,
-              }
-            : buildLocalGroupReport({
-                subject: meta.subject,
-                desc: meta.desc,
-                totalMembers: meta.participants.length,
-                adminCount: admins.length,
-                maleCount,
-                femaleCount,
-                namedMembersCount,
-                topCountries,
-                activity,
-                sampleSnippets,
-                hasPhoto: Boolean(liveGroupPic),
-                messagingAdminsOnly: Boolean(meta.announce),
-                editInfoAdminsOnly: Boolean(meta.restrict),
-                joinApproval,
-                memberAddMode,
-                ephemeralLabel: ephemeralSec,
-                nameUpdatedLabel,
-                descUpdatedLabel,
-                communityLabel,
-                antiLink: sec.antiLinkEnabled,
-                antiSpam: sec.antiSpamEnabled,
-                isAdminView: roles.senderIsAdmin,
-              });
-
-          const caption = formatGroupInfoCard({
-            subject: meta.subject,
-            id: meta.id,
-            desc: meta.desc,
-            createdDate: created,
-            age,
-            totalMembers: meta.participants.length,
-            adminCount: admins.length,
-            ownerTag: ownerRaw ? `@${ownerRaw.split('@')[0]}` : null,
-            adminTags,
-            extraAdminsCount: Math.max(0, admins.length - shownAdmins.length),
-            formerAdminTags,
-            messagingAdminsOnly: Boolean(meta.announce),
-            editInfoAdminsOnly: Boolean(meta.restrict),
-            joinApproval,
-            ephemeralLabel: ephemeralSec,
-            memberAddMode,
-            showPhantomStatus: roles.senderIsAdmin,
-            antiLink: sec.antiLinkEnabled,
-            antiSpam: sec.antiSpamEnabled,
-            antiBot: sec.antiBotEnabled,
-            antiStatus: sec.antiStatusEnabled,
-            antiDelete: delOn,
-            antiEdit: editOn,
-            activeWarnings: warnTotal,
-            warnLimit,
-            mutedCount: activeMutedCount,
-            usingFallbackAvatar: !liveGroupPic,
-            report,
-          });
-          const mentions = Array.from(
-            new Set([
-              ...(ownerRaw ? [ownerRaw] : []),
-              ...shownAdmins.map((p) => p.id),
-            ])
-          );
-          const photoBuf = liveGroupPic ?? (await this.loadFallbackAvatarBuffer('group'));
-          let quotedTarget: WAMessage = msg;
-          let sentPhotoCard = false;
-          if (photoBuf) {
-            try {
-              const sent = await sock.sendMessage(
-                chatJid,
-                { image: photoBuf, caption, mentions },
-                { quoted: msg }
-              );
-              const sentId = sent?.key?.id;
-              if (sentId) {
-                this.menuSentIds.add(sentId);
-                this.extCommandSentIds.add(sentId);
-                if (this.menuSentIds.size > 1000) {
-                  const oldest = this.menuSentIds.values().next().value;
-                  if (oldest) this.menuSentIds.delete(oldest);
-                }
-                if (this.extCommandSentIds.size > 1500) {
-                  const oldest = this.extCommandSentIds.values().next().value;
-                  if (oldest) this.extCommandSentIds.delete(oldest);
-                }
-              }
-              if (sent) quotedTarget = sent;
-              sentPhotoCard = true;
-            } catch {
-              // Fall back to plain edit/text only if WhatsApp rejects image caption send
-            }
-          }
-          if (!sentPhotoCard && !this.disposed && this.sock === sock && this.isSocketLive()) {
-            await editReply(caption, mentions);
-          }
-
-          if (isFullReport && !this.disposed && this.sock === sock && this.isSocketLive()) {
-            const fullText = formatFullGroupReportMessage({
-              subject: meta.subject,
-              desc: meta.desc,
-              createdDate: created,
-              age,
-              totalMembers: meta.participants.length,
-              adminCount: admins.length,
-              formerAdminCount: formerAdminsCount,
-              report,
+            await this.sendGroupInfoReport({
+              sock,
+              msg,
+              chatJid,
+              targetGroupJid: chatJid,
+              isFullReport: Boolean(cmd.full),
               showPhantomStatus: roles.senderIsAdmin,
-              antiLink: sec.antiLinkEnabled,
-              antiSpam: sec.antiSpamEnabled,
-              antiBot: sec.antiBotEnabled,
-              antiStatus: sec.antiStatusEnabled,
-              antiDelete: delOn,
-              antiEdit: editOn,
-              linkSharePercent,
+              includeInviteLink: false,
+              skipCrossChatMentions: false,
+              editReply,
             });
-            try {
-              const sentFull = await sock.sendMessage(
-                chatJid,
-                { text: fullText },
-                { quoted: quotedTarget }
-              );
-              const fullId = sentFull?.key?.id;
-              if (fullId) {
-                this.menuSentIds.add(fullId);
-                this.extCommandSentIds.add(fullId);
-                if (this.menuSentIds.size > 1000) {
-                  const oldest = this.menuSentIds.values().next().value;
-                  if (oldest) this.menuSentIds.delete(oldest);
-                }
-                if (this.extCommandSentIds.size > 1500) {
-                  const oldest = this.extCommandSentIds.values().next().value;
-                  if (oldest) this.extCommandSentIds.delete(oldest);
-                }
-              }
-            } catch {
-              if (!this.disposed && this.sock === sock && this.isSocketLive()) {
-                await editReply(fullText);
-              }
-            }
-          }
-          this.extReportCooldownUntil.set(grpReportKey, Date.now() + 8_000);
+            this.extReportCooldownUntil.set(grpReportKey, Date.now() + 8_000);
           } finally {
             this.extReportInFlight.delete(grpReportKey);
           }
@@ -17924,7 +18156,7 @@ export class BaileysManager {
               (bizObj.category || bizObj.description || bizObj.email || bizObj.address || (Array.isArray(bizObj.website) && bizObj.website.length > 0))
           );
 
-          // Mutual groups count + top group names & roles across known group metadata snapshots
+          // Mutual groups count across ALL participating groups (no 300-entry cache cap)
           let mutualGroupsCount: number | null = null;
           const mutualGroups: MutualGroupSummary[] = [];
           const candidateDigits = new Set(
@@ -17932,16 +18164,20 @@ export class BaileysManager {
               .map((j) => j.split('@')[0].split(':')[0])
               .filter(Boolean)
           );
+          const allGroupsMap = await this.fetchAllGroupsForLookup(sock, { maxAgeMs: 60_000 });
           let seenGroups = 0;
           let matchedGroups = 0;
-          for (const gMeta of this.groupMetadataCache.values()) {
+          for (const gMeta of allGroupsMap.values()) {
             seenGroups += 1;
             const matchPart = gMeta.participants.find((p) => {
               const pPn = (p as { phoneNumber?: string }).phoneNumber;
+              const pLid = (p as { lid?: string }).lid;
               return (
                 expandedTargetSet.has(p.id) ||
                 (pPn ? expandedTargetSet.has(pPn) : false) ||
-                candidateDigits.has(p.id.split('@')[0].split(':')[0])
+                (pLid ? expandedTargetSet.has(pLid) : false) ||
+                candidateDigits.has(p.id.split('@')[0].split(':')[0]) ||
+                (pPn ? candidateDigits.has(pPn.split('@')[0].split(':')[0]) : false)
               );
             });
             if (matchPart) {
@@ -17957,11 +18193,7 @@ export class BaileysManager {
               }
             }
           }
-          // Sort Owner/Admin groups first so the most notable mutual groups show up
-          mutualGroups.sort((a, b) => {
-            const rank = (r: MutualGroupSummary['role']) => (r === 'Owner' ? 0 : r === 'Admin' ? 1 : 2);
-            return rank(a.role) - rank(b.role);
-          });
+          mutualGroups.sort((a, b) => a.subject.localeCompare(b.subject, undefined, { sensitivity: 'base' }));
           if (seenGroups > 0) mutualGroupsCount = matchedGroups;
 
           const isFormerAdminHere = isGroup
@@ -18289,6 +18521,195 @@ export class BaileysManager {
           this.extReportCooldownUntil.set(profReportKey, Date.now() + 8_000);
           } finally {
             this.extReportInFlight.delete(profReportKey);
+          }
+          break;
+        }
+
+        case 'profile_groups': {
+          const target = this.extractProfileGroupTarget(msg, chatJid, isGroup, ownerJid);
+          const ownerIds = this.collectOwnerIdentityJids(sock);
+          const isSelf =
+            target === ownerJid ||
+            ownerIds.has(target) ||
+            (normalizeOwnerDmJid(target) ? ownerIds.has(normalizeOwnerDmJid(target)!) : false);
+
+          const batchReqKey = `profile_groups:${chatJid}:${target}`;
+          const batchCooldownUntil = this.extReportCooldownUntil.get(batchReqKey) || 0;
+          if (this.extReportInFlight.has(batchReqKey) || Date.now() < batchCooldownUntil) {
+            return;
+          }
+          this.extReportInFlight.add(batchReqKey);
+          try {
+            const allGroupsMap = await this.fetchAllGroupsForLookup(sock, { forceRefresh: true });
+            const expandedTargetSet = new Set(this.expandJidsWithLidMap([target]));
+            if (isSelf) {
+              for (const id of ownerIds) expandedTargetSet.add(id);
+            }
+            const candidateDigits = new Set(
+              Array.from(expandedTargetSet)
+                .map((j) => j.split('@')[0].split(':')[0])
+                .filter(Boolean)
+            );
+
+            // Second-pass expand any newly discovered LID/PN links across all fetched groups
+            for (const gMeta of allGroupsMap.values()) {
+              for (const p of gMeta.participants || []) {
+                const pPn = (p as { phoneNumber?: string }).phoneNumber;
+                const pLid = (p as { lid?: string }).lid;
+                const hit =
+                  expandedTargetSet.has(p.id) ||
+                  (pPn ? expandedTargetSet.has(pPn) : false) ||
+                  (pLid ? expandedTargetSet.has(pLid) : false) ||
+                  candidateDigits.has(p.id.split('@')[0].split(':')[0]) ||
+                  (pPn ? candidateDigits.has(pPn.split('@')[0].split(':')[0]) : false);
+                if (hit) {
+                  expandedTargetSet.add(p.id);
+                  if (pPn) {
+                    expandedTargetSet.add(pPn);
+                    candidateDigits.add(pPn.split('@')[0].split(':')[0]);
+                  }
+                  if (pLid) expandedTargetSet.add(pLid);
+                }
+              }
+            }
+
+            const matched: ProfileGroupEntry[] = [];
+            for (const gMeta of allGroupsMap.values()) {
+              const participants = Array.isArray(gMeta.participants) ? gMeta.participants : [];
+              const matchPart = participants.find((p) => {
+                const pPn = (p as { phoneNumber?: string }).phoneNumber;
+                const pLid = (p as { lid?: string }).lid;
+                return (
+                  expandedTargetSet.has(p.id) ||
+                  (pPn ? expandedTargetSet.has(pPn) : false) ||
+                  (pLid ? expandedTargetSet.has(pLid) : false) ||
+                  candidateDigits.has(p.id.split('@')[0].split(':')[0]) ||
+                  (pPn ? candidateDigits.has(pPn.split('@')[0].split(':')[0]) : false)
+                );
+              });
+              if (matchPart) {
+                const role: MutualGroupSummary['role'] =
+                  matchPart.admin === 'superadmin'
+                    ? 'Owner'
+                    : matchPart.admin === 'admin'
+                    ? 'Admin'
+                    : 'Member';
+                matched.push({
+                  groupJid: gMeta.id,
+                  subject: gMeta.subject?.trim() || gMeta.id,
+                  role,
+                });
+              }
+            }
+
+            const targetContact = this.lookupContactForSender(target, target);
+            const targetDigits = target.split('@')[0].split(':')[0];
+            const targetLabel = isSelf
+              ? (sock.user?.name?.trim() || this.connectedUser?.name?.trim() || 'Your Groups')
+              : (targetContact?.name?.trim() ||
+                  targetContact?.notify?.trim() ||
+                  (/^\d{7,15}$/.test(targetDigits) ? `+${targetDigits}` : 'User'));
+
+            if (matched.length === 0) {
+              await editReply(`No groups found for *${targetLabel}*.`);
+              return;
+            }
+
+            const batches = buildProfileGroupBatches({ targetLabel, groups: matched });
+            for (const batch of batches) {
+              if (this.disposed || this.sock !== sock || !this.isSocketLive()) break;
+              const sent = await sock.sendMessage(
+                chatJid,
+                { text: batch.text },
+                { quoted: msg }
+              );
+              const sentId = sent?.key?.id;
+              this.trackSentExtId(sentId);
+              if (sentId) {
+                this.recordProfileGroupBatch(sentId, {
+                  chatJid,
+                  targetJid: target,
+                  targetLabel,
+                  batchIndex: batch.batchIndex,
+                  totalBatches: batch.totalBatches,
+                  startNumber: batch.startNumber,
+                  endNumber: batch.endNumber,
+                  items: batch.items,
+                });
+              }
+              if (batches.length > 1) {
+                await new Promise((resolve) => setTimeout(resolve, 350));
+              }
+            }
+            this.extReportCooldownUntil.set(batchReqKey, Date.now() + 6_000);
+          } finally {
+            this.extReportInFlight.delete(batchReqKey);
+          }
+          break;
+        }
+
+        case 'profile_group_item': {
+          const quotedCtx = extractQuotedContext(msg.message);
+          if (!quotedCtx.stanzaId) {
+            await editReply(
+              `Reply directly to a *.profile group* batch message with *.profile group ${cmd.index}*.`
+            );
+            return;
+          }
+          const batch = this.profileGroupBatches.get(quotedCtx.stanzaId);
+          if (!batch) {
+            await editReply(
+              'That message is not an active *.profile group* batch. Run *.profile group* first, then reply to its batch.'
+            );
+            return;
+          }
+          const item = batch.items.find((entry) => entry.number === cmd.index);
+          if (!item) {
+            const range =
+              batch.startNumber === batch.endNumber
+                ? `${batch.startNumber}`
+                : `${batch.startNumber}–${batch.endNumber}`;
+            await editReply(
+              `Group *#${cmd.index}* is not in this batch (this batch covers *${range}*). Reply to the batch that contains it.`
+            );
+            return;
+          }
+
+          const itemReqKey = `profile_group_item:${chatJid}:${item.groupJid}:${cmd.full ? 'full' : 'card'}`;
+          const itemCooldownUntil = this.extReportCooldownUntil.get(itemReqKey) || 0;
+          if (this.extReportInFlight.has(itemReqKey) || Date.now() < itemCooldownUntil) {
+            return;
+          }
+          this.extReportInFlight.add(itemReqKey);
+          try {
+            const targetIsSameChat = item.groupJid === chatJid;
+            let showPhantomStatus = targetIsSameChat && roles.senderIsAdmin;
+            if (!targetIsSameChat) {
+              const ownerIds = Array.from(this.collectOwnerIdentityJids(sock));
+              const targetRoles = await resolveLiveGroupRoles({
+                fetchMetadata: () =>
+                  this.getCachedGroupMetadata(sock, item.groupJid, { forceRefresh: false }),
+                senderJids: ownerIds,
+                botJids: ownerIds,
+              });
+              showPhantomStatus = targetRoles.senderIsAdmin;
+            }
+            await this.sendGroupInfoReport({
+              sock,
+              msg,
+              chatJid,
+              targetGroupJid: item.groupJid,
+              isFullReport: Boolean(cmd.full),
+              showPhantomStatus,
+              includeInviteLink: true,
+              skipCrossChatMentions: !targetIsSameChat,
+              editReply,
+            });
+            this.extReportCooldownUntil.set(itemReqKey, Date.now() + 6_000);
+          } catch {
+            await editReply(`Could not load full details for *${item.subject}*.`);
+          } finally {
+            this.extReportInFlight.delete(itemReqKey);
           }
           break;
         }

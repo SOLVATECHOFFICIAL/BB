@@ -1291,6 +1291,9 @@ export interface GroupInfoCardInput {
   warnLimit: number;
   mutedCount: number;
   usingFallbackAvatar: boolean;
+  communityLabel?: string | null;
+  inviteLink?: string | null;
+  inviteLinkUnavailable?: boolean;
   report?: GroupReportAssessment | null;
 }
 
@@ -1315,6 +1318,14 @@ export function formatGroupInfoCard(input: GroupInfoCardInput): string {
     `┃ Members: *${input.totalMembers}* (${regularMembers} regular · ${input.adminCount} admins)`,
     `┃ Created: *${input.createdDate}* (${input.age})`
   );
+  if (input.communityLabel) {
+    lines.push(`┃ Community: *${input.communityLabel}*`);
+  }
+  if (input.inviteLink) {
+    lines.push(`┃ Link: ${input.inviteLink}`);
+  } else if (input.inviteLinkUnavailable) {
+    lines.push(`┃ Link: _Restricted by group settings_`);
+  }
   if (!compact) {
     lines.push(`┃ ID: \`${input.id}\``);
   }
@@ -1390,6 +1401,8 @@ export interface FullGroupReportInput {
   antiDelete: boolean;
   antiEdit: boolean;
   linkSharePercent: number;
+  inviteLink?: string | null;
+  inviteLinkUnavailable?: boolean;
 }
 
 export function formatFullGroupReportMessage(input: FullGroupReportInput): string {
@@ -1414,6 +1427,11 @@ export function formatFullGroupReportMessage(input: FullGroupReportInput): strin
 
   if (report.communityLabel) {
     lines.push(`┃ *Community:* ${report.communityLabel}`);
+  }
+  if (input.inviteLink) {
+    lines.push(`┃ *Invite Link:* ${input.inviteLink}`);
+  } else if (input.inviteLinkUnavailable) {
+    lines.push(`┃ *Invite Link:* _Restricted by group settings_`);
   }
   const freshnessParts: string[] = [];
   if (report.nameUpdatedLabel) freshnessParts.push(`Name ${report.nameUpdatedLabel}`);
@@ -2264,11 +2282,12 @@ export function formatProfileCard(input: ProfileCardInput): string {
   }
 
   if (typeof input.mutualGroupsCount === 'number' && input.mutualGroupsCount >= 0) {
-    const topGroupNames = (input.mutualGroups || [])
-      .slice(0, 2)
-      .map((g) => (g.role !== 'Member' ? `${g.subject.slice(0, 18)} (${g.role})` : g.subject.slice(0, 20)));
-    const suffix = topGroupNames.length > 0 ? ` — ${topGroupNames.join(', ')}` : '';
-    lines.push('', '▸ *CONNECTIONS*', `┃ Mutual Groups: *${input.mutualGroupsCount}*${suffix}`);
+    lines.push(
+      '',
+      '▸ *CONNECTIONS*',
+      `┃ Mutual Groups: *${input.mutualGroupsCount}*`,
+      ...(input.mutualGroupsCount > 0 ? ['┃ _Use .profile group to list all groups_'] : [])
+    );
   }
 
   if (input.assessment) {
@@ -2394,15 +2413,10 @@ export function formatFullProfileReportMessage(input: ProfileCardInput): string 
 
   lines.push('', '▸ *MUTUAL GROUPS*');
   if (typeof input.mutualGroupsCount === 'number' && input.mutualGroupsCount > 0) {
-    lines.push(`┃ *Shared:* *${input.mutualGroupsCount}*`);
-    const shown = (input.mutualGroups || []).slice(0, 5);
-    if (shown.length > 0) {
-      lines.push(
-        `┃ ${shown
-          .map((g) => `${g.subject.slice(0, 28)} _(${g.role})_`)
-          .join(' · ')}`
-      );
-    }
+    lines.push(
+      `┃ *Shared:* *${input.mutualGroupsCount}*`,
+      '┃ _Use .profile group to list all groups_'
+    );
   } else {
     lines.push('┃ *Shared:* *0*');
   }
@@ -2444,4 +2458,114 @@ export function formatFullProfileReportMessage(input: ProfileCardInput): string 
   }
 
   return lines.join('\n');
+}
+
+export const PROFILE_GROUP_BATCH_SIZE = 200;
+export const PROFILE_GROUP_MAX_BATCH_CHARS = 12_000;
+
+export interface ProfileGroupEntry {
+  groupJid: string;
+  subject: string;
+  role: MutualGroupSummary['role'];
+}
+
+export interface ProfileGroupBatchItem extends ProfileGroupEntry {
+  number: number;
+}
+
+export interface ProfileGroupBatch {
+  batchIndex: number;
+  totalBatches: number;
+  startNumber: number;
+  endNumber: number;
+  items: ProfileGroupBatchItem[];
+  text: string;
+}
+
+/**
+ * Sorts a user's groups strictly A→Z, deduplicates by JID, assigns continuous
+ * global 1-based numbering (1–200, 201–400, ...), and splits into WhatsApp-safe
+ * name-only batches.
+ */
+export function buildProfileGroupBatches(params: {
+  targetLabel: string;
+  groups: ProfileGroupEntry[];
+  maxPerBatch?: number;
+  maxChars?: number;
+}): ProfileGroupBatch[] {
+  const maxPerBatch = Math.max(1, Math.min(200, Math.floor(params.maxPerBatch ?? PROFILE_GROUP_BATCH_SIZE)));
+  const maxChars = Math.max(500, Math.floor(params.maxChars ?? PROFILE_GROUP_MAX_BATCH_CHARS));
+
+  const deduped = new Map<string, ProfileGroupEntry>();
+  for (const g of params.groups) {
+    if (!g.groupJid) continue;
+    const cleanSubject = g.subject.trim().replace(/\s+/g, ' ') || g.groupJid;
+    if (!deduped.has(g.groupJid)) {
+      deduped.set(g.groupJid, {
+        groupJid: g.groupJid,
+        subject: cleanSubject,
+        role: g.role,
+      });
+    }
+  }
+
+  const sorted = Array.from(deduped.values()).sort((a, b) => {
+    const cmp = a.subject.localeCompare(b.subject, undefined, { sensitivity: 'base' });
+    if (cmp !== 0) return cmp;
+    return a.groupJid.localeCompare(b.groupJid);
+  });
+
+  if (sorted.length === 0) return [];
+
+  const numbered: ProfileGroupBatchItem[] = sorted.map((entry, idx) => ({
+    ...entry,
+    number: idx + 1,
+  }));
+
+  const rawChunks: ProfileGroupBatchItem[][] = [];
+  let current: ProfileGroupBatchItem[] = [];
+  let currentChars = 0;
+
+  for (const item of numbered) {
+    const line = `${item.number}. ${item.subject}`;
+    const nextChars = currentChars + line.length + 1;
+    if (current.length > 0 && (current.length >= maxPerBatch || nextChars > maxChars)) {
+      rawChunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+    current.push(item);
+    currentChars += line.length + 1;
+  }
+  if (current.length > 0) {
+    rawChunks.push(current);
+  }
+
+  const safeLabel = (params.targetLabel || 'WhatsApp User').trim().slice(0, 48);
+  const totalBatches = rawChunks.length;
+  const totalCount = numbered.length;
+
+  return rawChunks.map((items, idx) => {
+    const batchIndex = idx + 1;
+    const startNumber = items[0].number;
+    const endNumber = items[items.length - 1].number;
+    const rangeLabel = startNumber === endNumber ? `${startNumber}` : `${startNumber}–${endNumber}`;
+    const lines = [
+      `╭━━━ *${safeLabel}* ━━━╮`,
+      `┃ _Groups · Batch ${batchIndex}/${totalBatches} (${rangeLabel} of ${totalCount})_`,
+      `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      ...items.map((it) => `${it.number}. ${it.subject}`),
+      '',
+      '_Reply to this batch with .profile group <number> for full info & link._',
+    ];
+    return {
+      batchIndex,
+      totalBatches,
+      startNumber,
+      endNumber,
+      items,
+      text: lines.join('\n'),
+    };
+  });
 }
