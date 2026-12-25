@@ -1,7 +1,8 @@
-export const FAKE_TYPING_MIN_MS = 8_000;
-export const FAKE_TYPING_MAX_MS = 14_000;
+export const FAKE_TYPING_MIN_MS = 10_000;
+export const FAKE_TYPING_MAX_MS = 15_000;
+export const FAKE_TYPING_BREAK_MS = 30;
 export const FAKE_TYPING_KEEPALIVE_MS = 4_000;
-export const FAKE_TYPING_AUTOREPLY_WAIT_MS = 15_500;
+export const FAKE_TYPING_AUTOREPLY_WAIT_MS = 10_000;
 export const FAKE_TYPING_RESET_GAP_MS = 5_000;
 export const FAKE_TYPING_MAX_BURST_QUEUE = 3;
 
@@ -125,7 +126,7 @@ export function applyFakeTypingPatch(
 }
 
 /**
- * Random natural typing pulse duration between 8,000 ms and 14,000 ms (inclusive).
+ * Random natural typing pulse duration between 10,000 ms and 15,000 ms (inclusive).
  */
 export function pickFakeTypingDurationMs(randomFn: () => number = Math.random): number {
   const r = Math.max(0, Math.min(0.999999, randomFn()));
@@ -133,6 +134,25 @@ export function pickFakeTypingDurationMs(randomFn: () => number = Math.random): 
     FAKE_TYPING_MIN_MS +
     Math.floor(r * (FAKE_TYPING_MAX_MS - FAKE_TYPING_MIN_MS + 1))
   );
+}
+
+/**
+ * Splits a typing duration cleanly in half with a single 30ms midpoint break.
+ * Example: 14,000 ms -> { firstHalfMs: 7000, breakMs: 30, secondHalfMs: 7000 }.
+ */
+export function splitFakeTypingDuration(totalMs: number): {
+  firstHalfMs: number;
+  breakMs: number;
+  secondHalfMs: number;
+} {
+  const safeTotal = Math.max(FAKE_TYPING_MIN_MS, Math.floor(totalMs));
+  const firstHalfMs = Math.round(safeTotal / 2);
+  const secondHalfMs = Math.max(0, safeTotal - firstHalfMs);
+  return {
+    firstHalfMs,
+    breakMs: FAKE_TYPING_BREAK_MS,
+    secondHalfMs,
+  };
 }
 
 /**
@@ -274,7 +294,7 @@ export function formatFakeTypingSummary(config: FakeTypingConfig): string {
 
 export function formatFakeTypingStatusReply(config: FakeTypingConfig): string {
   const lines = [
-    `⌨️ *Fake Typing:* *${config.enabled ? 'ON' : 'OFF'}* (8–14s random pulse)`,
+    `⌨️ *Fake Typing:* *${config.enabled ? 'ON' : 'OFF'}* (10–15s random pulse, 30ms midpoint break)`,
     `• 1-on-1 Chats: *${config.directEnabled ? 'ON' : 'OFF'}* (5s gap)`,
   ];
   if (config.groupEveryone) {

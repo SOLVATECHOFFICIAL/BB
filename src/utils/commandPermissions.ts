@@ -116,7 +116,6 @@ export function isAdminOnlyCommand(cmd: ParsedUtilityCommand): boolean {
     case 'promote':
     case 'demote':
     case 'pin':
-    case 'del':
     case 'lock':
     case 'unlock':
     case 'toggle_security':
@@ -278,4 +277,81 @@ export function formatDeniedActionMessage(label: string, reason: 'sender' | 'bot
     return `⚠️ Action blocked — PHANTOM needs WhatsApp group admin permission to run *${label}*.`;
   }
   return `🚫 Permission denied — only WhatsApp group admins can use *${label}*.`;
+}
+
+export interface GroupParticipantUpdateResultItem {
+  status?: string | number;
+  jid?: string;
+}
+
+export interface VerifiedGroupParticipantsUpdateResult {
+  succeeded: string[];
+  failed: Array<{ jid: string; status: string; reason: string }>;
+}
+
+export function formatGroupParticipantStatusReason(
+  status: string | number | undefined,
+  action: 'add' | 'remove' | 'promote' | 'demote'
+): string {
+  const code = String(status ?? '').trim();
+  if (code === '401') return 'not authorized (bot needs group admin permission)';
+  if (code === '403') {
+    return action === 'add'
+      ? 'blocked by user privacy settings (invite required)'
+      : 'forbidden (target may be group owner or bot lacks admin permission)';
+  }
+  if (code === '404') return 'user is not in this group or account not found';
+  if (code === '406') return 'cannot modify this participant';
+  if (code === '408') return 'user recently left — invite link required';
+  if (code === '409') {
+    return action === 'add'
+      ? 'user is already in this group'
+      : action === 'promote'
+        ? 'user is already an admin'
+        : action === 'demote'
+          ? 'user is not an admin'
+          : 'conflict with current group state';
+  }
+  return code ? `WhatsApp returned status ${code}` : 'action rejected by WhatsApp';
+}
+
+/**
+ * Inspects Baileys v7 groupParticipantsUpdate return array so non-throwing
+ * rejection codes (401/403/404/406/408/409) are never reported as success.
+ */
+export function classifyGroupParticipantsUpdateResults(
+  targets: string[],
+  rawResult: unknown,
+  action: 'add' | 'remove' | 'promote' | 'demote'
+): VerifiedGroupParticipantsUpdateResult {
+  const succeeded: string[] = [];
+  const failed: Array<{ jid: string; status: string; reason: string }> = [];
+
+  if (!Array.isArray(rawResult) || rawResult.length === 0) {
+    // Some Baileys versions/mocks return void when accepted without throwing.
+    return { succeeded: [...targets], failed };
+  }
+
+  const matchedTargets = new Set<string>();
+  for (let i = 0; i < rawResult.length; i += 1) {
+    const item = rawResult[i] as GroupParticipantUpdateResultItem | null | undefined;
+    const jid =
+      (typeof item?.jid === 'string' && item.jid.trim()) ||
+      targets[i] ||
+      targets[0] ||
+      'unknown';
+    matchedTargets.add(jid);
+    const status = String(item?.status ?? '200').trim();
+    if (status === '200' || status === '201' || status === '') {
+      succeeded.push(jid);
+    } else {
+      failed.push({
+        jid,
+        status,
+        reason: formatGroupParticipantStatusReason(status, action),
+      });
+    }
+  }
+
+  return { succeeded, failed };
 }

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  classifyGroupParticipantsUpdateResults,
   commandRequiresBotAdmin,
   evaluateGroupCommandPermission,
   formatAntiStatusMessage,
@@ -148,16 +149,19 @@ test('6. non-admin .pin is denied', () => {
   if (!res.allowed) assert.equal(res.reason, 'sender_not_admin');
 });
 
-test('7. non-admin .del is denied', () => {
-  for (const raw of ['.del', '.del 5']) {
+test('7. .del and .delete parse 1–100 and allow owner through gate (handler enforces own-only when non-admin)', () => {
+  for (const raw of ['.del', '.del 5', '.delete', '.delete 30']) {
     const res = evaluateGroupCommandPermission({
       cmd: mustParse(raw),
       isGroup: true,
       roles: NON_ADMIN_ROLES,
     });
-    assert.equal(res.allowed, false, `${raw} must be denied`);
-    if (!res.allowed) assert.equal(res.reason, 'sender_not_admin');
+    assert.equal(res.allowed, true, `${raw} must be allowed through gate so owner can delete own messages`);
   }
+  assert.deepEqual(mustParse('.delete 30'), { kind: 'del', count: 30 });
+  assert.deepEqual(mustParse('.delete 250'), { kind: 'del', count: 100 });
+  assert.deepEqual(mustParse('.delete 0'), { kind: 'del', count: 1 });
+  assert.deepEqual(mustParse('.del 100'), { kind: 'del', count: 100 });
 });
 
 test('8. non-admin .anti shows ONLY Anti-Delete and Anti-Edit', () => {
@@ -549,4 +553,30 @@ test('15. dynamic menu hides admin commands from non-admins, live role changes a
     });
     assert.equal(res.allowed, true, `Non-admin should be allowed to run ${raw}`);
   }
+});
+
+test('16. classifyGroupParticipantsUpdateResults catches non-throwing WhatsApp failure codes', () => {
+  const res = classifyGroupParticipantsUpdateResults(
+    ['111@s.whatsapp.net', '222@s.whatsapp.net', '333@s.whatsapp.net'],
+    [
+      { jid: '111@s.whatsapp.net', status: '200' },
+      { jid: '222@s.whatsapp.net', status: '403' },
+      { jid: '333@s.whatsapp.net', status: '409' },
+    ],
+    'add'
+  );
+  assert.deepEqual(res.succeeded, ['111@s.whatsapp.net']);
+  assert.equal(res.failed.length, 2);
+  assert.equal(res.failed[0].jid, '222@s.whatsapp.net');
+  assert.match(res.failed[0].reason, /privacy/i);
+  assert.equal(res.failed[1].jid, '333@s.whatsapp.net');
+  assert.match(res.failed[1].reason, /already in this group/i);
+
+  const removeDenied = classifyGroupParticipantsUpdateResults(
+    ['444@s.whatsapp.net'],
+    [{ jid: '444@s.whatsapp.net', status: '401' }],
+    'remove'
+  );
+  assert.equal(removeDenied.succeeded.length, 0);
+  assert.match(removeDenied.failed[0].reason, /admin/i);
 });

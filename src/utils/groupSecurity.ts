@@ -1220,9 +1220,10 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       if (arg === '30d') return { kind: 'pin', durationSeconds: 2592000 };
       return { kind: 'pin', durationSeconds: 604800 };
     }
-    case '.del': {
+    case '.del':
+    case '.delete': {
       const n = Number.parseInt(parts[1] || '1', 10);
-      return { kind: 'del', count: Number.isFinite(n) && n > 0 ? Math.min(n, 50) : 1 };
+      return { kind: 'del', count: Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 1 };
     }
     case '.admin':
     case '.admins':

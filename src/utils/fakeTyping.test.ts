@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_FAKE_TYPING_CONFIG,
   FAKE_TYPING_AUTOREPLY_WAIT_MS,
+  FAKE_TYPING_BREAK_MS,
   FAKE_TYPING_KEEPALIVE_MS,
   FAKE_TYPING_MAX_MS,
   FAKE_TYPING_MIN_MS,
@@ -13,6 +14,7 @@ import {
   isGroupTagAllMatch,
   pickFakeTypingDurationMs,
   sanitizeFakeTypingConfig,
+  splitFakeTypingDuration,
 } from './fakeTyping.ts';
 import { hasGroupBroadcastMention } from './autoReact.ts';
 
@@ -47,16 +49,28 @@ test('applyFakeTypingPatch enforces mutual exclusion between groupEveryone and t
   assert.equal(bothReplyAndMention.groupTagAll, false);
 });
 
-test('pickFakeTypingDurationMs stays strictly within 8000-14000ms inclusive and wait cap covers max duration', () => {
-  assert.equal(FAKE_TYPING_MIN_MS, 8_000);
-  assert.equal(FAKE_TYPING_MAX_MS, 14_000);
-  assert.ok(FAKE_TYPING_KEEPALIVE_MS > 0 && FAKE_TYPING_KEEPALIVE_MS < FAKE_TYPING_MIN_MS);
-  assert.ok(FAKE_TYPING_AUTOREPLY_WAIT_MS > FAKE_TYPING_MAX_MS);
+test('pickFakeTypingDurationMs stays strictly within 10000-15000ms inclusive with 30ms midpoint split and wait cap', () => {
+  assert.equal(FAKE_TYPING_MIN_MS, 10_000);
+  assert.equal(FAKE_TYPING_MAX_MS, 15_000);
+  assert.equal(FAKE_TYPING_BREAK_MS, 30);
+  assert.ok(FAKE_TYPING_KEEPALIVE_MS > 0 && FAKE_TYPING_KEEPALIVE_MS < FAKE_TYPING_MIN_MS / 2);
+  assert.ok(FAKE_TYPING_AUTOREPLY_WAIT_MS > FAKE_TYPING_MAX_MS / 2);
   assert.equal(pickFakeTypingDurationMs(() => 0), FAKE_TYPING_MIN_MS);
   assert.equal(pickFakeTypingDurationMs(() => 0.999999), FAKE_TYPING_MAX_MS);
   const mid = pickFakeTypingDurationMs(() => 0.5);
   assert.ok(mid >= FAKE_TYPING_MIN_MS && mid <= FAKE_TYPING_MAX_MS);
-  assert.match(formatFakeTypingStatusReply(DEFAULT_FAKE_TYPING_CONFIG), /8–14s/);
+  assert.deepEqual(splitFakeTypingDuration(14_000), {
+    firstHalfMs: 7_000,
+    breakMs: 30,
+    secondHalfMs: 7_000,
+  });
+  assert.deepEqual(splitFakeTypingDuration(13_000), {
+    firstHalfMs: 6_500,
+    breakMs: 30,
+    secondHalfMs: 6_500,
+  });
+  assert.match(formatFakeTypingStatusReply(DEFAULT_FAKE_TYPING_CONFIG), /10–15s/);
+  assert.match(formatFakeTypingStatusReply(DEFAULT_FAKE_TYPING_CONFIG), /30ms/);
 });
 
 test('isGroupTagAllMatch handles native @all/@everyone, large lists without owner match, split lists, and small groups', () => {

@@ -3,6 +3,12 @@ export interface LaneKeyInput {
   senderJid?: string | null;
   scope?: 'command' | 'background';
   messageId?: string | null;
+  /**
+   * Optional isolated command tag (e.g. 'post', 'menu', 'profile', 'sticker', 'ai').
+   * When provided, this command runs in its own parallel space so sending `.menu`
+   * while `.post` is still loading answers immediately without waiting or disturbing `.post`.
+   */
+  laneTag?: string | null;
 }
 
 function normalizeJidForLane(jid: string | null | undefined): string {
@@ -19,9 +25,11 @@ function normalizeJidForLane(jid: string | null | undefined): string {
 }
 
 /**
- * Computes an isolated execution lane key so every user has their own space.
+ * Computes an isolated execution lane key so every user — and every independent command — has its own space.
  * - Different senders (even in the same group) get distinct lanes and run in parallel.
- * - The same user's own commands share a lane so back-to-back commands stay ordered.
+ * - Independent/heavy commands with `laneTag` (e.g. `.post`, `.menu`, `.sticker`, `.ai`, `.profile`)
+ *   ALWAYS get a separate parallel lane so a slow `.post` never blocks `.menu` from the same user.
+ * - Ordered state-changing commands (no `laneTag`) share the user's lane so back-to-back toggles stay ordered.
  * - Background work (e.g. View-Once media capture) uses a separate key so it never blocks commands.
  */
 export function resolveCommandLaneKey(input: LaneKeyInput): string {
@@ -31,10 +39,13 @@ export function resolveCommandLaneKey(input: LaneKeyInput): string {
     return `bg:${chat}:${idPart}`;
   }
   const sender = normalizeJidForLane(input.senderJid || input.chatJid);
-  if (chat.endsWith('@g.us')) {
-    return `grp:${chat}:u:${sender}`;
+  const base = chat.endsWith('@g.us') ? `grp:${chat}:u:${sender}` : `dm:${chat}:u:${sender}`;
+  const cleanTag = input.laneTag?.trim().toLowerCase();
+  if (cleanTag) {
+    const idPart = input.messageId?.trim() || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    return `${base}:op:${cleanTag}:${idPart}`;
   }
-  return `dm:${chat}:u:${sender}`;
+  return base;
 }
 
 /**

@@ -209,3 +209,239 @@ export async function runImageOcr(params: {
     ? lastErr
     : new Error('OCR returned no output. Please try a clearer image.');
 }
+
+export type InferredAvatarGender = 'male' | 'female' | 'neutral';
+
+export interface ProfileGenderAiAssessment {
+  malePercent: number;
+  femalePercent: number;
+  winner: InferredAvatarGender;
+  checkedSignals: string[];
+  photoMatch: 'match' | 'contrast' | 'non_person' | 'none';
+  summary: string;
+}
+
+const PROFILE_ASSESSMENT_SCHEMA = {
+  type: 'object',
+  properties: {
+    malePercent: {
+      type: 'integer',
+      description: 'Likelihood percentage (0-100) that the user is male. malePercent + femalePercent MUST equal 100.',
+    },
+    femalePercent: {
+      type: 'integer',
+      description: 'Likelihood percentage (0-100) that the user is female. malePercent + femalePercent MUST equal 100.',
+    },
+    photoMatch: {
+      type: 'string',
+      enum: ['match', 'contrast', 'non_person', 'none'],
+      description: 'If an image was supplied: "match" if photo aligns with name/bio, "contrast" if photo and name/bio suggest different genders, "non_person" if photo is a logo/object/scenery/meme, or "none" if no photo was supplied.',
+    },
+    shortReason: {
+      type: 'string',
+      description: 'One concise plain-English sentence (under 85 chars) summarizing the strongest clue or any photo-vs-name contrast.',
+    },
+  },
+  required: ['malePercent', 'femalePercent', 'photoMatch', 'shortReason'],
+};
+
+function detectImageMimeType(buf: Buffer): 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return 'image/png';
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) {
+    return 'image/gif';
+  }
+  return 'image/jpeg';
+}
+
+/**
+ * Multimodal WhatsApp profile assessment using Gemini Interactions API.
+ * Checks ALL available signals:
+ *  1) Live profile photo (if supplied) — contrasts appearance against name & bio
+ *  2) Display / push name & saved contact name
+ *  3) Country & dial code naming conventions FIRST
+ *  4) Bio / About text (pronouns, roles, phrasing, emojis)
+ *  5) Business category & description (if WhatsApp Business)
+ * Returns null if GEMINI_API_KEY is missing, times out, or fails.
+ */
+export async function assessProfileGenderWithAi(params: {
+  imageBuffer?: Buffer | null;
+  name?: string | null;
+  savedName?: string | null;
+  country?: string | null;
+  dialCode?: string | null;
+  about?: string | null;
+  businessCategory?: string | null;
+  businessDescription?: string | null;
+  timeoutMs?: number;
+}): Promise<ProfileGenderAiAssessment | null> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const cleanName = (params.name || '').trim().slice(0, 80);
+  const cleanSaved = (params.savedName || '').trim().slice(0, 80);
+  const cleanAbout = (params.about || '').trim().slice(0, 180);
+  const cleanBizCat = (params.businessCategory || '').trim().slice(0, 80);
+  const cleanBizDesc = (params.businessDescription || '').trim().slice(0, 140);
+  const hasPhoto = Boolean(params.imageBuffer && params.imageBuffer.length > 0 && params.imageBuffer.length <= 5 * 1024 * 1024);
+
+  const hasSavedDiff = Boolean(cleanSaved && cleanSaved.toLowerCase() !== cleanName.toLowerCase());
+  const hasAbout = Boolean(cleanAbout && cleanAbout !== 'Unavailable' && cleanAbout !== '—');
+  const hasBiz = Boolean(cleanBizCat || cleanBizDesc);
+
+  const checkedSignals: string[] = [];
+  if (hasPhoto) checkedSignals.push('Photo');
+  if (cleanName) checkedSignals.push('Name');
+  if (hasSavedDiff) checkedSignals.push('Saved Name');
+  if (params.country || params.dialCode) {
+    checkedSignals.push(
+      params.dialCode ? `Dial Code (${params.dialCode})` : `Country (${params.country})`
+    );
+  }
+  if (hasAbout) checkedSignals.push('Bio');
+  if (hasBiz) checkedSignals.push('Business');
+
+  if (!hasPhoto && !cleanName && !hasSavedDiff && !hasAbout && !hasBiz) {
+    return null;
+  }
+
+  const ai = getGeminiClient();
+  const timeoutMs = Math.max(2000, Math.min(12_000, params.timeoutMs ?? (hasPhoto ? 8000 : 5000)));
+  const promptLines = [
+    'Analyze this WhatsApp user profile and estimate malePercent vs femalePercent (integers summing to EXACTLY 100).',
+    'Inspect ALL provided signals together:',
+    '1. First interpret the country & dial code to apply accurate cultural naming conventions (Nigerian, Ghanaian, Kenyan, South African, Arabic, Indian, Western, etc.).',
+    '2. Analyze the display/push name and saved contact name.',
+    '3. Read the Bio/About for clues (pronouns, roles, titles, emojis).',
+    '4. Consider Business category/description if present (note: small businesses often still belong to an individual).',
+    hasPhoto
+      ? '5. Inspect the attached profile photo carefully and COMPARE/CONTRAST it against the name & bio! Set photoMatch to "match" (aligned), "contrast" (photo suggests different gender than name/bio — weigh both honestly), or "non_person" (logo/meme/pet/scenery/text).'
+      : '5. No profile photo was provided; set photoMatch to "none".',
+    'Only return 50 and 50 when clues are truly balanced, pure business/brand with no personal cue, or insufficient.',
+    'Keep shortReason concise (under 85 chars, plain English, no percentages or markdown needed).',
+    '',
+    `Display Name: ${cleanName || 'Unknown'}`,
+    hasSavedDiff ? `Saved Contact Name: ${cleanSaved}` : null,
+    `Country: ${params.country || 'Unknown'}${params.dialCode ? ` (${params.dialCode})` : ''}`,
+    hasAbout ? `About/Bio: ${cleanAbout}` : 'About/Bio: Unavailable',
+    cleanBizCat ? `Business Category: ${cleanBizCat}` : null,
+    cleanBizDesc ? `Business Description: ${cleanBizDesc}` : null,
+  ].filter(Boolean);
+
+  const promptText = promptLines.join('\n');
+  const input = hasPhoto && params.imageBuffer
+    ? [
+        {
+          type: 'image' as const,
+          mime_type: detectImageMimeType(params.imageBuffer),
+          data: params.imageBuffer.toString('base64'),
+        },
+        {
+          type: 'text' as const,
+          text: promptText,
+        },
+      ]
+    : promptText;
+
+  const raceTimeout = <T,>(promise: Promise<T>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('profile_ai_timeout')), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+
+  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
+    const candidate = FAST_CHAT_MODELS[i];
+    const generationConfig = buildFastGenerationConfig(candidate);
+    try {
+      const interaction = await raceTimeout(
+        ai.interactions.create({
+          model: candidate.model,
+          input,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: PROFILE_ASSESSMENT_SCHEMA,
+          },
+          ...(generationConfig ? { generation_config: generationConfig } : {}),
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) continue;
+      const parsed = JSON.parse(rawText) as {
+        malePercent?: unknown;
+        femalePercent?: unknown;
+        photoMatch?: string;
+        shortReason?: string;
+      };
+      const mRaw = Number(parsed.malePercent);
+      const fRaw = Number(parsed.femalePercent);
+      const total =
+        Number.isFinite(mRaw) && Number.isFinite(fRaw) && mRaw + fRaw > 0
+          ? mRaw + fRaw
+          : 0;
+      const malePercent =
+        total > 0 ? Math.min(100, Math.max(0, Math.round((Math.max(0, mRaw) / total) * 100))) : 50;
+      const femalePercent = 100 - malePercent;
+      const winner: InferredAvatarGender =
+        malePercent > femalePercent ? 'male' : femalePercent > malePercent ? 'female' : 'neutral';
+      const photoMatch: ProfileGenderAiAssessment['photoMatch'] =
+        parsed.photoMatch === 'match' ||
+        parsed.photoMatch === 'contrast' ||
+        parsed.photoMatch === 'non_person'
+          ? parsed.photoMatch
+          : 'none';
+      const summary =
+        typeof parsed.shortReason === 'string' && parsed.shortReason.trim()
+          ? parsed.shortReason.trim().replace(/\s+/g, ' ').slice(0, 95)
+          : hasPhoto
+          ? 'Assessed photo, name, country & bio.'
+          : 'Assessed name, country & bio.';
+
+      return {
+        malePercent,
+        femalePercent,
+        winner,
+        checkedSignals,
+        photoMatch: hasPhoto ? photoMatch : 'none',
+        summary,
+      };
+    } catch (err) {
+      console.warn(
+        '[PHANTOM][profile-ai] model failed:',
+        candidate.model,
+        err instanceof Error ? err.message.slice(0, 160) : 'error'
+      );
+      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+        continue;
+      }
+      return null;
+    }
+  }
+
+  return null;
+}
+
+

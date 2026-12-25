@@ -276,6 +276,7 @@ import {
   isGroupTagAllMatch,
   pickFakeTypingDurationMs,
   sanitizeFakeTypingConfig,
+  splitFakeTypingDuration,
   type FakeTypingConfig,
 } from '../src/utils/fakeTyping.ts';
 import {
@@ -340,11 +341,13 @@ import {
   validateStickerTarget,
 } from '../src/utils/stickers.ts';
 import {
+  classifyGroupParticipantsUpdateResults,
   evaluateGroupCommandPermission,
   formatAntiStatusMessage,
   isJidAdminInParticipants,
   resolveLiveGroupRoles,
   type LiveGroupRoleSnapshot,
+  type VerifiedGroupParticipantsUpdateResult,
 } from '../src/utils/commandPermissions.ts';
 import {
   DEFAULT_GROUP_GREETINGS_CONFIG,
@@ -387,7 +390,18 @@ import {
   repackStickerWebp,
   trimVideoForStatus,
 } from './mediaConverter.ts';
-import { runAiAssistant, runImageOcr } from './geminiService.ts';
+import { assessProfileGenderWithAi, runAiAssistant, runImageOcr } from './geminiService.ts';
+import {
+  type AvatarGender,
+  type FormerAdminRecord,
+  type ProfileAssessment,
+  buildLocalProfileAssessment,
+  formatGroupInfoCard,
+  formatProfileCard,
+  recordFormerAdmin,
+  removeFormerAdmin,
+  resolveCountryFromPhone,
+} from '../src/utils/profileCards.ts';
 import {
   DEFAULT_GROUP_SECURITY_SETTINGS,
   DEFAULT_UNIFIED_MODERATION_POLICY,
@@ -466,6 +480,7 @@ import {
   buildMutedListMessage,
   chunkMuteReAddBatch,
   findMutedMemberKey,
+  formatMuteRemainingMs,
   freezeMutedMember,
   getMuteRemainingMs,
   isMentioningAllToken,
@@ -1043,11 +1058,17 @@ export class BaileysManager {
     }
   }
 
-  private dispatchForUser(msg: WAMessage, task: () => Promise<void> | void): void {
+  private dispatchForUser(
+    msg: WAMessage,
+    task: () => Promise<void> | void,
+    laneTag?: string | null
+  ): void {
     const laneKey = resolveCommandLaneKey({
       chatJid: msg.key?.remoteJid,
       senderJid: msg.key?.participant || msg.key?.remoteJid,
+      messageId: msg.key?.id,
       scope: 'command',
+      laneTag,
     });
     void this.commandDispatcher.dispatch(laneKey, () =>
       this.runCommandWithLoadingReaction(msg, task)
@@ -1250,6 +1271,8 @@ export class BaileysManager {
   private groupSecurityLogs: GroupSecurityLogEntry[] = [];
   private scheduledStatuses: ScheduledStatusItem[] = [];
   private statusPostInFlight = false;
+  private lastStatusPrivacySyncAtMs = 0;
+  private lastGroupsSyncAtMs = 0;
   private statusSchedulerTimer: NodeJS.Timeout | null = null;
   private statusSchedulerBusy = false;
   private statusCommandProcessedIds = new Set<string>();
@@ -1285,7 +1308,14 @@ export class BaileysManager {
   private fakeTypingInstantActive = new Map<string, Promise<void>>();
   private fakeTypingActivePulses = new Map<
     string,
-    { targetEndAtMs: number; promise: Promise<void>; activeJid: string }
+    {
+      targetEndAtMs: number;
+      promise: Promise<void>;
+      midpointPromise: Promise<void>;
+      resolveMidpoint: () => void;
+      midpointReached: boolean;
+      activeJid: string;
+    }
   >();
   private botMenuPicCache: { jid: string; buf: Buffer | null; fetchedAtMs: number } | null = null;
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
@@ -1365,6 +1395,8 @@ export class BaileysManager {
   private muteExpiryBusy = false;
   private muteReAddBusyGroups = new Set<string>();
   private muteAdminLostNotified = new Set<string>();
+  private formerAdminsByGroup = new Map<string, FormerAdminRecord[]>();
+  private fallbackAvatarCache = new Map<'group' | AvatarGender, Buffer>();
   private listeners = new Set<StateListener>();
   private processedMsgIds = new Set<string>();
   private tagAllProcessedIds = new Set<string>();
@@ -5135,13 +5167,34 @@ export class BaileysManager {
       }
       if (event?.id && Array.isArray(event.participants) && event.participants.length > 0) {
         const action = event.action;
+        const extractAllEventParticipantJids = (
+          participants: Array<string | { id?: string; jid?: string; phoneNumber?: string }>
+        ): string[] => {
+          const out = new Set<string>();
+          for (const p of participants) {
+            if (typeof p === 'string') {
+              if (p.trim()) out.add(p.trim());
+            } else if (p && typeof p === 'object') {
+              const obj = p as { id?: string; jid?: string; phoneNumber?: string };
+              if (typeof obj.phoneNumber === 'string' && obj.phoneNumber.trim()) out.add(obj.phoneNumber.trim());
+              if (typeof obj.id === 'string' && obj.id.trim()) out.add(obj.id.trim());
+              if (typeof obj.jid === 'string' && obj.jid.trim()) out.add(obj.jid.trim());
+            }
+          }
+          return Array.from(out);
+        };
         if (action === 'add' || action === 'remove') {
-          const participantList = event.participants.map((p) =>
-            typeof p === 'string'
-              ? p
-              : (p as { id?: string; phoneNumber?: string })?.phoneNumber ||
-                (p as { id?: string })?.id ||
-                ''
+          const primaryList = event.participants
+            .map((p) =>
+              typeof p === 'string'
+                ? p
+                : (p as { id?: string; phoneNumber?: string })?.phoneNumber ||
+                  (p as { id?: string })?.id ||
+                  ''
+            )
+            .filter(Boolean);
+          const expandedList = extractAllEventParticipantJids(
+            event.participants as Array<string | { id?: string; jid?: string; phoneNumber?: string }>
           );
           if (action === 'remove') {
             const eventAuthor =
@@ -5149,8 +5202,8 @@ export class BaileysManager {
               (event as { author?: string }).author
                 ? (event as { author?: string }).author!
                 : 'external_admin';
-            void this.recordMutedMembersRemovedExternally(event.id, participantList, eventAuthor);
-            for (const leftJid of participantList) {
+            void this.recordMutedMembersRemovedExternally(event.id, expandedList, eventAuthor);
+            for (const leftJid of expandedList) {
               if (leftJid) {
                 void this.clearGroupWarnings(event.id, leftJid, { skipUnmuteReAdd: true });
               }
@@ -5160,17 +5213,49 @@ export class BaileysManager {
             sock,
             event.id,
             action === 'add' ? 'join' : 'leave',
-            participantList
+            primaryList
           );
         } else if (action === 'promote' || action === 'demote') {
-          const participantList = event.participants.map((p) =>
-            typeof p === 'string'
-              ? p
-              : (p as { id?: string; phoneNumber?: string })?.phoneNumber ||
-                (p as { id?: string })?.id ||
-                ''
+          const expandedList = extractAllEventParticipantJids(
+            event.participants as Array<string | { id?: string; jid?: string; phoneNumber?: string }>
           );
-          void this.handleMuteRoleChange(event.id, participantList, action);
+          let formerList = this.formerAdminsByGroup.get(event.id) || [];
+          const nowMs = Date.now();
+          for (const rawParticipant of event.participants as Array<
+            string | { id?: string; jid?: string; phoneNumber?: string }
+          >) {
+            const pJid =
+              typeof rawParticipant === 'string'
+                ? rawParticipant
+                : rawParticipant?.phoneNumber || rawParticipant?.id || rawParticipant?.jid || '';
+            if (!pJid) continue;
+            const mapped =
+              this.lidToPn.get(pJid) ||
+              normalizeOwnerDmJid(pJid) ||
+              pJid;
+            if (action === 'demote') {
+              const c = this.lookupContactForSender(pJid, mapped);
+              const digits = mapped.endsWith('@lid') ? '' : mapped.split('@')[0].split(':')[0];
+              const label =
+                c?.name ||
+                c?.notify ||
+                (digits && /^\d+$/.test(digits) ? `+${digits}` : 'Former admin');
+              formerList = recordFormerAdmin(formerList, {
+                jid: mapped,
+                label,
+                demotedAt: nowMs,
+              });
+            } else {
+              formerList = removeFormerAdmin(formerList, mapped);
+              formerList = removeFormerAdmin(formerList, pJid);
+            }
+          }
+          if (formerList.length > 0) {
+            this.formerAdminsByGroup.set(event.id, formerList);
+          } else {
+            this.formerAdminsByGroup.delete(event.id);
+          }
+          void this.handleMuteRoleChange(event.id, expandedList, action);
         }
       }
       this.scheduleGroupRefresh(600);
@@ -5733,7 +5818,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleMenuCommand(sock, msg));
+          this.dispatchForUser(msg, () => this.handleMenuCommand(sock, msg), 'menu');
           continue;
         }
 
@@ -5752,7 +5837,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleSendStatusCommand(sock, msg, text));
+          this.dispatchForUser(msg, () => this.handleSendStatusCommand(sock, msg, text), 'send');
           continue;
         }
 
@@ -5767,8 +5852,10 @@ export class BaileysManager {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
           const stickerRemainder = extractStickerRemainderText(text);
-          this.dispatchForUser(msg, () =>
-            this.handleStickerCommand(sock, msg, stickerCmd, stickerRemainder)
+          this.dispatchForUser(
+            msg,
+            () => this.handleStickerCommand(sock, msg, stickerCmd, stickerRemainder),
+            'sticker'
           );
           continue;
         }
@@ -5782,7 +5869,7 @@ export class BaileysManager {
         ) {
           if (allowOfflineCommandReplay) this.markReplayedCommand(msgId);
           else this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleTagAllCommand(sock, msg, text));
+          this.dispatchForUser(msg, () => this.handleTagAllCommand(sock, msg, text), 'tagall');
           continue;
         }
 
@@ -5862,13 +5949,16 @@ export class BaileysManager {
         // 0g. schedule / .schedule — strictly owner-only Scheduled Status queue (edits trigger in place)
         if (fromOwner && type === 'notify' && scheduleCmd) {
           this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () =>
-            this.handleScheduleStatusCommand(
-              sock,
-              msg,
-              scheduleCmd.hasExtraArgs,
-              scheduleCmd.remainder
-            )
+          this.dispatchForUser(
+            msg,
+            () =>
+              this.handleScheduleStatusCommand(
+                sock,
+                msg,
+                scheduleCmd.hasExtraArgs,
+                scheduleCmd.remainder
+              ),
+            'schedule'
           );
           continue;
         }
@@ -5881,8 +5971,10 @@ export class BaileysManager {
           !this.statusCommandProcessedIds.has(msgId)
         ) {
           this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () =>
-            this.handleInstantStatusCommand(sock, msg, instantStatusCmd.remainder)
+          this.dispatchForUser(
+            msg,
+            () => this.handleInstantStatusCommand(sock, msg, instantStatusCmd.remainder),
+            'post'
           );
           continue;
         }
@@ -5890,7 +5982,32 @@ export class BaileysManager {
         // 0h. Extended utility, AI/OCR, security, admin, spam, and license commands — strictly owner-only
         if (fromOwner && type === 'notify' && extCmd) {
           this.markHandledCommand(msgId);
-          this.dispatchForUser(msg, () => this.handleExtendedCommand(sock, msg, extCmd));
+          const parallelExtKinds = new Set([
+            'ping',
+            'uptime',
+            'ai',
+            'ocr',
+            'read',
+            'profile',
+            'groupinfo',
+            'link',
+            'admins',
+            'anti',
+            'warns',
+            'muted',
+            'del',
+            'spam',
+            'plan',
+            'plans',
+            'owner',
+            'share',
+            'expire',
+            'signature',
+            'status',
+            'schedules',
+          ]);
+          const laneTag = parallelExtKinds.has(extCmd.kind) ? extCmd.kind : null;
+          this.dispatchForUser(msg, () => this.handleExtendedCommand(sock, msg, extCmd), laneTag);
           continue;
         }
 
@@ -5910,7 +6027,7 @@ export class BaileysManager {
           this.markHandledCommand(msgId);
         }
 
-        // Run `open` inside this user's isolated lane so it never blocks other users in the batch
+        // Run `open` inside its own isolated parallel lane so it never blocks `.menu`/`.post` or other users
         this.dispatchForUser(msg, async () => {
         const triggerWord = text.trim().split(/\s+/)[0].toLowerCase();
         const chatJid = msg.key.remoteJid || 'unknown';
@@ -6396,7 +6513,7 @@ export class BaileysManager {
           viewOnceNotice,
           `${withheldReason} Diagnostic notice sent to your DM.`
         );
-        });
+        }, 'open');
       }
     });
   }
@@ -7080,7 +7197,11 @@ export class BaileysManager {
           nextAdGroups[jid] = shared.antiDeleteEnabled;
           nextAeGroups[jid] = shared.antiEditEnabled;
           nextArGroups[jid] = shared.autoReact;
-          nextMutedByGroup[jid] = sanitizeMutedMembersMap(shared.mutedMembers);
+          const remoteMuted = sanitizeMutedMembersMap(shared.mutedMembers);
+          const localMuted = nextMutedByGroup[jid];
+          if (Object.keys(remoteMuted).length > 0 || !localMuted || Object.keys(localMuted).length === 0) {
+            nextMutedByGroup[jid] = remoteMuted;
+          }
           nextPendingReAddsByGroup[jid] = sanitizePendingMuteReAddsMap(shared.pendingReAdds);
         }
 
@@ -7114,6 +7235,7 @@ export class BaileysManager {
 
       this.groups = list;
       this.groupsLastUpdatedAt = new Date().toISOString();
+      this.lastGroupsSyncAtMs = Date.now();
       if (
         this.lastError &&
         /timed out waiting for response to query|temporary whatsapp sync error while loading groups/i.test(
@@ -8449,7 +8571,17 @@ export class BaileysManager {
       fromMe: msg.key.fromMe === true,
       hasText: Boolean(parsed.text),
     });
-    if (!canEditInPlace) return;
+    if (!canEditInPlace) {
+      const dmTarget = normalizeOwnerDmJid(sock.user?.id) || normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+      if (dmTarget) {
+        await sock
+          .sendMessage(dmTarget, {
+            text: `⚠️ *${cmdLabel}* could not run in *${chatLabel}* — message cannot be edited in place.`,
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
 
     this.tagAllSentIds.add(msgId);
     if (this.tagAllSentIds.size > 500) {
@@ -8502,6 +8634,10 @@ export class BaileysManager {
       }
     }
 
+    const tagAllErrMsg =
+      lastErr instanceof Error
+        ? `Failed to edit ${cmdLabel} message: ${lastErr.message}`
+        : `Failed to edit ${cmdLabel} message.`;
     this.pushTagAllLog({
       chatJid,
       chatLabel,
@@ -8512,11 +8648,16 @@ export class BaileysManager {
       mode,
       status: 'error',
       preview: cleanedPreview,
-      error:
-        lastErr instanceof Error
-          ? `Failed to edit ${cmdLabel} message: ${lastErr.message}`
-          : `Failed to edit ${cmdLabel} message.`,
+      error: tagAllErrMsg,
     });
+    const dmTarget = normalizeOwnerDmJid(sock.user?.id) || normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+    if (dmTarget) {
+      await sock
+        .sendMessage(dmTarget, {
+          text: `⚠️ *${cmdLabel}* failed in *${chatLabel}*:\n${tagAllErrMsg}`,
+        })
+        .catch(() => undefined);
+    }
   }
 
   private trackBotDeletedId(id: string): void {
@@ -9088,32 +9229,33 @@ export class BaileysManager {
       }
     };
 
-    for (const jid of candidates) {
+    const fetchCandidateBuf = async (jid: string): Promise<Buffer | null> => {
       try {
-        const picUrl = await fetchWithTimeout(sock.profilePictureUrl(jid, 'image'), 4000);
-        if (typeof picUrl !== 'string' || !/^https?:\/\//i.test(picUrl.trim())) continue;
+        const picUrl = await fetchWithTimeout(sock.profilePictureUrl(jid, 'image'), 2500);
+        if (typeof picUrl !== 'string' || !/^https?:\/\//i.test(picUrl.trim())) return null;
         const controller = new AbortController();
-        const abortTimer = setTimeout(() => controller.abort(), 4000);
+        const abortTimer = setTimeout(() => controller.abort(), 2500);
         if (typeof abortTimer.unref === 'function') abortTimer.unref();
         try {
           const resp = await fetch(picUrl.trim(), { signal: controller.signal });
-          if (!resp.ok) continue;
+          if (!resp.ok) return null;
           const arrayBuf = await resp.arrayBuffer();
           if (arrayBuf.byteLength > 0 && arrayBuf.byteLength <= 4 * 1024 * 1024) {
-            const buf = Buffer.from(arrayBuf);
-            this.botMenuPicCache = { jid: cacheKey, buf, fetchedAtMs: Date.now() };
-            return buf;
+            return Buffer.from(arrayBuf);
           }
         } finally {
           clearTimeout(abortTimer);
         }
       } catch {
-        // Profile pic may be private/404 or timed out — try next candidate
+        // Profile pic may be private/404 or timed out
       }
-    }
+      return null;
+    };
 
-    this.botMenuPicCache = { jid: cacheKey, buf: null, fetchedAtMs: Date.now() };
-    return null;
+    const settled = await Promise.all(candidates.map((jid) => fetchCandidateBuf(jid)));
+    const foundBuf = settled.find((b): b is Buffer => Boolean(b && b.length > 0)) ?? null;
+    this.botMenuPicCache = { jid: cacheKey, buf: foundBuf, fetchedAtMs: Date.now() };
+    return foundBuf;
   }
 
   private async loadBrandImageBuffer(kind: 'logo' | 'og'): Promise<Buffer | null> {
@@ -9143,6 +9285,107 @@ export class BaileysManager {
       }
     }
     return null;
+  }
+
+  /**
+   * Always fetches a fresh, live profile picture directly from WhatsApp with ZERO caching.
+   * Tries full-resolution `'image'` first, then `'preview'` across all candidate JID aliases.
+   */
+  private async fetchLivePictureBuffer(
+    sock: WASocket,
+    rawCandidates: Array<string | null | undefined>
+  ): Promise<Buffer | null> {
+    const candidates = Array.from(
+      new Set(
+        rawCandidates
+          .map((v) => (typeof v === 'string' ? v.trim() : ''))
+          .filter(Boolean)
+      )
+    );
+    if (candidates.length === 0) return null;
+
+    const withTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('live_pic_timeout')), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    const fetchOne = async (jid: string, mode: 'image' | 'preview', timeoutMs: number): Promise<Buffer | null> => {
+      try {
+        const picUrl = await withTimeout(sock.profilePictureUrl(jid, mode), timeoutMs);
+        if (typeof picUrl !== 'string' || !/^https?:\/\//i.test(picUrl.trim())) return null;
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
+        if (typeof abortTimer.unref === 'function') abortTimer.unref();
+        try {
+          const resp = await fetch(picUrl.trim(), {
+            signal: controller.signal,
+            cache: 'no-store',
+          });
+          if (!resp.ok) return null;
+          const arrayBuf = await resp.arrayBuffer();
+          if (arrayBuf.byteLength > 0 && arrayBuf.byteLength <= 6 * 1024 * 1024) {
+            return Buffer.from(arrayBuf);
+          }
+        } finally {
+          clearTimeout(abortTimer);
+        }
+      } catch {
+        // Picture may be unset, hidden by privacy, or timed out
+      }
+      return null;
+    };
+
+    // Race all candidate JIDs in parallel per mode (zero cache — always live!)
+    const modes: Array<{ mode: 'image' | 'preview'; timeoutMs: number }> = [
+      { mode: 'image', timeoutMs: 3200 },
+      { mode: 'preview', timeoutMs: 2500 },
+    ];
+    for (const { mode, timeoutMs } of modes) {
+      const results = await Promise.all(candidates.map((jid) => fetchOne(jid, mode, timeoutMs)));
+      const found = results.find((b): b is Buffer => Boolean(b && b.length > 0));
+      if (found) return found;
+    }
+
+    return null;
+  }
+
+  private async loadFallbackAvatarBuffer(kind: 'group' | AvatarGender): Promise<Buffer | null> {
+    const cached = this.fallbackAvatarCache.get(kind);
+    if (cached && cached.length > 0) return cached;
+    const filename =
+      kind === 'group'
+        ? 'group-avatar.jpg'
+        : kind === 'male'
+        ? 'user-male.jpg'
+        : kind === 'female'
+        ? 'user-female.jpg'
+        : 'user-neutral.jpg';
+    const fileCandidates = [
+      path.resolve(process.cwd(), 'public', 'assets', 'avatars', filename),
+      path.resolve(process.cwd(), 'dist', 'assets', 'avatars', filename),
+    ];
+    for (const filePath of fileCandidates) {
+      try {
+        const buf = await fs.readFile(filePath);
+        if (buf.length > 0) {
+          this.fallbackAvatarCache.set(kind, buf);
+          return buf;
+        }
+      } catch {
+        // Try next path
+      }
+    }
+    return this.loadBrandImageBuffer('logo');
   }
 
   private async sendBrandedCard(
@@ -11247,6 +11490,7 @@ export class BaileysManager {
         }
 
         this.statusHiddenJids = discovered;
+        this.lastStatusPrivacySyncAtMs = Date.now();
         this.pruneHiddenPendingStatuses();
         this.rebuildHiddenStatusState({
           scanning: false,
@@ -12481,17 +12725,21 @@ export class BaileysManager {
     const senderName = msg.pushName || (msg.key?.participant || chatJid).split('@')[0];
 
     try {
-      // Wait for any active Fake Typing pulse on this chat to finish before replying
-      // so the typing bubble feels natural and isn't cancelled after 0.2s.
-      const pendingTyping =
-        this.fakeTypingActivePulses.get(chatJid)?.promise ??
-        this.fakeTypingInstantActive.get(chatJid) ??
-        this.fakeTypingChatQueues.get(chatJid)?.activePromise ??
-        null;
+      // Wait for the active Fake Typing midpoint break (30ms pause) so Auto-Reply
+      // sends right at the single middle break while typing resumes naturally.
+      const activePulse = this.fakeTypingActivePulses.get(chatJid);
+      const pendingTyping = activePulse
+        ? activePulse.midpointPromise
+        : this.fakeTypingInstantActive.get(chatJid) ??
+          this.fakeTypingChatQueues.get(chatJid)?.activePromise ??
+          null;
       if (pendingTyping) {
         await Promise.race([
           pendingTyping.catch(() => undefined),
-          new Promise<void>((resolve) => setTimeout(resolve, FAKE_TYPING_AUTOREPLY_WAIT_MS)),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, FAKE_TYPING_AUTOREPLY_WAIT_MS);
+            if (typeof t.unref === 'function') t.unref();
+          }),
         ]);
       }
 
@@ -13257,18 +13505,30 @@ export class BaileysManager {
           senderJid: chatJid,
         }).displayName;
 
-    // Edit owner's command in place in plain text (keeping trailing text + note) — NEVER delete
+    // Edit owner's command in place in plain text (keeping trailing text + note) — NEVER delete.
+    // Never claim ✅ until conversion and send actually succeed!
     const triggerDeleted = false;
-    await this.editCommandReply(
-      sock,
-      chatJid,
-      msg.key,
-      remainderText
-        ? `${remainderText}\n\n✅ Sticker processed.`
-        : command === '.antisticker'
-          ? '✅ Converting to original media...'
-          : '✅ Creating sticker...'
-    ).catch(() => undefined);
+    const markStickerWorking = () =>
+      this.editCommandReply(
+        sock,
+        chatJid,
+        msg.key,
+        remainderText
+          ? `${remainderText}\n\n⏳ Working on sticker...`
+          : command === '.antisticker'
+            ? '⏳ Converting to original media...'
+            : '⏳ Creating sticker...'
+      ).catch(() => undefined);
+    const markStickerDone = (note?: string) =>
+      this.editCommandReply(
+        sock,
+        chatJid,
+        msg.key,
+        remainderText
+          ? `${remainderText}\n\n✅ ${note || 'Sticker processed.'}`
+          : `✅ ${note || (command === '.antisticker' ? 'Converted to original media.' : 'Sticker sent.')}`
+      ).catch(() => undefined);
+    await markStickerWorking();
 
     const quotedCtx = extractQuotedContext(msg.message);
     const hasQuotedReply = Boolean(quotedCtx.stanzaId || quotedCtx.quotedMessage);
@@ -13435,6 +13695,7 @@ export class BaileysManager {
                 : 'Re-encoded static 512×512 WhatsApp sticker.'),
             status: 'sent',
           });
+          await markStickerDone(soundCheckNote || 'Sticker sent.');
           return;
         }
 
@@ -13533,6 +13794,7 @@ export class BaileysManager {
             ...(note ? { note } : {}),
             status: 'sent',
           });
+          await markStickerDone('Sticker sent.');
         } else {
           throw new Error(
             'Unsupported media format for .sticker. Reply to a picture, animated GIF, short video, or sticker.'
@@ -13573,6 +13835,7 @@ export class BaileysManager {
               : 'Restored FULL original uncropped photo.',
           status: 'sent',
         });
+        await markStickerDone('Original media restored.');
         return true;
       };
 
@@ -13663,6 +13926,7 @@ export class BaileysManager {
             }),
         status: 'sent',
       });
+      await markStickerDone('Converted to original media.');
     } catch (err) {
       const errorMessage =
         err instanceof Error ? err.message : 'Sticker conversion failed.';
@@ -13681,9 +13945,16 @@ export class BaileysManager {
         error: errorMessage,
       });
       if (!triggerDeleted && msg.key?.fromMe) {
-        await this.editCommandReply(sock, chatJid, msg.key, `⚠️ ${errorMessage}`, {
+        const editedErr = await this.editCommandReply(sock, chatJid, msg.key, `⚠️ ${errorMessage}`, {
           fallbackSend: false,
         }).catch(() => undefined);
+        if (!editedErr && (ownerDmJid || ownerLidJid)) {
+          await sock
+            .sendMessage((ownerDmJid || ownerLidJid) as string, {
+              text: `⚠️ *${command}* failed in *${chatLabel}*:\n${errorMessage}`,
+            })
+            .catch(() => undefined);
+        }
       } else {
         await sock
           .sendMessage(chatJid, { text: `⚠️ ${errorMessage}` })
@@ -14066,7 +14337,15 @@ export class BaileysManager {
       if (isAdmin) continue;
 
       try {
-        await sock.groupParticipantsUpdate(groupJid, [entry.memberJid], 'remove');
+        const res = await this.verifiedGroupParticipantsUpdate(
+          sock,
+          groupJid,
+          [entry.memberJid],
+          'remove'
+        );
+        if (res.succeeded.length === 0) {
+          continue;
+        }
         removedMembers.push(entry.memberJid);
         await this.clearGroupWarnings(groupJid, entry.memberJid, { skipUnmuteReAdd: true });
         const historyEntry: WarningHistoryEntry = {
@@ -14348,14 +14627,90 @@ export class BaileysManager {
     }
     this.statusPostInFlight = true;
     try {
-      // Calmly sync EVERYTHING before posting: NEVER rush with stale partial contacts or stale privacy rules.
-      console.log('[status-post] starting full contact & privacy sync before posting:', { id: logId });
-      await this.scanHiddenStatuses(true).catch((err) => {
-        console.warn('[status-post] app-state privacy/contact sync warning:', err instanceof Error ? err.message : err);
-      });
-      await this.refreshGroups().catch((err) => {
-        console.warn('[status-post] group participant sync warning:', err instanceof Error ? err.message : err);
-      });
+      const nowMs = Date.now();
+      const STATUS_POST_SYNC_FRESH_MS = 3 * 60_000;
+      const privacyFresh =
+        Boolean(this.statusPrivacyConfig.updatedAt) &&
+        this.lastStatusPrivacySyncAtMs > 0 &&
+        nowMs - this.lastStatusPrivacySyncAtMs < STATUS_POST_SYNC_FRESH_MS;
+      const groupsFresh =
+        this.groups.length > 0 &&
+        this.lastGroupsSyncAtMs > 0 &&
+        nowMs - this.lastGroupsSyncAtMs < STATUS_POST_SYNC_FRESH_MS;
+
+      const docMeta = unwrapped?.documentMessage as
+        | { mimetype?: string; fileName?: string; caption?: string }
+        | undefined;
+      const isAudioDocument = isAudioDocumentMeta(docMeta);
+
+      // Start media download right away IN PARALLEL with contact/privacy sync!
+      const downloadMediaEarly = async () => {
+        if (!refMsg) {
+          throw new Error('Original media message is missing.');
+        }
+        let lastDownloadErr: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const buf = (await downloadMediaMessage(
+              refMsg,
+              'buffer',
+              {},
+              { logger, reuploadRequest: sock.updateMediaMessage }
+            )) as Buffer;
+            if (Buffer.isBuffer(buf) && buf.length > 0) {
+              return buf;
+            }
+            lastDownloadErr = new Error('Downloaded media file was empty.');
+          } catch (err) {
+            lastDownloadErr = err;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 350));
+            }
+          }
+        }
+        throw lastDownloadErr instanceof Error
+          ? lastDownloadErr
+          : new Error('Could not download media from WhatsApp.');
+      };
+
+      const needsMediaDownload = Boolean(
+        unwrapped?.imageMessage || unwrapped?.videoMessage || unwrapped?.audioMessage || isAudioDocument
+      );
+      const earlyMediaPromise = needsMediaDownload
+        ? downloadMediaEarly()
+        : Promise.resolve<Buffer | null>(null);
+      // Prevent unhandled rejection if sync finishes or throws first
+      earlyMediaPromise.catch(() => undefined);
+
+      const syncTasks: Array<Promise<unknown>> = [];
+      if (!privacyFresh) {
+        syncTasks.push(
+          this.scanHiddenStatuses(true).catch((err) => {
+            console.warn('[status-post] app-state privacy/contact sync warning:', err instanceof Error ? err.message : err);
+          })
+        );
+      } else if (nowMs - this.lastStatusPrivacySyncAtMs > 60_000) {
+        // Keep privacy rules warm in background without slowing this post
+        void this.scanHiddenStatuses(false).catch(() => undefined);
+      }
+      if (!groupsFresh) {
+        syncTasks.push(
+          this.refreshGroups().catch((err) => {
+            console.warn('[status-post] group participant sync warning:', err instanceof Error ? err.message : err);
+          })
+        );
+      } else if (nowMs - this.lastGroupsSyncAtMs > 60_000) {
+        void this.refreshGroups().catch(() => undefined);
+      }
+      if (syncTasks.length > 0) {
+        console.log('[status-post] running parallel contact & privacy sync before posting:', {
+          id: logId,
+          tasks: syncTasks.length,
+        });
+        await Promise.all(syncTasks);
+      } else {
+        console.log('[status-post] fast path: reusing fresh contact & privacy sync:', { id: logId });
+      }
 
       const mergedLidToPn: Array<[string, string]> = Array.from(this.lidToPn.entries());
       const contactLidsSet = new Set<string>();
@@ -14444,7 +14799,8 @@ export class BaileysManager {
         }
       }
 
-      await this.persistContactsCache().catch(() => undefined);
+      // Non-blocking persist so disk I/O never stalls posting
+      void this.persistContactsCache().catch(() => undefined);
 
     // Full contact list strictly following live WhatsApp Status Privacy (up to 200,000 recipients!)
     const activePrivacy = this.statusPrivacyConfig;
@@ -14524,8 +14880,25 @@ export class BaileysManager {
             uncached.push(norm);
           }
         }
+        const usyncBatches: string[][] = [];
         for (let i = 0; i < uncached.length; i += deviceBatchSize) {
-          const batch = uncached.slice(i, i + deviceBatchSize);
+          usyncBatches.push(uncached.slice(i, i + deviceBatchSize));
+        }
+        const runWithConcurrency = async <T,>(
+          items: T[],
+          limit: number,
+          worker: (item: T, idx: number) => Promise<void>
+        ) => {
+          let cursor = 0;
+          const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (cursor < items.length) {
+              const idx = cursor++;
+              await worker(items[idx], idx);
+            }
+          });
+          await Promise.all(workers);
+        };
+        await runWithConcurrency(usyncBatches, 3, async (batch, idx) => {
           let succeeded = false;
           for (let attempt = 0; attempt < 2 && !succeeded; attempt += 1) {
             try {
@@ -14547,7 +14920,7 @@ export class BaileysManager {
                   }
                 }
                 if (newPairs.length > 0 && lidMapping?.storeLIDPNMappings) {
-                  await lidMapping.storeLIDPNMappings(newPairs).catch(() => undefined);
+                  void lidMapping.storeLIDPNMappings(newPairs).catch(() => undefined);
                 }
                 const extracted = extractDeviceJids(
                   result.list as never,
@@ -14576,43 +14949,49 @@ export class BaileysManager {
               succeeded = true;
             } catch (err) {
               if (attempt === 0) {
-                await new Promise((r) => setTimeout(r, 400));
+                await new Promise((r) => setTimeout(r, 250));
               } else {
                 console.warn('[status-post] USync device prewarm batch skipped:', {
-                  offset: i,
+                  offset: idx * deviceBatchSize,
                   size: batch.length,
                   reason: err instanceof Error ? err.message : String(err),
                 });
               }
             }
           }
-          if (i + deviceBatchSize < uncached.length) {
-            await new Promise((r) => setTimeout(r, 80));
-          }
-        }
+        });
       }
 
-      // Pre-assert missing Signal sessions in safe batches of 150 so relayMessage avoids giant encrypt IQs
+      // Pre-assert missing Signal sessions in parallel batches of 150 (concurrency 3)
       if (typeof assertSessionsFn === 'function' && allDeviceJids.size > 0) {
         const deviceArr = Array.from(allDeviceJids).filter((dj) => {
           const decoded = jidDecode(dj);
           return Boolean(decoded && decoded.device !== 99);
         });
+        const sessionBatches: string[][] = [];
         for (let i = 0; i < deviceArr.length; i += 150) {
-          const batch = deviceArr.slice(i, i + 150);
-          try {
-            await assertSessionsFn(batch, false);
-          } catch (err) {
-            console.warn('[status-post] assertSessions prewarm batch skipped:', {
-              offset: i,
-              size: batch.length,
-              reason: err instanceof Error ? err.message : String(err),
-            });
-          }
-          if (i + 150 < deviceArr.length) {
-            await new Promise((r) => setTimeout(r, 60));
-          }
+          sessionBatches.push(deviceArr.slice(i, i + 150));
         }
+        let sCursor = 0;
+        const sWorkers = Array.from(
+          { length: Math.min(3, sessionBatches.length) },
+          async () => {
+            while (sCursor < sessionBatches.length) {
+              const idx = sCursor++;
+              const batch = sessionBatches[idx];
+              try {
+                await assertSessionsFn(batch, false);
+              } catch (err) {
+                console.warn('[status-post] assertSessions prewarm batch skipped:', {
+                  offset: idx * 150,
+                  size: batch.length,
+                  reason: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+          }
+        );
+        await Promise.all(sWorkers);
       }
     };
 
@@ -14810,38 +15189,12 @@ export class BaileysManager {
     };
 
     const downloadMediaWithRetry = async () => {
-      if (!refMsg) {
-        throw new Error('Original media message is missing.');
+      const earlyBuf = await earlyMediaPromise;
+      if (Buffer.isBuffer(earlyBuf) && earlyBuf.length > 0) {
+        return earlyBuf;
       }
-      let lastDownloadErr: unknown = null;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const buf = (await downloadMediaMessage(
-            refMsg,
-            'buffer',
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
-          )) as Buffer;
-          if (Buffer.isBuffer(buf) && buf.length > 0) {
-            return buf;
-          }
-          lastDownloadErr = new Error('Downloaded media file was empty.');
-        } catch (err) {
-          lastDownloadErr = err;
-          if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 800));
-          }
-        }
-      }
-      throw lastDownloadErr instanceof Error
-        ? lastDownloadErr
-        : new Error('Could not download media from WhatsApp.');
+      throw new Error('Could not download media from WhatsApp.');
     };
-
-    const docMeta = unwrapped?.documentMessage as
-      | { mimetype?: string; fileName?: string; caption?: string }
-      | undefined;
-    const isAudioDocument = isAudioDocumentMeta(docMeta);
 
     if (unwrapped?.imageMessage) {
       const imgMeta = unwrapped.imageMessage as {
@@ -15127,7 +15480,7 @@ export class BaileysManager {
           id: key.id,
         });
       }
-      const retryDelaysMs = [0, 350, 750];
+      const retryDelaysMs = [0, 180, 400];
       let lastEditErr: unknown = null;
       for (let attempt = 0; attempt < retryDelaysMs.length; attempt += 1) {
         if (attempt > 0) {
@@ -15155,8 +15508,23 @@ export class BaileysManager {
           error: lastEditErr instanceof Error ? lastEditErr.message : String(lastEditErr),
         });
       }
-      // Strictly never spawn a separate text message when editing the owner's command
+      // Strictly never spawn a separate public text message in a group when editing the owner's command:
+      // deliver privately to the owner's DM instead so the owner always sees the real response!
       if (options?.fallbackSend !== true) {
+        if (chatJid.endsWith('@g.us')) {
+          const dmTarget =
+            normalizeOwnerDmJid(sock.user?.id) ||
+            normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
+          if (dmTarget) {
+            const gLabel = this.groupNames.get(chatJid) || chatJid;
+            await sock
+              .sendMessage(dmTarget, {
+                text: `${text}\n\n_Sent privately because in-place edit failed in ${gLabel}._`,
+                ...(mentions ? { mentions } : {}),
+              })
+              .catch(() => undefined);
+          }
+        }
         return undefined;
       }
     }
@@ -15532,7 +15900,7 @@ export class BaileysManager {
       historyEntry,
       defaultLimit,
     });
-    const finalOutcome = meta?.outcome ?? (shared.count >= shared.limit ? 'removed' : 'warned');
+    const finalOutcome = meta?.outcome ?? 'warned';
     const updatedHistory = normalizeWarningHistory(shared.warningHistory, groupJid).map((e) =>
       e.id === historyEntry.id ? { ...e, outcome: finalOutcome } : e
     );
@@ -15584,21 +15952,95 @@ export class BaileysManager {
     return Array.from(replied);
   }
 
+  private async verifiedGroupParticipantsUpdate(
+    sock: WASocket,
+    groupJid: string,
+    targets: string[],
+    action: 'add' | 'remove' | 'promote' | 'demote'
+  ): Promise<VerifiedGroupParticipantsUpdateResult> {
+    if (targets.length === 0) return { succeeded: [], failed: [] };
+    try {
+      const raw = await sock.groupParticipantsUpdate(groupJid, targets, action);
+      const result = classifyGroupParticipantsUpdateResults(targets, raw, action);
+      if (result.succeeded.length > 0) {
+        this.groupMetadataCache.invalidate(groupJid);
+      }
+      return result;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'WhatsApp rejected the group action';
+      return {
+        succeeded: [],
+        failed: targets.map((jid) => ({ jid, status: 'error', reason })),
+      };
+    }
+  }
+
+  private expandJidsWithLidMap(rawJids: Array<string | null | undefined>): string[] {
+    const out = new Set<string>();
+    const add = (raw: string | null | undefined) => {
+      if (!raw || typeof raw !== 'string') return;
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      out.add(trimmed);
+      const normDm = normalizeOwnerDmJid(trimmed);
+      if (normDm) out.add(normDm);
+      const normMute = normalizeMuteJid(trimmed);
+      if (normMute) out.add(normMute);
+      const normPart = normalizeParticipantId(trimmed);
+      if (normPart) out.add(normPart);
+    };
+    for (const raw of rawJids) add(raw);
+    const initial = Array.from(out);
+    for (const id of initial) {
+      const mappedPn = this.lidToPn.get(id);
+      if (mappedPn) add(mappedPn);
+    }
+    if (this.lidToPn.size > 0) {
+      for (const [lid, pn] of this.lidToPn.entries()) {
+        const lidNorm = normalizeParticipantId(lid);
+        const pnNorm = normalizeParticipantId(pn);
+        const lidMute = normalizeMuteJid(lid);
+        const pnMute = normalizeMuteJid(pn);
+        if (
+          (lidNorm && out.has(lidNorm)) ||
+          (pnNorm && out.has(pnNorm)) ||
+          (lidMute && out.has(lidMute)) ||
+          (pnMute && out.has(pnMute))
+        ) {
+          add(lid);
+          add(pn);
+        }
+      }
+    }
+    return Array.from(out);
+  }
+
+  private collectMsgSenderCandidateJids(msg: WAMessage): string[] {
+    const key = msg.key as
+      | (WAMessageKey & {
+          participantAlt?: string;
+          participantPn?: string;
+          senderPn?: string;
+        })
+      | undefined;
+    return this.expandJidsWithLidMap([
+      key?.participant,
+      key?.participantAlt,
+      key?.participantPn,
+      key?.senderPn,
+    ]);
+  }
+
   private async isMemberAdminInGroup(
     sock: WASocket,
     groupJid: string,
-    memberJid: string
+    memberJid: string,
+    options?: { forceRefresh?: boolean }
   ): Promise<boolean> {
     try {
-      const meta = await this.getCachedGroupMetadata(sock, groupJid);
-      const norm = normalizeOwnerDmJid(memberJid);
-      return meta.participants.some((p) => {
-        const match =
-          p.id === memberJid ||
-          (norm && normalizeOwnerDmJid(p.id) === norm) ||
-          (norm && normalizeOwnerDmJid((p as { phoneNumber?: string }).phoneNumber) === norm);
-        return match && (p.admin === 'admin' || p.admin === 'superadmin');
-      });
+      const meta = await this.getCachedGroupMetadata(sock, groupJid, options);
+      const expanded = this.expandJidsWithLidMap([memberJid]);
+      return isJidAdminInParticipants(meta.participants || [], expanded).isAdmin;
     } catch {
       return false;
     }
@@ -15903,7 +16345,7 @@ export class BaileysManager {
     const roles = await resolveLiveGroupRoles({
       fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
       senderJids: [],
-      botJids: [ownerDm, ownerLid],
+      botJids: Array.from(this.collectOwnerIdentityJids(sock)),
     });
     // Strictly ignore anyone who is NOT a connected PHANTOM admin in this group
     if (!roles.metadataOk || !roles.botIsAdmin) return;
@@ -16003,12 +16445,18 @@ export class BaileysManager {
         });
         const tag = `@${info.rawSenderJid.split('@')[0]}`;
         if (count >= limit) {
-          try {
-            await sock.groupParticipantsUpdate(groupJid, [info.rawSenderJid], 'remove');
+          const remRes = await this.verifiedGroupParticipantsUpdate(
+            sock,
+            groupJid,
+            [info.rawSenderJid],
+            'remove'
+          );
+          if (remRes.succeeded.length > 0) {
             await this.clearGroupWarnings(groupJid, info.rawSenderJid, { skipUnmuteReAdd: true });
             resultLines.push(`• ${tag} — removed (${count}/${limit} warnings)`);
-          } catch {
-            resultLines.push(`• ${tag} — reached ${count}/${limit} warnings (missing permission to remove)`);
+          } else {
+            const failReason = remRes.failed[0]?.reason || 'missing permission to remove';
+            resultLines.push(`• ${tag} — reached ${count}/${limit} warnings (${failReason})`);
           }
         } else {
           resultLines.push(`• ${tag} — warning ${count}/${limit}`);
@@ -16100,8 +16548,8 @@ export class BaileysManager {
     // Single fresh live role lookup — bot must be admin AND sender must NOT be admin
     const roles = await resolveLiveGroupRoles({
       fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
-      senderJids: [senderJid],
-      botJids: [ownerDm, ownerLid],
+      senderJids: this.collectMsgSenderCandidateJids(msg),
+      botJids: Array.from(this.collectOwnerIdentityJids(sock)),
     });
     if (!roles.metadataOk) return;
     if (!roles.botIsAdmin) return;
@@ -16323,12 +16771,16 @@ export class BaileysManager {
       }
       const existingWarns =
         this.groupSecurityConfig.warnings[groupJid]?.[normalizedSender] || 0;
-      let removeOutcome: WarningHistoryEntry['outcome'] = 'removed';
-      try {
-        await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
+      const remRes = await this.verifiedGroupParticipantsUpdate(
+        sock,
+        groupJid,
+        [senderJid],
+        'remove'
+      );
+      let removeOutcome: WarningHistoryEntry['outcome'] = 'limit_reached_no_perm';
+      if (remRes.succeeded.length > 0) {
+        removeOutcome = 'removed';
         await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
-      } catch {
-        removeOutcome = 'limit_reached_no_perm';
       }
       await sock.sendMessage(groupJid, {
         text: buildModerationNotice({
@@ -16363,11 +16815,16 @@ export class BaileysManager {
     // Way #1 & #2 removal: shared warning count reached the group's max warning limit
     let outcome: WarningHistoryEntry['outcome'] = 'warned';
     if (count >= limit) {
-      try {
-        await sock.groupParticipantsUpdate(groupJid, [senderJid], 'remove');
+      const remRes = await this.verifiedGroupParticipantsUpdate(
+        sock,
+        groupJid,
+        [senderJid],
+        'remove'
+      );
+      if (remRes.succeeded.length > 0) {
         outcome = 'removed';
         await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
-      } catch {
+      } else {
         outcome = 'limit_reached_no_perm';
       }
     }
@@ -16424,10 +16881,30 @@ export class BaileysManager {
       botIsSuperAdmin: !isGroup,
     };
     if (isGroup) {
+      const ownerJids = Array.from(this.collectOwnerIdentityJids(sock));
+      const needsFreshRoles =
+        cmd.kind === 'kick' ||
+        cmd.kind === 'add' ||
+        cmd.kind === 'promote' ||
+        cmd.kind === 'demote' ||
+        cmd.kind === 'lock' ||
+        cmd.kind === 'unlock' ||
+        cmd.kind === 'pin' ||
+        cmd.kind === 'del' ||
+        cmd.kind === 'mute' ||
+        cmd.kind === 'unmute' ||
+        cmd.kind === 'muted' ||
+        cmd.kind === 'warn' ||
+        cmd.kind === 'warns' ||
+        cmd.kind === 'clearwarns' ||
+        cmd.kind === 'resetwarns' ||
+        cmd.kind === 'warnlimit' ||
+        cmd.kind === 'toggle_security';
       roles = await resolveLiveGroupRoles({
-        fetchMetadata: () => this.getCachedGroupMetadata(sock, chatJid),
-        senderJids: [ownerDmJid, ownerLidJid],
-        botJids: [ownerDmJid, ownerLidJid],
+        fetchMetadata: () =>
+          this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: needsFreshRoles }),
+        senderJids: ownerJids,
+        botJids: ownerJids,
       });
     }
 
@@ -16738,10 +17215,16 @@ export class BaileysManager {
             await editReply('Groups only.');
             return;
           }
-          const meta = await this.getCachedGroupMetadata(sock, chatJid);
+          // Always fetch fresh live metadata & live group picture (zero cache)
+          const [meta, liveGroupPic] = await Promise.all([
+            this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true }),
+            this.fetchLivePictureBuffer(sock, [chatJid]),
+          ]);
           const admins = meta.participants.filter(
             (p) => p.admin === 'admin' || p.admin === 'superadmin'
           );
+          const ownerParticipant = meta.participants.find((p) => p.admin === 'superadmin');
+          const ownerRaw = meta.owner || ownerParticipant?.id || null;
           const sec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
           const delOn = Boolean(this.antiDeleteConfig.groups[chatJid]);
           const editOn = Boolean(this.antiEditConfig.groups[chatJid]);
@@ -16749,11 +17232,16 @@ export class BaileysManager {
           const warnTotal = Object.values(
             this.groupSecurityConfig.warnings[chatJid] || {}
           ).reduce((sum, n) => sum + n, 0);
+          const muteMap = this.groupMutedMembers[chatJid] || {};
+          const activeMutedCount = Object.values(muteMap).filter(
+            (rec) => !isMuteExpired(rec, Date.now())
+          ).length;
           const created = meta.creation
             ? new Date(meta.creation * 1000).toLocaleDateString()
             : 'Unknown';
           const age = formatGroupAge(meta.creation);
-          const adminTags = admins.slice(0, 15).map((p) => `@${p.id.split('@')[0]}`);
+          const shownAdmins = admins.slice(0, 12);
+          const adminTags = shownAdmins.map((p) => `@${p.id.split('@')[0]}`);
           const ephemeralSec =
             typeof meta.ephemeralDuration === 'number' && meta.ephemeralDuration > 0
               ? `${Math.round(meta.ephemeralDuration / 86400)}d`
@@ -16761,78 +17249,190 @@ export class BaileysManager {
           const joinApproval = Boolean(
             (meta as { joinApprovalMode?: boolean }).joinApprovalMode
           );
-          const infoText = [
-            `🛡️ *${meta.subject}*`,
-            `• ID: \`${meta.id}\``,
-            `• Members: *${meta.participants.length}* · Admins: *${admins.length}*`,
-            `• Created: *${created}* (Age: *${age}*)`,
-            meta.owner ? `• Owner: @${meta.owner.split('@')[0]}` : null,
-            `• Messaging: *${meta.announce ? 'Admins only' : 'All members'}*`,
-            `• Edit Info: *${meta.restrict ? 'Admins only' : 'All members'}*`,
-            `• Join Approval: *${joinApproval ? 'ON' : 'OFF'}* · Disappearing: *${ephemeralSec}*`,
-            `• Protections: Link *${sec.antiLinkEnabled ? 'ON' : 'OFF'}* · Spam *${sec.antiSpamEnabled ? 'ON' : 'OFF'}* · Bot *${sec.antiBotEnabled ? 'ON' : 'OFF'}* · Status *${sec.antiStatusEnabled ? 'ON' : 'OFF'}*`,
-            `• Recovery: Anti-Delete *${delOn ? 'ON' : 'OFF'}* · Anti-Edit *${editOn ? 'ON' : 'OFF'}*`,
-            roles.senderIsAdmin
-              ? `• Group Warnings: *${warnTotal}* active (max *${warnLimit}*)`
-              : null,
-            adminTags.length > 0 ? `• Admins: ${adminTags.join(' ')}` : null,
-            meta.desc ? `\n_${meta.desc.slice(0, 260)}_` : null,
-          ]
-            .filter(Boolean)
-            .join('\n');
+          const memberAddRaw = (meta as { memberAddMode?: boolean }).memberAddMode;
+          const memberAddMode =
+            typeof memberAddRaw === 'boolean'
+              ? memberAddRaw
+                ? 'All members'
+                : 'Admins only'
+              : null;
+          const currentAdminKeys = new Set(
+            admins.map((p) => p.id.split('@')[0].split(':')[0])
+          );
+          const formerAdminTags = (this.formerAdminsByGroup.get(chatJid) || [])
+            .filter((entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0]))
+            .slice(0, 5)
+            .map((entry) => entry.label);
+
+          const caption = formatGroupInfoCard({
+            subject: meta.subject,
+            id: meta.id,
+            desc: meta.desc,
+            createdDate: created,
+            age,
+            totalMembers: meta.participants.length,
+            adminCount: admins.length,
+            ownerTag: ownerRaw ? `@${ownerRaw.split('@')[0]}` : null,
+            adminTags,
+            extraAdminsCount: Math.max(0, admins.length - shownAdmins.length),
+            formerAdminTags,
+            messagingAdminsOnly: Boolean(meta.announce),
+            editInfoAdminsOnly: Boolean(meta.restrict),
+            joinApproval,
+            ephemeralLabel: ephemeralSec,
+            memberAddMode,
+            showPhantomStatus: roles.senderIsAdmin,
+            antiLink: sec.antiLinkEnabled,
+            antiSpam: sec.antiSpamEnabled,
+            antiBot: sec.antiBotEnabled,
+            antiStatus: sec.antiStatusEnabled,
+            antiDelete: delOn,
+            antiEdit: editOn,
+            activeWarnings: warnTotal,
+            warnLimit,
+            mutedCount: activeMutedCount,
+            usingFallbackAvatar: !liveGroupPic,
+          });
           const mentions = Array.from(
             new Set([
-              ...(meta.owner ? [meta.owner] : []),
-              ...admins.slice(0, 15).map((p) => p.id),
+              ...(ownerRaw ? [ownerRaw] : []),
+              ...shownAdmins.map((p) => p.id),
             ])
           );
-          await editReply(infoText, mentions);
+          const photoBuf = liveGroupPic ?? (await this.loadFallbackAvatarBuffer('group'));
+          if (photoBuf) {
+            try {
+              const sent = await sock.sendMessage(
+                chatJid,
+                { image: photoBuf, caption, mentions },
+                { quoted: msg }
+              );
+              const sentId = sent?.key?.id;
+              if (sentId) {
+                this.menuSentIds.add(sentId);
+                if (this.menuSentIds.size > 500) {
+                  const oldest = this.menuSentIds.values().next().value;
+                  if (oldest) this.menuSentIds.delete(oldest);
+                }
+              }
+              break;
+            } catch {
+              // Fall back to plain edit/text only if WhatsApp rejects image caption send
+            }
+          }
+          await editReply(caption, mentions);
           break;
         }
 
         case 'profile': {
           const targets = this.extractTargetParticipants(msg);
           const target = targets[0] || ownerJid;
-          const normTarget = normalizeOwnerDmJid(target) || target;
-          const phoneReadable = /^\d+$/.test(normTarget.split('@')[0] || '')
-            ? `+${normTarget.split('@')[0]}`
-            : 'Unavailable';
-          const contact = this.lookupContactForSender(target, normTarget);
-          const displayName =
-            targets.length === 0
-              ? sock.user?.name || contact?.name || phoneReadable
-              : contact?.name || contact?.notify || this.resolveGreetingDisplayName(target);
-          let roleText = 'Direct Chat';
+          const isSelf = targets.length === 0;
+          const expandedTargetSet = new Set(this.expandJidsWithLidMap([target]));
+          if (isSelf) {
+            for (const id of this.collectOwnerIdentityJids(sock)) {
+              expandedTargetSet.add(id);
+            }
+          }
+
+          let groupMeta: GroupMetadata | null = null;
+          let roleText: string | null = isGroup ? 'Member' : null;
+          let resolvedPnJid: string | null = null;
+
+          // Resolve real phone number JID from group metadata (force-refreshed) & lidToPn map
           if (isGroup) {
             try {
-              const meta = await this.getCachedGroupMetadata(sock, chatJid);
-              const found = meta.participants.find(
-                (p) =>
-                  p.id === target ||
-                  normalizeOwnerDmJid(p.id) === normTarget ||
-                  normalizeOwnerDmJid((p as { phoneNumber?: string }).phoneNumber) === normTarget
-              );
-              roleText =
-                found?.admin === 'superadmin'
-                  ? 'Group Owner'
-                  : found?.admin === 'admin'
-                  ? 'Group Admin'
-                  : 'Member';
+              groupMeta = await this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true });
+              const found = groupMeta.participants.find((p) => {
+                const pnRaw = (p as { phoneNumber?: string }).phoneNumber;
+                return (
+                  expandedTargetSet.has(p.id) ||
+                  (pnRaw ? expandedTargetSet.has(pnRaw) : false) ||
+                  (normalizeOwnerDmJid(p.id) ? expandedTargetSet.has(normalizeOwnerDmJid(p.id)!) : false)
+                );
+              });
+              if (found) {
+                roleText =
+                  found.admin === 'superadmin'
+                    ? 'Group Owner'
+                    : found.admin === 'admin'
+                    ? 'Group Admin'
+                    : 'Member';
+                const pnField = (found as { phoneNumber?: string }).phoneNumber;
+                if (pnField && pnField.endsWith('@s.whatsapp.net')) {
+                  resolvedPnJid = normalizeOwnerDmJid(pnField) || pnField;
+                } else if (found.id.endsWith('@s.whatsapp.net')) {
+                  resolvedPnJid = normalizeOwnerDmJid(found.id) || found.id;
+                }
+                expandedTargetSet.add(found.id);
+                if (pnField) expandedTargetSet.add(pnField);
+              }
             } catch {
               roleText = 'Member';
             }
           }
-          const warnCount = isGroup
-            ? this.groupSecurityConfig.warnings[chatJid]?.[normTarget] || 0
-            : 0;
-          const warnLimit =
-            (isGroup ? this.groupSecurityConfig.groups[chatJid]?.warnLimit : undefined) ??
-            DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
+
+          if (!resolvedPnJid) {
+            for (const cand of expandedTargetSet) {
+              if (cand.endsWith('@s.whatsapp.net')) {
+                resolvedPnJid = normalizeOwnerDmJid(cand) || cand;
+                break;
+              }
+              const mapped = this.lidToPn.get(cand);
+              if (mapped && mapped.endsWith('@s.whatsapp.net')) {
+                resolvedPnJid = normalizeOwnerDmJid(mapped) || mapped;
+                break;
+              }
+            }
+          }
+          if (!resolvedPnJid && isSelf) {
+            const selfPn =
+              normalizeOwnerDmJid(sock.user?.id) ||
+              normalizeOwnerDmJid(this.connectedUser?.jid);
+            if (selfPn && selfPn.endsWith('@s.whatsapp.net')) {
+              resolvedPnJid = selfPn;
+            }
+          }
+
+          const normTarget = resolvedPnJid || normalizeOwnerDmJid(target) || target;
+          const pnDigits = resolvedPnJid ? resolvedPnJid.split('@')[0].split(':')[0] : '';
+          const phoneReadable =
+            pnDigits && /^\d{7,15}$/.test(pnDigits) ? `+${pnDigits}` : 'Hidden (Privacy ID)';
+          const country = pnDigits ? resolveCountryFromPhone(pnDigits) : null;
+
+          const contact = this.lookupContactForSender(target, resolvedPnJid || normTarget);
+          const savedName = contact?.name?.trim() || null;
+          const pushName = isSelf
+            ? sock.user?.name?.trim() || contact?.notify?.trim() || null
+            : contact?.notify?.trim() || null;
+          const displayName =
+            pushName ||
+            savedName ||
+            (isSelf
+              ? phoneReadable
+              : this.resolveGreetingDisplayName(resolvedPnJid || target));
+
+          // Fetch live picture, bio, and business profile in parallel (zero cache!)
+          const picCandidates = Array.from(
+            new Set([resolvedPnJid, target, ...expandedTargetSet].filter(Boolean) as string[])
+          );
+          const bizTarget = resolvedPnJid || target;
+
+          const [liveUserPic, statusRes, bizRes] = await Promise.all([
+            this.fetchLivePictureBuffer(sock, picCandidates),
+            sock.fetchStatus(bizTarget).catch(() => null),
+            typeof (sock as { getBusinessProfile?: (j: string) => Promise<unknown> }).getBusinessProfile ===
+            'function'
+              ? (sock as { getBusinessProfile: (j: string) => Promise<unknown> })
+                  .getBusinessProfile(bizTarget)
+                  .catch(() => null)
+              : Promise.resolve(null),
+          ]);
+
           let bio = 'Unavailable';
           let bioSetAt: string | null = null;
-          try {
-            const st = await sock.fetchStatus(target);
-            const first = Array.isArray(st) ? st[0] : st;
+          if (statusRes) {
+            const first = Array.isArray(statusRes) ? statusRes[0] : statusRes;
             if (first && typeof first === 'object' && 'status' in first) {
               const sObj = (first as { status?: { status?: string; setAt?: string | Date } }).status;
               bio = String(sObj?.status || '—');
@@ -16841,22 +17441,158 @@ export class BaileysManager {
                 if (!Number.isNaN(d.getTime())) bioSetAt = d.toLocaleDateString();
               }
             }
-          } catch {
-            // Bio may be hidden by privacy settings
           }
-          const profileText = [
-            `👤 *Profile*`,
-            `• Name: *${displayName}*`,
-            `• Tag: @${target.split('@')[0]}`,
-            `• Phone: *${phoneReadable}*`,
-            isGroup ? `• Role: *${roleText}*` : null,
-            isGroup && roles.senderIsAdmin ? `• Warnings: *${warnCount}/${warnLimit}*` : null,
-            `• About: _${bio}_`,
-            bioSetAt ? `• About updated: *${bioSetAt}*` : null,
-          ]
-            .filter(Boolean)
-            .join('\n');
-          await editReply(profileText, [target]);
+
+          const bizObj =
+            bizRes && typeof bizRes === 'object'
+              ? (bizRes as {
+                  description?: string;
+                  category?: string;
+                  website?: string[];
+                  email?: string;
+                  address?: string;
+                })
+              : null;
+          const isBusiness = Boolean(
+            bizObj &&
+              (bizObj.category || bizObj.description || bizObj.email || bizObj.address || (Array.isArray(bizObj.website) && bizObj.website.length > 0))
+          );
+
+          // Mutual groups count across all known group metadata snapshots
+          let mutualGroupsCount: number | null = null;
+          const candidateDigits = new Set(
+            Array.from(expandedTargetSet)
+              .map((j) => j.split('@')[0].split(':')[0])
+              .filter(Boolean)
+          );
+          let seenGroups = 0;
+          let matchedGroups = 0;
+          for (const gMeta of this.groupMetadataCache.values()) {
+            seenGroups += 1;
+            const inGroup = gMeta.participants.some((p) => {
+              const pPn = (p as { phoneNumber?: string }).phoneNumber;
+              return (
+                expandedTargetSet.has(p.id) ||
+                (pPn ? expandedTargetSet.has(pPn) : false) ||
+                candidateDigits.has(p.id.split('@')[0].split(':')[0])
+              );
+            });
+            if (inGroup) matchedGroups += 1;
+          }
+          if (seenGroups > 0) mutualGroupsCount = matchedGroups;
+
+          // Warnings & mute status (shown to admins inside groups)
+          const groupWarnMap = isGroup ? this.groupSecurityConfig.warnings[chatJid] || {} : {};
+          let warnCount = 0;
+          for (const cand of expandedTargetSet) {
+            const c = groupWarnMap[cand];
+            if (typeof c === 'number' && c > warnCount) warnCount = c;
+          }
+          const warnLimit =
+            (isGroup ? this.groupSecurityConfig.groups[chatJid]?.warnLimit : undefined) ??
+            DEFAULT_GROUP_SECURITY_SETTINGS.warnLimit;
+
+          let muteLabel: string | null = null;
+          if (isGroup && roles.senderIsAdmin) {
+            const muteMap = this.groupMutedMembers[chatJid] || {};
+            const mKey = findMutedMemberKey(muteMap, Array.from(expandedTargetSet));
+            const mRec = mKey ? muteMap[mKey] : null;
+            if (mRec && !isMuteExpired(mRec, Date.now())) {
+              const remMs = getMuteRemainingMs(mRec, Date.now());
+              muteLabel =
+                remMs === null
+                  ? 'Muted (Permanent)'
+                  : `Muted (${formatMuteRemainingMs(remMs)} left)`;
+            } else {
+              muteLabel = 'Not muted';
+            }
+          }
+
+          // Full multimodal AI profile assessment (runs WITH live photo when available to contrast photo vs name/country/bio!)
+          const nameForAssessment =
+            (pushName && pushName !== phoneReadable ? pushName : null) ||
+            (savedName && savedName !== phoneReadable ? savedName : null) ||
+            (displayName !== phoneReadable && displayName !== 'Member' ? displayName : null);
+          const aiAssessment = await assessProfileGenderWithAi({
+            imageBuffer: liveUserPic,
+            name: nameForAssessment,
+            savedName: savedName && savedName !== phoneReadable ? savedName : null,
+            country: country?.name ?? null,
+            dialCode: country?.dialCode ?? null,
+            about: bio,
+            businessCategory: bizObj?.category ?? null,
+            businessDescription: bizObj?.description ?? null,
+          });
+          const assessment: ProfileAssessment = aiAssessment
+            ? {
+                source: 'ai',
+                malePercent: aiAssessment.malePercent,
+                femalePercent: aiAssessment.femalePercent,
+                winner: aiAssessment.winner,
+                checkedSignals: aiAssessment.checkedSignals,
+                photoMatch: aiAssessment.photoMatch,
+                summary: aiAssessment.summary,
+              }
+            : buildLocalProfileAssessment({
+                name: nameForAssessment,
+                savedName: savedName && savedName !== phoneReadable ? savedName : null,
+                country: country?.name ?? null,
+                dialCode: country?.dialCode ?? null,
+                about: bio,
+                businessCategory: bizObj?.category ?? null,
+                hasPhoto: Boolean(liveUserPic),
+              });
+          const avatarKind: AvatarGender | null = liveUserPic ? null : assessment.winner;
+
+          const caption = formatProfileCard({
+            displayName,
+            savedName,
+            tag: `@${target.split('@')[0]}`,
+            phoneReadable,
+            country,
+            isBusiness,
+            businessCategory: bizObj?.category || null,
+            businessDescription: bizObj?.description || null,
+            businessWebsite: Array.isArray(bizObj?.website) && bizObj.website[0] ? bizObj.website[0] : null,
+            businessEmail: bizObj?.email || null,
+            businessAddress: bizObj?.address || null,
+            bio,
+            bioSetAt,
+            isGroup,
+            roleText,
+            showAdminModeration: isGroup && roles.senderIsAdmin,
+            warnCount,
+            warnLimit,
+            muteLabel,
+            mutualGroupsCount,
+            usingFallbackAvatar: !liveUserPic,
+            avatarKind,
+            assessment,
+          });
+
+          const photoBuf =
+            liveUserPic ?? (await this.loadFallbackAvatarBuffer(avatarKind || 'neutral'));
+          if (photoBuf) {
+            try {
+              const sent = await sock.sendMessage(
+                chatJid,
+                { image: photoBuf, caption, mentions: [target] },
+                { quoted: msg }
+              );
+              const sentId = sent?.key?.id;
+              if (sentId) {
+                this.menuSentIds.add(sentId);
+                if (this.menuSentIds.size > 500) {
+                  const oldest = this.menuSentIds.values().next().value;
+                  if (oldest) this.menuSentIds.delete(oldest);
+                }
+              }
+              break;
+            } catch {
+              // Fall back to plain edit/text only if WhatsApp rejects image caption send
+            }
+          }
+          await editReply(caption, [target]);
           break;
         }
 
@@ -16874,11 +17610,23 @@ export class BaileysManager {
               : cmd.durationSeconds === 2592000
               ? 2592000
               : 604800;
+          const pinIsOwn =
+            fromOwner &&
+            (!quotedCtx.participant ||
+              isFromConnectedAccount({
+                fromMe: false,
+                participant: quotedCtx.participant,
+                ownerDmJid,
+                ownerLidJid,
+              }));
           await sock.sendMessage(chatJid, {
             pin: {
               remoteJid: chatJid,
+              fromMe: pinIsOwn,
               id: quotedCtx.stanzaId,
-              participant: quotedCtx.participant ?? undefined,
+              ...(isGroup && !pinIsOwn && quotedCtx.participant
+                ? { participant: quotedCtx.participant }
+                : {}),
             },
             type: 1,
             time: pinTime,
@@ -16897,6 +17645,8 @@ export class BaileysManager {
 
         case 'del': {
           const quotedCtx = extractQuotedContext(msg.message);
+          const ownerJids = this.collectOwnerIdentityJids(sock);
+          const ownerJidList = Array.from(ownerJids);
           if (quotedCtx.stanzaId && cmd.count === 1) {
             const quotedIsOwn =
               fromOwner &&
@@ -16906,7 +17656,8 @@ export class BaileysManager {
                   participant: quotedCtx.participant,
                   ownerDmJid,
                   ownerLidJid,
-                }));
+                }) ||
+                this.expandJidsWithLidMap([quotedCtx.participant]).some((j) => ownerJids.has(j)));
             if (isGroup && !quotedIsOwn && !roles.botIsAdmin) {
               await editReply(
                 '⚠️ Cannot delete another member’s message — PHANTOM needs WhatsApp group admin permission.'
@@ -16920,11 +17671,24 @@ export class BaileysManager {
               });
               return;
             }
-            const delRes = await this.safeDeleteMessage(sock, {
+            const delKey: WAMessageKey = {
               remoteJid: chatJid,
+              fromMe: quotedIsOwn,
               id: quotedCtx.stanzaId,
-              participant: quotedCtx.participant ?? undefined,
-            });
+              ...(isGroup && !quotedIsOwn && quotedCtx.participant
+                ? { participant: quotedCtx.participant }
+                : {}),
+            };
+            let delRes = await this.safeDeleteMessage(sock, delKey);
+            if (!delRes.ok && isGroup && !quotedIsOwn && quotedCtx.participant) {
+              const altParts = this.expandJidsWithLidMap([quotedCtx.participant]).filter(
+                (j) => j !== quotedCtx.participant && (j.endsWith('@s.whatsapp.net') || j.endsWith('@lid'))
+              );
+              for (const alt of altParts) {
+                delRes = await this.safeDeleteMessage(sock, { ...delKey, participant: alt });
+                if (delRes.ok) break;
+              }
+            }
             if (!delRes.ok) {
               await editReply(
                 `⚠️ Could not delete message: ${delRes.error || 'insufficient WhatsApp permission.'}`
@@ -16941,37 +17705,151 @@ export class BaileysManager {
             await editReply('✅ Message deleted.');
             return;
           }
-          if (isGroup && !roles.botIsAdmin) {
-            await editReply(
-              '⚠️ Bulk message deletion requires PHANTOM to be a WhatsApp group admin.'
-            );
-            this.pushGroupSecurityLog({
-              groupJid: chatJid,
-              groupName,
-              actorJid,
-              action: 'del',
-              detail: 'Bulk deletion blocked (bot is not group admin)',
-            });
-            return;
+
+          // Bulk .delete N / .del N (1–100): scan strictly from bottom upward (newest -> oldest).
+          // When admin in a group: delete anyone's messages in a row EXCEPT other admins.
+          // When NOT admin (or in a DM): delete only own messages from bottom upward.
+          const isGroupAdminMode = isGroup && roles.metadataOk && roles.botIsAdmin;
+          let participants: GroupMetadata['participants'] = [];
+          if (isGroupAdminMode) {
+            try {
+              const meta = await this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true });
+              participants = meta.participants || [];
+            } catch {
+              participants = [];
+            }
           }
-          const recent = Array.from(this.msgStore.values())
-            .filter((m) => m.key?.remoteJid === chatJid && m.key?.id && m.key.id !== msg.key?.id)
-            .sort((a, b) => Number(b.messageTimestamp || 0) - Number(a.messageTimestamp || 0))
-            .slice(0, cmd.count);
+
+          const isEligibleCandidate = (m: WAMessage): boolean => {
+            if (m.key?.remoteJid !== chatJid || !m.key?.id || m.key.id === msg.key?.id) return false;
+            if (this.botDeletedIds.has(m.key.id)) return false;
+            if (m.messageStubType) return false;
+            const inner = m.message
+              ? (unwrapContainer(m.message as Record<string, unknown>) as Record<string, unknown> | null)
+              : null;
+            if (inner?.protocolMessage || inner?.reactionMessage) return false;
+            if (!isGroupAdminMode) {
+              // Non-admin or DM: strictly own messages only
+              const mIsOwn =
+                Boolean(m.key.fromMe) ||
+                this.collectMsgSenderCandidateJids(m).some((j) => ownerJids.has(j));
+              return mIsOwn;
+            }
+            return true;
+          };
+
+          const isOtherAdminMessage = (m: WAMessage): boolean => {
+            if (!isGroupAdminMode || m.key?.fromMe) return false;
+            const senderCands = this.collectMsgSenderCandidateJids(m);
+            if (senderCands.some((j) => ownerJids.has(j))) return false;
+            return isJidAdminInParticipants(participants, senderCands).isAdmin;
+          };
+
+          const collectSortedChatMessages = (): WAMessage[] =>
+            Array.from(this.msgStore.values())
+              .filter(isEligibleCandidate)
+              .sort((a, b) => Number(b.messageTimestamp || 0) - Number(a.messageTimestamp || 0));
+
+          let candidates = collectSortedChatMessages();
+
+          // Pull older messages from before bot connected via WhatsApp history sync when cache is short
+          const sockWithHistory = sock as unknown as {
+            fetchMessageHistory?: (
+              count: number,
+              oldestMsgKey: WAMessageKey,
+              oldestMsgTimestamp: number
+            ) => Promise<string>;
+          };
+          if (
+            candidates.length < cmd.count &&
+            typeof sockWithHistory.fetchMessageHistory === 'function'
+          ) {
+            await editReply(`⏳ Fetching older messages for *.delete ${cmd.count}*...`).catch(() => undefined);
+            let lastStoreSize = -1;
+            for (let page = 0; page < 3 && candidates.length < cmd.count; page += 1) {
+              const allInChat = Array.from(this.msgStore.values())
+                .filter((m) => m.key?.remoteJid === chatJid && m.key?.id)
+                .sort((a, b) => Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0));
+              const oldest = allInChat[0];
+              if (!oldest?.key?.id) break;
+              const oldestTsMs = this.parseMessageTimestampMs(oldest.messageTimestamp) ?? 0;
+              if (oldestTsMs <= 0 || allInChat.length === lastStoreSize) break;
+              lastStoreSize = allInChat.length;
+              const batchSize = Math.min(50, Math.max(20, cmd.count - candidates.length + 10));
+              try {
+                await sockWithHistory.fetchMessageHistory(batchSize, oldest.key, oldestTsMs);
+              } catch {
+                break;
+              }
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, 2500);
+                if (typeof t.unref === 'function') t.unref();
+              });
+              candidates = collectSortedChatMessages();
+            }
+          }
+
           let deletedCount = 0;
+          let skippedAdminsCount = 0;
           let failedCount = 0;
-          for (const targetMsg of recent) {
-            const delRes = await this.safeDeleteMessage(sock, targetMsg.key);
+          let scannedCount = 0;
+          for (const targetMsg of candidates) {
+            if (deletedCount >= cmd.count) break;
+            scannedCount += 1;
+            if (isOtherAdminMessage(targetMsg)) {
+              skippedAdminsCount += 1;
+              continue;
+            }
+            const targetIsOwn =
+              Boolean(targetMsg.key?.fromMe) ||
+              this.collectMsgSenderCandidateJids(targetMsg).some((j) => ownerJids.has(j));
+            const delKey: WAMessageKey = {
+              remoteJid: chatJid,
+              fromMe: targetIsOwn,
+              id: targetMsg.key.id,
+              ...(isGroup && !targetIsOwn && targetMsg.key.participant
+                ? { participant: targetMsg.key.participant }
+                : {}),
+            };
+            let delRes = await this.safeDeleteMessage(sock, delKey);
+            if (!delRes.ok && isGroup && !targetIsOwn && targetMsg.key.participant) {
+              const altParts = this.expandJidsWithLidMap([targetMsg.key.participant]).filter(
+                (j) =>
+                  j !== targetMsg.key.participant &&
+                  (j.endsWith('@s.whatsapp.net') || j.endsWith('@lid'))
+              );
+              for (const alt of altParts) {
+                delRes = await this.safeDeleteMessage(sock, { ...delKey, participant: alt });
+                if (delRes.ok) break;
+              }
+            }
             if (delRes.ok) deletedCount += 1;
             else failedCount += 1;
           }
-          if (failedCount > 0) {
-            await editReply(
-              `⚠️ Deleted ${deletedCount}/${recent.length} message(s). ${failedCount} could not be deleted (missing permission or expired).`
-            );
-          } else {
-            await editReply(`✅ Deleted *${deletedCount}* message(s).`);
+
+          const notes: string[] = [];
+          if (!isGroupAdminMode && isGroup) {
+            notes.push('own messages only (not group admin)');
           }
+          if (skippedAdminsCount > 0) {
+            notes.push(`skipped ${skippedAdminsCount} admin message(s)`);
+          }
+          if (failedCount > 0) {
+            notes.push(`${failedCount} failed/too old to delete`);
+          }
+          if (deletedCount < cmd.count && scannedCount >= candidates.length && ownerJidList.length >= 0) {
+            notes.push(`only ${deletedCount} deletable message(s) available in chat history`);
+          }
+          const summaryIcon = failedCount > 0 && deletedCount === 0 ? '⚠️' : '✅';
+          const suffix = notes.length > 0 ? `\n_${notes.join(' · ')}_` : '';
+          await editReply(`${summaryIcon} Deleted *${deletedCount}* message(s).${suffix}`);
+          this.pushGroupSecurityLog({
+            groupJid: chatJid,
+            groupName,
+            actorJid,
+            action: 'del',
+            detail: `Deleted ${deletedCount}/${cmd.count}${skippedAdminsCount ? `, skipped ${skippedAdminsCount} admin(s)` : ''}${failedCount ? `, ${failedCount} failed` : ''}`,
+          });
           break;
         }
 
@@ -16997,17 +17875,26 @@ export class BaileysManager {
             await editReply('⚠️ Mention or reply to the user to kick.');
             return;
           }
-          await sock.groupParticipantsUpdate(chatJid, targets, 'remove');
-          await editReply(
-            `🚫 Removed ${targets.map((j) => `@${j.split('@')[0]}`).join(' ')}.`,
-            targets
-          );
+          const res = await this.verifiedGroupParticipantsUpdate(sock, chatJid, targets, 'remove');
+          const lines: string[] = [];
+          if (res.succeeded.length > 0) {
+            lines.push(`🚫 Removed ${res.succeeded.map((j) => `@${j.split('@')[0]}`).join(' ')}.`);
+          }
+          for (const f of res.failed) {
+            lines.push(`⚠️ Could not remove @${f.jid.split('@')[0]} — ${f.reason}.`);
+          }
+          await editReply(lines.join('\n') || '⚠️ No users were removed.', [
+            ...res.succeeded,
+            ...res.failed.map((f) => f.jid),
+          ]);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
             actorJid: ownerJid,
             action: 'kick',
-            detail: `Removed ${targets.map((j) => j.split('@')[0]).join(', ')}`,
+            detail: `Removed ${res.succeeded.length}/${targets.length}${
+              res.failed.length ? ` (${res.failed.map((f) => f.reason).join('; ')})` : ''
+            }`,
           });
           break;
         }
@@ -17015,15 +17902,27 @@ export class BaileysManager {
         case 'add': {
           if (!isGroup) return;
           const jidToAdd = `${cmd.phone}@s.whatsapp.net`;
-          await sock.groupParticipantsUpdate(chatJid, [jidToAdd], 'add');
-          await editReply(`✅ Added @${cmd.phone}.`, [jidToAdd]);
-          this.pushGroupSecurityLog({
-            groupJid: chatJid,
-            groupName,
-            actorJid: ownerJid,
-            action: 'add',
-            detail: `Added +${cmd.phone}`,
-          });
+          const res = await this.verifiedGroupParticipantsUpdate(sock, chatJid, [jidToAdd], 'add');
+          if (res.succeeded.length > 0) {
+            await editReply(`✅ Added @${cmd.phone}.`, [jidToAdd]);
+            this.pushGroupSecurityLog({
+              groupJid: chatJid,
+              groupName,
+              actorJid: ownerJid,
+              action: 'add',
+              detail: `Added +${cmd.phone}`,
+            });
+          } else {
+            const failReason = res.failed[0]?.reason || 'WhatsApp rejected adding this user';
+            await editReply(`⚠️ Could not add @${cmd.phone} — ${failReason}.`, [jidToAdd]);
+            this.pushGroupSecurityLog({
+              groupJid: chatJid,
+              groupName,
+              actorJid: ownerJid,
+              action: 'add',
+              detail: `Failed to add +${cmd.phone}: ${failReason}`,
+            });
+          }
           break;
         }
 
@@ -17035,21 +17934,30 @@ export class BaileysManager {
             await editReply(`⚠️ Mention or reply to the user to ${cmd.kind}.`);
             return;
           }
-          await sock.groupParticipantsUpdate(chatJid, targets, cmd.kind);
-          await editReply(
-            `${cmd.kind === 'promote' ? '👑 Promoted' : '👤 Demoted'} ${targets
-              .map((j) => `@${j.split('@')[0]}`)
-              .join(' ')}.`,
-            targets
-          );
+          const res = await this.verifiedGroupParticipantsUpdate(sock, chatJid, targets, cmd.kind);
+          const lines: string[] = [];
+          if (res.succeeded.length > 0) {
+            lines.push(
+              `${cmd.kind === 'promote' ? '👑 Promoted' : '👤 Demoted'} ${res.succeeded
+                .map((j) => `@${j.split('@')[0]}`)
+                .join(' ')}.`
+            );
+          }
+          for (const f of res.failed) {
+            lines.push(`⚠️ Could not ${cmd.kind} @${f.jid.split('@')[0]} — ${f.reason}.`);
+          }
+          await editReply(lines.join('\n') || `⚠️ No users were ${cmd.kind}d.`, [
+            ...res.succeeded,
+            ...res.failed.map((f) => f.jid),
+          ]);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
             actorJid: ownerJid,
             action: cmd.kind,
-            detail: `${cmd.kind === 'promote' ? 'Promoted' : 'Demoted'} ${targets
-              .map((j) => j.split('@')[0])
-              .join(', ')}`,
+            detail: `${cmd.kind === 'promote' ? 'Promoted' : 'Demoted'} ${res.succeeded.length}/${targets.length}${
+              res.failed.length ? ` (${res.failed.map((f) => f.reason).join('; ')})` : ''
+            }`,
           });
           break;
         }
@@ -17061,6 +17969,7 @@ export class BaileysManager {
             chatJid,
             cmd.kind === 'lock' ? 'announcement' : 'not_announcement'
           );
+          this.groupMetadataCache.invalidate(chatJid);
           await editReply(
             cmd.kind === 'lock'
               ? '🔒 Group closed (locked) — only admins can send messages.'
@@ -17217,6 +18126,11 @@ export class BaileysManager {
             await notifyOwnerDm('⚠️ Make PHANTOM a WhatsApp group admin first so it can delete muted messages.');
             return;
           }
+          const groupSec = this.groupSecurityConfig.groups[chatJid] ?? DEFAULT_GROUP_SECURITY_SETTINGS;
+          if (groupSec.muteEnabled === false) {
+            await editReply('⚠️ Mute is currently *OFF* for this group. Run *.mute on* first.');
+            return;
+          }
           const durationParsed = parseMuteCommandArgs(cmd.rawArgs);
           if (!durationParsed.ok) {
             await editReply(`⚠️ ${durationParsed.error}`);
@@ -17362,6 +18276,7 @@ export class BaileysManager {
             } else {
               const delRes = await this.safeDeleteMessage(sock, {
                 remoteJid: chatJid,
+                fromMe: false,
                 id: quotedCtx.stanzaId,
                 participant: quotedCtx.participant ?? undefined,
               });
@@ -17380,18 +18295,25 @@ export class BaileysManager {
             actorLabel: fromOwner ? sock.user?.name || 'Admin' : `@${actorJid.split('@')[0]}`,
           });
           let outcome: WarningHistoryEntry['outcome'] = 'warned';
+          let removeFailureNote: string | null = null;
           if (count >= limit) {
             if (policy.escalationAction === 'warn_only') {
               outcome = 'limit_reached_warn_only';
             } else if (!roles.botIsAdmin) {
               outcome = 'limit_reached_no_perm';
             } else {
-              try {
-                await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
+              const remRes = await this.verifiedGroupParticipantsUpdate(
+                sock,
+                chatJid,
+                [target],
+                'remove'
+              );
+              if (remRes.succeeded.length > 0) {
                 outcome = 'removed';
                 await this.clearGroupWarnings(chatJid, target, { skipUnmuteReAdd: true });
-              } catch {
+              } else {
                 outcome = 'limit_reached_no_perm';
+                removeFailureNote = remRes.failed[0]?.reason || 'WhatsApp rejected removal';
               }
             }
           }
@@ -17402,7 +18324,10 @@ export class BaileysManager {
             maxWarnings: limit,
             outcome,
           });
-          await editReply(deleteNote ? `${notice}\n${deleteNote}` : notice, [target]);
+          const extraNotes = [deleteNote, removeFailureNote ? `_Removal failed: ${removeFailureNote}._` : null]
+            .filter(Boolean)
+            .join('\n');
+          await editReply(extraNotes ? `${notice}\n${extraNotes}` : notice, [target]);
           this.pushGroupSecurityLog({
             groupJid: chatJid,
             groupName,
@@ -17412,7 +18337,7 @@ export class BaileysManager {
               outcome === 'removed'
                 ? `Removed at ${count}/${limit}`
                 : outcome === 'limit_reached_no_perm'
-                ? `Limit ${count}/${limit} reached (bot lacks admin permission to remove)`
+                ? `Limit ${count}/${limit} reached (${removeFailureNote || 'bot lacks admin permission to remove'})`
                 : `Warned ${count}/${limit}`
             }${cmd.reason ? ` (${cmd.reason})` : ''}${deleteNote ? ' · delete skipped/failed' : ''}`,
           });
@@ -17423,12 +18348,13 @@ export class BaileysManager {
           if (!isGroup) return;
           const map = this.groupSecurityConfig.warnings[chatJid] || {};
           const limit =
+            this.groupSecurityConfig.groups[chatJid]?.warnLimit ??
             this.groupSecurityConfig.policy?.maxWarnings ??
             DEFAULT_UNIFIED_MODERATION_POLICY.maxWarnings;
           const entries = Object.entries(map);
           if (entries.length === 0) {
             await editReply(
-              `✅ No active warnings in this group (unified limit: ${limit}).`
+              `✅ No active warnings in this group (limit: ${limit}).`
             );
             return;
           }
@@ -17445,7 +18371,10 @@ export class BaileysManager {
         case 'clearwarns': {
           if (!isGroup) return;
           const targets = this.extractTargetParticipants(msg);
-          if (targets.length === 0) return;
+          if (targets.length === 0) {
+            await editReply('⚠️ Mention or reply to the user whose warnings you want to clear.');
+            return;
+          }
           await this.clearGroupWarnings(chatJid, targets[0], {
             skipUnmuteReAdd: true,
             actorJid: ownerJid,
@@ -17783,7 +18712,7 @@ export class BaileysManager {
     let changed = false;
     const nowMs = Date.now();
     for (const rawJid of participantJids) {
-      const key = findMutedMemberKey(map, [rawJid]);
+      const key = findMutedMemberKey(map, this.expandJidsWithLidMap([rawJid]));
       if (!key) continue;
       const current = map[key];
       if (action === 'promote' && !current.frozenAsAdmin) {
@@ -17808,7 +18737,7 @@ export class BaileysManager {
     actorJid: string;
   }): Promise<{ text: string; mentions: string[] }> {
     const { sock, groupJid, groupName, targetJids, durationMinutes, actorJid } = params;
-    const meta = await this.getCachedGroupMetadata(sock, groupJid);
+    const meta = await this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true });
     const ownerDm = normalizeOwnerDmJid(sock.user?.id);
     const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
     const shared = await getSharedGroupState(groupJid);
@@ -17925,17 +18854,19 @@ export class BaileysManager {
     const localMap = this.groupMutedMembers[groupJid];
     if (!localMap || Object.keys(localMap).length === 0) return false;
 
-    const key = findMutedMemberKey(localMap, [senderJid]);
+    const senderCandidates = this.collectMsgSenderCandidateJids(msg);
+    const key = findMutedMemberKey(localMap, senderCandidates);
     if (!key) return false;
 
     const record = localMap[key];
     if (!record) return false;
 
     const nowMs = Date.now();
-    // Ignore old messages sent before the mute started
+    // Ignore genuinely old backlog messages sent well before the mute started,
+    // while allowing 60s tolerance for server/container clock skew right after .mute.
     const msgTsMs = this.parseMessageTimestampMs(msg.messageTimestamp);
     const mutedAtMs = Date.parse(record.mutedAt);
-    if (msgTsMs !== null && Number.isFinite(mutedAtMs) && msgTsMs < mutedAtMs - 3000) {
+    if (msgTsMs !== null && Number.isFinite(mutedAtMs) && msgTsMs < mutedAtMs - 60_000) {
       return false;
     }
 
@@ -17966,12 +18897,24 @@ export class BaileysManager {
     // Check live roles (never touch admins; freeze mute if member was promoted!)
     const ownerDm = normalizeOwnerDmJid(sock.user?.id);
     const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
-    const roles = await resolveLiveGroupRoles({
+    const ownerJids = Array.from(this.collectOwnerIdentityJids(sock));
+    let roles = await resolveLiveGroupRoles({
       fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
-      senderJids: [senderJid],
-      botJids: [ownerDm, ownerLid],
+      senderJids: senderCandidates,
+      botJids: ownerJids,
     });
-    if (!roles.metadataOk) return false;
+    if (!roles.metadataOk || !roles.botIsAdmin) {
+      // Force-refresh once in case the bot was freshly promoted to admin within the 60s cache window
+      roles = await resolveLiveGroupRoles({
+        fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true }),
+        senderJids: senderCandidates,
+        botJids: ownerJids,
+      });
+    }
+    if (!roles.metadataOk) {
+      console.warn('[PHANTOM][mute] skipped delete — groupMetadata unavailable:', { groupJid, msgId });
+      return false;
+    }
 
     if (roles.senderIsAdmin) {
       if (!record.frozenAsAdmin) {
@@ -18030,7 +18973,39 @@ export class BaileysManager {
 
     // Timer-only unlimited fast delete: ZERO warnings, ZERO removals, ZERO DB round-trips before deleting!
     // Deletes ANY message (text, group mentions, media, stickers, voice notes) until mute expires or admin unmutes.
-    await this.safeDeleteMessage(sock, msg.key);
+    const primaryDelKey: WAMessageKey = {
+      remoteJid: groupJid,
+      fromMe: false,
+      id: msgId,
+      participant: msg.key?.participant || senderJid,
+    };
+    let delRes = await this.safeDeleteMessage(sock, primaryDelKey);
+    if (!delRes.ok) {
+      const altParticipants = this.expandJidsWithLidMap([
+        senderJid,
+        record.pnJid,
+        record.lidJid,
+        ...senderCandidates,
+      ]).filter(
+        (j) =>
+          j !== primaryDelKey.participant &&
+          (j.endsWith('@s.whatsapp.net') || j.endsWith('@lid'))
+      );
+      for (const alt of altParticipants) {
+        delRes = await this.safeDeleteMessage(sock, { ...primaryDelKey, participant: alt });
+        if (delRes.ok) break;
+      }
+    }
+    if (!delRes.ok) {
+      console.warn('[PHANTOM][mute] failed to delete muted member message:', {
+        groupJid,
+        msgId,
+        senderJid,
+        canonicalKey: record.canonicalKey,
+        error: delRes.error,
+      });
+      return false;
+    }
     return true;
   }
 
@@ -18196,7 +19171,7 @@ export class BaileysManager {
     const map = sanitizeMutedMembersMap(shared.mutedMembers);
     const keys: string[] = [];
     for (const jid of params.targetJids) {
-      const k = findMutedMemberKey(map, [jid]);
+      const k = findMutedMemberKey(map, this.expandJidsWithLidMap([jid]));
       if (k && !keys.includes(k)) keys.push(k);
     }
     if (keys.length === 0) {
@@ -19385,7 +20360,8 @@ export class BaileysManager {
       return Promise.resolve();
     }
     const durationMs = pickFakeTypingDurationMs();
-    const desiredEndAtMs = Date.now() + durationMs;
+    const { firstHalfMs, breakMs, secondHalfMs } = splitFakeTypingDuration(durationMs);
+    const desiredEndAtMs = Date.now() + durationMs + breakMs;
 
     // Coordinate overlapping triggers on the same chat so an earlier pulse never sends 'paused' mid-way
     const existing = this.fakeTypingActivePulses.get(chatJid);
@@ -19394,39 +20370,90 @@ export class BaileysManager {
       return existing.promise;
     }
 
+    let resolveMidpoint!: () => void;
+    const midpointPromise = new Promise<void>((resolve) => {
+      resolveMidpoint = resolve;
+    });
+
     const pulseState = {
       targetEndAtMs: desiredEndAtMs,
       activeJid: chatJid,
       promise: Promise.resolve(),
+      midpointPromise,
+      resolveMidpoint,
+      midpointReached: false,
+    };
+
+    const signalMidpoint = () => {
+      if (!pulseState.midpointReached) {
+        pulseState.midpointReached = true;
+        pulseState.resolveMidpoint();
+      }
+    };
+
+    const sleepChunk = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, Math.max(0, ms));
+        if (typeof t.unref === 'function') t.unref();
+      });
+
+    const runComposingSegment = async (segmentEndAtMs: number): Promise<boolean> => {
+      while (!this.disposed && this.isSocketLive() && this.sock === sock && this.fakeTypingConfig.enabled) {
+        const remainingMs = segmentEndAtMs - Date.now();
+        if (remainingMs <= 0) return true;
+        await sleepChunk(Math.min(FAKE_TYPING_KEEPALIVE_MS, remainingMs));
+        if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+          return false;
+        }
+        // Refresh 'composing' every ~4s inside a half so WhatsApp never drops it early
+        if (segmentEndAtMs - Date.now() > 800) {
+          try {
+            await sock.sendPresenceUpdate('composing', pulseState.activeJid);
+          } catch (keepaliveErr) {
+            console.warn('[PHANTOM][fake-typing] keepalive composing failed:', {
+              chatJid: pulseState.activeJid,
+              error: keepaliveErr instanceof Error ? keepaliveErr.message : String(keepaliveErr),
+            });
+          }
+        }
+      }
+      return false;
     };
 
     const promise = (async () => {
       try {
+        // First half: start composing
         const activeJid = await this.sendPresenceWithRetry(sock, 'composing', chatJid);
-        if (!activeJid) return;
+        if (!activeJid) {
+          signalMidpoint();
+          return;
+        }
         pulseState.activeJid = activeJid;
 
-        while (!this.disposed && this.isSocketLive() && this.sock === sock && this.fakeTypingConfig.enabled) {
-          const remainingMs = pulseState.targetEndAtMs - Date.now();
-          if (remainingMs <= 0) break;
-          const sleepMs = Math.min(FAKE_TYPING_KEEPALIVE_MS, remainingMs);
-          await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, sleepMs);
-            if (typeof t.unref === 'function') t.unref();
-          });
-          if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
-            return;
-          }
-          // Refresh 'composing' every ~4s so WhatsApp never drops the typing bubble early
-          if (pulseState.targetEndAtMs - Date.now() > 800) {
-            try {
-              await sock.sendPresenceUpdate('composing', pulseState.activeJid);
-            } catch (keepaliveErr) {
-              console.warn('[PHANTOM][fake-typing] keepalive composing failed:', {
-                chatJid: pulseState.activeJid,
-                error: keepaliveErr instanceof Error ? keepaliveErr.message : String(keepaliveErr),
-              });
-            }
+        const firstOk = await runComposingSegment(Date.now() + firstHalfMs);
+        if (!firstOk) {
+          signalMidpoint();
+          return;
+        }
+
+        // Single realistic midpoint break (30ms pause) — Auto-Reply sends right here!
+        await this.sendPresenceWithRetry(sock, 'paused', pulseState.activeJid);
+        signalMidpoint();
+        await sleepChunk(breakMs);
+
+        if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+          return;
+        }
+
+        // Second half: resume composing until the pulse (or any extended overlap) finishes
+        await this.sendPresenceWithRetry(sock, 'composing', pulseState.activeJid);
+        const secondEndAtMs = Math.max(Date.now() + secondHalfMs, pulseState.targetEndAtMs);
+        let loopEnd = secondEndAtMs;
+        while (await runComposingSegment(loopEnd)) {
+          if (pulseState.targetEndAtMs > loopEnd + 200) {
+            loopEnd = pulseState.targetEndAtMs;
+          } else {
+            break;
           }
         }
 
@@ -19434,6 +20461,7 @@ export class BaileysManager {
           await this.sendPresenceWithRetry(sock, 'paused', pulseState.activeJid);
         }
       } finally {
+        signalMidpoint();
         if (this.fakeTypingActivePulses.get(chatJid) === pulseState) {
           this.fakeTypingActivePulses.delete(chatJid);
         }
