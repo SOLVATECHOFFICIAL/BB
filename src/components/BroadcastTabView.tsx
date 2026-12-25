@@ -188,12 +188,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   const [directHasMore, setDirectHasMore] = useState(false);
   const [directLoading, setDirectLoading] = useState(false);
   const [directLoadingMore, setDirectLoadingMore] = useState(false);
-  const [directSyncing, setDirectSyncing] = useState(false);
-  const [savedContactsCount, setSavedContactsCount] = useState(0);
-  const [includeSavedContacts, setIncludeSavedContacts] = useState(false);
-  const [directLastSyncedAt, setDirectLastSyncedAt] = useState<string | null>(null);
-  const syncPollTimerRef = useRef<number | null>(null);
-  const syncPollAttemptsRef = useRef(0);
   const [directError, setDirectError] = useState<string | null>(null);
   const [directSearch, setDirectSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -288,51 +282,26 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     return () => window.clearTimeout(id);
   }, [directSearch]);
 
-  useEffect(() => {
-    return () => {
-      if (syncPollTimerRef.current !== null) {
-        window.clearTimeout(syncPollTimerRef.current);
-      }
-    };
-  }, []);
-
   const fetchChatsPage = useCallback(
-    async (opts: {
-      offset: number;
-      search: string;
-      append: boolean;
-      sync?: boolean;
-      includeSaved?: boolean;
-    }) => {
-      if (syncPollTimerRef.current !== null) {
-        window.clearTimeout(syncPollTimerRef.current);
-        syncPollTimerRef.current = null;
-      }
+    async (opts: { offset: number; search: string; append: boolean }) => {
       if (opts.append) {
         setDirectLoadingMore(true);
       } else {
         setDirectLoading(true);
       }
-      if (opts.sync) {
-        setDirectSyncing(true);
-        syncPollAttemptsRef.current = 0;
-      }
       setDirectError(null);
-      const useSaved = opts.includeSaved ?? includeSavedContacts;
       try {
         const qs = new URLSearchParams({
           offset: String(opts.offset),
           limit: String(BROADCAST_CHAT_PAGE_SIZE),
           ...(opts.search ? { search: opts.search } : {}),
-          ...(opts.sync ? { sync: '1' } : {}),
-          ...(useSaved ? { includeSaved: '1' } : {}),
         });
         const res = await authFetch(`/api/broadcasts/chats?${qs.toString()}`);
         const body = (await res.json().catch(() => ({}))) as Partial<BroadcastDirectChatsPage> & {
           error?: string;
         };
         if (!res.ok) {
-          throw new Error(body.error || 'Could not load your 1v1 chats.');
+          throw new Error(body.error || 'Could not load your users.');
         }
         const incoming = Array.isArray(body.directChats) ? body.directChats : [];
         setAvatarMap((prev) => {
@@ -362,38 +331,18 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           return merged;
         });
         const total = Number(body.total ?? incoming.length) || 0;
-        const serverSyncing = Boolean(body.syncing);
         setDirectTotal(total);
         setDirectHasMore(Boolean(body.hasMore));
-        setDirectSyncing(serverSyncing);
-        setSavedContactsCount(Number(body.savedContactsCount ?? 0) || 0);
-        setDirectLastSyncedAt(body.lastSyncedAt ?? null);
-
-        // If server kicked off an automatic WhatsApp App-State sync, poll gently until it finishes
-        if (serverSyncing && !opts.append && syncPollAttemptsRef.current < 6) {
-          syncPollAttemptsRef.current += 1;
-          syncPollTimerRef.current = window.setTimeout(() => {
-            void fetchChatsPage({
-              offset: 0,
-              search: opts.search,
-              append: false,
-              includeSaved: useSaved,
-            });
-          }, 2500);
-        } else if (!serverSyncing) {
-          syncPollAttemptsRef.current = 0;
-        }
       } catch (err) {
         setDirectError(
-          err instanceof Error ? err.message : 'Could not load your 1v1 chats.'
+          err instanceof Error ? err.message : 'Could not load your users.'
         );
-        setDirectSyncing(false);
       } finally {
         setDirectLoading(false);
         setDirectLoadingMore(false);
       }
     },
-    [authFetch, includeSavedContacts]
+    [authFetch]
   );
 
   // Fetch initial/search chunk when full-page builder opens on Step 1
@@ -1469,10 +1418,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h3 className="text-sm font-semibold text-zinc-100">1-on-1 Chats</h3>
+                  <h3 className="text-sm font-semibold text-zinc-100">Users</h3>
                   <p className="text-xs text-zinc-400">
-                    Only people you’ve chatted with 1-on-1 (replied or not). Newest first, photos
-                    sync 5 at a time.
+                    Only syncs 1-on-1 chats seen while connected or during initial link. Saved permanently — never deleted.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1517,7 +1465,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                         : 'text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
-                    All ({directTotal})
+                    Users ({directTotal})
                   </button>
                   <button
                     type="button"
@@ -1530,28 +1478,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                   >
                     Selected ({directSelectedCount})
                   </button>
-                  {savedContactsCount > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !includeSavedContacts;
-                        setIncludeSavedContacts(next);
-                        void fetchChatsPage({
-                          offset: 0,
-                          search: debouncedSearch,
-                          append: false,
-                          includeSaved: next,
-                        });
-                      }}
-                      className={`rounded-lg px-3 py-1.5 font-medium transition ${
-                        includeSavedContacts
-                          ? 'bg-emerald-500/20 text-emerald-200'
-                          : 'text-zinc-400 hover:text-zinc-200'
-                      }`}
-                    >
-                      + Saved ({savedContactsCount})
-                    </button>
-                  )}
                 </div>
                 <button
                   type="button"
@@ -1560,16 +1486,15 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                       offset: 0,
                       search: debouncedSearch,
                       append: false,
-                      sync: true,
                     })
                   }
-                  disabled={directLoading || directSyncing}
+                  disabled={directLoading}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 bg-[#161622] px-3 py-2.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-50"
                 >
                   <RefreshCw
-                    className={`h-3.5 w-3.5 ${directLoading || directSyncing ? 'animate-spin' : ''}`}
+                    className={`h-3.5 w-3.5 ${directLoading ? 'animate-spin' : ''}`}
                   />
-                  {directSyncing ? 'Syncing...' : 'Refresh'}
+                  Refresh
                 </button>
               </div>
 
@@ -1607,35 +1532,34 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                 </div>
               )}
 
-              {(directLoading || (directSyncing && visibleDirectContacts.length === 0)) ? (
+              {directLoading ? (
                 <div className="flex flex-col items-center justify-center py-16 text-center text-xs text-zinc-400">
                   <Loader2 className="mb-2.5 h-5 w-5 animate-spin text-violet-400" />
-                  <p className="font-medium text-zinc-200">
-                    {directSyncing
-                      ? 'Syncing your 1-on-1 chats from WhatsApp...'
-                      : 'Loading your 1-on-1 chats...'}
-                  </p>
-                  {directSyncing && (
-                    <p className="mt-1 text-[11px] text-zinc-500">
-                      Checking your active, pinned, archived, and recent private chats.
-                    </p>
-                  )}
+                  <p className="font-medium text-zinc-200">Loading your users...</p>
                 </div>
               ) : visibleDirectContacts.length === 0 ? (
                 <div className="rounded-xl border border-zinc-800/80 bg-[#0C0C13] py-14 px-4 text-center text-xs text-zinc-400">
                   <MessageSquare className="mx-auto mb-2.5 h-6 w-6 text-zinc-500" />
                   <p className="font-medium text-zinc-200">
                     {directFilter === 'selected'
-                      ? 'No selected 1-on-1 chats match'
-                      : 'No 1-on-1 chats synced yet'}
+                      ? 'No selected users match'
+                      : 'No saved 1-on-1 chats yet'}
                   </p>
                   <p className="mx-auto mt-1 max-w-md text-[11px] text-zinc-500">
-                    {connected
-                      ? 'Tap Sync Chats to pull your WhatsApp chat state now. New 1-on-1 messages also appear here automatically.'
-                      : 'Connect your WhatsApp bot first to sync your 1-on-1 chats.'}
+                    {directFilter === 'selected'
+                      ? 'Switch to Users to pick recipients.'
+                      : 'Only syncs 1-on-1 chats seen while connected or during initial link. Once saved here, they stay forever.'}
                   </p>
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                    {connected && (
+                    {directFilter === 'selected' ? (
+                      <button
+                        type="button"
+                        onClick={() => setDirectFilter('all')}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500"
+                      >
+                        Show Users
+                      </button>
+                    ) : (
                       <button
                         type="button"
                         onClick={() =>
@@ -1643,38 +1567,15 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                             offset: 0,
                             search: debouncedSearch,
                             append: false,
-                            sync: true,
                           })
                         }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        Sync Chats from WhatsApp
-                      </button>
-                    )}
-                    {savedContactsCount > 0 && !includeSavedContacts && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIncludeSavedContacts(true);
-                          void fetchChatsPage({
-                            offset: 0,
-                            search: debouncedSearch,
-                            append: false,
-                            includeSaved: true,
-                          });
-                        }}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-[#161622] px-4 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
                       >
-                        Show {savedContactsCount} Saved Contacts
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Refresh
                       </button>
                     )}
                   </div>
-                  {directLastSyncedAt && (
-                    <p className="mt-3 text-[10px] text-zinc-600">
-                      Last checked {formatRelativeChatTime(Date.parse(directLastSyncedAt)) || 'just now'}
-                    </p>
-                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -1727,9 +1628,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                             <span className="truncate">
                               {c.phone && c.name && c.name !== c.phone
                                 ? c.phone
-                                : c.hasChatted
-                                ? '1-on-1 chat'
-                                : 'Saved contact'}
+                                : '1-on-1 chat'}
                             </span>
                             {timeLabel && <span className="shrink-0 text-[10px]">{timeLabel}</span>}
                           </div>

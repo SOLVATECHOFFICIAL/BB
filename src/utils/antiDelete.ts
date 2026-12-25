@@ -369,241 +369,132 @@ export function buildBotMenuText(params: {
   greetingEnabledGroups?: number;
   backupEnabled?: boolean;
   vivAutoSendToDm?: boolean;
+  fakeTypingSummary?: string;
+  botName?: string;
   deviceProfileLabel?: string;
   isGroupAdmin?: boolean;
 }): string {
   const isAdmin = params.isGroupAdmin !== false;
+  const botTitle = params.botName?.trim() || 'PHANTOM BOT';
   const autoEditText = `1v1 ${params.antiEditDirectEnabled ? 'ON' : 'OFF'} · ${
     params.antiEditEnabledGroups ?? 0
-  }/${params.totalGroups} groups ON`;
-  const statusText = `Auto-View ${params.statusAutoViewEnabled ? 'ON' : 'OFF'} · Auto-Like ${
-    params.statusAutoViewEnabled && params.statusAutoLikeEnabled ? 'ON (💚)' : 'OFF'
+  }/${params.totalGroups} groups`;
+  const statusText = `View ${params.statusAutoViewEnabled ? 'ON' : 'OFF'} · Like ${
+    params.statusAutoViewEnabled && params.statusAutoLikeEnabled
+      ? `ON (${params.statusLikeEmoji || '💚'})`
+      : 'OFF'
   }`;
   const autoReplyText = `${params.autoReplyEnabled ? 'ON' : 'OFF'} · ${
     params.autoReplyRuleCount ?? 0
   } rule${(params.autoReplyRuleCount ?? 0) === 1 ? '' : 's'}`;
+  const typingText = params.fakeTypingSummary?.trim() || 'ON · 1v1 + Reply/TagAll/Mention';
 
   const lines: string[] = [
-    '╭━━━〔 ⚡ *PHANTOM MENU* 〕━━━╮',
+    '┌─────────────────────┐',
+    `  ⚡ *${botTitle.toUpperCase()}*`,
+    `  _${isAdmin ? 'Admin Command Center' : 'Member Command Center'} · PHANTOM by PSYCHO_`,
+    '└─────────────────────┘',
     '',
-    '┃ _PHANTOM by PSYCHO_',
-    isAdmin ? '┃ _Full Admin Command Directory_' : '┃ _Member Command Directory_',
-    '┃ _Stealth Automation & Privacy Suite_',
+    '▸ *CORE & AI*',
+    '┃ `.menu` / `.help` — _Show command menu_',
+    '┃ `.ping` — _Live latency & connection check_',
+    '┃ `.uptime` — _Account & bot uptime_',
+    '┃ `.ai` _[prompt]_ — _Smart text/image AI_',
+    '┃ `.read` — _Read text from image/sticker_',
     '',
-    '╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯',
+    '▸ *MEDIA & STATUS*',
+    '┃ `.post` _[text]_ — _Post to Status now (90s max)_',
+    '┃ `schedule` / `.schedule` _[text]_ — _Queue Status post_',
+    '┃ `.schedules` — _List queued Status posts_',
+    '┃ `.cancelstatus` _[id]_ — _Cancel queued post (>10s)_',
+    '┃ `send` _[text]_ — _Send replied status/msg to DM_',
+    '┃ `.sticker` _[text]_ — _Media to sticker (audio ≤30s)_',
+    '┃ `.antisticker` _[text]_ — _Sticker back to image/MP4_',
+    '┃ `open` — _Reveal View-Once privately (no dot)_',
     '',
-    '╭──〔 ⚡ *CORE & AI* 〕──╮',
+    '▸ *AUTOMATION & TOGGLES*',
+    '┃ `.typing` `on|off|status` — _Fake Typing (`.faketyping`)_',
+    '┃ `.autoreact` `on|off` — _Group react (`.react`)_',
+    '┃ `.autoreact global` `on|off` — _Global react (`.globalreact`)_',
+    '┃ `.channelreact` `on|off` — _Channel Auto-React_',
+    '┃ `.autoreply` `on|off` — _Keyword Auto-Reply_',
+    '┃ `.autostatus` `on|off` — _Status Auto-View (`.statusview`)_',
+    '┃ `.statuslike` `on|off` — _Status Auto-Like_',
+    '┃ `.autoviewonce` `on|off` — _Auto-Capture (`.autovv`)_',
+    '┃ `.greetings` `on|off` — _Global Greetings (`.autogreetings`)_',
+    '┃ `.yes` / `.no` — _Approve or skip catch-up alerts_',
     '',
-    '• *.menu*',
-    '  _Show this command directory with logo_',
-    '',
-    '• *.help*',
-    '  _Alias for the command directory_',
-    '',
-    '• *.ping*',
-    '  _Live latency & connection health_',
-    '',
-    '• *.uptime*',
-    '  _Linked account & server uptime_',
-    '',
-    '• *.ai [prompt]*',
-    '  _Smart AI assistant (reply to text or image)_',
-    '',
-    '• *.read*',
-    '  _Extract text from image or sticker_',
-    '',
-    '╰──────────────────────╯',
-    '',
-    '╭──〔 📸 *MEDIA & STATUS* 〕──╮',
-    '',
-    '• *.post [text]*',
-    '  _Post replied photo, video, voice note, audio, or text to Status now (90s max)_',
-    '',
-    '• *schedule* / *.schedule [text]*',
-    '  _Queue any photo, video, voice note, audio, or text for Status (90s max)_',
-    '',
-    '• *.schedules*',
-    '  _List queued & timed status countdowns_',
-    '',
-    '• *.cancelstatus [id]*',
-    '  _Cancel your queued status (>10s remaining)_',
-    '',
-    '• *send [text]*',
-    '  _Reply to a status or message to send it (with caption) to your DM (no dot)_',
-    '',
-    '• *.sticker [text]*',
-    '  _Convert photo, GIF, video, or sticker (edits in place; audio ≤30s)_',
-    '',
-    '• *.antisticker [text]*',
-    '  _Convert sticker back to image or MP4 (edits in place)_',
-    '',
-    '• *open*',
-    '  _Reply to a View-Once to reveal privately (no dot needed)_',
-    '',
-    '╰────────────────────────────╯',
-    '',
-    '╭──〔 🛡️ *GROUP & SECURITY* 〕──╮',
-    '',
-    '• *.tagall [msg]*',
-    '  _Mention every member in a clean numbered list_',
-    '',
-    '• *.hidetag [msg]* / *.hide tagall [msg]*',
-    '  _Silent mention of every group member_',
-    '',
-    '• *.autoreact on|off* / *.autoreact global on|off*',
-    '  _Toggle Auto-React (this group, or globally in DM)_',
-    '',
-    '• *.channelreact on|off*',
-    '  _Toggle Channel Auto-React_',
-    '',
-    '• *.autoreply on|off*',
-    '  _Toggle Keyword Auto-Reply_',
-    '',
-    '• *.autostatus on|off* / *.statuslike on|off*',
-    '  _Toggle Status Auto-View & Auto-Like_',
-    '',
-    '• *.autoviewonce on|off*',
-    '  _Toggle Auto-Capture View-Once_',
-    '',
-    '• *.greetings on|off*',
-    '  _Toggle Global Group Greetings_',
-    '',
-    '• *.admins*',
-    '  _Mention all group administrators_',
-    '',
-    '• *.link*',
-    '  _Fetch group invite link (subject to group permissions)_',
-    '',
-    '• *.groupinfo*',
-    '  _Group members, admins & status summary_',
-    '',
-    '• *.profile [@user]*',
-    '  _Inspect bio, role & status_',
-    '',
-    '• *.add <phone>*',
-    '  _Add phone number (subject to group permissions)_',
-    '',
-    '• *.anti*',
-    isAdmin
-      ? '  _View active group protections & warn limit_'
-      : '  _View Anti-Delete & Anti-Edit status_',
+    '▸ *GROUP TOOLS*',
+    '┃ `.tagall` _[msg]_ — _Mention all members cleanly_',
+    '┃ `.hidetag` / `.hide` _[msg]_ — _Silent mention all_',
+    '┃ `.admins` — _Mention group admins_',
+    '┃ `.link` — _Fetch group invite link_',
+    '┃ `.groupinfo` — _Members, admins & status summary_',
+    '┃ `.profile` _[@user]_ — _Inspect bio, role & status_',
+    '┃ `.add` _<phone>_ — _Add member by phone number_',
+    '┃ `.anti` — _Active protection status_',
   ];
 
   if (isAdmin) {
     lines.push(
       '',
-      '• *.pin [24h|7d|30d]*',
-      '  _Pin the replied message in chat_',
-      '',
-      '• *.del [count]*',
-      '  _Delete replied or last N messages_',
-      '',
-      '• *.kick @user*',
-      '  _Remove member from group_',
-      '',
-      '• *.promote @user*',
-      '  _Promote member to admin_',
-      '',
-      '• *.demote @user*',
-      '  _Demote admin back to member_',
-      '',
-      '• *.lock* / *.close*',
-      '  _Restrict group chat to admins only_',
-      '',
-      '• *.unlock* / *.open*',
-      '  _Allow all members to chat_',
-      '',
-      '• *.antilink on/off*',
-      '  _Auto-remove unauthorized external links_',
-      '',
-      '• *.antibot on/off*',
-      '  _Auto-remove rogue automated bots_',
-      '',
-      '• *.antistatus on/off*',
-      '  _Auto-remove group status mentions_',
-      '',
-      '• *.antispam on/off*',
-      '  _Unified repeat & burst spam shield_',
-      '',
-      '• *.antidelete on/off*',
-      '  _Toggle silent deleted-message recovery_',
-      '',
-      '• *.antiedit on/off*',
-      '  _Toggle silent edited-message recovery_',
-      '',
-      '• *.warnlimit <1-20>*',
-      '  _Set shared max warning limit (default 3)_',
-      '',
-      '• *.autowelcome on/off*',
-      '  _Toggle welcome messages (needs master ON)_',
-      '',
-      '• *.autogoodbye on/off*',
-      '  _Toggle goodbye messages (needs master ON)_',
-      '',
-      '• *.autoon on/off*',
-      '  _Toggle welcome & goodbye together_',
-      '',
-      '• *.warn @user*',
-      '  _Issue an official warning_',
-      '',
-      '• *.warns*',
-      '  _List active member warnings_',
-      '',
-      '• *.clearwarns @user*',
-      '  _Clear warnings for one member_',
-      '',
-      '• *.resetwarns*',
-      '  _Reset all group warnings to zero_'
+      '▸ *MODERATION & SECURITY*',
+      '┃ `.pin` _[24h|7d|30d]_ — _Pin replied message_',
+      '┃ `.del` _[count]_ — _Delete replied or last N msgs_',
+      '┃ `.kick` _@user_ — _Remove member from group_',
+      '┃ `.promote` _@user_ — _Make member admin_',
+      '┃ `.demote` _@user_ — _Demote admin to member_',
+      '┃ `.lock` / `.close` — _Admins-only group chat_',
+      '┃ `.unlock` / `.open` — _Open group to all members_',
+      '┃ `.mute` _@user [min]_ — _Mute member (`on|off` toggle)_',
+      '┃ `.unmute` _@user_ — _Remove member mute_',
+      '┃ `.muted` / `.mutelist` — _List muted members_',
+      '┃ `.antilink` `on|off` — _Auto-remove external links_',
+      '┃ `.antibot` `on|off` — _Auto-remove rogue bots_',
+      '┃ `.antistatus` `on|off` — _Block group status mentions_',
+      '┃ `.antispam` `on|off` — _Repeat & burst spam shield_',
+      '┃ `.antidelete` `on|off` — _Silent deleted recovery_',
+      '┃ `.antiedit` `on|off` — _Silent edited recovery_',
+      '┃ `.warnlimit` _<1-20>_ — _Shared max warn limit_',
+      '┃ `.autowelcome` `on|off` — _Group welcome messages_',
+      '┃ `.autogoodbye` `on|off` — _Group goodbye messages_',
+      '┃ `.autoon` `on|off` — _Welcome & goodbye together_',
+      '┃ `.warn @user` — _Issue official warning_',
+      '┃ `.warns` — _List active warnings_',
+      '┃ `.clearwarns` _@user_ — _Clear one member warns_',
+      '┃ `.resetwarns` — _Reset all group warns_'
     );
   }
 
   lines.push(
     '',
-    '╰──────────────────────────────╯',
-    '',
-    isAdmin ? '╭──〔 👑 *BURST & ACCESS* 〕──╮' : '╭──〔 👑 *PLANS & ACCESS* 〕──╮',
-    ''
+    isAdmin ? '▸ *BURST & ACCESS*' : '▸ *PLANS & ACCESS*'
   );
 
   if (isAdmin) {
     lines.push(
-      '• *.spam [msg] [count]*',
-      '  _Fast burst (1–100 ms speed on website)_',
-      '',
-      '• *.stop*',
-      '  _Terminate active burst immediately_',
-      ''
+      '┃ `.spam` _[msg] [count]_ — _Fast burst (1–100 ms)_',
+      '┃ `.stop` — _Stop active burst now_'
     );
   }
 
   lines.push(
-    '• *.plan / .plans*',
-    '  _View live license packages & prices_',
+    '┃ `.plan` / `.plans` — _Live packages & prices_',
+    '┃ `.buy` — _Website checkout & transfer_',
+    '┃ `.expire` — _Live licence countdown_',
+    '┃ `.owner` — _Developer & support card_',
+    '┃ `.share` / `.website` — _Share PHANTOM link_',
+    '┃ `.signature` — _Verified edition card_',
     '',
-    '• *.buy*',
-    '  _Open live packages & website checkout_',
-    '',
-    '• *.expire*',
-    '  _Check your live license expiry & countdown_',
-    '',
-    '• *.owner*',
-    '  _Developer contact & website card_',
-    '',
-    '• *.share / .website*',
-    '  _Share PHANTOM website link with preview_',
-    '',
-    '• *.signature*',
-    '  _Verified edition card_',
-    '',
-    '╰────────────────────────────╯',
-    '',
-    '╭──〔 📊 *LIVE STATUS* 〕──╮',
-    ''
+    '┌─────────────────────┐',
+    '  📊 *LIVE STATUS*',
+    '└─────────────────────┘'
   );
 
   if (isAdmin) {
     lines.push(
-      `• *Auto-Capture View-Once:* _${params.vivAutoSendToDm ? 'ON (Auto-Deliver)' : 'OFF (Manual open)'}_`,
+      `• *Fake Typing:* _${typingText}_`,
+      `• *View-Once:* _${params.vivAutoSendToDm ? 'ON (Auto-Deliver)' : 'OFF (Manual open)'}_`,
       `• *Auto-React:* _${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups_`,
       `• *Auto-Reply:* _${autoReplyText}_`,
       `• *Greetings:* _${params.greetingEnabledGroups ?? 0} admin group${(params.greetingEnabledGroups ?? 0) === 1 ? '' : 's'} ON_`,
@@ -614,17 +505,19 @@ export function buildBotMenuText(params: {
     );
   } else {
     lines.push(
-      `• *Auto-Capture View-Once:* _${params.vivAutoSendToDm ? 'ON' : 'OFF'}_`,
+      `• *Fake Typing:* _${typingText}_`,
+      `• *View-Once:* _${params.vivAutoSendToDm ? 'ON' : 'OFF'}_`,
       `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,
       `• *Anti-Edit:* _${autoEditText}_`
     );
   }
 
-  lines.push('', '╰─────────────────────────╯');
-
-  if (params.deviceProfileLabel) {
-    lines.push('', `_Link mode: ${params.deviceProfileLabel}_`);
-  }
+  lines.push(
+    '',
+    params.deviceProfileLabel
+      ? `_Link mode: ${params.deviceProfileLabel} · Reply \`.menu\` anytime_`
+      : '_Reply `.menu` anytime to refresh_'
+  );
 
   return lines.join('\n');
 }

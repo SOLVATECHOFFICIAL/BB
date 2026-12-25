@@ -4,6 +4,7 @@ import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { BaileysManager } from './server/baileysManager.ts';
+import { userDirectoryStore } from './server/userDirectoryStore.ts';
 import {
   RegistrationHttpError,
   changeCustomerPhoneByAdmin,
@@ -4242,6 +4243,32 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/whatsapp/fake-typing', async (req, res) => {
+    const patch: {
+      enabled?: boolean;
+      directEnabled?: boolean;
+      groupEveryone?: boolean;
+      groupReplyTo?: boolean;
+      groupTagAll?: boolean;
+      groupMention?: boolean;
+    } = {};
+    if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
+    if (typeof req.body?.directEnabled === 'boolean') patch.directEnabled = req.body.directEnabled;
+    if (typeof req.body?.groupEveryone === 'boolean') patch.groupEveryone = req.body.groupEveryone;
+    if (typeof req.body?.groupReplyTo === 'boolean') patch.groupReplyTo = req.body.groupReplyTo;
+    if (typeof req.body?.groupTagAll === 'boolean') patch.groupTagAll = req.body.groupTagAll;
+    if (typeof req.body?.groupMention === 'boolean') patch.groupMention = req.body.groupMention;
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateFakeTyping(patch);
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update Fake Typing settings.',
+      });
+    }
+  });
+
   app.post('/api/whatsapp/status-automation/hidden/refresh', async (req, res) => {
     try {
       const baileys = await getCustomerWorker(req);
@@ -4820,6 +4847,23 @@ async function bootstrap() {
 
   app.use('/api/broadcasts', requireVerifiedUser);
 
+  app.get('/api/users', requireVerifiedUser, async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const offset = Number(req.query.offset ?? 0) || 0;
+      const limit = Number(req.query.limit ?? 25) || 25;
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      const page = await baileys.getPermanentDirectUsersPage({
+        offset,
+        limit,
+        search,
+      });
+      res.json(page);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to load users.');
+    }
+  });
+
   app.get('/api/broadcasts/audience', async (req, res) => {
     try {
       const baileys = await getCustomerWorker(req);
@@ -4827,7 +4871,7 @@ async function bootstrap() {
       if (refresh && baileys.isBroadcastSocketLive()) {
         await baileys.refreshGroups().catch(() => undefined);
       }
-      const page = baileys.getBroadcastDirectChatsPage({ offset: 0, limit: 25 });
+      const page = await baileys.getPermanentDirectUsersPage({ offset: 0, limit: 25 });
       res.json({
         directChats: page.directChats,
         groups: baileys.getBroadcastGroups(),
@@ -4845,36 +4889,14 @@ async function bootstrap() {
       const offset = Number(req.query.offset ?? 0) || 0;
       const limit = Number(req.query.limit ?? 25) || 25;
       const search = typeof req.query.search === 'string' ? req.query.search : '';
-      const forceSync = String(req.query.sync || '') === '1';
-      const includeSavedContacts = String(req.query.includeSaved || '') === '1';
-
-      if (forceSync && baileys.isBroadcastSocketLive()) {
-        await baileys.syncBroadcastDirectChats(true);
-      }
-
-      let page = baileys.getBroadcastDirectChatsPage({
+      const page = await baileys.getPermanentDirectUsersPage({
         offset,
         limit,
         search,
-        includeSavedContacts,
       });
-
-      // Automatically trigger a background WhatsApp App-State chat sync if empty on an already-paired account
-      if (
-        !forceSync &&
-        !search &&
-        offset === 0 &&
-        page.total === 0 &&
-        baileys.isBroadcastSocketLive() &&
-        !baileys.isBroadcastChatsSyncing()
-      ) {
-        void baileys.syncBroadcastDirectChats(false);
-        page = { ...page, syncing: true };
-      }
-
       res.json(page);
     } catch (err) {
-      sendBroadcastError(res, err, 'Failed to load 1v1 chats.');
+      sendBroadcastError(res, err, 'Failed to load users.');
     }
   });
 
@@ -5758,7 +5780,11 @@ async function bootstrap() {
             }),
           ])
         : Promise.resolve();
-    void Promise.allSettled([notifyAll, sessionManager.shutdownAll()]).finally(() => {
+    void Promise.allSettled([
+      notifyAll,
+      userDirectoryStore.flushAll(),
+      sessionManager.shutdownAll(),
+    ]).finally(() => {
       server.close(() => {
         process.exit(0);
       });

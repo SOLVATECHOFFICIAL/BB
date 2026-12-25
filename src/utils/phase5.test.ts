@@ -69,6 +69,7 @@ function makeFakeSnapshot(overrides: Partial<WhatsAppStateSnapshot> = {}): Whats
     antiEditLogs: [],
     statusAutomationConfig: {} as WhatsAppStateSnapshot['statusAutomationConfig'],
     statusAutomationLogs: [],
+    fakeTypingConfig: {} as WhatsAppStateSnapshot['fakeTypingConfig'],
     statusHiddenState: {} as WhatsAppStateSnapshot['statusHiddenState'],
     pendingStatuses: [],
     pendingStatusProcessing: {} as WhatsAppStateSnapshot['pendingStatusProcessing'],

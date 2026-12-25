@@ -271,6 +271,7 @@ const VALID_NAV_TABS = new Set<AppTabId>([
   'automation',
   'autoreply',
   'broadcast',
+  'users',
   'security',
   'vault',
   'channel_check',
@@ -316,6 +317,9 @@ export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
     cleaned === ('announcements' as AppTabId)
   ) {
     return 'broadcast';
+  }
+  if (cleaned === ('contacts' as AppTabId)) {
+    return 'users';
   }
   if (
     cleaned === ('plans' as AppTabId) ||
@@ -459,13 +463,13 @@ export function formatActionLabel(action: PhantomAiActionResult): string {
 
 export const PHANTOM_AI_QUICK_PROMPTS: readonly string[] = [
   'Check my bot, licence & time left',
-  'Any festive promo or free access?',
-  'Show video guides',
+  'Toggle Fake Typing settings',
+  'How do Broadcast & Users work?',
+  'Show all WhatsApp commands',
   'Get my pairing code',
   'Turn on Auto-Reply',
   'List my groups & channels',
   'Help me pay for a license',
-  'Chat real admin on WhatsApp',
 ];
 
 export const PHANTOM_AI_GUEST_QUICK_PROMPTS: readonly string[] = [

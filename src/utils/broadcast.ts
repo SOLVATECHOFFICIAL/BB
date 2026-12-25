@@ -78,6 +78,21 @@ export interface BroadcastAudienceSnapshot {
   connected: boolean;
 }
 
+export interface StoredDirectUser {
+  key: string;
+  jid: string;
+  /** Saved contact name (never overwritten with empty). */
+  name?: string;
+  /** Username or WhatsApp display/push name. */
+  username?: string;
+  /** Phone number formatted with leading + (e.g. +2348012345678). */
+  phone?: string;
+  /** Latest known 1-on-1 chat timestamp in ms (only moves forward). */
+  lastChatAt: number;
+  /** First time this user was recorded (never erased). */
+  firstSeenAt: number;
+}
+
 export interface BroadcastDirectChatsPage {
   directChats: BroadcastAudienceDirect[];
   total: number;
@@ -86,10 +101,6 @@ export interface BroadcastDirectChatsPage {
   hasMore: boolean;
   fetchedAt: string;
   connected: boolean;
-  syncing?: boolean;
-  savedContactsCount?: number;
-  lastSyncedAt?: string | null;
-  includeSaved?: boolean;
 }
 
 export interface BroadcastAvatarsResponse {
@@ -169,6 +180,116 @@ export function normalizeBroadcastKey(rawJid: string): string {
     return digits ? `${digits}@s.whatsapp.net` : '';
   }
   return `${cleanUser}@${domain}`;
+}
+
+/**
+ * Strict 3-source display name priority (no verified or business badges):
+ * 1) Saved contact name  2) Username / display name  3) Phone number
+ */
+export function resolveDirectUserDisplayName(params: {
+  savedName?: string | null;
+  username?: string | null;
+  phone?: string | null;
+  fallback?: string | null;
+}): string {
+  const saved = typeof params.savedName === 'string' ? params.savedName.trim() : '';
+  if (saved) return saved;
+  const user = typeof params.username === 'string' ? params.username.trim() : '';
+  if (user) return user;
+  const phone = typeof params.phone === 'string' ? params.phone.trim() : '';
+  if (phone) return phone;
+  return typeof params.fallback === 'string' ? params.fallback.trim() : '';
+}
+
+export function extractDirectUserPhone(jid?: string | null): string {
+  const norm = normalizeBroadcastKey(String(jid || ''));
+  if (!norm.endsWith('@s.whatsapp.net')) return '';
+  const digits = norm.split('@')[0]?.replace(/\D/g, '') || '';
+  return digits ? `+${digits}` : '';
+}
+
+export function getDirectUserKey(jid: string, phone?: string | null): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length >= 6) return digits;
+  const norm = normalizeBroadcastKey(jid);
+  if (norm.endsWith('@s.whatsapp.net')) {
+    const jidDigits = norm.split('@')[0]?.replace(/\D/g, '') || '';
+    if (jidDigits.length >= 6) return jidDigits;
+  }
+  return norm;
+}
+
+/**
+ * Append/merge helper for permanent MongoDB user storage:
+ * - Never deletes or blanks out an existing name, username, or phone.
+ * - Always upgrades @lid -> @s.whatsapp.net when phone-number JID is known.
+ * - lastChatAt only moves forward; firstSeenAt preserves the earliest seen time.
+ */
+export function mergePermanentDirectUser(
+  existing: StoredDirectUser | undefined,
+  incoming: {
+    jid: string;
+    name?: string | null;
+    username?: string | null;
+    phone?: string | null;
+    lastChatAt?: number;
+    seenAt?: number;
+  }
+): StoredDirectUser | null {
+  const normJid = normalizeBroadcastKey(incoming.jid);
+  if (!normJid) return null;
+  if (
+    normJid.endsWith('@g.us') ||
+    normJid.endsWith('@newsletter') ||
+    normJid.endsWith('@broadcast') ||
+    normJid === 'status@broadcast'
+  ) {
+    return null;
+  }
+
+  const incomingPhone =
+    (typeof incoming.phone === 'string' ? incoming.phone.trim() : '') ||
+    extractDirectUserPhone(normJid);
+  const key = getDirectUserKey(normJid, incomingPhone || existing?.phone);
+  if (!key) return null;
+
+  const cleanName = typeof incoming.name === 'string' ? incoming.name.trim() : '';
+  const cleanUsername = typeof incoming.username === 'string' ? incoming.username.trim() : '';
+  const nextTs = Number(incoming.lastChatAt || 0) || 0;
+  const nowFallback = Number(incoming.seenAt || 0) || Date.now();
+
+  if (!existing) {
+    return {
+      key,
+      jid: normJid,
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(cleanUsername ? { username: cleanUsername } : {}),
+      ...(incomingPhone ? { phone: incomingPhone } : {}),
+      lastChatAt: nextTs > 0 ? nextTs : 0,
+      firstSeenAt: nowFallback,
+    };
+  }
+
+  const preferIncomingJid =
+    normJid.endsWith('@s.whatsapp.net') && !existing.jid.endsWith('@s.whatsapp.net');
+  const nextName = cleanName || existing.name;
+  const nextUsername = cleanUsername || existing.username;
+  const nextPhone = incomingPhone || existing.phone;
+  const nextLastChatAt = Math.max(existing.lastChatAt || 0, nextTs);
+  const nextFirstSeenAt =
+    existing.firstSeenAt > 0
+      ? Math.min(existing.firstSeenAt, nowFallback)
+      : nowFallback;
+
+  return {
+    key: existing.key || key,
+    jid: preferIncomingJid ? normJid : existing.jid,
+    ...(nextName ? { name: nextName } : {}),
+    ...(nextUsername ? { username: nextUsername } : {}),
+    ...(nextPhone ? { phone: nextPhone } : {}),
+    lastChatAt: nextLastChatAt,
+    firstSeenAt: nextFirstSeenAt,
+  };
 }
 
 export function dedupeDirectContacts(

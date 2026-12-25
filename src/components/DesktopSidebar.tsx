@@ -93,6 +93,7 @@ export const BOT_HUB_TABS = new Set<AppTabId>([
   'automation',
   'autoreply',
   'broadcast',
+  'users',
   'security',
   'vault',
 ]);

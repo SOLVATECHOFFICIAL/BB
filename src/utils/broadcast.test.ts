@@ -13,8 +13,10 @@ import {
   getBroadcastInitials,
   isBroadcastLockedForEdit,
   isoToWatDateTimeInput,
+  mergePermanentDirectUser,
   pickBroadcastTemplateVariant,
   renderBroadcastMessage,
+  resolveDirectUserDisplayName,
   sanitizeBroadcastTemplates,
   splitBroadcastRecipients,
   validateBroadcastScheduleTime,
@@ -385,4 +387,83 @@ test('extractDirectChatJidsFromAppStateMutations extracts 1-on-1 chat JIDs and t
   const byJid = new Map(res.map((r) => [r.jid, r.timestampMs]));
   assert.equal(byJid.get('2348012345678@s.whatsapp.net'), 1735000000 * 1000);
   assert.equal(byJid.get('999888777@lid'), 1735000500 * 1000);
+});
+
+test('resolveDirectUserDisplayName enforces strict 3-source priority: saved name -> username -> phone', () => {
+  assert.equal(
+    resolveDirectUserDisplayName({
+      savedName: 'Mama',
+      username: 'Grace',
+      phone: '+2348012345678',
+    }),
+    'Mama'
+  );
+  assert.equal(
+    resolveDirectUserDisplayName({
+      savedName: '   ',
+      username: 'Grace',
+      phone: '+2348012345678',
+    }),
+    'Grace'
+  );
+  assert.equal(
+    resolveDirectUserDisplayName({
+      savedName: '',
+      username: '',
+      phone: '+2348012345678',
+    }),
+    '+2348012345678'
+  );
+});
+
+test('mergePermanentDirectUser never blanks fields, upgrades @lid to PN, keeps earliest firstSeenAt and max lastChatAt', () => {
+  const initial = mergePermanentDirectUser(undefined, {
+    jid: '12345@lid',
+    name: 'Brother David',
+    username: 'david_o',
+    lastChatAt: 1000,
+    seenAt: 900,
+  });
+  assert.ok(initial);
+  assert.equal(initial.jid, '12345@lid');
+  assert.equal(initial.name, 'Brother David');
+  assert.equal(initial.firstSeenAt, 900);
+
+  const merged = mergePermanentDirectUser(initial, {
+    jid: '2348099988877@s.whatsapp.net',
+    name: '',
+    username: '',
+    phone: '+2348099988877',
+    lastChatAt: 2500,
+    seenAt: 2000,
+  });
+  assert.ok(merged);
+  assert.equal(merged.jid, '2348099988877@s.whatsapp.net');
+  assert.equal(merged.name, 'Brother David');
+  assert.equal(merged.username, 'david_o');
+  assert.equal(merged.phone, '+2348099988877');
+  assert.equal(merged.lastChatAt, 2500);
+  assert.equal(merged.firstSeenAt, 900);
+
+  const olderUpdate = mergePermanentDirectUser(merged, {
+    jid: '2348099988877@s.whatsapp.net',
+    lastChatAt: 500,
+    seenAt: 3000,
+  });
+  assert.ok(olderUpdate);
+  assert.equal(olderUpdate.lastChatAt, 2500);
+  assert.equal(olderUpdate.firstSeenAt, 900);
+
+  assert.equal(
+    mergePermanentDirectUser(undefined, { jid: '120363000000@g.us', name: 'Group' }),
+    null
+  );
+  assert.equal(
+    mergePermanentDirectUser(undefined, { jid: '120363999@newsletter', name: 'Channel' }),
+    null
+  );
+  assert.equal(
+    mergePermanentDirectUser(undefined, { jid: 'status@broadcast', name: 'Status' }),
+    null
+  );
 });

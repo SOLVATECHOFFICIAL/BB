@@ -11,6 +11,7 @@ import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView, type AutomationSubTab } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
 import { BroadcastTabView } from './components/BroadcastTabView';
+import { UsersTabView } from './components/UsersTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
 import { CompanyHubView } from './components/CompanyHubView';
@@ -69,6 +70,10 @@ import {
   sanitizeAutoReplyRule,
   type AutoReplyRule,
 } from './utils/autoReply';
+import {
+  DEFAULT_FAKE_TYPING_CONFIG,
+  type FakeTypingConfig,
+} from './utils/fakeTyping';
 import {
   getAutoReplyLiveCacheKey,
   LEGACY_AUTOREPLY_DRAFT_KEY,
@@ -149,6 +154,7 @@ const INITIAL_WHATSAPP_STATE: WhatsAppStateSnapshot = {
   pendingStatusProcessing: { ...DEFAULT_PENDING_STATUS_PROGRESS },
   autoReplyConfig: { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] },
   autoReplyLogs: [],
+  fakeTypingConfig: DEFAULT_FAKE_TYPING_CONFIG,
   groupGreetingsConfig: { ...DEFAULT_GROUP_GREETINGS_CONFIG, groups: {}, claims: {} },
   greetingLogs: [],
   offlineBackup: createDefaultOfflineBackupSummary(),
@@ -205,6 +211,7 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'automation' ||
     value === 'autoreply' ||
     value === 'broadcast' ||
+    value === 'users' ||
     value === 'settings' ||
     value === 'security' ||
     value === 'vault' ||
@@ -2653,6 +2660,30 @@ export default function App() {
     []
   );
 
+  const handleUpdateFakeTyping = useCallback(
+    async (patch: Partial<FakeTypingConfig>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/fake-typing', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update Fake Typing settings.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating Fake Typing settings.');
+      }
+    },
+    []
+  );
+
   const handleUpdateChannelAutoReact = useCallback(
     async (patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>) => {
       setWhatsappActionError(null);
@@ -3886,6 +3917,7 @@ export default function App() {
             (activeTab === 'automation' ||
               activeTab === 'autoreply' ||
               activeTab === 'broadcast' ||
+              activeTab === 'users' ||
               activeTab === 'security' ||
               activeTab === 'vault') && (
               <div
@@ -3916,6 +3948,12 @@ export default function App() {
                       label: 'Broadcast',
                       active: activeTab === 'broadcast',
                       onClick: () => handleNavigateTab('broadcast'),
+                    },
+                    {
+                      id: 'users',
+                      label: 'Users',
+                      active: activeTab === 'users',
+                      onClick: () => handleNavigateTab('users'),
                     },
                     {
                       id: 'security',
@@ -4006,6 +4044,7 @@ export default function App() {
               antiEditConfig={whatsappState.antiEditConfig}
               antiEditLogs={whatsappState.antiEditLogs}
               statusAutomationConfig={whatsappState.statusAutomationConfig}
+              fakeTypingConfig={whatsappState.fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG}
               statusAutomationLogs={whatsappState.statusAutomationLogs}
               statusHiddenState={whatsappState.statusHiddenState ?? DEFAULT_HIDDEN_STATUS_STATE}
               channels={whatsappState.channels ?? []}
@@ -4038,6 +4077,7 @@ export default function App() {
               onUpdateAntiDeleteDirect={handleUpdateAntiDeleteDirect}
               onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
+              onUpdateFakeTyping={handleUpdateFakeTyping}
               onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
               onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
               onUpdateAutoReactGlobal={handleUpdateAutoReactGlobal}
@@ -4124,6 +4164,16 @@ export default function App() {
               onRefreshGroups={handleRefreshGroups}
               authFetch={apiFetch}
               onGoToPair={handleGoToPair}
+            />
+            ))}
+
+          {activeTab === 'users' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="Users Directory" />
+            ) : (
+            <UsersTabView
+              connected={isReallyConnected}
+              authFetch={apiFetch}
             />
             ))}
 

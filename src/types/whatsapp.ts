@@ -30,6 +30,7 @@ import type {
   AutoReplyConfig,
   AutoReplyLogEntry,
 } from '../utils/autoReply.ts';
+import type { FakeTypingConfig } from '../utils/fakeTyping.ts';
 import type { StickerLogEntry } from '../utils/stickers.ts';
 import type {
   GreetingLogEntry,
@@ -64,6 +65,7 @@ export type AppTabId =
   | 'vault'
   | 'channel_check'
   | 'broadcast'
+  | 'users'
   | 'subscription'
   | 'guides'
   | 'admin'
@@ -205,6 +207,7 @@ export interface WhatsAppStateSnapshot {
   pendingStatusProcessing: PendingStatusProgress;
   autoReplyConfig: AutoReplyConfig;
   autoReplyLogs: AutoReplyLogEntry[];
+  fakeTypingConfig: FakeTypingConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
   greetingLogs: GreetingLogEntry[];
   groupSecurityConfig: GroupSecurityConfig;

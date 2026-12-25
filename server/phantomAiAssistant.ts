@@ -39,6 +39,10 @@ import { resolveEffectiveSeasonConfig } from '../src/config/update.ts';
 import { type AppTabId, type WhatsAppStateSnapshot } from '../src/types/whatsapp.ts';
 import { buildBotMenuText } from '../src/utils/antiDelete.ts';
 import {
+  DEFAULT_FAKE_TYPING_CONFIG,
+  formatFakeTypingSummary,
+} from '../src/utils/fakeTyping.ts';
+import {
   type AutoReactMode,
   MAX_AUTO_REACT_EMOJIS,
   pickRandomEmojis,
@@ -85,6 +89,7 @@ const TAB_LABELS: Record<AppTabId, string> = {
   automation: 'Bot (Status & Auto)',
   autoreply: 'Bot → Auto-Reply',
   broadcast: 'Bot → Broadcast',
+  users: 'Bot → Users',
   security: 'Bot → Security',
   vault: 'Bot → Vault',
   channel_check: 'Channel Check',
@@ -342,7 +347,7 @@ PRIVACY, ZERO-DB & ADMIN DM PROTECTION:
 CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
 - **5 always-visible tabs (desktop sidebar & mobile bottom bar):**
   1. **Home** (\`/p\`, tab \`pair\`) — Link & reconnect WhatsApp (8-char pairing code or QR).
-  2. **Bot** (\`/u\`, tab \`automation\`) — ONE unified hub with inner bar: **Status & Auto** (\`automation\`), **Auto-Reply** (\`autoreply\`, \`/a\`), **Security** (\`security\`, \`/sec\`), **Vault** (\`vault\`, \`/v\`), and **Logs**.
+  2. **Bot** (\`/u\`, tab \`automation\`) — ONE unified hub with inner bar: **Status & Auto** (\`automation\`), **Auto-Reply** (\`autoreply\`, \`/a\`), **Broadcast** (\`broadcast\`, \`/broadcast\` or \`/b\`), **Users** (\`users\`, \`/users\`), **Security** (\`security\`, \`/sec\`), **Vault** (\`vault\`, \`/v\`), and **Logs**.
   3. **Groups** (\`/g\`, tab \`groups\`) — Per-group settings (Welcome/Goodbye, Auto-React, Anti-Link/Spam/Bot/Status, Warnings, Muted Members).
   4. **Guides** (\`/guides\`, tab \`guides\`) — **Always visible** tutorial hub showing every switched-ON video to watch & rewatch in the branded PHANTOM frame (with YouTube Subscribe button). When 0 videos are ON, it cleanly says **"No videos or guides right now"**.
   5. **Account** (\`/set\`, tab \`settings\`) — **My Plan & Payments** (\`subscription\`, \`/s\`), **Alerts & Sounds** (\`notifications\`, \`/n\`), **Channel Check** (\`channel_check\`, \`/c\`), **Install PHANTOM**, and **Sign Out** (plus **Admin Hub** shortcut for admins).
@@ -353,9 +358,18 @@ CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
   - **Content & Promo**: Video Guides (branded player, YouTube verification & 3-layer Shorts auto-detection), Broadcast, Promo & Season (Seasonal toggle + Global Free Access wizard & schedule)
   - **System**: Health & Storage (Swap to Mongo, Recycle Bin, Metrics, Storage Check, Safe Cleanup), Audit Log
 
+LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
+- **Fake Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** and toggled on WhatsApp with \`.typing on|off|status\` (alias \`.faketyping\`). Uses randomized **3–5s** typing pulses locked in the backend (no slider), keeps chats unread, and waits cleanly with Auto-Reply so the typing bubble finishes before sending.
+  - **1-on-1 Chats**: separate **5s reset gap** per person between queued pulses.
+  - **Groups (4 switches, mutual exclusion)**: **Everyone** (uses **5s reset gap** per group and **skips stickers**) automatically turns OFF **Reply To**, **TagAll**, and **Mention** when switched ON. Turning ANY of **Reply To**, **TagAll**, or **Mention** ON automatically turns OFF **Everyone** and fires **instantly** (no 5s timer).
+  - **NO Ghost Mode / NO Read Mode**: a linked bot cannot block official WhatsApp phone read receipts, so Ghost Mode does not exist.
+- **Collapsible Bot Controls** — Every control card with nested sub-settings (**Fake Typing**, **Status Auto-View**, **Channels**, **Group Auto-React**, **Anti-Delete & Anti-Edit**) starts **collapsed by default**, automatically expands when turned ON so users see the extra options, and can be manually folded back up anytime even while ON.
+- **Permanent Users Directory** (**Bot → Users**, \`/users\`) — Read-only contact list right beside **Broadcast**. Permanently stored in MongoDB (never deleted/evicted) and grows continuously from recent/live 1-on-1 chats and light history sync even across disconnects/reconnects. Uses strict 3-source name priority: **saved contact name → username → phone number** (no verified badges).
+- **Broadcast** (**Bot → Broadcast**, \`/broadcast\` or \`/b\`) — Step 1 shows **Users** and **Selected** only (\`+ Saved\` and \`Sync Chats\` buttons were removed because contacts are pulled automatically from your permanent **Users** directory and live chats). Supports **separate shuffled message variations** for 1-on-1 chats vs groups so everyone does not get the exact same text, plus scheduling with smart batching and a 5-min rest buffer between broadcasts.
+
 ACCURACY, LICENCE & CONFIRMATIONS:
 - You can read the user's **exact plan, remaining time, whether it is paused by Global Free Access, recent activations, and whether an Admin added days or granted Lifetime** directly from LIVE ACCOUNT CONTEXT or \`getSubscriptionAndPayments\`.
-- You can do **everything the user can do** directly in chat: turn features ON/OFF, turn Auto-Reply/Status/View-Once/Anti-Delete/Anti-Edit/Greetings/Security/Offline Backup ON or OFF, process/stop/clear pending statuses, exempt hidden statuses, unmute group members, check a public WhatsApp channel link, list/delete Vault items, manage notifications & notification alert toggles, get a pairing code, reconnect WhatsApp, OR disconnect/log out their own WhatsApp bot!
+- You can do **everything the user can do** directly in chat: turn features ON/OFF, toggle **Fake Typing** (master, 1v1, Group Everyone, Reply To, TagAll, Mention), turn Auto-Reply/Status/View-Once/Anti-Delete/Anti-Edit/Greetings/Security/Offline Backup ON or OFF, process/stop/clear pending statuses, exempt hidden statuses, unmute group members, check a public WhatsApp channel link, list/delete Vault items, manage notifications & notification alert toggles, get a pairing code, reconnect WhatsApp, OR disconnect/log out their own WhatsApp bot!
 - Never bypass Group Admin requirements, suspensions, or expired licences.
 - Always confirm BEFORE calling:
   - \`createPaymentOrder\`: confirm plan name, duration, price → then \`confirmed: true\`.
@@ -371,9 +385,9 @@ QUICK FACTS:
 - Pairing: when a user asks to link WhatsApp or "give me my pairing code", call \`requestPairingCode\` automatically (uses their permanent registered phone number).
 - View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once inside **Bot → Status & Auto**.
 - Group open/close: \`.open\` / \`.unlock\` opens a group to all members; \`.close\` / \`.lock\` closes it to admins only (dotless \`open\` is View-Once only).
-- Commands: \`.menu\`, \`.open\`, \`.close\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
+- Commands: \`.menu\` / \`.help\` (stylish menu with the bot's own profile photo at the top!), \`.ping\`, \`.uptime\`, \`.ai\`, \`.read\`, \`.post\`, \`schedule\` / \`.schedule\`, \`.schedules\`, \`.cancelstatus\`, \`send\`, \`.sticker\`, \`.antisticker\`, \`.typing on|off|status\` (\`.faketyping\`), \`.autoreact\` (\`.react\`, \`.globalreact\`), \`.channelreact\`, \`.autoreply\`, \`.autostatus\` (\`.statusview\`), \`.statuslike\`, \`.autoviewonce\` (\`.autovv\`), \`.greetings\` (\`.autogreetings\`), \`.yes\` / \`.no\`, \`.tagall\`, \`.hidetag\` (\`.hide\`), \`.mute\` / \`.unmute\` / \`.muted\` (\`.mutelist\`), \`.kick\`, \`.promote\`, \`.demote\`, \`.warn\`, \`.warns\`, \`.clearwarns\`, \`.resetwarns\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
-- Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
+- Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/broadcast\` or \`/b\` (Broadcast), \`/users\` (Users directory), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
 - Never dump JSON or internal tool names.
 `;
 
@@ -391,9 +405,10 @@ CONTEXT:
 - Tell them clearly in 1–2 short lines: which stage they're on, what's filled right, and the exact next fix.
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
-- New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
+- New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Broadcast, Users, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
+- Highlights: **Fake Typing** (ON by default, 3–5s random pulses, \`.typing on|off|status\`, no Ghost Mode), permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
-- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds).
+- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/broadcast\` (Broadcast), \`/users\` (Users), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds).
 `;
 
 export type PhantomAiStreamEvent =
@@ -454,6 +469,8 @@ function friendlyToolStatus(name: string): string {
     case 'upsertAutoReplyRule':
     case 'deleteAutoReplyRule':
       return 'Updating Auto-Reply...';
+    case 'setFakeTyping':
+      return 'Updating Fake Typing...';
     case 'setGroupSetting':
     case 'setBulkGroupSetting':
     case 'clearGroupWarnings':
@@ -780,14 +797,38 @@ function ensureSupportActionLinks(params: {
 
   if (
     links.length < 4 &&
+    !hasTab('broadcast') &&
+    /\b(broadcasts?|bulk send|shuffled? variations?|message variations?)\b/i.test(combined)
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Broadcast',
+      description: 'Bot → Broadcast to Users & groups',
+      tab: 'broadcast',
+    });
+  }
+
+  if (
+    links.length < 4 &&
+    !hasTab('users') &&
+    /\b(users tab|users directory|permanent contacts?|saved users?)\b/i.test(combined)
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Users Directory',
+      description: 'Bot → Permanent synced 1-on-1 contacts',
+      tab: 'users',
+    });
+  }
+
+  if (
+    links.length < 4 &&
     !hasTab('automation') &&
-    /\b(controls tab|bot tab|status & auto|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status)\b/i.test(
+    /\b(controls tab|bot tab|status & auto|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status|fake typing|\.typing)\b/i.test(
       reply
     )
   ) {
     pushUniqueLink(links, {
       label: 'Open Bot (Status & Auto)',
-      description: 'Toggle View-Once, Status & automation tools',
+      description: 'Toggle Fake Typing, View-Once, Status & controls',
       tab: 'automation',
     });
   }
@@ -1192,6 +1233,23 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
       type: 'object',
       properties: { enabled: { type: 'boolean' } },
       required: ['enabled'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'setFakeTyping',
+    description:
+      'Turn Fake Typing master switch or individual scopes ON/OFF. Random 3–5s pulse is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
+    parameters: {
+      type: 'object',
+      properties: {
+        enabled: { type: 'boolean' },
+        directEnabled: { type: 'boolean' },
+        groupEveryone: { type: 'boolean' },
+        groupReplyTo: { type: 'boolean' },
+        groupTagAll: { type: 'boolean' },
+        groupMention: { type: 'boolean' },
+      },
     },
   },
   {
@@ -1699,10 +1757,11 @@ function summarizeSnapshotForPrompt(
   const antiEditOnCount = Object.values(snap.antiEditConfig.groups).filter(Boolean).length;
   const greetingOnCount = Object.values(snap.groupGreetingsConfig.groups).filter((g) => g.enabled).length;
 
+  const ft = snap.fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG;
   lines.push(
     `WhatsApp connection: status=${snap.status}, socketLive=${snap.socketLive}, hasSavedSession=${snap.hasSavedSession}, failureCategory=${snap.failureCategory || 'none'}${snap.disconnectReason ? `, disconnectReason="${snap.disconnectReason}"` : ''}`,
     `Synced counts: ${snap.groups.length} groups (${snap.groups.filter((g) => g.isAdmin).length} admin), ${snap.channels.length} channels, ${snap.vaultCount} View-Once vault items, ${snap.pendingStatuses.length} pending statuses, ${snap.scheduledStatuses.length} scheduled statuses`,
-    `Universal switches: Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Offline Backup=${snap.offlineBackup?.enabled ? 'ON' : 'OFF'}, Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
+    `Universal switches: Fake Typing=${formatFakeTypingSummary(ft)}, Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Offline Backup=${snap.offlineBackup?.enabled ? 'ON' : 'OFF'}, Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
   );
   return lines.join('\n');
 }
@@ -2557,6 +2616,10 @@ export async function runPhantomSupportAssistant(params: {
             autoReplyRuleCount: snap.autoReplyConfig.rules.length,
             greetingEnabledGroups: Object.values(snap.groupGreetingsConfig.groups).filter((g) => g.enabled).length,
             vivAutoSendToDm: Boolean(snap.vivAutoSendToDm),
+            fakeTypingSummary: formatFakeTypingSummary(
+              snap.fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG
+            ),
+            botName: snap.connectedUser?.name || undefined,
             isGroupAdmin: true,
           });
           return { ok: true, menu };
@@ -2707,6 +2770,39 @@ export async function runPhantomSupportAssistant(params: {
           const summary = `Auto-Capture View-Once ${enabled ? 'ON' : 'OFF'}`;
           executedActions.push({ tool: name, summary, ok: true });
           return { ok: true, enabled, summary };
+        }
+
+        case 'setFakeTyping': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          const patch: Record<string, boolean> = {};
+          for (const key of [
+            'enabled',
+            'directEnabled',
+            'groupEveryone',
+            'groupReplyTo',
+            'groupTagAll',
+            'groupMention',
+          ] as const) {
+            if (typeof rawArgs[key] === 'boolean') {
+              patch[key] = rawArgs[key] as boolean;
+            }
+          }
+          if (Object.keys(patch).length === 0) {
+            return { ok: false, error: 'Specify at least one Fake Typing setting to change.' };
+          }
+          const b = await ensureBaileys();
+          const updatedSnap = await b.updateFakeTyping(patch);
+          stateChanged = true;
+          const summary = `Fake Typing: ${formatFakeTypingSummary(updatedSnap.fakeTypingConfig)}`;
+          executedActions.push({ tool: name, summary, ok: true });
+          pushUniqueLink(links, {
+            label: 'Open Bot (Fake Typing)',
+            description: 'Review Fake Typing switches in Controls',
+            tab: 'automation',
+            badge: updatedSnap.fakeTypingConfig.enabled ? 'ON' : 'OFF',
+          });
+          return { ok: true, fakeTypingConfig: updatedSnap.fakeTypingConfig, summary };
         }
 
         case 'setAntiDelete': {

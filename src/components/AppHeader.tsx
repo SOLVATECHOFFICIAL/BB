@@ -112,6 +112,7 @@ export function AppHeader({
       : activeTab === 'automation' ||
         activeTab === 'autoreply' ||
         activeTab === 'broadcast' ||
+        activeTab === 'users' ||
         activeTab === 'security' ||
         activeTab === 'vault'
       ? 'Bot'

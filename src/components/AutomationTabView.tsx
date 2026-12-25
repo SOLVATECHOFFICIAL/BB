@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   BellOff,
   CalendarClock,
+  ChevronDown,
   Eye,
   EyeOff,
   Heart,
   Info,
+  Keyboard,
   MessageSquareReply,
   Pencil,
   Play,
@@ -57,6 +59,11 @@ import {
   type StatusAutomationConfig,
   type StatusAutomationLogEntry,
 } from '../utils/statusAutomation';
+import {
+  DEFAULT_FAKE_TYPING_CONFIG,
+  formatFakeTypingSummary,
+  type FakeTypingConfig,
+} from '../utils/fakeTyping';
 import {
   DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS,
   DEFAULT_SIMILARITY_PERCENT,
@@ -186,6 +193,8 @@ interface AutomationTabViewProps {
   onUpdateAntiDeleteDirect: (enabled: boolean) => void;
   onUpdateAntiEditDirect: (enabled: boolean) => void;
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
+  fakeTypingConfig?: FakeTypingConfig;
+  onUpdateFakeTyping?: (patch: Partial<FakeTypingConfig>) => void;
   onRefreshHiddenStatuses: () => Promise<void>;
   onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
   onUpdateAutoReactGlobal: (enabled: boolean) => void;
@@ -240,30 +249,33 @@ interface AutomationTabViewProps {
 }
 
 const COMMANDS = [
-  { cmd: '.menu / .help', desc: 'Full command directory with logo' },
+  { cmd: '.menu / .help', desc: 'Command menu with bot profile photo' },
   { cmd: '.ping / .uptime', desc: 'Live latency & account uptime' },
   { cmd: '.ai [prompt]', desc: 'Smart AI text & image assistant' },
   { cmd: '.read', desc: 'Extract text from image or sticker' },
+  { cmd: '.post [text]', desc: 'Post replied media/text to Status now' },
   { cmd: 'schedule / .schedule', desc: 'Queue post → set time on site' },
-  { cmd: '.schedules', desc: 'List queued & timed status countdowns' },
-  { cmd: '.cancelstatus [id]', desc: 'Cancel queued status (>10s left)' },
-  { cmd: '.send', desc: 'Reply to status → clean repost' },
+  { cmd: '.schedules / .cancelstatus [id]', desc: 'List or cancel queued Status posts' },
+  { cmd: 'send [text]', desc: 'Reply to status/msg → send to DM (no dot)' },
   { cmd: '.sticker / .antisticker', desc: 'Convert media ↔ stickers' },
   { cmd: 'open', desc: 'Reveal View-Once privately (no dot)' },
-  { cmd: '.tagall [msg]', desc: 'Numbered vertical mention list' },
-  { cmd: '.hidetag / .hide tagall [msg]', desc: 'Silent hidden mention of all' },
-  { cmd: '.autoreact on|off', desc: 'Group auto-react (DM: global)' },
+  { cmd: '.typing / .faketyping on|off|status', desc: 'Toggle Fake Typing & check scopes' },
+  { cmd: '.autoreact / .react on|off', desc: 'Group auto-react (global: .globalreact)' },
   { cmd: '.channelreact on|off', desc: 'Toggle Channel Auto-React' },
   { cmd: '.autoreply on|off', desc: 'Toggle Keyword Auto-Reply' },
-  { cmd: '.autostatus / .statuslike on|off', desc: 'Toggle Status Auto-View & Like' },
-  { cmd: '.autoviewonce on|off', desc: 'Toggle Auto-Capture View-Once' },
-  { cmd: '.greetings on|off', desc: 'Toggle Global Group Greetings' },
+  { cmd: '.autostatus / .statusview / .statuslike', desc: 'Toggle Status Auto-View & Like' },
+  { cmd: '.autoviewonce / .autovv on|off', desc: 'Toggle Auto-Capture View-Once' },
+  { cmd: '.greetings / .autogreetings on|off', desc: 'Toggle Global Group Greetings' },
+  { cmd: '.yes / .no', desc: 'Approve or skip catch-up alerts' },
+  { cmd: '.tagall [msg]', desc: 'Numbered vertical mention list' },
+  { cmd: '.hidetag / .hide [msg]', desc: 'Silent hidden mention of all' },
   { cmd: '.admins / .link / .groupinfo', desc: 'Admins, invite link & group audit' },
   { cmd: '.profile [@user] / .add <phone>', desc: 'Inspect profile & add member' },
   { cmd: '.anti', desc: 'View active group protections & limit' },
   { cmd: '.pin [24h|7d|30d] / .del [n]', desc: 'Pin message or bulk delete' },
   { cmd: '.kick / .promote / .demote', desc: 'Admin member role controls' },
-  { cmd: '.lock / .unlock', desc: 'Restrict or open group chat' },
+  { cmd: '.lock / .close / .unlock / .open', desc: 'Restrict or open group chat' },
+  { cmd: '.mute / .unmute / .muted', desc: 'Mute members, unmute & list (.mutelist)' },
   { cmd: '.antilink / .antibot on|off', desc: 'Link & rogue bot shields' },
   { cmd: '.antistatus / .antispam on|off', desc: 'Status mention & spam shields' },
   { cmd: '.antidelete / .antiedit on|off', desc: 'Silent private recovery toggles' },
@@ -326,6 +338,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   onUpdateAntiDeleteDirect,
   onUpdateAntiEditDirect,
   onUpdateStatusAutomation,
+  fakeTypingConfig,
+  onUpdateFakeTyping,
   onRefreshHiddenStatuses,
   onSetHiddenStatusExemption,
   onUpdateAutoReactGlobal,
@@ -380,6 +394,21 @@ export const AutomationTabView = memo(function AutomationTabView({
     tone: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+  const [expandedCards, setExpandedCards] = useState<
+    Record<'fakeTyping' | 'statusView' | 'channels' | 'groupReact' | 'antiDelEdit', boolean>
+  >({
+    fakeTyping: false,
+    statusView: false,
+    channels: false,
+    groupReact: false,
+    antiDelEdit: false,
+  });
+  const toggleCardExpanded = (
+    key: 'fakeTyping' | 'statusView' | 'channels' | 'groupReact' | 'antiDelEdit'
+  ) => {
+    setExpandedCards((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+  const effectiveFakeTyping = fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG;
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
   const [hiddenModalOpen, setHiddenModalOpen] = useState(false);
@@ -1891,130 +1920,303 @@ export const AutomationTabView = memo(function AutomationTabView({
               </div>
             </section>
 
-            {/* Status Automation */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+            {/* Fake Typing (Universal, ON by default for old & new users, collapsible) */}
+            <section
+              data-testid="controls-fake-typing-card"
+              className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5"
+            >
               <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2 min-w-0">
-                  <Eye className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-zinc-100">Status Auto-View</h2>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Automatically opens and views new WhatsApp statuses posted by your contacts as they arrive.
+                <button
+                  type="button"
+                  onClick={() => toggleCardExpanded('fakeTyping')}
+                  aria-expanded={expandedCards.fakeTyping}
+                  className="flex flex-1 items-start gap-2.5 min-w-0 text-left cursor-pointer"
+                >
+                  <Keyboard className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-sm font-semibold text-zinc-100">Fake Typing</h2>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                          expandedCards.fakeTyping ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                      {formatFakeTypingSummary(effectiveFakeTyping)} · .typing on/off
                     </p>
                   </div>
+                </button>
+                <ToggleSwitch
+                  checked={effectiveFakeTyping.enabled}
+                  label="Fake Typing"
+                  testId="fake-typing-master-toggle"
+                  size="sm"
+                  onChange={(next) => {
+                    onUpdateFakeTyping?.({ enabled: next });
+                    if (next) {
+                      setExpandedCards((prev) => ({ ...prev, fakeTyping: true }));
+                    }
+                  }}
+                />
+              </div>
+
+              {expandedCards.fakeTyping && (
+                <div className="pt-1 space-y-2.5">
+                  <p className="text-[11px] text-zinc-400 leading-relaxed">
+                    Shows a natural random 3–5s typing indicator on live incoming messages. Leaves chats unread. Toggle anytime on WhatsApp with <strong className="text-zinc-200">.typing on</strong> or <strong className="text-zinc-200">.typing off</strong>.
+                  </p>
+
+                  {/* 1-on-1 Chats */}
+                  <div
+                    className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                      effectiveFakeTyping.enabled
+                        ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
+                        : 'border border-white/[0.05] border-l-zinc-700 opacity-60'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <span className="block text-xs font-semibold text-zinc-200">1-on-1 Chats</span>
+                      <span className="block text-[10px] text-zinc-500">
+                        Separate 5s reset gap per person
+                      </span>
+                    </div>
+                    <ToggleSwitch
+                      checked={effectiveFakeTyping.enabled && effectiveFakeTyping.directEnabled}
+                      disabled={!effectiveFakeTyping.enabled}
+                      label="Fake Typing 1-on-1"
+                      testId="fake-typing-direct-toggle"
+                      size="sm"
+                      onChange={(next) => onUpdateFakeTyping?.({ directEnabled: next })}
+                    />
+                  </div>
+
+                  {/* Groups: 4 mutually exclusive switches (Everyone vs Reply To / TagAll / Mention) */}
+                  <div
+                    className={`rounded-lg p-3 bg-[#0E0E15] border border-white/[0.07] space-y-2 transition-opacity ${
+                      effectiveFakeTyping.enabled ? '' : 'opacity-60'
+                    }`}
+                  >
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Groups
+                    </p>
+
+                    <div className="flex items-center justify-between gap-3 rounded-lg bg-[#14141F] border border-white/[0.06] px-3 py-2">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200">Everyone</span>
+                        <span className="block text-[10px] text-zinc-500">
+                          5s gap per group · skips stickers · turns off the 3 below
+                        </span>
+                      </div>
+                      <ToggleSwitch
+                        checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupEveryone}
+                        disabled={!effectiveFakeTyping.enabled}
+                        label="Fake Typing Group Everyone"
+                        testId="fake-typing-group-everyone-toggle"
+                        size="sm"
+                        onChange={(next) => onUpdateFakeTyping?.({ groupEveryone: next })}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">Reply To</span>
+                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                        </div>
+                        <ToggleSwitch
+                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupReplyTo}
+                          disabled={!effectiveFakeTyping.enabled}
+                          label="Fake Typing Group Reply To"
+                          testId="fake-typing-group-reply-toggle"
+                          size="sm"
+                          onChange={(next) => onUpdateFakeTyping?.({ groupReplyTo: next })}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">TagAll</span>
+                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                        </div>
+                        <ToggleSwitch
+                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupTagAll}
+                          disabled={!effectiveFakeTyping.enabled}
+                          label="Fake Typing Group TagAll"
+                          testId="fake-typing-group-tagall-toggle"
+                          size="sm"
+                          onChange={(next) => onUpdateFakeTyping?.({ groupTagAll: next })}
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">Mention</span>
+                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                        </div>
+                        <ToggleSwitch
+                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupMention}
+                          disabled={!effectiveFakeTyping.enabled}
+                          label="Fake Typing Group Mention"
+                          testId="fake-typing-group-mention-toggle"
+                          size="sm"
+                          onChange={(next) => onUpdateFakeTyping?.({ groupMention: next })}
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
+              )}
+            </section>
+
+            {/* Status Automation (collapsible) */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => toggleCardExpanded('statusView')}
+                  aria-expanded={expandedCards.statusView}
+                  className="flex flex-1 items-start gap-2 min-w-0 text-left cursor-pointer"
+                >
+                  <Eye className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-sm font-semibold text-zinc-100">Status Auto-View</h2>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                          expandedCards.statusView ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                      {statusAutomationConfig.autoViewEnabled
+                        ? `Auto-View ON${statusAutomationConfig.autoLikeEnabled ? ' · Auto-Like ON' : ''}`
+                        : 'Auto-View OFF'}
+                      {pendingStatuses.length > 0 ? ` · ${pendingStatuses.length} pending` : ''}
+                    </p>
+                  </div>
+                </button>
                 <ToggleSwitch
                   checked={statusAutomationConfig.autoViewEnabled}
                   label="Status Auto-View"
                   size="sm"
-                  onChange={(next) =>
-                    onUpdateStatusAutomation({ autoViewEnabled: next })
-                  }
+                  onChange={(next) => {
+                    onUpdateStatusAutomation({ autoViewEnabled: next });
+                    if (next) {
+                      setExpandedCards((prev) => ({ ...prev, statusView: true }));
+                    }
+                  }}
                 />
               </div>
 
-              <div
-                className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
-                  statusAutomationConfig.autoViewEnabled
-                    ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
-                    : 'border border-white/[0.05] border-l-zinc-700 opacity-65'
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <Heart
-                    className={`w-3.5 h-3.5 shrink-0 ${
-                      statusAutomationConfig.autoViewEnabled &&
-                      statusAutomationConfig.autoLikeEnabled
-                        ? 'text-[#A78BFA] fill-violet-400'
-                        : 'text-zinc-500'
+              {expandedCards.statusView && (
+                <div className="space-y-2.5 pt-1">
+                  <div
+                    className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                      statusAutomationConfig.autoViewEnabled
+                        ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
+                        : 'border border-white/[0.05] border-l-zinc-700 opacity-65'
                     }`}
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0">
-                    <span className="block text-xs text-zinc-200 truncate">
-                      Status Auto-Like (💚)
-                    </span>
-                    <span className="block text-[10px] text-zinc-500 truncate">
-                      {statusAutomationConfig.autoViewEnabled
-                        ? 'Reacts with 💚 automatically after viewing a status'
-                        : 'Turn Status Auto-View ON first to enable Auto-Like'}
-                    </span>
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Heart
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          statusAutomationConfig.autoViewEnabled &&
+                          statusAutomationConfig.autoLikeEnabled
+                            ? 'text-[#A78BFA] fill-violet-400'
+                            : 'text-zinc-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <span className="block text-xs text-zinc-200 truncate">
+                          Status Auto-Like (💚)
+                        </span>
+                        <span className="block text-[10px] text-zinc-500 truncate">
+                          {statusAutomationConfig.autoViewEnabled
+                            ? 'Reacts with 💚 automatically after viewing a status'
+                            : 'Turn Status Auto-View ON first to enable Auto-Like'}
+                        </span>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={
+                        statusAutomationConfig.autoViewEnabled &&
+                        statusAutomationConfig.autoLikeEnabled
+                      }
+                      disabled={!statusAutomationConfig.autoViewEnabled}
+                      label="Status Auto-Like"
+                      size="sm"
+                      onChange={(next) =>
+                        onUpdateStatusAutomation({ autoLikeEnabled: next })
+                      }
+                    />
                   </div>
-                </div>
-                <ToggleSwitch
-                  checked={
-                    statusAutomationConfig.autoViewEnabled &&
-                    statusAutomationConfig.autoLikeEnabled
-                  }
-                  disabled={!statusAutomationConfig.autoViewEnabled}
-                  label="Status Auto-Like"
-                  size="sm"
-                  onChange={(next) =>
-                    onUpdateStatusAutomation({ autoLikeEnabled: next })
-                  }
-                />
-              </div>
 
-              <button
-                type="button"
-                onClick={() => setPendingModalOpen(true)}
-                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
-              >
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold text-zinc-200">
-                    Pending Statuses
-                  </p>
-                  <p className="text-[11px] text-zinc-500">
-                    {pendingStatusProcessing.running
-                      ? `Processing ${pendingStatusProcessing.processed}/${pendingStatusProcessing.total}`
-                      : 'Tap to process unviewed statuses sequentially'}
-                  </p>
-                </div>
-                <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 tabular-nums shrink-0">
-                  {pendingStatuses.length}
-                </span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingModalOpen(true)}
+                    className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-zinc-200">
+                        Pending Statuses
+                      </p>
+                      <p className="text-[11px] text-zinc-500">
+                        {pendingStatusProcessing.running
+                          ? `Processing ${pendingStatusProcessing.processed}/${pendingStatusProcessing.total}`
+                          : 'Tap to process unviewed statuses sequentially'}
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30 tabular-nums shrink-0">
+                      {pendingStatuses.length}
+                    </span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setHiddenActionError(null);
-                  setHiddenModalOpen(true);
-                }}
-                className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  <EyeOff className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-zinc-200">
-                      Hidden Statuses
-                    </p>
-                    <p className="text-[11px] text-zinc-500 truncate">
-                      {hiddenState.scanning
-                        ? 'Scanning WhatsApp hidden status list...'
-                        : hiddenState.scanError
-                          ? 'Scan error — tap to inspect or retry'
-                          : hiddenState.totalHiddenCount > 0
-                            ? `${hiddenState.blockedCount} skipped · ${hiddenState.exemptedCount} exempted`
-                            : 'Protected muted statuses synced from WhatsApp'}
-                    </p>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHiddenActionError(null);
+                      setHiddenModalOpen(true);
+                    }}
+                    className="w-full rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.07] transition-colors text-left"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <EyeOff className="w-3.5 h-3.5 text-[#A78BFA] shrink-0" aria-hidden="true" />
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-zinc-200">
+                          Hidden Statuses
+                        </p>
+                        <p className="text-[11px] text-zinc-500 truncate">
+                          {hiddenState.scanning
+                            ? 'Scanning WhatsApp hidden status list...'
+                            : hiddenState.scanError
+                              ? 'Scan error — tap to inspect or retry'
+                              : hiddenState.totalHiddenCount > 0
+                                ? `${hiddenState.blockedCount} skipped · ${hiddenState.exemptedCount} exempted`
+                                : 'Protected muted statuses synced from WhatsApp'}
+                        </p>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-md text-xs font-mono font-semibold tabular-nums shrink-0 ${
+                        hiddenState.blockedCount > 0
+                          ? 'bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35'
+                          : 'bg-zinc-800/80 text-zinc-300 border border-white/[0.1]'
+                      }`}
+                    >
+                      {hiddenState.exemptedCount > 0
+                        ? `${hiddenState.blockedCount} · ${hiddenState.exemptedCount} ex`
+                        : hiddenState.totalHiddenCount}
+                    </span>
+                  </button>
                 </div>
-                <span
-                  className={`px-2.5 py-1 rounded-md text-xs font-mono font-semibold tabular-nums shrink-0 ${
-                    hiddenState.blockedCount > 0
-                      ? 'bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35'
-                      : 'bg-zinc-800/80 text-zinc-300 border border-white/[0.1]'
-                  }`}
-                >
-                  {hiddenState.exemptedCount > 0
-                    ? `${hiddenState.blockedCount} · ${hiddenState.exemptedCount} ex`
-                    : hiddenState.totalHiddenCount}
-                </span>
-              </button>
+              )}
             </section>
 
-            {/* Channel Auto-React (Single Universal Switch + All Channels Popup) */}
+            {/* Channel Auto-React (collapsible) */}
             {(() => {
               const allChannelsOn =
                 channelStats.total > 0
@@ -2024,25 +2226,38 @@ export const AutomationTabView = memo(function AutomationTabView({
               const statusText =
                 channelStats.total === 0
                   ? allChannelsOn
-                    ? 'All channels ON. Tap All Channels to load your list.'
-                    : 'All channels OFF. Turn ON to react to every followed channel.'
+                    ? 'All channels ON'
+                    : 'All channels OFF'
                   : allChannelsOn
-                  ? `All ${channelStats.total} channels ON.`
+                  ? `All ${channelStats.total} channels ON`
                   : effectiveChannelConfig.enabled && channelStats.active > 0
-                  ? `${channelStats.active} of ${channelStats.total} channels ON — turn ON to enable all.`
-                  : `All ${channelStats.total} channels OFF.`;
+                  ? `${channelStats.active}/${channelStats.total} channels ON`
+                  : `All ${channelStats.total} channels OFF`;
               return (
                 <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
                   <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => toggleCardExpanded('channels')}
+                      aria-expanded={expandedCards.channels}
+                      className="flex flex-1 items-start gap-2 min-w-0 text-left cursor-pointer"
+                    >
                       <Radio className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
-                      <div className="min-w-0">
-                        <h2 className="text-sm font-semibold text-zinc-100">Channels</h2>
-                        <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <h2 className="text-sm font-semibold text-zinc-100">Channels</h2>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                              expandedCards.channels ? 'rotate-180' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
+                        </div>
+                        <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums truncate">
                           {statusText}
                         </p>
                       </div>
-                    </div>
+                    </button>
                     <ToggleSwitch
                       checked={allChannelsOn}
                       disabled={bulkBusyKey === 'channels'}
@@ -2051,6 +2266,9 @@ export const AutomationTabView = memo(function AutomationTabView({
                       testId="universal-toggle-channel-react"
                       onChange={async (next) => {
                         setBulkBusyKey('channels');
+                        if (next) {
+                          setExpandedCards((prev) => ({ ...prev, channels: true }));
+                        }
                         try {
                           await onBulkUpdateChannelAutoReact({
                             enabled: next,
@@ -2063,51 +2281,192 @@ export const AutomationTabView = memo(function AutomationTabView({
                     />
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="open-all-channels-btn"
-                      onClick={() => {
-                        setChannelsModalOpen(true);
-                        if (connected && !channelsLoading) {
-                          void onRefreshChannels();
-                        }
-                      }}
-                      className="inline-flex items-center gap-2 rounded-lg px-3 py-1.5 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.1] hover:border-[#8B5CF6]/45 transition-colors text-xs font-semibold text-zinc-200"
-                    >
-                      <span>All Channels</span>
-                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums">
-                        {channelStats.total > 0
-                          ? `${channelStats.active}/${channelStats.total}`
-                          : '0'}
-                      </span>
-                    </button>
-                    {channelsLastError && (
-                      <span className="text-[10px] text-amber-300 truncate">
-                        Sync issue — tap All Channels
-                      </span>
-                    )}
+                  {expandedCards.channels && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="open-all-channels-btn"
+                          onClick={() => {
+                            setChannelsModalOpen(true);
+                            if (connected && !channelsLoading) {
+                              void onRefreshChannels();
+                            }
+                          }}
+                          className="inline-flex items-center gap-2 rounded-lg px-3 py-1.5 bg-[#0E0E15] hover:bg-[#181824] border border-white/[0.1] hover:border-[#8B5CF6]/45 transition-colors text-xs font-semibold text-zinc-200"
+                        >
+                          <span>All Channels</span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 tabular-nums">
+                            {channelStats.total > 0
+                              ? `${channelStats.active}/${channelStats.total}`
+                              : '0'}
+                          </span>
+                        </button>
+                        {channelsLastError && (
+                          <span className="text-[10px] text-amber-300 truncate">
+                            Sync issue — tap All Channels
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-zinc-300">
+                            Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                          </span>
+                          <button
+                            type="button"
+                            data-testid="randomize-channel-emojis"
+                            onClick={() => {
+                              const next = pickRandomEmojis(
+                                effectiveChannelConfig.emojis,
+                                MAX_AUTO_REACT_EMOJIS
+                              );
+                              onUpdateChannelAutoReact({ emojis: next });
+                              setChannelEmojiNotice(null);
+                            }}
+                            title={
+                              effectiveChannelConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
+                                ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - effectiveChannelConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
+                                : `Replace with ${MAX_AUTO_REACT_EMOJIS} fresh random emojis`
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-[#181824] hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors shrink-0"
+                          >
+                            <Shuffle className="w-3 h-3" aria-hidden="true" />
+                            Randomize
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {effectiveChannelConfig.emojis.map((emoji) => (
+                            <button
+                              key={emoji}
+                              type="button"
+                              title={`Remove ${emoji}`}
+                              onClick={() => {
+                                const next = effectiveChannelConfig.emojis.filter((e) => e !== emoji);
+                                if (next.length > 0) {
+                                  onUpdateChannelAutoReact({ emojis: next });
+                                }
+                              }}
+                              className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
+                            >
+                              {emoji}
+                            </button>
+                          ))}
+                        </div>
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const incoming = parseEmojiPool(channelEmojiInput, MAX_AUTO_REACT_EMOJIS);
+                            if (incoming.length === 0) {
+                              setChannelEmojiNotice('Paste emojis first (e.g. ❤️ 🔥 👍).');
+                              return;
+                            }
+                            const merged = parseEmojiPool(
+                              [...effectiveChannelConfig.emojis, ...incoming],
+                              MAX_AUTO_REACT_EMOJIS
+                            );
+                            onUpdateChannelAutoReact({ emojis: merged });
+                            setChannelEmojiInput('');
+                            setChannelEmojiNotice(null);
+                          }}
+                          className="flex gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={channelEmojiInput}
+                            onChange={(e) => setChannelEmojiInput(e.target.value)}
+                            placeholder="Add emojis (e.g. 😍 💯)"
+                            className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
+                          />
+                          <button
+                            type="submit"
+                            className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
+                          >
+                            Add
+                          </button>
+                        </form>
+                        {channelEmojiNotice && (
+                          <p className="text-[10px] text-amber-300">{channelEmojiNotice}</p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
+            {/* Group Auto-React (collapsible) */}
+            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={() => toggleCardExpanded('groupReact')}
+                  aria-expanded={expandedCards.groupReact}
+                  className="flex flex-1 items-start gap-2 min-w-0 text-left cursor-pointer"
+                >
+                  <Heart className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                          expandedCards.groupReact ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums truncate">
+                      {autoReactConfig.enabled !== false
+                        ? `ON · ${groupReactOnCount}/${totalGroups} groups`
+                        : 'OFF globally'}
+                    </p>
+                  </div>
+                </button>
+                <ToggleSwitch
+                  checked={autoReactConfig.enabled !== false}
+                  label="Group Auto-React"
+                  testId="universal-toggle-group-react"
+                  size="sm"
+                  onChange={(next) => {
+                    onUpdateAutoReactGlobal(next);
+                    if (next) {
+                      setExpandedCards((prev) => ({ ...prev, groupReact: true }));
+                    }
+                  }}
+                />
+              </div>
+
+              {expandedCards.groupReact && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
+                    <p className="text-[11px] font-mono text-zinc-400 tabular-nums">
+                      {groupReactOnCount}/{totalGroups} group{totalGroups === 1 ? '' : 's'} switched ON individually
+                    </p>
+                    <span className="text-[10px] text-zinc-500 whitespace-nowrap">
+                      Configure per group in Groups
+                    </span>
                   </div>
 
                   <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-medium text-zinc-300">
-                        Channel Emojis ({effectiveChannelConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
+                        Group Emoji Pool ({autoReactConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
                       </span>
                       <button
                         type="button"
-                        data-testid="randomize-channel-emojis"
+                        data-testid="randomize-group-emojis"
                         onClick={() => {
                           const next = pickRandomEmojis(
-                            effectiveChannelConfig.emojis,
+                            autoReactConfig.emojis,
                             MAX_AUTO_REACT_EMOJIS
                           );
-                          onUpdateChannelAutoReact({ emojis: next });
-                          setChannelEmojiNotice(null);
+                          onUpdateAutoReactEmojis?.(next);
+                          setGroupEmojiNotice(null);
                         }}
                         title={
-                          effectiveChannelConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
-                            ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - effectiveChannelConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
+                          autoReactConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
+                            ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - autoReactConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
                             : `Replace with ${MAX_AUTO_REACT_EMOJIS} fresh random emojis`
                         }
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-[#181824] hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors shrink-0"
@@ -2117,46 +2476,48 @@ export const AutomationTabView = memo(function AutomationTabView({
                       </button>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {effectiveChannelConfig.emojis.map((emoji) => (
+                      {autoReactConfig.emojis.map((emoji) => (
                         <button
                           key={emoji}
                           type="button"
                           title={`Remove ${emoji}`}
-                          onClick={() => {
-                            const next = effectiveChannelConfig.emojis.filter((e) => e !== emoji);
-                            if (next.length > 0) {
-                              onUpdateChannelAutoReact({ emojis: next });
-                            }
-                          }}
+                          onClick={() =>
+                            onUpdateAutoReactEmojis?.(
+                              autoReactConfig.emojis.filter((e) => e !== emoji)
+                            )
+                          }
                           className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
                         >
                           {emoji}
                         </button>
                       ))}
+                      {autoReactConfig.emojis.length === 0 && (
+                        <span className="text-[11px] text-zinc-500">No emojis added yet.</span>
+                      )}
                     </div>
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        const incoming = parseEmojiPool(channelEmojiInput, MAX_AUTO_REACT_EMOJIS);
+                        const incoming = parseEmojiPool(groupEmojiInput, MAX_AUTO_REACT_EMOJIS);
                         if (incoming.length === 0) {
-                          setChannelEmojiNotice('Paste emojis first (e.g. ❤️ 🔥 👍).');
+                          setGroupEmojiNotice('Paste emojis first (e.g. 🔥 😂 ❤️).');
                           return;
                         }
                         const merged = parseEmojiPool(
-                          [...effectiveChannelConfig.emojis, ...incoming],
+                          [...autoReactConfig.emojis, ...incoming],
                           MAX_AUTO_REACT_EMOJIS
                         );
-                        onUpdateChannelAutoReact({ emojis: merged });
-                        setChannelEmojiInput('');
-                        setChannelEmojiNotice(null);
+                        onUpdateAutoReactEmojis?.(merged);
+                        setGroupEmojiInput('');
+                        setGroupEmojiNotice(null);
                       }}
                       className="flex gap-2"
                     >
                       <input
                         type="text"
-                        value={channelEmojiInput}
-                        onChange={(e) => setChannelEmojiInput(e.target.value)}
-                        placeholder="Add emojis (e.g. 😍 💯)"
+                        value={groupEmojiInput}
+                        onChange={(e) => setGroupEmojiInput(e.target.value)}
+                        placeholder="Add emojis (e.g. 🔥 😂 ❤️)"
                         className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
                       />
                       <button
@@ -2166,217 +2527,122 @@ export const AutomationTabView = memo(function AutomationTabView({
                         Add
                       </button>
                     </form>
-                    {channelEmojiNotice && (
-                      <p className="text-[10px] text-amber-300">{channelEmojiNotice}</p>
+                    {groupEmojiNotice && (
+                      <p className="text-[10px] text-amber-300">{groupEmojiNotice}</p>
                     )}
                   </div>
-                </section>
-              );
-            })()}
+                </div>
+              )}
+            </section>
 
-            {/* Group Auto-React (Single Universal Switch + Emoji Pool) */}
+            {/* Universal Anti-Delete & Anti-Edit (collapsible) */}
             <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => toggleCardExpanded('antiDelEdit')}
+                aria-expanded={expandedCards.antiDelEdit}
+                className="flex w-full items-start justify-between gap-3 text-left cursor-pointer"
+              >
                 <div className="flex items-start gap-2 min-w-0">
-                  <Heart className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <ShieldAlert className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
                   <div className="min-w-0">
-                    <h2 className="text-sm font-semibold text-zinc-100">Group Auto-React</h2>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      {autoReactConfig.enabled !== false
-                        ? 'ON globally. Turn on Auto-React inside each individual group under Groups, then choose All messages or Reply/@mention there.'
-                        : 'OFF globally — all group reactions are paused while each group’s saved setting stays intact.'}
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-sm font-semibold text-zinc-100">
+                        Anti-Delete &amp; Anti-Edit
+                      </h2>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
+                          expandedCards.antiDelEdit ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums truncate">
+                      1v1: {antiDeleteConfig.directChatsEnabled ? 'Del ON' : 'Del OFF'} · {antiEditConfig.directChatsEnabled ? 'Edit ON' : 'Edit OFF'} · Groups: {antiDeleteGroupCount}/{antiEditGroupCount}
                     </p>
                   </div>
                 </div>
-                <ToggleSwitch
-                  checked={autoReactConfig.enabled !== false}
-                  label="Group Auto-React"
-                  testId="universal-toggle-group-react"
-                  size="sm"
-                  onChange={(next) => onUpdateAutoReactGlobal(next)}
-                />
-              </div>
-
-              <div className="rounded-lg px-3 py-2 flex items-center justify-between gap-3 bg-[#0E0E15] border border-white/[0.07]">
-                <p className="text-[11px] font-mono text-zinc-400 tabular-nums">
-                  {groupReactOnCount}/{totalGroups} group{totalGroups === 1 ? '' : 's'} switched ON individually
-                </p>
-                <span className="text-[10px] text-zinc-500 whitespace-nowrap">
-                  Configure per group in Groups
+                <span className="shrink-0 text-[10px] font-mono text-zinc-500 mt-0.5">
+                  {expandedCards.antiDelEdit ? 'Hide' : 'Open'}
                 </span>
-              </div>
+              </button>
 
-              <div className="rounded-lg px-3 py-2.5 bg-[#0E0E15] border border-white/[0.07] space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-zinc-300">
-                    Group Emoji Pool ({autoReactConfig.emojis.length}/{MAX_AUTO_REACT_EMOJIS})
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="randomize-group-emojis"
-                    onClick={() => {
-                      const next = pickRandomEmojis(
-                        autoReactConfig.emojis,
-                        MAX_AUTO_REACT_EMOJIS
-                      );
-                      onUpdateAutoReactEmojis?.(next);
-                      setGroupEmojiNotice(null);
-                    }}
-                    title={
-                      autoReactConfig.emojis.length < MAX_AUTO_REACT_EMOJIS
-                        ? `Auto-fill ${MAX_AUTO_REACT_EMOJIS - autoReactConfig.emojis.length} random emojis to reach ${MAX_AUTO_REACT_EMOJIS}`
-                        : `Replace with ${MAX_AUTO_REACT_EMOJIS} fresh random emojis`
-                    }
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[10px] font-semibold bg-[#181824] hover:bg-[#8B5CF6]/20 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors shrink-0"
-                  >
-                    <Shuffle className="w-3 h-3" aria-hidden="true" />
-                    Randomize
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {autoReactConfig.emojis.map((emoji) => (
-                    <button
-                      key={emoji}
-                      type="button"
-                      title={`Remove ${emoji}`}
-                      onClick={() =>
-                        onUpdateAutoReactEmojis?.(
-                          autoReactConfig.emojis.filter((e) => e !== emoji)
-                        )
-                      }
-                      className="px-2 py-0.5 text-sm rounded-md bg-[#181824] hover:bg-rose-500/20 border border-white/[0.08] transition-colors"
-                    >
-                      {emoji}
-                    </button>
-                  ))}
-                  {autoReactConfig.emojis.length === 0 && (
-                    <span className="text-[11px] text-zinc-500">No emojis added yet.</span>
-                  )}
-                </div>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const incoming = parseEmojiPool(groupEmojiInput, MAX_AUTO_REACT_EMOJIS);
-                    if (incoming.length === 0) {
-                      setGroupEmojiNotice('Paste emojis first (e.g. 🔥 😂 ❤️).');
-                      return;
-                    }
-                    const merged = parseEmojiPool(
-                      [...autoReactConfig.emojis, ...incoming],
-                      MAX_AUTO_REACT_EMOJIS
-                    );
-                    onUpdateAutoReactEmojis?.(merged);
-                    setGroupEmojiInput('');
-                    setGroupEmojiNotice(null);
-                  }}
-                  className="flex gap-2"
-                >
-                  <input
-                    type="text"
-                    value={groupEmojiInput}
-                    onChange={(e) => setGroupEmojiInput(e.target.value)}
-                    placeholder="Add emojis (e.g. 🔥 😂 ❤️)"
-                    className="flex-1 min-w-0 min-h-[32px] px-2.5 py-1 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-[#8B5CF6]"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[32px] px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-white shrink-0"
-                  >
-                    Add
-                  </button>
-                </form>
-                {groupEmojiNotice && (
-                  <p className="text-[10px] text-amber-300">{groupEmojiNotice}</p>
-                )}
-              </div>
-            </section>
+              {expandedCards.antiDelEdit && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Delete</span>
+                        <span className="block text-[10px] text-zinc-500">Direct chats</span>
+                      </div>
+                      <ToggleSwitch
+                        checked={antiDeleteConfig.directChatsEnabled}
+                        label="1v1 Anti-Delete"
+                        size="sm"
+                        onChange={(next) => onUpdateAntiDeleteDirect(next)}
+                      />
+                    </div>
 
-            {/* Universal Anti-Delete & Anti-Edit (1v1 + Bulk All Groups) */}
-            <section className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-3">
-              <div className="flex items-start gap-2">
-                <ShieldAlert className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <h2 className="text-sm font-semibold text-zinc-100">
-                    Anti-Delete &amp; Anti-Edit (Universal)
-                  </h2>
-                  <p className="text-[11px] text-zinc-400 mt-0.5">
-                    Silently saves deleted messages and original text before edits privately for you — never reposts publicly or warns anyone.
+                    <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Edit</span>
+                        <span className="block text-[10px] text-zinc-500">Direct chats</span>
+                      </div>
+                      <ToggleSwitch
+                        checked={antiEditConfig.directChatsEnabled}
+                        label="1v1 Anti-Edit"
+                        size="sm"
+                        onChange={(next) => onUpdateAntiEditDirect(next)}
+                      />
+                    </div>
+
+                    <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Delete</span>
+                        <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
+                          {antiDeleteGroupCount}/{totalGroups} ON
+                        </span>
+                      </div>
+                      <ToggleSwitch
+                        checked={allGroupDelOn}
+                        disabled={bulkBusyKey !== null || allGroupJids.length === 0}
+                        label="Bulk Anti-Delete"
+                        testId="bulk-toggle-anti-delete"
+                        size="sm"
+                        onChange={(next) =>
+                          void runBulk('antiDelete', 'Anti-Delete', next, () =>
+                            onBulkUpdateAntiDeleteGroups?.({ jids: allGroupJids, enabled: next })
+                          )
+                        }
+                      />
+                    </div>
+
+                    <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Edit</span>
+                        <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
+                          {antiEditGroupCount}/{totalGroups} ON
+                        </span>
+                      </div>
+                      <ToggleSwitch
+                        checked={allGroupEditOn}
+                        disabled={bulkBusyKey !== null || allGroupJids.length === 0}
+                        label="Bulk Anti-Edit"
+                        testId="bulk-toggle-anti-edit"
+                        size="sm"
+                        onChange={(next) =>
+                          void runBulk('antiEdit', 'Anti-Edit', next, () =>
+                            onBulkUpdateAntiEditGroups?.({ jids: allGroupJids, enabled: next })
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-zinc-500">
+                    To customize a single group, open that group under <strong>Groups</strong>.
                   </p>
                 </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <div className="min-w-0">
-                    <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Delete</span>
-                    <span className="block text-[10px] text-zinc-500">Direct chats</span>
-                  </div>
-                  <ToggleSwitch
-                    checked={antiDeleteConfig.directChatsEnabled}
-                    label="1v1 Anti-Delete"
-                    size="sm"
-                    onChange={(next) => onUpdateAntiDeleteDirect(next)}
-                  />
-                </div>
-
-                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <div className="min-w-0">
-                    <span className="block text-xs font-semibold text-zinc-200">1v1 Anti-Edit</span>
-                    <span className="block text-[10px] text-zinc-500">Direct chats</span>
-                  </div>
-                  <ToggleSwitch
-                    checked={antiEditConfig.directChatsEnabled}
-                    label="1v1 Anti-Edit"
-                    size="sm"
-                    onChange={(next) => onUpdateAntiEditDirect(next)}
-                  />
-                </div>
-
-                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <div className="min-w-0">
-                    <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Delete</span>
-                    <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
-                      {antiDeleteGroupCount}/{totalGroups} ON
-                    </span>
-                  </div>
-                  <ToggleSwitch
-                    checked={allGroupDelOn}
-                    disabled={bulkBusyKey !== null || allGroupJids.length === 0}
-                    label="Bulk Anti-Delete"
-                    testId="bulk-toggle-anti-delete"
-                    size="sm"
-                    onChange={(next) =>
-                      void runBulk('antiDelete', 'Anti-Delete', next, () =>
-                        onBulkUpdateAntiDeleteGroups?.({ jids: allGroupJids, enabled: next })
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="rounded-lg px-3 py-2.5 flex items-center justify-between gap-2 bg-[#0E0E15] border border-white/[0.08]">
-                  <div className="min-w-0">
-                    <span className="block text-xs font-semibold text-zinc-200">All Groups Anti-Edit</span>
-                    <span className="block text-[10px] font-mono text-zinc-500 tabular-nums">
-                      {antiEditGroupCount}/{totalGroups} ON
-                    </span>
-                  </div>
-                  <ToggleSwitch
-                    checked={allGroupEditOn}
-                    disabled={bulkBusyKey !== null || allGroupJids.length === 0}
-                    label="Bulk Anti-Edit"
-                    testId="bulk-toggle-anti-edit"
-                    size="sm"
-                    onChange={(next) =>
-                      void runBulk('antiEdit', 'Anti-Edit', next, () =>
-                        onBulkUpdateAntiEditGroups?.({ jids: allGroupJids, enabled: next })
-                      )
-                    }
-                  />
-                </div>
-              </div>
-              <p className="text-[10px] text-zinc-500">
-                To customize a single group, open that group under <strong>Groups</strong>.
-              </p>
+              )}
             </section>
 
             {/* Group Greetings Master */}

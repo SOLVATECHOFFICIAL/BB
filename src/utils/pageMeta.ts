@@ -169,6 +169,21 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     secondaryHex: '#6366F1',
     iconKey: 'broadcast',
   },
+  users: {
+    key: 'users',
+    tab: 'users',
+    shortPath: '/users',
+    badgeLabel: 'USERS',
+    headline: 'Saved Users Directory',
+    subtitle: 'Permanent read-only list of 1-on-1 chats seen by your bot',
+    title: 'Users Directory · PHANTOM',
+    description:
+      'Browse the permanent read-only list of 1-on-1 WhatsApp chats seen by your PHANTOM bot, saved securely across disconnects.',
+    ogImage: '/og/automation.png',
+    accentHex: '#8B5CF6',
+    secondaryHex: '#6366F1',
+    iconKey: 'users',
+  },
   channel_check: {
     key: 'channel_check',
     tab: 'channel_check',
@@ -298,6 +313,7 @@ const SHORT_PATH_TO_KEY: Record<string, PageMetaKey> = {
   '/b': 'broadcast',
   '/broadcast': 'broadcast',
   '/broadcasts': 'broadcast',
+  '/users': 'users',
   '/c': 'channel_check',
   '/channels': 'channel_check',
   '/channel': 'channel_check',
@@ -325,6 +341,7 @@ const VALID_TAB_SET = new Set<AppTabId>([
   'automation',
   'autoreply',
   'broadcast',
+  'users',
   'security',
   'vault',
   'channel_check',
@@ -490,4 +507,4 @@ export function syncDocumentMeta(meta: PageMetaEntry, fullUrl?: string): void {
 }
 
 export const SHORT_LINK_PATHS_REGEX_FRAGMENT =
-  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|b|broadcast|broadcasts|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';
+  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|b|broadcast|broadcasts|users|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';

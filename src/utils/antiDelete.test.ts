@@ -151,23 +151,29 @@ test('parseMenuCommand and buildBotMenuText expose all active commands and modul
     vivAutoSendToDm: true,
     deviceProfileLabel: 'Chrome · PHANTOM',
   });
-  assert.match(menu, /PHANTOM MENU/);
+  assert.match(menu, /PHANTOM BOT/);
   assert.match(menu, /\.menu/);
-  assert.match(menu, /\.post \[text\]/);
-  assert.match(menu, /• \*send \[text\]\*/);
+  assert.match(menu, /`\.post` _\[text\]_/);
+  assert.match(menu, /`send` _\[text\]_/);
   assert.doesNotMatch(menu, /\.send\b/);
   assert.match(menu, /\.sticker/);
   assert.match(menu, /\.antisticker/);
   assert.match(menu, /\.tagall/);
-  assert.match(menu, /• \*open\*/);
-  assert.doesNotMatch(menu, /\.vv\b|• \*\.open\*/);
-  assert.match(menu, /Auto-Capture View-Once:.*ON \(Auto-Deliver\)/);
+  assert.match(menu, /`open` — _Reveal View-Once privately/);
+  assert.doesNotMatch(menu, /\.vv\b/);
+  assert.match(menu, /\.typing` `on\|off\|status`/);
+  assert.match(menu, /\.mute` _@user \[min\]_/);
+  assert.match(menu, /\.unmute` _@user_/);
+  assert.match(menu, /\.muted` \/ `\.mutelist`/);
+  assert.match(menu, /\.yes` \/ `\.no`/);
+  assert.match(menu, /Fake Typing:.*ON · 1v1 \+ Reply\/TagAll\/Mention/);
+  assert.match(menu, /View-Once:.*ON \(Auto-Deliver\)/);
   assert.match(menu, /\.antispam/);
   assert.match(menu, /\.antidelete/);
   assert.match(menu, /\.antiedit/);
   assert.match(menu, /\.warnlimit/);
   assert.match(menu, /20 emojis · 4\/12 groups/);
   assert.match(menu, /1v1 ON · 3\/12 groups/);
-  assert.match(menu, /Anti-Edit:.*1v1 ON · 2\/12 groups ON/);
-  assert.match(menu, /Auto-View ON · Auto-Like ON \(💚\)/);
+  assert.match(menu, /Anti-Edit:.*1v1 ON · 2\/12 groups/);
+  assert.match(menu, /View ON · Like ON \(💚\)/);
 });

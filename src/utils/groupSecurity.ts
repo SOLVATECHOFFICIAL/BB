@@ -1171,9 +1171,11 @@ export type ParsedUtilityCommand =
         | 'autostatus'
         | 'statuslike'
         | 'autoviewonce'
-        | 'greetings';
+        | 'greetings'
+        | 'typing';
       enabled: boolean;
     }
+  | { kind: 'typing_status' }
   | { kind: 'schedules' }
   | { kind: 'cancel_schedule'; target: string };
 
@@ -1405,6 +1407,17 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       const arg = rest.toLowerCase();
       if (arg === 'on' || arg === 'off') {
         return { kind: 'toggle_setting', setting: 'greetings', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.typing':
+    case '.faketyping': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'typing', enabled: arg === 'on' };
+      }
+      if (!arg || arg === 'status') {
+        return { kind: 'typing_status' };
       }
       return null;
     }

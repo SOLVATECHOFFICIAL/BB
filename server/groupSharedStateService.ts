@@ -32,6 +32,10 @@ import {
   type AutoReplyConfig,
 } from '../src/utils/autoReply.ts';
 import {
+  sanitizeFakeTypingConfig,
+  type FakeTypingConfig,
+} from '../src/utils/fakeTyping.ts';
+import {
   DEFAULT_OFFLINE_BACKUP_CONFIG,
   sanitizeOfflineBackupConfig,
   type OfflineBackupConfig,
@@ -94,6 +98,7 @@ export interface PersistedUserBotConfig {
   statusHiddenExemptions?: string[];
   statusPrivacy?: StatusPrivacySettings;
   autoReplyConfig?: AutoReplyConfig;
+  fakeTypingConfig?: FakeTypingConfig;
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
   spamDelayMs?: number;
@@ -1772,6 +1777,13 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
       ? {
           autoReplyConfig: sanitizeAutoReplyConfig(
             data.autoReplyConfig as Partial<AutoReplyConfig>
+          ),
+        }
+      : {}),
+    ...(data.fakeTypingConfig && typeof data.fakeTypingConfig === 'object'
+      ? {
+          fakeTypingConfig: sanitizeFakeTypingConfig(
+            data.fakeTypingConfig as Partial<FakeTypingConfig>
           ),
         }
       : {}),

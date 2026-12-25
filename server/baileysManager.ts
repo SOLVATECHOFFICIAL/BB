@@ -252,14 +252,28 @@ import {
   BROADCAST_AVATAR_BATCH_SIZE,
   BROADCAST_CHAT_PAGE_SIZE,
   dedupeDirectContacts,
-  extractDirectChatJidsFromAppStateMutations,
+  extractDirectUserPhone,
   normalizeBroadcastKey,
+  resolveDirectUserDisplayName,
   type BroadcastAudienceDirect,
   type BroadcastAudienceGroup,
   type BroadcastDirectChatsPage,
   type BroadcastRecipientItem,
   type BroadcastSkippedItem,
 } from '../src/utils/broadcast.ts';
+import { userDirectoryStore } from './userDirectoryStore.ts';
+import {
+  DEFAULT_FAKE_TYPING_CONFIG,
+  FAKE_TYPING_MAX_BURST_QUEUE,
+  FAKE_TYPING_RESET_GAP_MS,
+  applyFakeTypingPatch,
+  classifyFakeTypingTrigger,
+  formatFakeTypingStatusReply,
+  formatFakeTypingSummary,
+  pickFakeTypingDurationMs,
+  sanitizeFakeTypingConfig,
+  type FakeTypingConfig,
+} from '../src/utils/fakeTyping.ts';
 import {
   type AntiEditConfig,
   type AntiEditLogEntry,
@@ -608,6 +622,7 @@ export interface WhatsAppStateSnapshot {
   antiEditConfig: AntiEditConfig;
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
+  fakeTypingConfig: FakeTypingConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
   statusHiddenState: HiddenStatusState;
   pendingStatuses: PendingStatusItem[];
@@ -1089,6 +1104,9 @@ export class BaileysManager {
     this.manualDisconnect = true;
     this.spamActiveAbort = true;
     this.pendingStatusAbort = true;
+    void userDirectoryStore.flushUser(this.ownerUid);
+    this.fakeTypingChatQueues.clear();
+    this.fakeTypingInstantActive.clear();
     if (this.statusSchedulerTimer) {
       clearInterval(this.statusSchedulerTimer);
       this.statusSchedulerTimer = null;
@@ -1248,6 +1266,19 @@ export class BaileysManager {
   private statusAutomationConfig: StatusAutomationConfig = {
     ...DEFAULT_STATUS_AUTOMATION_CONFIG,
   };
+  private fakeTypingConfig: FakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
+  private fakeTypingHandledMsgIds = new Set<string>();
+  private fakeTypingChatQueues = new Map<
+    string,
+    {
+      running: boolean;
+      activePromise: Promise<void> | null;
+      queued: number;
+      lastFinishedAtMs: number;
+    }
+  >();
+  private fakeTypingInstantActive = new Map<string, Promise<void>>();
+  private botMenuPicCache: { jid: string; buf: Buffer | null; fetchedAtMs: number } | null = null;
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
   private statusHiddenJids = new Set<string>();
   private statusHiddenExemptedJids = new Set<string>();
@@ -1314,9 +1345,6 @@ export class BaileysManager {
     string,
     { url: string | null; fetchedAtMs: number }
   >();
-  private broadcastChatsSyncPromise: Promise<number> | null = null;
-  private broadcastChatsLastSyncedAt: string | null = null;
-  private broadcastChatsLastAttemptMs = 0;
   private userDevicesCache = createLongTtlDeviceCache();
   private statusPrivacyConfig: StatusPrivacySettings = { ...DEFAULT_STATUS_PRIVACY_SETTINGS };
   private groupMutedMembers: Record<string, Record<string, MutedMemberRecord>> = {};
@@ -3046,6 +3074,7 @@ export class BaileysManager {
       pendingStatusProcessing: this.pendingStatusProcessing,
       autoReplyConfig: this.autoReplyConfig,
       autoReplyLogs: this.autoReplyLogs,
+      fakeTypingConfig: this.fakeTypingConfig,
       groupGreetingsConfig: this.groupGreetingsConfig,
       greetingLogs: this.greetingLogs,
       groupSecurityConfig: this.groupSecurityConfig,
@@ -4515,7 +4544,8 @@ export class BaileysManager {
       ),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
-      syncFullHistory: false,
+      syncFullHistory: true,
+      shouldSyncHistoryMessage: () => true,
       emitOwnEvents: true,
       userDevicesCache: this.userDevicesCache as never,
       keepAliveIntervalMs: 15000,
@@ -4577,8 +4607,23 @@ export class BaileysManager {
       this.authStateUpdateListener?.();
     });
 
-    sock.ev.on('messaging-history.set', ({ chats, messages, contacts, lidPnMappings }) => {
+    sock.ev.on('messaging-history.set', ({ chats, messages, contacts, lidPnMappings, syncType }) => {
       if (mySeq !== this.sessionSeq) return;
+      const isFullHistory = syncType === proto.HistorySync.HistorySyncType.FULL;
+      const contactHintsToEnrich: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+      }> = [];
+      const historyDirectUsers: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+        lastChatAt?: number;
+      }> = [];
+
       if (Array.isArray(lidPnMappings)) {
         for (const mapping of lidPnMappings) {
           this.recordLidPnMapping(mapping?.lid, mapping?.pn);
@@ -4587,6 +4632,21 @@ export class BaileysManager {
       if (Array.isArray(contacts)) {
         for (const contact of contacts) {
           this.recordContactEntry(contact);
+          const cid = typeof contact?.id === 'string' ? contact.id : '';
+          if (cid && (cid.endsWith('@s.whatsapp.net') || cid.endsWith('@lid'))) {
+            const canonical = this.resolveCanonicalDirectJid(cid);
+            const savedName = typeof contact.name === 'string' ? contact.name.trim() : '';
+            const username =
+              typeof contact.notify === 'string' && contact.notify.trim()
+                ? contact.notify.trim()
+                : undefined;
+            contactHintsToEnrich.push({
+              jid: canonical,
+              ...(savedName ? { name: savedName } : {}),
+              ...(username ? { username } : {}),
+              phone: extractDirectUserPhone(canonical),
+            });
+          }
         }
       }
       let channelsChanged = false;
@@ -4603,13 +4663,24 @@ export class BaileysManager {
               this.parseMessageTimestampMs(
                 (chat as { conversationTimestamp?: unknown }).conversationTimestamp
               ) ?? 0;
+            const chatName =
+              typeof chat.name === 'string' && chat.name.trim() ? chat.name.trim() : undefined;
             this.recordContactEntry({
               id: chat.id,
-              ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+              ...(chatName ? { name: chatName } : {}),
             });
             this.recordDirectChat(chat.id, {
               timestampMs: rawTsMs,
-              nameHint: typeof chat.name === 'string' ? chat.name : undefined,
+              nameHint: chatName,
+            });
+            const canonical = this.resolveCanonicalDirectJid(chat.id);
+            const entry = this.lookupContactForSender(chat.id, canonical);
+            historyDirectUsers.push({
+              jid: canonical,
+              name: entry?.name?.trim() || chatName,
+              username: entry?.username?.trim() || entry?.notify?.trim(),
+              phone: extractDirectUserPhone(canonical),
+              lastChatAt: rawTsMs,
             });
           }
         }
@@ -4617,10 +4688,30 @@ export class BaileysManager {
       for (const m of messages) {
         this.recordMessageContactMeta(m);
         const msgTsMs = this.parseMessageTimestampMs(m?.messageTimestamp) ?? 0;
-        this.recordDirectChat(m?.key?.remoteJid, {
+        const pushName = !m?.key?.fromMe && m?.pushName ? m.pushName.trim() : undefined;
+        const remoteJid = m?.key?.remoteJid;
+        this.recordDirectChat(remoteJid, {
           timestampMs: msgTsMs,
-          pushName: !m?.key?.fromMe && m?.pushName ? m.pushName : undefined,
+          pushName,
         });
+        if (
+          typeof remoteJid === 'string' &&
+          (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid'))
+        ) {
+          const canonical = this.resolveCanonicalDirectJid(remoteJid);
+          const entry = this.lookupContactForSender(remoteJid, canonical);
+          historyDirectUsers.push({
+            jid: canonical,
+            name: entry?.name?.trim(),
+            username: entry?.username?.trim() || entry?.notify?.trim() || pushName,
+            phone: extractDirectUserPhone(canonical),
+            lastChatAt: msgTsMs,
+          });
+        }
+        // For FULL old-history dumps, ONLY capture lightweight 1-on-1 chat metadata —
+        // never bloat msgStore or trigger anti-delete / auto-capture / status automation.
+        if (isFullHistory) continue;
+
         this.indexStoredMessage(m, false, true);
         const histId = m?.key?.id;
         if (
@@ -4636,11 +4727,11 @@ export class BaileysManager {
             this.withheldViewOnceIds.has(histId)
           );
         }
-        if (isChannelJid(m?.key?.remoteJid)) {
+        if (isChannelJid(remoteJid)) {
           const tsSec = Number(m.messageTimestamp || 0);
           const lastPostAt =
             Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000).toISOString() : undefined;
-          if (this.recordFollowedChannel({ jid: m.key.remoteJid, lastPostAt })) {
+          if (this.recordFollowedChannel({ jid: remoteJid, lastPostAt })) {
             channelsChanged = true;
           }
         }
@@ -4662,12 +4753,23 @@ export class BaileysManager {
           }
         }
       }
+      if (historyDirectUsers.length > 0) {
+        userDirectoryStore.upsertBatch(this.ownerUid, historyDirectUsers, {
+          excludeKeys: this.getOwnBroadcastKeys(),
+          flushSoon: true,
+        });
+      }
+      if (contactHintsToEnrich.length > 0) {
+        userDirectoryStore.enrichExisting(this.ownerUid, contactHintsToEnrich);
+      }
       if (channelsChanged) {
         this.schedulePersistChannels();
         scheduleNewsletterSync();
       }
       this.schedulePersistContacts();
-      this.schedulePersistStore();
+      if (!isFullHistory) {
+        this.schedulePersistStore();
+      }
       this.emitState();
     });
 
@@ -4675,6 +4777,13 @@ export class BaileysManager {
       if (mySeq !== this.sessionSeq) return;
       let changed = false;
       let contactsAdded = false;
+      const directUsersBatch: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+        lastChatAt?: number;
+      }> = [];
       for (const chat of chats) {
         if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
           changed = true;
@@ -4683,19 +4792,36 @@ export class BaileysManager {
           typeof chat?.id === 'string' &&
           (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
         ) {
+          const tsMs =
+            this.parseMessageTimestampMs(
+              (chat as { conversationTimestamp?: unknown }).conversationTimestamp
+            ) ?? 0;
+          const chatName =
+            typeof chat.name === 'string' && chat.name.trim() ? chat.name.trim() : undefined;
           this.recordContactEntry({
             id: chat.id,
-            ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+            ...(chatName ? { name: chatName } : {}),
           });
           this.recordDirectChat(chat.id, {
-            timestampMs:
-              this.parseMessageTimestampMs(
-                (chat as { conversationTimestamp?: unknown }).conversationTimestamp
-              ) ?? 0,
-            nameHint: typeof chat.name === 'string' ? chat.name : undefined,
+            timestampMs: tsMs,
+            nameHint: chatName,
+          });
+          const canonical = this.resolveCanonicalDirectJid(chat.id);
+          const entry = this.lookupContactForSender(chat.id, canonical);
+          directUsersBatch.push({
+            jid: canonical,
+            name: entry?.name?.trim() || chatName,
+            username: entry?.username?.trim() || entry?.notify?.trim(),
+            phone: extractDirectUserPhone(canonical),
+            lastChatAt: tsMs,
           });
           contactsAdded = true;
         }
+      }
+      if (directUsersBatch.length > 0) {
+        userDirectoryStore.upsertBatch(this.ownerUid, directUsersBatch, {
+          excludeKeys: this.getOwnBroadcastKeys(),
+        });
       }
       if (contactsAdded) {
         this.schedulePersistContacts();
@@ -4711,6 +4837,13 @@ export class BaileysManager {
       if (mySeq !== this.sessionSeq) return;
       let changed = false;
       let contactsAdded = false;
+      const directUsersBatch: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+        lastChatAt?: number;
+      }> = [];
       for (const chat of updates) {
         if (this.recordFollowedChannel({ jid: chat?.id, name: chat?.name })) {
           changed = true;
@@ -4719,19 +4852,36 @@ export class BaileysManager {
           typeof chat?.id === 'string' &&
           (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
         ) {
+          const tsMs =
+            this.parseMessageTimestampMs(
+              (chat as { conversationTimestamp?: unknown }).conversationTimestamp
+            ) ?? 0;
+          const chatName =
+            typeof chat.name === 'string' && chat.name.trim() ? chat.name.trim() : undefined;
           this.recordContactEntry({
             id: chat.id,
-            ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+            ...(chatName ? { name: chatName } : {}),
           });
           this.recordDirectChat(chat.id, {
-            timestampMs:
-              this.parseMessageTimestampMs(
-                (chat as { conversationTimestamp?: unknown }).conversationTimestamp
-              ) ?? 0,
-            nameHint: typeof chat.name === 'string' ? chat.name : undefined,
+            timestampMs: tsMs,
+            nameHint: chatName,
+          });
+          const canonical = this.resolveCanonicalDirectJid(chat.id);
+          const entry = this.lookupContactForSender(chat.id, canonical);
+          directUsersBatch.push({
+            jid: canonical,
+            name: entry?.name?.trim() || chatName,
+            username: entry?.username?.trim() || entry?.notify?.trim(),
+            phone: extractDirectUserPhone(canonical),
+            lastChatAt: tsMs,
           });
           contactsAdded = true;
         }
+      }
+      if (directUsersBatch.length > 0) {
+        userDirectoryStore.upsertBatch(this.ownerUid, directUsersBatch, {
+          excludeKeys: this.getOwnBroadcastKeys(),
+        });
       }
       if (contactsAdded) {
         this.schedulePersistContacts();
@@ -4776,16 +4926,68 @@ export class BaileysManager {
 
     sock.ev.on('contacts.upsert', (contacts) => {
       if (mySeq !== this.sessionSeq) return;
+      const enrichBatch: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+      }> = [];
       for (const contact of contacts) {
         this.recordContactEntry(contact);
+        const cid = typeof contact?.id === 'string' ? contact.id : '';
+        if (cid && (cid.endsWith('@s.whatsapp.net') || cid.endsWith('@lid'))) {
+          const canonical = this.resolveCanonicalDirectJid(cid);
+          const savedName = typeof contact.name === 'string' ? contact.name.trim() : '';
+          const username =
+            typeof contact.notify === 'string' && contact.notify.trim()
+              ? contact.notify.trim()
+              : undefined;
+          if (savedName || username) {
+            enrichBatch.push({
+              jid: canonical,
+              ...(savedName ? { name: savedName } : {}),
+              ...(username ? { username } : {}),
+              phone: extractDirectUserPhone(canonical),
+            });
+          }
+        }
+      }
+      if (enrichBatch.length > 0) {
+        userDirectoryStore.enrichExisting(this.ownerUid, enrichBatch);
       }
       this.schedulePersistContacts();
     });
 
     sock.ev.on('contacts.update', (updates) => {
       if (mySeq !== this.sessionSeq) return;
+      const enrichBatch: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+      }> = [];
       for (const contact of updates) {
         this.recordContactEntry(contact);
+        const cid = typeof contact?.id === 'string' ? contact.id : '';
+        if (cid && (cid.endsWith('@s.whatsapp.net') || cid.endsWith('@lid'))) {
+          const canonical = this.resolveCanonicalDirectJid(cid);
+          const savedName = typeof contact.name === 'string' ? contact.name.trim() : '';
+          const username =
+            typeof contact.notify === 'string' && contact.notify.trim()
+              ? contact.notify.trim()
+              : undefined;
+          if (savedName || username) {
+            enrichBatch.push({
+              jid: canonical,
+              ...(savedName ? { name: savedName } : {}),
+              ...(username ? { username } : {}),
+              phone: extractDirectUserPhone(canonical),
+            });
+          }
+        }
+      }
+      if (enrichBatch.length > 0) {
+        userDirectoryStore.enrichExisting(this.ownerUid, enrichBatch);
       }
       this.schedulePersistContacts();
     });
@@ -5298,13 +5500,36 @@ export class BaileysManager {
       if (type === 'notify' && messages.length > 0) {
         this.lastMessageProcessedAt = new Date().toISOString();
       }
+      const liveDirectBatch: Array<{
+        jid: string;
+        name?: string;
+        username?: string;
+        phone?: string;
+        lastChatAt?: number;
+      }> = [];
       for (const m of messages) {
         this.recordMessageContactMeta(m);
         const msgTsMs = this.parseMessageTimestampMs(m?.messageTimestamp) ?? Date.now();
-        this.recordDirectChat(m?.key?.remoteJid, {
+        const pushName = !m?.key?.fromMe && m?.pushName ? m.pushName.trim() : undefined;
+        const remoteJid = m?.key?.remoteJid;
+        this.recordDirectChat(remoteJid, {
           timestampMs: msgTsMs,
-          pushName: !m?.key?.fromMe && m?.pushName ? m.pushName : undefined,
+          pushName,
         });
+        if (
+          typeof remoteJid === 'string' &&
+          (remoteJid.endsWith('@s.whatsapp.net') || remoteJid.endsWith('@lid'))
+        ) {
+          const canonical = this.resolveCanonicalDirectJid(remoteJid);
+          const entry = this.lookupContactForSender(remoteJid, canonical);
+          liveDirectBatch.push({
+            jid: canonical,
+            name: entry?.name?.trim(),
+            username: entry?.username?.trim() || entry?.notify?.trim() || pushName,
+            phone: extractDirectUserPhone(canonical),
+            lastChatAt: msgTsMs,
+          });
+        }
         this.indexStoredMessage(m, false, false);
         const mId = m.key?.id;
         if (
@@ -5320,6 +5545,11 @@ export class BaileysManager {
             if (oldestKey) this.viewOnceCache.delete(oldestKey);
           }
         }
+      }
+      if (liveDirectBatch.length > 0) {
+        userDirectoryStore.upsertBatch(this.ownerUid, liveDirectBatch, {
+          excludeKeys: this.getOwnBroadcastKeys(),
+        });
       }
       this.schedulePersistContacts();
       this.schedulePersistStore();
@@ -5566,6 +5796,11 @@ export class BaileysManager {
             Boolean(extCmd) ||
             Boolean(offlineDecision) ||
             isVivCommand(text));
+
+        // 0d2. Fake Typing (live incoming messages only; skips own messages, self-chat, append history, reactions/edits)
+        if (type === 'notify' && !fromOwner && !isSelfDmChat && !msg.key?.fromMe && !msg.messageStubType) {
+          this.enqueueFakeTypingForMessage(sock, msg, msgChatJid, msgIsGroup);
+        }
 
         // 0e. Keyword Auto-Reply (background lane so owner commands like .open/.close never queue behind it)
         // Offline DM messages that match an auto-reply rule go to the user's DM review prompt instead of spamming!
@@ -8750,6 +8985,11 @@ export class BaileysManager {
       Boolean(this.antiEditConfig.groups[g.jid])
     ).length;
 
+    const botDisplayName =
+      this.connectedUser?.name?.trim() ||
+      sock.user?.name?.trim() ||
+      'PHANTOM BOT';
+
     const menuText = buildBotMenuText({
       autoReactEmojiCount: this.autoReactConfig.emojis.length,
       autoReactEnabledGroups,
@@ -8768,13 +9008,103 @@ export class BaileysManager {
       ).length,
       backupEnabled: this.offlineBackupConfig.enabled,
       vivAutoSendToDm: this.vivAutoSendToDm,
+      fakeTypingSummary: formatFakeTypingSummary(this.fakeTypingConfig),
+      botName: botDisplayName,
       deviceProfileLabel: browserLabelFor(this.deviceProfile),
       isGroupAdmin,
     });
 
+    const menuImageBuf =
+      (await this.fetchBotProfilePictureBuffer(sock)) ??
+      (await this.loadBrandImageBuffer('logo'));
+
+    if (menuImageBuf) {
+      try {
+        const sent = await sock.sendMessage(
+          chatJid,
+          { image: menuImageBuf, caption: menuText },
+          { quoted: msg }
+        );
+        const sentId = sent?.key?.id;
+        if (sentId) {
+          this.menuSentIds.add(sentId);
+          if (this.menuSentIds.size > 500) {
+            const oldest = this.menuSentIds.values().next().value;
+            if (oldest) this.menuSentIds.delete(oldest);
+          }
+        }
+        return;
+      } catch {
+        // Fall back to plain edit/text reply if image caption fails on a client
+      }
+    }
+
     await this.editCommandReply(sock, chatJid, msg.key, menuText, {
       trackMenuSent: true,
     });
+  }
+
+  private async fetchBotProfilePictureBuffer(sock: WASocket): Promise<Buffer | null> {
+    const candidates = Array.from(
+      new Set(
+        [
+          normalizeOwnerDmJid(sock.user?.id),
+          normalizeOwnerDmJid(this.connectedUser?.jid),
+          normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid),
+        ].filter((v): v is string => Boolean(v))
+      )
+    );
+    const cacheKey = candidates[0] || '';
+    if (!cacheKey) return null;
+
+    if (this.botMenuPicCache && this.botMenuPicCache.jid === cacheKey) {
+      const ttlMs = this.botMenuPicCache.buf ? 5 * 60_000 : 2 * 60_000;
+      if (Date.now() - this.botMenuPicCache.fetchedAtMs <= ttlMs) {
+        return this.botMenuPicCache.buf;
+      }
+    }
+
+    const fetchWithTimeout = async <T,>(promise: Promise<T>, ms: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('timeout')), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    for (const jid of candidates) {
+      try {
+        const picUrl = await fetchWithTimeout(sock.profilePictureUrl(jid, 'image'), 4000);
+        if (typeof picUrl !== 'string' || !/^https?:\/\//i.test(picUrl.trim())) continue;
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), 4000);
+        if (typeof abortTimer.unref === 'function') abortTimer.unref();
+        try {
+          const resp = await fetch(picUrl.trim(), { signal: controller.signal });
+          if (!resp.ok) continue;
+          const arrayBuf = await resp.arrayBuffer();
+          if (arrayBuf.byteLength > 0 && arrayBuf.byteLength <= 4 * 1024 * 1024) {
+            const buf = Buffer.from(arrayBuf);
+            this.botMenuPicCache = { jid: cacheKey, buf, fetchedAtMs: Date.now() };
+            return buf;
+          }
+        } finally {
+          clearTimeout(abortTimer);
+        }
+      } catch {
+        // Profile pic may be private/404 or timed out — try next candidate
+      }
+    }
+
+    this.botMenuPicCache = { jid: cacheKey, buf: null, fetchedAtMs: Date.now() };
+    return null;
   }
 
   private async loadBrandImageBuffer(kind: 'logo' | 'og'): Promise<Buffer | null> {
@@ -9788,6 +10118,13 @@ export class BaileysManager {
       }
       if (remoteUserConfig.autoReplyConfig) {
         this.autoReplyConfig = remoteUserConfig.autoReplyConfig;
+      }
+      if (remoteUserConfig.fakeTypingConfig) {
+        this.fakeTypingConfig = sanitizeFakeTypingConfig(
+          remoteUserConfig.fakeTypingConfig
+        );
+      } else {
+        this.fakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
       }
       if (remoteUserConfig.statusPrivacy) {
         this.statusPrivacyConfig = sanitizeStatusPrivacySettings(
@@ -10832,13 +11169,6 @@ export class BaileysManager {
             const contactRecords = extractContactRecordsFromMutations(collectedMutations);
             for (const rec of contactRecords) {
               this.recordContactEntry(rec);
-              syncedContactsCount++;
-            }
-
-            // Also harvest real 1-on-1 chats from WhatsApp App-State mutations (pin/archive/mute/read/clear/star/etc.)
-            const discoveredChats = extractDirectChatJidsFromAppStateMutations(collectedMutations);
-            for (const dc of discoveredChats) {
-              this.recordDirectChat(dc.jid, { timestampMs: dc.timestampMs });
               syncedContactsCount++;
             }
 
@@ -12151,6 +12481,19 @@ export class BaileysManager {
     const senderName = msg.pushName || (msg.key?.participant || chatJid).split('@')[0];
 
     try {
+      // Wait for any active Fake Typing pulse on this chat to finish before replying
+      // so the typing bubble feels natural and isn't cancelled after 0.2s.
+      const pendingTyping =
+        this.fakeTypingInstantActive.get(chatJid) ??
+        this.fakeTypingChatQueues.get(chatJid)?.activePromise ??
+        null;
+      if (pendingTyping) {
+        await Promise.race([
+          pendingTyping.catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 6_500)),
+        ]);
+      }
+
       const sent = await sock.sendMessage(
         chatJid,
         { text: hit.rule.reply },
@@ -16769,7 +17112,15 @@ export class BaileysManager {
           } else if (cmd.setting === 'greetings') {
             await this.updateGroupGreetingsMaster(cmd.enabled);
             await editReply(`👋 Global *Group Greetings* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'typing') {
+            await this.updateFakeTyping({ enabled: cmd.enabled });
+            await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
           }
+          break;
+        }
+
+        case 'typing_status': {
+          await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
           break;
         }
 
@@ -18532,6 +18883,36 @@ export class BaileysManager {
     return Boolean(this.sock && this.isSocketLive() && this.status === 'connected');
   }
 
+  private getOwnBroadcastKeys(): Set<string> {
+    const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
+    const ownerLidNorm = normalizeOwnerDmJid(
+      (this.sock?.user as { lid?: string } | undefined)?.lid
+    );
+    const ownKeys = new Set<string>();
+    if (ownerDmNorm) {
+      const k = normalizeBroadcastKey(ownerDmNorm);
+      if (k) {
+        ownKeys.add(k);
+        const digits = k.endsWith('@s.whatsapp.net') ? k.split('@')[0] : '';
+        if (digits) ownKeys.add(digits);
+      }
+    }
+    if (ownerLidNorm) {
+      const k = normalizeBroadcastKey(ownerLidNorm);
+      if (k) ownKeys.add(k);
+    }
+    return ownKeys;
+  }
+
+  private resolveCanonicalDirectJid(rawJid: string): string {
+    const norm = normalizeOwnerDmJid(rawJid);
+    if (norm && norm.endsWith('@lid')) {
+      const mapped = this.lidToPn.get(norm);
+      if (mapped && mapped.endsWith('@s.whatsapp.net')) return mapped;
+    }
+    return norm || rawJid;
+  }
+
   private recordDirectChat(
     rawJid?: string | null,
     opts?: { timestampMs?: number; nameHint?: string; pushName?: string }
@@ -18556,84 +18937,29 @@ export class BaileysManager {
     const nextTs = Number(opts?.timestampMs || 0) || 0;
     const nameHint = opts?.nameHint?.trim() || existing?.nameHint;
     const pushName = opts?.pushName?.trim() || existing?.pushName;
+    // Never evict or delete any 1-on-1 chat record.
     this.knownDirectChats.set(key, {
       lastChatAt: Math.max(existing?.lastChatAt || 0, nextTs),
       ...(nameHint ? { nameHint } : {}),
       ...(pushName ? { pushName } : {}),
     });
-    if (this.knownDirectChats.size > 15_000) {
-      const oldest = this.knownDirectChats.keys().next().value;
-      if (oldest) this.knownDirectChats.delete(oldest);
-    }
   }
 
-  public isBroadcastChatsSyncing(): boolean {
-    return Boolean(this.broadcastChatsSyncPromise || this.statusHiddenScanPromise);
-  }
-
-  public getBroadcastChatsLastSyncedAt(): string | null {
-    return this.broadcastChatsLastSyncedAt || this.statusHiddenState.lastScannedAt || null;
+  private getCachedBroadcastAvatar(jid: string): string | null | undefined {
+    const key = normalizeBroadcastKey(jid);
+    const cached = this.broadcastAvatarCache.get(key);
+    if (!cached) return undefined;
+    const ttlMs = cached.url ? 6 * 60 * 60_000 : 30 * 60_000;
+    if (Date.now() - cached.fetchedAtMs > ttlMs) return undefined;
+    return cached.url;
   }
 
   /**
-   * Triggers a safe WhatsApp App-State sync (regular_high / regular_low / regular / critical_unblock_low)
-   * plus msgStore backfill so already-paired accounts immediately discover real 1-on-1 chats.
+   * Collects live in-memory 1-on-1 chats (knownDirectChats + msgStore) using strict
+   * 3-source display name priority: saved contact name -> username/display name -> phone.
    */
-  public async syncBroadcastDirectChats(force = false): Promise<number> {
-    if (this.broadcastChatsSyncPromise) {
-      return this.broadcastChatsSyncPromise;
-    }
-    const nowMs = Date.now();
-    if (!force && nowMs - this.broadcastChatsLastAttemptMs < 30_000) {
-      return this.getBroadcastDirectChats().length;
-    }
-    this.broadcastChatsLastAttemptMs = nowMs;
-
-    const run = async () => {
-      try {
-        // Backfill from msgStore first (instant, zero network)
-        for (const msg of this.msgStore.values()) {
-          const remoteJid = msg?.key?.remoteJid;
-          if (!remoteJid) continue;
-          const tsMs = this.parseMessageTimestampMs(msg?.messageTimestamp) ?? 0;
-          this.recordDirectChat(remoteJid, {
-            timestampMs: tsMs,
-            pushName: !msg?.key?.fromMe && msg?.pushName ? msg.pushName : undefined,
-          });
-        }
-        if (this.isBroadcastSocketLive()) {
-          await this.scanHiddenStatuses(true, { maxPages: 20 });
-          this.broadcastChatsLastSyncedAt = new Date().toISOString();
-          this.schedulePersistContacts();
-        }
-      } catch {
-        // Keep whatever chats are already discovered locally
-      } finally {
-        this.broadcastChatsSyncPromise = null;
-      }
-      return this.getBroadcastDirectChats().length;
-    };
-
-    this.broadcastChatsSyncPromise = run();
-    return this.broadcastChatsSyncPromise;
-  }
-
-  /**
-   * Freshly collects ONLY real interacted 1v1 chats (never random group members).
-   * Optional includeSavedContacts adds saved WhatsApp contacts with real names (still excludes bare group members).
-   * Display name priority: Saved contact name -> Username / WhatsApp display name -> Verified name -> Phone.
-   */
-  public getBroadcastDirectChats(opts?: {
-    includeSavedContacts?: boolean;
-  }): BroadcastAudienceDirect[] {
-    const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
-    const ownerLidNorm = normalizeOwnerDmJid(
-      (this.sock?.user as { lid?: string } | undefined)?.lid
-    );
-    const ownKeys = new Set<string>();
-    if (ownerDmNorm) ownKeys.add(normalizeBroadcastKey(ownerDmNorm));
-    if (ownerLidNorm) ownKeys.add(normalizeBroadcastKey(ownerLidNorm));
-
+  private getLiveDirectChatOverlay(): BroadcastAudienceDirect[] {
+    const ownKeys = this.getOwnBroadcastKeys();
     const isExcluded = (raw: string): boolean => {
       const lower = raw.trim().toLowerCase();
       if (!lower) return true;
@@ -18649,68 +18975,41 @@ export class BaileysManager {
       return !key || ownKeys.has(key);
     };
 
-    const resolveCanonical = (rawJid: string): string => {
-      const norm = normalizeOwnerDmJid(rawJid);
-      if (norm && norm.endsWith('@lid')) {
-        const mapped = this.lidToPn.get(norm);
-        if (mapped && mapped.endsWith('@s.whatsapp.net')) return mapped;
-      }
-      return norm || rawJid;
-    };
-
-    const getCachedAvatar = (jid: string): string | null | undefined => {
-      const key = normalizeBroadcastKey(jid);
-      const cached = this.broadcastAvatarCache.get(key);
-      if (!cached) return undefined;
-      const ttlMs = cached.url ? 6 * 60 * 60_000 : 30 * 60_000;
-      if (Date.now() - cached.fetchedAtMs > ttlMs) return undefined;
-      return cached.url;
-    };
-
     const buildItem = (
       rawJid: string,
       lastChatAt: number,
-      hasChatted: boolean,
       nameHint?: string,
       pushName?: string
     ): BroadcastAudienceDirect | null => {
       if (!rawJid || isExcluded(rawJid)) return null;
-      const canonical = resolveCanonical(rawJid);
+      const canonical = this.resolveCanonicalDirectJid(rawJid);
       if (isExcluded(canonical)) return null;
       const entry = this.lookupContactForSender(rawJid, canonical);
-      const digits = canonical.endsWith('@s.whatsapp.net')
-        ? canonical.split('@')[0]?.replace(/\D/g, '') || ''
-        : '';
-      const phone = digits ? `+${digits}` : '';
-      // Exact priority: saved contact name -> username / WhatsApp display name -> verified business name -> phone
-      const displayName =
-        entry?.name?.trim() ||
-        nameHint?.trim() ||
-        entry?.username?.trim() ||
-        entry?.notify?.trim() ||
-        pushName?.trim() ||
-        entry?.verifiedName?.trim() ||
-        phone;
+      const phone = extractDirectUserPhone(canonical);
+      const displayName = resolveDirectUserDisplayName({
+        savedName: entry?.name?.trim() || nameHint?.trim(),
+        username: entry?.username?.trim() || entry?.notify?.trim() || pushName?.trim(),
+        phone,
+        fallback: canonical,
+      });
 
       return {
         jid: canonical,
         name: displayName || canonical,
         phone,
-        hasChatted,
+        hasChatted: true,
         ...(lastChatAt > 0 ? { lastChatAt } : {}),
-        avatarUrl: getCachedAvatar(canonical),
+        avatarUrl: this.getCachedBroadcastAvatar(canonical),
       };
     };
 
     const rawItems: BroadcastAudienceDirect[] = [];
 
-    // 1) Persistent 1v1 chat registry (populated by history sync, chats.upsert/update, messages.upsert, and App-State chat mutations)
     for (const [jidKey, meta] of this.knownDirectChats.entries()) {
-      const item = buildItem(jidKey, meta.lastChatAt, true, meta.nameHint, meta.pushName);
+      const item = buildItem(jidKey, meta.lastChatAt, meta.nameHint, meta.pushName);
       if (item) rawItems.push(item);
     }
 
-    // 2) Live msgStore backfill (catches chats received before the registry was added)
     for (const msg of this.msgStore.values()) {
       const remoteJid = msg?.key?.remoteJid;
       if (!remoteJid || isExcluded(remoteJid)) continue;
@@ -18718,99 +19017,65 @@ export class BaileysManager {
       const item = buildItem(
         remoteJid,
         tsMs,
-        true,
         undefined,
         !msg.key?.fromMe && msg.pushName ? msg.pushName : undefined
       );
       if (item) rawItems.push(item);
     }
 
-    // 3) Optional: saved WhatsApp contacts with real names (never bare unsaved group members)
-    if (opts?.includeSavedContacts) {
-      for (const [jidKey, entry] of this.contactDirectory.entries()) {
-        if (isExcluded(jidKey)) continue;
-        const hasRealName = Boolean(
-          entry?.name?.trim() || entry?.username?.trim() || entry?.verifiedName?.trim()
-        );
-        if (!hasRealName) continue;
-        const item = buildItem(jidKey, 0, false, entry.name);
-        if (item) rawItems.push(item);
-      }
-    }
-
     return dedupeDirectContacts(rawItems);
   }
 
-  private countSavedNamedContacts(): number {
-    const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
-    const ownerLidNorm = normalizeOwnerDmJid(
-      (this.sock?.user as { lid?: string } | undefined)?.lid
-    );
-    const ownKeys = new Set<string>();
-    if (ownerDmNorm) ownKeys.add(normalizeBroadcastKey(ownerDmNorm));
-    if (ownerLidNorm) ownKeys.add(normalizeBroadcastKey(ownerLidNorm));
-
-    const seen = new Set<string>();
-    for (const [jidKey, entry] of this.contactDirectory.entries()) {
-      const lower = jidKey.trim().toLowerCase();
-      if (
-        !lower ||
-        lower.endsWith('@g.us') ||
-        lower.endsWith('@newsletter') ||
-        lower.endsWith('@broadcast') ||
-        lower === 'status@broadcast'
-      ) {
-        continue;
-      }
-      const hasRealName = Boolean(
-        entry?.name?.trim() || entry?.username?.trim() || entry?.verifiedName?.trim()
-      );
-      if (!hasRealName) continue;
-      const canonical =
-        lower.endsWith('@lid') ? this.lidToPn.get(lower) || lower : lower;
-      const key = normalizeBroadcastKey(canonical);
-      if (!key || ownKeys.has(key)) continue;
-      seen.add(key);
-    }
-    return seen.size;
-  }
-
-  public getBroadcastDirectChatsPage(params?: {
+  /**
+   * Returns a paginated view of permanently stored 1-on-1 users from sharded MongoDB
+   * merged with live session chats. Works even while disconnected and never deletes anyone.
+   */
+  public async getPermanentDirectUsersPage(params?: {
     offset?: number;
     limit?: number;
     search?: string;
-    includeSavedContacts?: boolean;
-  }): BroadcastDirectChatsPage {
-    const all = this.getBroadcastDirectChats({
-      includeSavedContacts: params?.includeSavedContacts,
-    });
-    const q = (params?.search || '').trim().toLowerCase();
-    const filtered = q
-      ? all.filter(
-          (c) =>
-            c.name.toLowerCase().includes(q) ||
-            c.phone.toLowerCase().includes(q) ||
-            c.jid.toLowerCase().includes(q)
-        )
-      : all;
-    const offset = Math.max(0, Math.floor(Number(params?.offset || 0)));
-    const rawLimit = Math.floor(Number(params?.limit || BROADCAST_CHAT_PAGE_SIZE));
-    const limit = Math.max(1, Math.min(100, rawLimit || BROADCAST_CHAT_PAGE_SIZE));
-    const slice = filtered.slice(offset, offset + limit);
+  }): Promise<BroadcastDirectChatsPage> {
+    const overlayItems = this.getLiveDirectChatOverlay();
+    // Ensure any chats discovered from local disk cache / msgStore are also persisted forever
+    if (overlayItems.length > 0) {
+      await userDirectoryStore.ensureHydrated(this.ownerUid);
+      const ownKeys = this.getOwnBroadcastKeys();
+      userDirectoryStore.upsertBatch(
+        this.ownerUid,
+        overlayItems.map((item) => {
+          const entry = this.lookupContactForSender(item.jid, item.jid);
+          return {
+            jid: item.jid,
+            name: entry?.name?.trim() || undefined,
+            username: entry?.username?.trim() || entry?.notify?.trim() || undefined,
+            phone: item.phone || extractDirectUserPhone(item.jid),
+            lastChatAt: item.lastChatAt || 0,
+          };
+        }),
+        { excludeKeys: ownKeys }
+      );
+    }
 
-    return {
-      directChats: slice,
-      total: filtered.length,
-      offset,
-      limit,
-      hasMore: offset + slice.length < filtered.length,
-      fetchedAt: new Date().toISOString(),
+    return userDirectoryStore.getPage({
+      ownerUid: this.ownerUid,
+      offset: params?.offset,
+      limit: params?.limit,
+      search: params?.search,
       connected: this.isBroadcastSocketLive(),
-      syncing: this.isBroadcastChatsSyncing(),
-      savedContactsCount: this.countSavedNamedContacts(),
-      lastSyncedAt: this.getBroadcastChatsLastSyncedAt(),
-      includeSaved: Boolean(params?.includeSavedContacts),
-    };
+      overlayItems,
+      resolveAvatar: (jid) => this.getCachedBroadcastAvatar(jid),
+      resolveName: (jid) => {
+        const canonical = this.resolveCanonicalDirectJid(jid);
+        const entry = this.lookupContactForSender(jid, canonical);
+        const phone = extractDirectUserPhone(canonical);
+        return {
+          savedName: entry?.name?.trim(),
+          username: entry?.username?.trim() || entry?.notify?.trim(),
+          phone,
+        };
+      },
+      excludeKeys: this.getOwnBroadcastKeys(),
+    });
   }
 
   /**
@@ -19015,5 +19280,183 @@ export class BaileysManager {
         if (oldest) this.sendSentIds.delete(oldest);
       }
     }
+  }
+
+  public async updateFakeTyping(
+    patch: Partial<FakeTypingConfig>
+  ): Promise<WhatsAppStateSnapshot> {
+    this.fakeTypingConfig = applyFakeTypingPatch(this.fakeTypingConfig, patch);
+    await saveUserBotConfigPatch(this.ownerUid, {
+      fakeTypingConfig: this.fakeTypingConfig,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private async runFakeTypingPulse(sock: WASocket, chatJid: string): Promise<void> {
+    if (this.disposed || !this.isSocketLive() || this.sock !== sock) return;
+    const durationMs = pickFakeTypingDurationMs();
+    try {
+      await sock.sendPresenceUpdate('composing', chatJid);
+    } catch {
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, durationMs);
+      if (typeof t.unref === 'function') t.unref();
+    });
+    if (this.disposed || !this.isSocketLive() || this.sock !== sock) return;
+    try {
+      await sock.sendPresenceUpdate('paused', chatJid);
+    } catch {
+      // Ignore transient presence errors
+    }
+  }
+
+  private enqueueFakeTypingForMessage(
+    sock: WASocket,
+    msg: WAMessage,
+    chatJid: string,
+    isGroup: boolean
+  ): void {
+    if (!this.fakeTypingConfig.enabled || !chatJid) return;
+    const msgId = msg.key?.id || '';
+    if (msgId) {
+      if (this.fakeTypingHandledMsgIds.has(msgId)) return;
+      this.fakeTypingHandledMsgIds.add(msgId);
+      if (this.fakeTypingHandledMsgIds.size > 2000) {
+        const oldest = this.fakeTypingHandledMsgIds.values().next().value;
+        if (oldest) this.fakeTypingHandledMsgIds.delete(oldest);
+      }
+    }
+
+    const isChannelOrStatus =
+      chatJid === 'status@broadcast' ||
+      chatJid.endsWith('@broadcast') ||
+      chatJid.endsWith('@newsletter');
+    if (isChannelOrStatus) return;
+
+    const inner = msg.message
+      ? (unwrapContainer(msg.message as Record<string, unknown>) as Record<string, unknown> | null)
+      : null;
+    const hasReaction = Boolean(inner?.reactionMessage);
+    const hasProtocol = Boolean(inner?.protocolMessage);
+    const isIgnoredEvent = !inner || hasReaction || hasProtocol || Boolean(msg.messageStubType);
+    const isSticker = Boolean(inner?.stickerMessage);
+
+    let isReplyToOwner = false;
+    let isMentionedOwner = false;
+    let isTagAll = false;
+
+    if (isGroup && !isIgnoredEvent) {
+      const ownerJids = new Set<string>();
+      for (const raw of [
+        sock.user?.id,
+        (sock.user as { lid?: string } | undefined)?.lid,
+      ]) {
+        const norm = normalizeParticipantId(normalizeOwnerDmJid(raw) || raw);
+        if (norm) ownerJids.add(norm);
+        const dmNorm = normalizeOwnerDmJid(raw);
+        if (dmNorm) ownerJids.add(dmNorm);
+      }
+
+      const quotedCtx = extractQuotedContext(msg.message);
+      const storedOriginal = quotedCtx.stanzaId
+        ? this.getStoredMessage(chatJid, quotedCtx.stanzaId)
+        : null;
+      if (storedOriginal?.key?.fromMe) {
+        isReplyToOwner = true;
+      } else {
+        const quotedRaw = quotedCtx.participant ?? undefined;
+        const quotedNorm = normalizeParticipantId(normalizeOwnerDmJid(quotedRaw) || quotedRaw);
+        const quotedDm = normalizeOwnerDmJid(quotedRaw);
+        if ((quotedNorm && ownerJids.has(quotedNorm)) || (quotedDm && ownerJids.has(quotedDm))) {
+          isReplyToOwner = true;
+        }
+      }
+
+      const mentionedJids = extractMentionedJids(msg.message);
+      isMentionedOwner = isBotMentionedInJids(mentionedJids, ownerJids);
+      if (isMentionedOwner) {
+        const groupInfo = this.groups.find((g) => g.jid === chatJid);
+        const participantCount = groupInfo?.participantCount || 0;
+        isTagAll =
+          mentionedJids.length >= 3 &&
+          (participantCount <= 0 || mentionedJids.length >= Math.max(3, Math.floor(participantCount * 0.55)));
+      }
+    }
+
+    const decision = classifyFakeTypingTrigger({
+      config: this.fakeTypingConfig,
+      isLiveNotify: true,
+      fromMe: Boolean(msg.key?.fromMe),
+      isSelfChat: false,
+      isGroup,
+      isChannelOrStatus,
+      isIgnoredEvent,
+      isSticker,
+      isReplyToOwner,
+      isTagAll,
+      isMentionedOwner,
+    });
+
+    if (!decision.shouldTrigger) return;
+
+    // Instant group trigger (Reply To / TagAll / Mention): NO 5s reset gap
+    if (!decision.useResetTimer) {
+      const pulse = this.runFakeTypingPulse(sock, chatJid).finally(() => {
+        if (this.fakeTypingInstantActive.get(chatJid) === pulse) {
+          this.fakeTypingInstantActive.delete(chatJid);
+        }
+      });
+      this.fakeTypingInstantActive.set(chatJid, pulse);
+      return;
+    }
+
+    // Timer-paced mode (1-on-1 per person OR Group Everyone per group): 5s gap + max 3 burst queue
+    let state = this.fakeTypingChatQueues.get(chatJid);
+    if (!state) {
+      state = { running: false, activePromise: null, queued: 0, lastFinishedAtMs: 0 };
+      this.fakeTypingChatQueues.set(chatJid, state);
+    }
+
+    if (state.running) {
+      if (state.queued < FAKE_TYPING_MAX_BURST_QUEUE) {
+        state.queued += 1;
+      }
+      return;
+    }
+
+    state.running = true;
+    const runLoop = async () => {
+      try {
+        const elapsed = Date.now() - state!.lastFinishedAtMs;
+        if (state!.lastFinishedAtMs > 0 && elapsed < FAKE_TYPING_RESET_GAP_MS) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, FAKE_TYPING_RESET_GAP_MS - elapsed);
+            if (typeof t.unref === 'function') t.unref();
+          });
+        }
+        await this.runFakeTypingPulse(sock, chatJid);
+        state!.lastFinishedAtMs = Date.now();
+
+        while (state!.queued > 0 && !this.disposed && this.isSocketLive() && this.fakeTypingConfig.enabled) {
+          state!.queued -= 1;
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, FAKE_TYPING_RESET_GAP_MS);
+            if (typeof t.unref === 'function') t.unref();
+          });
+          if (this.disposed || !this.isSocketLive() || !this.fakeTypingConfig.enabled) break;
+          await this.runFakeTypingPulse(sock, chatJid);
+          state!.lastFinishedAtMs = Date.now();
+        }
+      } finally {
+        state!.running = false;
+        state!.activePromise = null;
+        state!.queued = 0;
+      }
+    };
+
+    state.activePromise = runLoop();
   }
 }

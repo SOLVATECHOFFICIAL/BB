@@ -230,7 +230,10 @@ function getLinkIcon(link: PhantomAiLinkButton) {
   if (link.tab === 'notifications') {
     return <Bell className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
   }
-  if (link.tab === 'groups') {
+  if (link.tab === 'broadcast') {
+    return <Send className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
+  }
+  if (link.tab === 'groups' || link.tab === 'users') {
     return <Users className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
   }
   return <Sparkles className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />;
