@@ -427,6 +427,7 @@ import {
   inferUserPersonaHint,
   recordFormerAdmin,
   removeFormerAdmin,
+  resolveCarrierFromPhone,
   resolveCountryFromPhone,
 } from '../src/utils/profileCards.ts';
 import {
@@ -1436,6 +1437,10 @@ export class BaileysManager {
   private antiEditProcessedIds = new Set<string>();
   private menuProcessedIds = new Set<string>();
   private menuSentIds = new Set<string>();
+  private extCommandProcessedIds = new Set<string>();
+  private extCommandSentIds = new Set<string>();
+  private extReportInFlight = new Set<string>();
+  private extReportCooldownUntil = new Map<string, number>();
   private botDeletedIds = new Set<string>();
   private botEditedIds = new Set<string>();
   private antiDeleteProcessedIds = new Set<string>();
@@ -3824,6 +3829,10 @@ export class BaileysManager {
     this.autoReplySentIds.clear();
     this.menuProcessedIds.clear();
     this.menuSentIds.clear();
+    this.extCommandProcessedIds.clear();
+    this.extCommandSentIds.clear();
+    this.extReportInFlight.clear();
+    this.extReportCooldownUntil.clear();
     this.botDeletedIds.clear();
     this.botEditedIds.clear();
     this.antiDeleteProcessedIds.clear();
@@ -4641,15 +4650,31 @@ export class BaileysManager {
       ) {
         const text = (content as { text: string }).text;
         if (extractFirstHttpUrl(text)) {
-          const preview = await buildLinkPreviewForText(text, {
-            uploadImage: sock.waUploadToServer,
-            baseOrigin: getRegisteredPrimaryOrigin(),
-          });
-          return rawSendMessage(
-            jid,
-            { ...content, linkPreview: preview },
-            options
-          );
+          let preview: Awaited<ReturnType<typeof buildLinkPreviewForText>> | undefined;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          try {
+            preview = await Promise.race([
+              buildLinkPreviewForText(text, {
+                uploadImage: sock.waUploadToServer,
+                baseOrigin: getRegisteredPrimaryOrigin(),
+              }),
+              new Promise<undefined>((resolve) => {
+                timer = setTimeout(() => resolve(undefined), 3500);
+                if (typeof timer.unref === 'function') timer.unref();
+              }),
+            ]);
+          } catch {
+            preview = undefined;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+          if (preview) {
+            return rawSendMessage(
+              jid,
+              { ...content, linkPreview: preview },
+              options
+            );
+          }
         }
       }
       return rawSendMessage(jid, content, options);
@@ -5749,7 +5774,7 @@ export class BaileysManager {
 
         if (this.processedMsgIds.has(msgId)) continue;
         this.processedMsgIds.add(msgId);
-        if (this.processedMsgIds.size > 1000) {
+        if (this.processedMsgIds.size > 5000) {
           const oldest = this.processedMsgIds.values().next().value;
           if (oldest) this.processedMsgIds.delete(oldest);
         }
@@ -6007,7 +6032,19 @@ export class BaileysManager {
         }
 
         // 0h. Extended utility, AI/OCR, security, admin, spam, and license commands — strictly owner-only
-        if (fromOwner && type === 'notify' && extCmd) {
+        if (
+          fromOwner &&
+          type === 'notify' &&
+          extCmd &&
+          !this.extCommandProcessedIds.has(msgId) &&
+          !this.extCommandSentIds.has(msgId) &&
+          !hasTimestampedId(this.offlineBackupConfig.replayedCommandIds, msgId)
+        ) {
+          this.extCommandProcessedIds.add(msgId);
+          if (this.extCommandProcessedIds.size > 3000) {
+            const oldest = this.extCommandProcessedIds.values().next().value;
+            if (oldest) this.extCommandProcessedIds.delete(oldest);
+          }
           this.markHandledCommand(msgId);
           const parallelExtKinds = new Set([
             'ping',
@@ -8451,6 +8488,7 @@ export class BaileysManager {
         this.botEditedIds,
         this.tagAllSentIds,
         this.menuSentIds,
+        this.extCommandSentIds,
         this.sendSentIds,
         this.stickerSentIds,
         this.autoReplySentIds,
@@ -17242,6 +17280,13 @@ export class BaileysManager {
             await editReply('Groups only.');
             return;
           }
+          const grpReportKey = `groupinfo:${chatJid}:${cmd.full ? 'full' : 'card'}`;
+          const grpCooldownUntil = this.extReportCooldownUntil.get(grpReportKey) || 0;
+          if (this.extReportInFlight.has(grpReportKey) || Date.now() < grpCooldownUntil) {
+            return;
+          }
+          this.extReportInFlight.add(grpReportKey);
+          try {
           // Always fetch fresh live metadata & live group picture (zero cache)
           const [meta, liveGroupPic] = await Promise.all([
             this.getCachedGroupMetadata(sock, chatJid, { forceRefresh: true }),
@@ -17667,9 +17712,14 @@ export class BaileysManager {
               const sentId = sent?.key?.id;
               if (sentId) {
                 this.menuSentIds.add(sentId);
-                if (this.menuSentIds.size > 500) {
+                this.extCommandSentIds.add(sentId);
+                if (this.menuSentIds.size > 1000) {
                   const oldest = this.menuSentIds.values().next().value;
                   if (oldest) this.menuSentIds.delete(oldest);
+                }
+                if (this.extCommandSentIds.size > 1500) {
+                  const oldest = this.extCommandSentIds.values().next().value;
+                  if (oldest) this.extCommandSentIds.delete(oldest);
                 }
               }
               if (sent) quotedTarget = sent;
@@ -17678,11 +17728,11 @@ export class BaileysManager {
               // Fall back to plain edit/text only if WhatsApp rejects image caption send
             }
           }
-          if (!sentPhotoCard) {
+          if (!sentPhotoCard && !this.disposed && this.sock === sock && this.isSocketLive()) {
             await editReply(caption, mentions);
           }
 
-          if (isFullReport) {
+          if (isFullReport && !this.disposed && this.sock === sock && this.isSocketLive()) {
             const fullText = formatFullGroupReportMessage({
               subject: meta.subject,
               desc: meta.desc,
@@ -17710,14 +17760,25 @@ export class BaileysManager {
               const fullId = sentFull?.key?.id;
               if (fullId) {
                 this.menuSentIds.add(fullId);
-                if (this.menuSentIds.size > 500) {
+                this.extCommandSentIds.add(fullId);
+                if (this.menuSentIds.size > 1000) {
                   const oldest = this.menuSentIds.values().next().value;
                   if (oldest) this.menuSentIds.delete(oldest);
                 }
+                if (this.extCommandSentIds.size > 1500) {
+                  const oldest = this.extCommandSentIds.values().next().value;
+                  if (oldest) this.extCommandSentIds.delete(oldest);
+                }
               }
             } catch {
-              await editReply(fullText);
+              if (!this.disposed && this.sock === sock && this.isSocketLive()) {
+                await editReply(fullText);
+              }
             }
+          }
+          this.extReportCooldownUntil.set(grpReportKey, Date.now() + 8_000);
+          } finally {
+            this.extReportInFlight.delete(grpReportKey);
           }
           break;
         }
@@ -17725,6 +17786,13 @@ export class BaileysManager {
         case 'profile': {
           const targets = this.extractTargetParticipants(msg);
           const target = targets[0] || ownerJid;
+          const profReportKey = `profile:${chatJid}:${target}:${cmd.full ? 'full' : 'card'}`;
+          const profCooldownUntil = this.extReportCooldownUntil.get(profReportKey) || 0;
+          if (this.extReportInFlight.has(profReportKey) || Date.now() < profCooldownUntil) {
+            return;
+          }
+          this.extReportInFlight.add(profReportKey);
+          try {
           const isSelf = targets.length === 0;
           const expandedTargetSet = new Set(this.expandJidsWithLidMap([target]));
           if (isSelf) {
@@ -17797,6 +17865,7 @@ export class BaileysManager {
           const phoneReadable =
             pnDigits && /^\d{7,15}$/.test(pnDigits) ? `+${pnDigits}` : 'Hidden (Privacy ID)';
           const country = pnDigits ? resolveCountryFromPhone(pnDigits) : null;
+          const carrier = pnDigits ? resolveCarrierFromPhone(pnDigits) : null;
 
           const contact = this.lookupContactForSender(target, resolvedPnJid || normTarget);
           const savedName = contact?.name?.trim() || null;
@@ -17945,8 +18014,9 @@ export class BaileysManager {
           let uPins = 0;
           const uTimestamps: number[] = [];
           const userSnippets: string[] = [];
+          const sharedPinDetails: string[] = [];
 
-          for (const entry of userMsgEntries.slice(0, 120)) {
+          for (const entry of userMsgEntries.slice(0, 140)) {
             const inner = unwrapContainer(entry.msg.message as Record<string, unknown>) as
               | Record<string, unknown>
               | null;
@@ -17968,6 +18038,20 @@ export class BaileysManager {
             const text = extractMessageText(entry.msg.message).trim();
             if (inner.locationMessage || inner.liveLocationMessage) {
               uPins += 1;
+              const locNode = (inner.locationMessage || inner.liveLocationMessage) as {
+                name?: string | null;
+                address?: string | null;
+                caption?: string | null;
+              };
+              const pinParts = [
+                typeof locNode.name === 'string' ? locNode.name.trim() : '',
+                typeof locNode.address === 'string' ? locNode.address.trim() : '',
+                typeof locNode.caption === 'string' ? locNode.caption.trim() : '',
+              ].filter(Boolean);
+              if (pinParts.length > 0 && sharedPinDetails.length < 6) {
+                const pinText = pinParts.join(', ').replace(/\s+/g, ' ').slice(0, 90);
+                if (!sharedPinDetails.includes(pinText)) sharedPinDetails.push(pinText);
+              }
             } else if (inner.stickerMessage) {
               uSticker += 1;
             } else if (inner.imageMessage || inner.videoMessage || inner.ptvMessage) {
@@ -17986,9 +18070,9 @@ export class BaileysManager {
               text &&
               !text.startsWith('.') &&
               text.length >= 4 &&
-              userSnippets.length < 18
+              userSnippets.length < 35
             ) {
-              userSnippets.push(text.replace(/\s+/g, ' ').slice(0, 90));
+              userSnippets.push(text.replace(/\s+/g, ' ').slice(0, 100));
             }
           }
 
@@ -18012,6 +18096,7 @@ export class BaileysManager {
             businessWebsite: Array.isArray(bizObj?.website) && bizObj.website[0] ? bizObj.website[0] : null,
             mutualGroupNames,
             chatSnippets: userSnippets,
+            sharedPinDetails,
             locationPinCount: uPins,
             country,
           });
@@ -18063,12 +18148,14 @@ export class BaileysManager {
             savedName: savedName && savedName !== phoneReadable ? savedName : null,
             country: country?.name ?? null,
             dialCode: country?.dialCode ?? null,
+            carrierName: carrier?.name ?? null,
             about: bio,
             businessCategory: bizObj?.category ?? null,
             businessDescription: bizObj?.description ?? null,
             businessAddress: bizObj?.address ?? null,
             businessWebsite: Array.isArray(bizObj?.website) && bizObj.website[0] ? bizObj.website[0] : null,
             mutualGroupNames,
+            sharedPinDetails,
             chatSnippets: userSnippets,
             localLocationHint: locationEstimate.label,
             localLocationBasis: locationEstimate.basis,
@@ -18111,6 +18198,7 @@ export class BaileysManager {
             tag: `@${target.split('@')[0]}`,
             phoneReadable,
             country,
+            carrier,
             localTimeHint,
             isBusiness,
             businessCategory: bizObj?.category || null,
@@ -18152,9 +18240,14 @@ export class BaileysManager {
               const sentId = sent?.key?.id;
               if (sentId) {
                 this.menuSentIds.add(sentId);
-                if (this.menuSentIds.size > 500) {
+                this.extCommandSentIds.add(sentId);
+                if (this.menuSentIds.size > 1000) {
                   const oldest = this.menuSentIds.values().next().value;
                   if (oldest) this.menuSentIds.delete(oldest);
+                }
+                if (this.extCommandSentIds.size > 1500) {
+                  const oldest = this.extCommandSentIds.values().next().value;
+                  if (oldest) this.extCommandSentIds.delete(oldest);
                 }
               }
               if (sent) quotedTarget = sent;
@@ -18163,11 +18256,11 @@ export class BaileysManager {
               // Fall back to plain edit/text only if WhatsApp rejects image caption send
             }
           }
-          if (!sentPhotoCard) {
+          if (!sentPhotoCard && !this.disposed && this.sock === sock && this.isSocketLive()) {
             await editReply(caption, [target]);
           }
 
-          if (isFullProfile) {
+          if (isFullProfile && !this.disposed && this.sock === sock && this.isSocketLive()) {
             const fullText = formatFullProfileReportMessage(profileCardInput);
             try {
               const sentFull = await sock.sendMessage(
@@ -18178,14 +18271,25 @@ export class BaileysManager {
               const fullId = sentFull?.key?.id;
               if (fullId) {
                 this.menuSentIds.add(fullId);
-                if (this.menuSentIds.size > 500) {
+                this.extCommandSentIds.add(fullId);
+                if (this.menuSentIds.size > 1000) {
                   const oldest = this.menuSentIds.values().next().value;
                   if (oldest) this.menuSentIds.delete(oldest);
                 }
+                if (this.extCommandSentIds.size > 1500) {
+                  const oldest = this.extCommandSentIds.values().next().value;
+                  if (oldest) this.extCommandSentIds.delete(oldest);
+                }
               }
             } catch {
-              await editReply(fullText);
+              if (!this.disposed && this.sock === sock && this.isSocketLive()) {
+                await editReply(fullText);
+              }
             }
+          }
+          this.extReportCooldownUntil.set(profReportKey, Date.now() + 8_000);
+          } finally {
+            this.extReportInFlight.delete(profReportKey);
           }
           break;
         }

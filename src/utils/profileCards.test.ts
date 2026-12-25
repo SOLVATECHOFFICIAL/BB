@@ -28,6 +28,7 @@ import {
   normalizeAssessmentPercentages,
   recordFormerAdmin,
   removeFormerAdmin,
+  resolveCarrierFromPhone,
   resolveCountryFromPhone,
   truncateCaptionSafely,
 } from './profileCards.ts';
@@ -218,7 +219,8 @@ test('formatProfileCard renders Personal, Business, and AI Assessment cleanly wi
   assert.match(bizCard, /Muted \(4m 30s left\)/);
   assert.match(bizCard, /AI ASSESSMENT/);
   assert.match(bizCard, /\*Male\* ✅/);
-  assert.match(bizCard, /60% likely Male · 40% likely Female/);
+  assert.match(bizCard, /\*60%\* M · \*40%\* F/);
+  assert.ok(bizCard.indexOf('*Male* ✅') < bizCard.indexOf('▸ *IDENTITY*'));
   assert.match(bizCard, /Checked: Photo · Name · Dial Code \(\+234\) · Bio/);
   assert.match(bizCard, /Photo vs name contrast/);
   assert.match(bizCard, /Showing neutral avatar/);
@@ -587,7 +589,7 @@ test('honest profile location clues, timezone, persona, activity, and full profi
     mutualGroupNames: ['Ibadan Tech Vendors', 'Ibadan Weekend Hangout'],
     country: ng,
   });
-  assert.equal(groupLoc.label, 'Ibadan');
+  assert.equal(groupLoc.label, 'Ibadan, Oyo State');
   assert.equal(groupLoc.confidence, 'High');
   assert.equal(groupLoc.source, 'mutual_groups');
 
@@ -682,10 +684,112 @@ test('honest profile location clues, timezone, persona, activity, and full profi
   const fullProfile = formatFullProfileReportMessage(profileInput);
   assert.match(fullProfile, /Full Profile Report · AI Deep Report/);
   assert.match(fullProfile, /LIKELY LOCATION \(HONEST ESTIMATE\)/);
-  assert.match(fullProfile, /never shares live GPS/);
+  assert.match(fullProfile, /never exposes IP address, live GPS, cell tower signal/);
   assert.match(fullProfile, /Ibadan Tech Hub \(\*Admin\*\)/);
   assert.match(fullProfile, /Sticker lover/);
   assert.match(fullProfile, /Location Pins Shared: \*1\*/);
   assert.match(fullProfile, /Complete public Business profile/);
+});
+
+test('resolveCarrierFromPhone detects original prefixes with honest porting note', () => {
+  assert.deepEqual(resolveCarrierFromPhone('+2348031234567'), {
+    name: 'MTN Nigeria',
+    note: 'Original prefix · porting possible',
+  });
+  assert.deepEqual(resolveCarrierFromPhone('08031234567'), {
+    name: 'MTN Nigeria',
+    note: 'Original prefix · porting possible',
+  });
+  assert.equal(resolveCarrierFromPhone('+2347025123456')?.name, 'MTN Nigeria');
+  assert.equal(resolveCarrierFromPhone('+2348021234567')?.name, 'Airtel Nigeria');
+  assert.equal(resolveCarrierFromPhone('+2348051234567')?.name, 'Glo Nigeria');
+  assert.equal(resolveCarrierFromPhone('+2348091234567')?.name, '9mobile');
+  assert.equal(resolveCarrierFromPhone('+233241234567')?.name, 'MTN Ghana');
+  assert.equal(resolveCarrierFromPhone('+254722123456')?.name, 'Safaricom Kenya');
+  assert.equal(resolveCarrierFromPhone('+447911123456'), null);
+});
+
+test('expanded Nigerian states, shared map pins, carrier display, and verdict right under username', () => {
+  const ng = { name: 'Nigeria', dialCode: '+234', flag: '🇳🇬' };
+
+  const pinLoc = extractProfileLocationClues({
+    sharedPinDetails: ['Shop 12 Bodija Market, Ibadan'],
+    mutualGroupNames: ['Lagos Deals'],
+    country: ng,
+  });
+  assert.equal(pinLoc.label, 'Ibadan (UI)');
+  assert.equal(pinLoc.source, 'shared_pin');
+  assert.equal(pinLoc.confidence, 'High');
+
+  assert.equal(
+    extractProfileLocationClues({ bio: 'Based in Maiduguri, Borno State', country: ng }).label,
+    'Maiduguri, Borno State'
+  );
+  assert.equal(
+    extractProfileLocationClues({ bio: 'Campus rep UNIZIK Awka', country: ng }).label,
+    'Awka, Anambra State'
+  );
+  assert.equal(
+    extractProfileLocationClues({ bio: 'Delivery around Wuse, Abuja', country: ng }).label,
+    'Abuja (Wuse)'
+  );
+
+  const carrier = resolveCarrierFromPhone('+2348031234567');
+  const cardInput = {
+    displayName: 'Amina Yusuf',
+    savedName: 'Amina Abuja',
+    tag: '@2348031234567',
+    phoneReadable: '+2348031234567',
+    country: ng,
+    carrier,
+    localTimeHint: { tzLabel: 'WAT', localTime: '2:15 PM' },
+    isBusiness: true,
+    businessCategory: 'Fashion',
+    businessDescription: 'Modest wear & fabrics',
+    businessAddress: 'Wuse 2, Abuja',
+    bio: 'Order via DM',
+    bioSetAt: '12/15/2026',
+    isGroup: true,
+    roleText: 'Group Admin',
+    showAdminModeration: true,
+    warnCount: 0,
+    warnLimit: 3,
+    muteLabel: 'Not muted',
+    mutualGroupsCount: 3,
+    mutualGroups: [{ subject: 'Abuja Fashion Hub', role: 'Admin' as const }],
+    locationEstimate: pinLoc,
+    personaHint: 'Business / Fashion',
+    usingFallbackAvatar: false,
+    assessment: {
+      source: 'ai' as const,
+      malePercent: 6,
+      femalePercent: 94,
+      winner: 'female' as const,
+      confidence: 'High' as const,
+      checkedSignals: ['Photo', 'Name', 'Dial Code (+234)', 'Carrier Prefix', 'Bio', 'Business'],
+      photoMatch: 'match' as const,
+      summary: 'Strong female Hausa name and photo align.',
+      personaHint: 'Business / Fashion',
+      likelyLocation: 'Abuja (Wuse)',
+      locationConfidence: 'High' as const,
+      locationBasis: 'Public WhatsApp Business address',
+      deepSummary: 'Amina runs a fashion shop in Wuse, Abuja.',
+    },
+  };
+
+  const card = formatProfileCard(cardInput);
+  const verdictIdx = card.indexOf('*Female* ✅');
+  const identityIdx = card.indexOf('▸ *IDENTITY*');
+  assert.ok(verdictIdx > 0 && identityIdx > 0, 'verdict and identity headers must be present');
+  assert.ok(verdictIdx < identityIdx, 'Male/Female verdict must appear right under the username BEFORE IDENTITY');
+  assert.match(card, /Carrier: \*MTN Nigeria\* _\(prefix · porting possible\)_/);
+  assert.match(card, /\.profilereport/);
+  assert.ok(card.length <= 1000, `Expected profile card <= 1000 chars, got ${card.length}`);
+
+  const full = formatFullProfileReportMessage(cardInput);
+  const fullVerdictIdx = full.indexOf('*Female* ✅');
+  const fullIdentityIdx = full.indexOf('▸ *IDENTITY & RELATIONSHIP*');
+  assert.ok(fullVerdictIdx > 0 && fullVerdictIdx < fullIdentityIdx, 'full report verdict must appear right under banner');
+  assert.match(full, /Carrier Prefix: \*MTN Nigeria\* _\(Original prefix · porting possible\)_/);
 });
 

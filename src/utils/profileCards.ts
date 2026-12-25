@@ -234,6 +234,127 @@ export function resolveCountryFromPhone(rawPhone: string | null | undefined): Co
   return null;
 }
 
+export interface CarrierInfo {
+  name: string;
+  note: string;
+}
+
+const PORTING_NOTE = 'Original prefix · porting possible';
+
+const CARRIER_PREFIX_RULES: ReadonlyArray<{
+  countryDial: string;
+  carrier: string;
+  prefixes: readonly string[];
+}> = [
+  // Nigeria (+234) — longest prefixes checked automatically via sorted match below
+  {
+    countryDial: '234',
+    carrier: 'MTN Nigeria',
+    prefixes: [
+      '7025', '7026', '704', '703', '706',
+      '803', '806', '810', '813', '814', '816',
+      '903', '906', '913', '916',
+    ],
+  },
+  {
+    countryDial: '234',
+    carrier: 'Airtel Nigeria',
+    prefixes: [
+      '701', '708',
+      '802', '808', '812',
+      '901', '902', '904', '907', '911', '912',
+    ],
+  },
+  {
+    countryDial: '234',
+    carrier: 'Glo Nigeria',
+    prefixes: ['705', '805', '807', '811', '815', '905', '915'],
+  },
+  {
+    countryDial: '234',
+    carrier: '9mobile',
+    prefixes: ['809', '817', '818', '908', '909'],
+  },
+  // Ghana (+233)
+  {
+    countryDial: '233',
+    carrier: 'MTN Ghana',
+    prefixes: ['24', '25', '53', '54', '55', '59'],
+  },
+  {
+    countryDial: '233',
+    carrier: 'Telecel Ghana',
+    prefixes: ['20', '50'],
+  },
+  {
+    countryDial: '233',
+    carrier: 'AirtelTigo Ghana',
+    prefixes: ['26', '27', '56', '57'],
+  },
+  // Kenya (+254)
+  {
+    countryDial: '254',
+    carrier: 'Safaricom Kenya',
+    prefixes: [
+      '740', '741', '742', '743', '745', '746', '748',
+      '757', '758', '759', '768', '769',
+      '110', '111', '112', '113', '114', '115',
+      '70', '71', '72', '79',
+    ],
+  },
+  {
+    countryDial: '254',
+    carrier: 'Airtel Kenya',
+    prefixes: [
+      '750', '751', '752', '753', '754', '755', '756',
+      '100', '101', '102',
+      '73', '78',
+    ],
+  },
+  {
+    countryDial: '254',
+    carrier: 'Telkom Kenya',
+    prefixes: ['77'],
+  },
+];
+
+/**
+ * Looks up the original assigned mobile carrier from phone number prefix.
+ * Always honestly labeled because mobile number portability (MNP) lets users
+ * switch networks while keeping their original number prefix.
+ */
+export function resolveCarrierFromPhone(rawPhone: string | null | undefined): CarrierInfo | null {
+  if (!rawPhone) return null;
+  let digits = rawPhone.replace(/\D/g, '');
+  if (!digits) return null;
+  // Normalize local Nigerian 11-digit format (e.g. 0803... -> 234803...)
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = `234${digits.slice(1)}`;
+  }
+  if (digits.length < 10 || digits.length > 15) return null;
+
+  for (const dial of ['234', '233', '254']) {
+    if (!digits.startsWith(dial)) continue;
+    const local = digits.slice(dial.length);
+    let bestCarrier: string | null = null;
+    let bestLen = 0;
+    for (const rule of CARRIER_PREFIX_RULES) {
+      if (rule.countryDial !== dial) continue;
+      for (const prefix of rule.prefixes) {
+        if (local.startsWith(prefix) && prefix.length > bestLen) {
+          bestCarrier = rule.carrier;
+          bestLen = prefix.length;
+        }
+      }
+    }
+    if (bestCarrier) {
+      return { name: bestCarrier, note: PORTING_NOTE };
+    }
+    return null;
+  }
+  return null;
+}
+
 const BUSINESS_KEYWORD_RE =
   /\b(ltd|llc|inc|corp|store|shop|market|mart|enterprise|enterprises|agency|studio|media|tech|solutions|services|boutique|salon|spa|kitchen|foods?|bakery|cafe|restaurant|hotel|lounge|bar|club|motors|autos?|gadgets?|phones?|hub|world|global|empire|official|brand|trading|logistics|delivery|dispatch|ventures|group|company|properties|realty|homes|estates|clinic|pharmacy|hospital|academy|school|college|church|mosque|ministry|foundation|ngo|digital|prints?|fashion|couture|wear|collection|collections|luxury|exchange|crypto|forex|pay|wallet|finance|bank|tv|radio|news|network|team|crew|squad)\b/i;
 
@@ -1507,48 +1628,90 @@ export function getLocalTimeHintFromDialCode(
 }
 
 const KNOWN_PLACE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
-  // Nigeria cities, areas & major universities
+  // Lagos areas, markets, campuses & landmarks
   { label: 'Lagos (Lekki)', pattern: /\blekki\b/i },
-  { label: 'Lagos (Ikeja)', pattern: /\bikeja\b/i },
-  { label: 'Lagos (Yaba)', pattern: /\byaba\b/i },
-  { label: 'Lagos (Surulere)', pattern: /\bsurulere\b/i },
+  { label: 'Lagos (Ikeja)', pattern: /\bikeja\b|\bcomputer\s+village\b|\balausa\b/i },
+  { label: 'Lagos (Yaba)', pattern: /\byaba\b|\byabatech\b/i },
+  { label: 'Lagos (Surulere)', pattern: /\bsurulere\b|\boju[-\s]?elegba\b/i },
   { label: 'Lagos (Ikorodu)', pattern: /\bikorodu\b/i },
-  { label: 'Lagos (Ajah)', pattern: /\bajah\b/i },
+  { label: 'Lagos (Ajah)', pattern: /\bajah\b|\bsangotedo\b|\babijo\b/i },
   { label: 'Lagos (Victoria Island)', pattern: /\bvictoria\s+island\b|\bv\.?i\.?\s+lagos\b/i },
   { label: 'Lagos (Ikoyi)', pattern: /\bikoyi\b/i },
-  { label: 'Lagos (UNILAG)', pattern: /\bunilag\b/i },
-  { label: 'Lagos (LASU)', pattern: /\blasu\b/i },
+  { label: 'Lagos (UNILAG)', pattern: /\bunilag\b|\bakoka\b/i },
+  { label: 'Lagos (LASU)', pattern: /\blasu\b|\bojo\s+lagos\b/i },
+  { label: 'Lagos (Festac)', pattern: /\bfestac\b|\bamuwo[-\s]?odofin\b/i },
+  { label: 'Lagos (Oshodi)', pattern: /\boshodi\b|\bmushin\b|\bisolo\b/i },
+  { label: 'Lagos (Gbagada)', pattern: /\bgbagada\b|\bojota\b|\bketu\b|\bmile\s*12\b/i },
+  { label: 'Lagos (Agege)', pattern: /\bagege\b|\balimosho\b|\begbeda\b|\biyana\s+ipaja\b/i },
+  { label: 'Lagos (Ogba)', pattern: /\bogba\b|\bberger\b|\bojodu\b/i },
+  { label: 'Lagos (Lagos Island)', pattern: /\bbalogun\s+market\b|\bobalende\b|\blagos\s+island\b/i },
+  { label: 'Lagos (Epe)', pattern: /\bepe\b|\bibeju[-\s]?lekki\b|\bbadagry\b/i },
   { label: 'Lagos', pattern: /\blagos\b/i },
-  { label: 'Ibadan', pattern: /\bibadan\b|\boyo\s+state\b/i },
-  { label: 'Abuja', pattern: /\babuja\b|\bfct\b|\bgwarinpa\b|\bwuse\b|\bmaitama\b/i },
-  { label: 'Port Harcourt', pattern: /\bport\s*harcourt\b|\bp\.?h\.?\s+city\b|\buniport\b/i },
-  { label: 'Kano', pattern: /\bkano\b|\bbuk\s+kano\b/i },
-  { label: 'Kaduna', pattern: /\bkaduna\b|\bzaria\b/i },
-  { label: 'Enugu', pattern: /\benugu\b|\bunn\b/i },
-  { label: 'Benin City', pattern: /\bbenin\s+city\b|\buniben\b|\bedo\s+state\b/i },
-  { label: 'Owerri', pattern: /\bowerri\b|\bfuto\b|\bimo\s+state\b/i },
-  { label: 'Akure', pattern: /\bakure\b|\bfuta\b|\bondo\s+state\b/i },
-  { label: 'Abeokuta', pattern: /\babeokuta\b|\bfunaab\b|\bogun\s+state\b/i },
-  { label: 'Ilorin', pattern: /\bilorin\b|\bunilorin\b|\bkwara\b/i },
-  { label: 'Ile-Ife', pattern: /\bile[-\s]?ife\b|\boau\b/i },
-  { label: 'Osogbo', pattern: /\bosogbo\b|\bosun\s+state\b/i },
-  { label: 'Ogbomosho', pattern: /\bogbomos(?:h)?o\b|\blautech\b/i },
-  { label: 'Calabar', pattern: /\bcalabar\b|\bunical\b/i },
-  { label: 'Uyo', pattern: /\buyo\b|\buniuyo\b|\bakwa\s+ibom\b/i },
-  { label: 'Warri', pattern: /\bwarri\b|\bfupre\b|\bdelta\s+state\b/i },
-  { label: 'Asaba', pattern: /\basaba\b/i },
-  { label: 'Jos', pattern: /\bjos\b|\bunijos\b/i },
-  { label: 'Ota (Covenant)', pattern: /\bcovenant\s+uni|\bota\b/i },
+  // Oyo State & Ibadan areas/campus
+  { label: 'Ibadan (UI)', pattern: /\buniversity\s+of\s+ibadan\b|\bbodija\b|\bsamonda\b|\bagbowo\b/i },
+  { label: 'Ibadan (Challenge)', pattern: /\bchallenge\s+ibadan\b|\bring\s+road\s+ibadan\b|\bdugbe\b|\bmokola\b|\bapata\b|\boluyole\b|\biwo\s+road\b/i },
+  { label: 'Ibadan, Oyo State', pattern: /\bibadan\b|\boyo\s+state\b|\bife\s+road\b/i },
+  { label: 'Ogbomosho, Oyo State', pattern: /\bogbomos(?:h)?o\b|\blautech\b/i },
+  // Abuja / FCT
+  { label: 'Abuja (Wuse)', pattern: /\bwuse\b|\bmaitama\b|\basokoro\b|\bgarki\b/i },
+  { label: 'Abuja (Gwarinpa)', pattern: /\bgwarinpa\b|\bjabi\b|\butako\b|\blife\s*camp\b/i },
+  { label: 'Abuja (Kubwa)', pattern: /\bkubwa\b|\bnyanya\b|\blugbe\b|\bbwari\b|\bkaru\b|\bmararaba\b/i },
+  { label: 'Abuja, FCT', pattern: /\babuja\b|\bfct\b|\buniabuja\b/i },
+  // Rivers, Delta, Edo, Akwa Ibom, Cross River, Bayelsa
+  { label: 'Port Harcourt, Rivers', pattern: /\bport\s*harcourt\b|\bp\.?h\.?\s+city\b|\buniport\b|\brivers\s+state\b|\bchoba\b|\brumuokoro\b|\bobio[-\s]?akpor\b/i },
+  { label: 'Warri, Delta State', pattern: /\bwarri\b|\bfupre\b|\beffurun\b|\bdelta\s+state\b/i },
+  { label: 'Asaba, Delta State', pattern: /\basaba\b|\babraka\b|\bdelsu\b|\bsapele\b|\bughelli\b/i },
+  { label: 'Benin City, Edo State', pattern: /\bbenin\s+city\b|\buniben\b|\bedo\s+state\b|\bugbowo\b|\bekpoma\b|\baau\b/i },
+  { label: 'Uyo, Akwa Ibom', pattern: /\buyo\b|\buniuyo\b|\bakwa\s+ibom\b|\biket\b|\beket\b|\bikot\s+ekpene\b/i },
+  { label: 'Calabar, Cross River', pattern: /\bcalabar\b|\bunical\b|\bcross\s+river\b/i },
+  { label: 'Yenagoa, Bayelsa', pattern: /\byenagoa\b|\bbayelsa\b/i },
+  // South-East (Enugu, Anambra, Imo, Abia, Ebonyi)
+  { label: 'Enugu State', pattern: /\benugu\b|\bunn\b|\bnsukka\b/i },
+  { label: 'Awka, Anambra State', pattern: /\bawka\b|\bunizik\b|\banambra\b/i },
+  { label: 'Onitsha, Anambra State', pattern: /\bonitsha\b|\bnnewi\b/i },
+  { label: 'Owerri, Imo State', pattern: /\bowerri\b|\bfuto\b|\bimsu\b|\bimo\s+state\b/i },
+  { label: 'Aba, Abia State', pattern: /\baba\s+abia\b|\baria\s*ria\b|\baba\s+city\b/i },
+  { label: 'Umuahia, Abia State', pattern: /\bumuahia\b|\bmouau\b|\babia\s+state\b|\babs(?:u)?\b/i },
+  { label: 'Abakaliki, Ebonyi State', pattern: /\babakaliki\b|\bebonyi\b|\bebsu\b/i },
+  // South-West (Ogun, Osun, Ondo, Ekiti)
+  { label: 'Abeokuta, Ogun State', pattern: /\babeokuta\b|\bfunaab\b|\bogun\s+state\b|\bshagamu\b|\bsagamu\b|\bijebu[-\s]?ode\b|\bago[-\s]?iwoye\b|\boou\b/i },
+  { label: 'Ota (Covenant), Ogun', pattern: /\bcovenant\s+uni|\bota\b|\bsango[-\s]?ota\b|\bmowe\b|\bibafo\b/i },
+  { label: 'Ile-Ife, Osun State', pattern: /\bile[-\s]?ife\b|\boau\b/i },
+  { label: 'Osogbo, Osun State', pattern: /\bosogbo\b|\boshogbo\b|\bosun\s+state\b|\bilesa\b|\bede\b/i },
+  { label: 'Akure, Ondo State', pattern: /\bakure\b|\bfuta\b|\bondo\s+state\b|\bonde\s+city\b|\bowo\b/i },
+  { label: 'Ado-Ekiti, Ekiti State', pattern: /\bado[-\s]?ekiti\b|\bekiti\s+state\b|\beksu\b|\bfuoye\b/i },
+  // North-Central (Kwara, Kogi, Niger, Benue, Plateau, Nasarawa)
+  { label: 'Ilorin, Kwara State', pattern: /\bilorin\b|\bunilorin\b|\bkwara\b|\boffa\b/i },
+  { label: 'Lokoja, Kogi State', pattern: /\blokoja\b|\bkogi\s+state\b|\banyigba\b|\bokene\b/i },
+  { label: 'Minna, Niger State', pattern: /\bminna\b|\bfutminna\b|\bniger\s+state\b|\bbida\b|\bsuleja\b/i },
+  { label: 'Makurdi, Benue State', pattern: /\bmakurdi\b|\bbenue\s+state\b|\bgboko\b/i },
+  { label: 'Jos, Plateau State', pattern: /\bjos\b|\bunijos\b|\bplateau\s+state\b/i },
+  { label: 'Lafia, Nasarawa State', pattern: /\blafia\b|\bnasarawa\b|\bkeffi\b/i },
+  // North-West (Kano, Kaduna, Katsina, Sokoto, Kebbi, Zamfara, Jigawa)
+  { label: 'Kano State', pattern: /\bkano\b|\bbuk\s+kano\b|\bsabon\s+gari\s+kano\b/i },
+  { label: 'Kaduna State', pattern: /\bkaduna\b|\bzaria\b|\babu\s+zaria\b/i },
+  { label: 'Katsina State', pattern: /\bkatsina\b|\bdaura\b/i },
+  { label: 'Sokoto State', pattern: /\bsokoto\b|\budus\b/i },
+  { label: 'Birnin Kebbi, Kebbi', pattern: /\bbirnin\s+kebbi\b|\bkebbi\s+state\b/i },
+  { label: 'Gusau, Zamfara State', pattern: /\bgusau\b|\bzamfara\b/i },
+  { label: 'Dutse, Jigawa State', pattern: /\bdutse\b|\bjigawa\b/i },
+  // North-East (Borno, Yobe, Adamawa, Taraba, Bauchi, Gombe)
+  { label: 'Maiduguri, Borno State', pattern: /\bmaiduguri\b|\bborno\s+state\b|\bunimaid\b/i },
+  { label: 'Damaturu, Yobe State', pattern: /\bdamaturu\b|\byobe\s+state\b/i },
+  { label: 'Yola, Adamawa State', pattern: /\byola\b|\badamawa\b/i },
+  { label: 'Jalingo, Taraba State', pattern: /\bjalingo\b|\btaraba\s+state\b/i },
+  { label: 'Bauchi State', pattern: /\bbauchi\b|\batbu\b/i },
+  { label: 'Gombe State', pattern: /\bgombe\b/i },
   // Ghana / Kenya / South Africa / Egypt
-  { label: 'Accra', pattern: /\baccra\b|\blegon\b/i },
-  { label: 'Kumasi', pattern: /\bkumasi\b|\bknust\b/i },
-  { label: 'Nairobi', pattern: /\bnairobi\b/i },
-  { label: 'Mombasa', pattern: /\bmombasa\b/i },
-  { label: 'Johannesburg', pattern: /\bjohannesburg\b|\bjoburg\b|\bsandton\b/i },
-  { label: 'Cape Town', pattern: /\bcape\s+town\b/i },
-  { label: 'Durban', pattern: /\bdurban\b/i },
-  { label: 'Pretoria', pattern: /\bpretoria\b/i },
-  { label: 'Cairo', pattern: /\bcairo\b/i },
+  { label: 'Accra, Ghana', pattern: /\baccra\b|\blegon\b|\btema\b|\beastern\s+region\b|\bmadina\s+ghana\b/i },
+  { label: 'Kumasi, Ghana', pattern: /\bkumasi\b|\bknust\b/i },
+  { label: 'Nairobi, Kenya', pattern: /\bnairobi\b|\bwestlands\b|\bkilimani\b|\bkasarani\b/i },
+  { label: 'Mombasa, Kenya', pattern: /\bmombasa\b|\bkisumu\b|\bnakuru\b/i },
+  { label: 'Johannesburg, SA', pattern: /\bjohannesburg\b|\bjoburg\b|\bsandton\b|\bsoweto\b/i },
+  { label: 'Cape Town, SA', pattern: /\bcape\s+town\b/i },
+  { label: 'Durban, SA', pattern: /\bdurban\b/i },
+  { label: 'Pretoria, SA', pattern: /\bpretoria\b/i },
+  { label: 'Cairo, Egypt', pattern: /\bcairo\b/i },
   // UK / US / Canada / Middle East / South Asia
   { label: 'London', pattern: /\blondon\b/i },
   { label: 'Manchester', pattern: /\bmanchester\b/i },
@@ -1583,6 +1746,7 @@ export function extractProfileLocationClues(params: {
   businessWebsite?: string | null;
   mutualGroupNames?: string[];
   chatSnippets?: string[];
+  sharedPinDetails?: string[];
   locationPinCount?: number;
   country?: CountryInfo | null;
 }): ProfileLocationEstimate {
@@ -1597,6 +1761,23 @@ export function extractProfileLocationClues(params: {
       confidence: 'High',
       source: 'business_address',
       basis: 'Public WhatsApp Business address',
+      clues,
+    };
+  }
+
+  // Real shared WhatsApp map pin metadata (name / address) from chat history
+  const cleanPinDetails = (params.sharedPinDetails || [])
+    .map((p) => p.trim().replace(/\s+/g, ' '))
+    .filter(Boolean);
+  if (cleanPinDetails.length > 0) {
+    const topPin = cleanPinDetails[0].slice(0, 56);
+    const pinPlaceHits = findPlacesInText(cleanPinDetails.join(' '));
+    clues.push(`Shared WhatsApp pin: ${topPin}`);
+    return {
+      label: pinPlaceHits[0] || topPin,
+      confidence: 'High',
+      source: 'shared_pin',
+      basis: 'Shared WhatsApp map pin in chat history',
       clues,
     };
   }
@@ -1916,6 +2097,7 @@ export interface ProfileCardInput {
   tag: string;
   phoneReadable: string;
   country: CountryInfo | null;
+  carrier?: CarrierInfo | null;
   localTimeHint?: { tzLabel: string; localTime: string } | null;
   isBusiness: boolean;
   businessCategory?: string | null;
@@ -1942,29 +2124,42 @@ export interface ProfileCardInput {
   assessment?: ProfileAssessment | null;
 }
 
-export function formatProfileAssessmentLines(assessment: ProfileAssessment): string[] {
+function formatVerdictBadgeLine(assessment: ProfileAssessment): string {
+  const { malePercent, femalePercent, winner } = normalizeAssessmentPercentages(
+    assessment.malePercent,
+    assessment.femalePercent
+  );
+  const confTag = assessment.confidence ? ` · *${assessment.confidence}* conf` : '';
+  if (winner === 'male') {
+    return `┃ *Male* ✅  (*${malePercent}%* M · *${femalePercent}%* F${confTag})`;
+  }
+  if (winner === 'female') {
+    return `┃ *Female* ✅  (*${femalePercent}%* F · *${malePercent}%* M${confTag})`;
+  }
+  return `┃ *Neutral* (50/50 tie${confTag})`;
+}
+
+export function formatProfileAssessmentLines(
+  assessment: ProfileAssessment,
+  options?: { omitVerdictLine?: boolean }
+): string[] {
   const header = assessment.source === 'ai' ? '▸ *AI ASSESSMENT*' : '▸ *PROFILE ESTIMATE*';
   const lines: string[] = [header];
   const { malePercent, femalePercent, winner } = normalizeAssessmentPercentages(
     assessment.malePercent,
     assessment.femalePercent
   );
-  const confTag = assessment.confidence ? ` · *${assessment.confidence}* conf` : '';
 
-  if (winner === 'male') {
-    lines.push(`┃ *Male* ✅  (*${malePercent}%* M · *${femalePercent}%* F${confTag})`);
+  if (!options?.omitVerdictLine) {
+    lines.push(formatVerdictBadgeLine(assessment));
     if (!assessment.confidence) {
-      lines.push(`┃ ${malePercent}% likely Male · ${femalePercent}% likely Female`);
-    }
-  } else if (winner === 'female') {
-    lines.push(`┃ *Female* ✅  (*${femalePercent}%* F · *${malePercent}%* M${confTag})`);
-    if (!assessment.confidence) {
-      lines.push(`┃ ${femalePercent}% likely Female · ${malePercent}% likely Male`);
-    }
-  } else {
-    lines.push(`┃ *Neutral* (50/50 tie${confTag})`);
-    if (!assessment.confidence) {
-      lines.push(`┃ 50% likely Male · 50% likely Female`);
+      if (winner === 'male') {
+        lines.push(`┃ ${malePercent}% likely Male · ${femalePercent}% likely Female`);
+      } else if (winner === 'female') {
+        lines.push(`┃ ${femalePercent}% likely Female · ${malePercent}% likely Male`);
+      } else {
+        lines.push(`┃ 50% likely Male · 50% likely Female`);
+      }
     }
   }
 
@@ -2003,10 +2198,18 @@ export function formatProfileCard(input: ProfileCardInput): string {
     `╭━━━ *${safeName}* ━━━╮`,
     `┃ _User Profile · Live Snapshot_`,
     `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+  ];
+
+  // Put Male/Female verdict immediately right under the username
+  if (input.assessment) {
+    lines.push(formatVerdictBadgeLine(input.assessment));
+  }
+
+  lines.push(
     '',
     '▸ *IDENTITY*',
-    `┃ Name: *${safeName}*`,
-  ];
+    `┃ Name: *${safeName}*`
+  );
 
   if (
     input.savedName &&
@@ -2023,6 +2226,9 @@ export function formatProfileCard(input: ProfileCardInput): string {
       ? ` · ${input.localTimeHint.tzLabel} ${input.localTimeHint.localTime}`
       : '';
     lines.push(`┃ Country: ${input.country.flag} *${input.country.name}* (${input.country.dialCode})${tzPart}`);
+  }
+  if (input.carrier?.name) {
+    lines.push(`┃ Carrier: *${input.carrier.name}* _(prefix · porting possible)_`);
   }
 
   lines.push(`┃ Account: *${input.isBusiness ? 'WhatsApp Business' : 'Personal'}*`);
@@ -2047,7 +2253,7 @@ export function formatProfileCard(input: ProfileCardInput): string {
   lines.push(
     '',
     '▸ *ABOUT*',
-    `┃ _${(input.bio || 'Unavailable').trim().slice(0, 80)}_${input.bioSetAt ? ` (${input.bioSetAt})` : ''}`
+    `┃ _${(input.bio || 'Unavailable').trim().slice(0, 72)}_${input.bioSetAt ? ` (${input.bioSetAt})` : ''}`
   );
 
   if (input.isGroup) {
@@ -2071,7 +2277,7 @@ export function formatProfileCard(input: ProfileCardInput): string {
   }
 
   if (input.assessment) {
-    lines.push('', ...formatProfileAssessmentLines(input.assessment));
+    lines.push('', ...formatProfileAssessmentLines(input.assessment, { omitVerdictLine: true }));
   }
 
   const avatarNote = input.usingFallbackAvatar
@@ -2105,6 +2311,14 @@ export function formatFullProfileReportMessage(input: ProfileCardInput): string 
     `╭━━━ *${safeName}* ━━━╮`,
     `┃ _Full Profile Report · ${sourceLabel}_`,
     `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+  ];
+
+  // Put Male/Female verdict immediately right under the username banner
+  if (a) {
+    lines.push(formatVerdictBadgeLine(a));
+  }
+
+  lines.push(
     '',
     '▸ *IDENTITY & RELATIONSHIP*',
     `┃ Display Name: *${safeName}*`,
@@ -2121,11 +2335,14 @@ export function formatFullProfileReportMessage(input: ProfileCardInput): string 
           }`,
         ]
       : []),
+    ...(input.carrier?.name
+      ? [`┃ Carrier Prefix: *${input.carrier.name}* _(${input.carrier.note})_`]
+      : []),
     `┃ Account Type: *${input.isBusiness ? 'WhatsApp Business' : 'Personal'}*`,
     `┃ About/Bio: _"${(input.bio || 'Unavailable').trim().slice(0, 180)}"_${
       input.bioSetAt ? ` (updated ${input.bioSetAt})` : ''
-    }`,
-  ];
+    }`
+  );
 
   lines.push(
     '',
@@ -2134,7 +2351,7 @@ export function formatFullProfileReportMessage(input: ProfileCardInput): string 
     `┃ Confidence: *${locConf}*`,
     `┃ Basis: ${locBasis}`,
     ...(loc && loc.clues.length > 0 ? [`┃ Clues: ${loc.clues.join(' · ')}`] : []),
-    '┃ _Note: WhatsApp never shares live GPS. City/region hints come strictly from public profile, bio, Business address, mutual groups & chat clues._'
+    '┃ _Note: WhatsApp never exposes IP address, live GPS, cell tower signal, or SIM porting history to any bot. Location hints come strictly from shared map pins, public Business address, bio, mutual groups & chat clues._'
   );
 
   const photoBadge =

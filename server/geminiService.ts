@@ -36,6 +36,18 @@ export const FAST_CHAT_MODELS: readonly FastModelCandidate[] = [
   { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
 ];
 
+/**
+ * Smarter reasoning model chain dedicated to .profile/.profilereport & .groupinfo/.groupreport.
+ * Prioritizes deeper cultural name analysis, photo-vs-name inspection, and sharper synthesis
+ * while falling back cleanly to gemini-3.5-flash-lite if needed.
+ * Note: gemini-4-hydrogen rejects 'minimal', so both primary models use 'low'.
+ */
+export const DEEP_REPORT_MODELS: readonly FastModelCandidate[] = [
+  { model: 'gemini-helium', thinkingLevel: 'low' },
+  { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
+  { model: 'gemini-3.5-flash-lite' },
+];
+
 export function buildFastGenerationConfig(
   candidate: FastModelCandidate
 ): { thinking_level: 'minimal' | 'low' } | undefined {
@@ -327,12 +339,14 @@ export async function assessProfileGenderWithAi(params: {
   savedName?: string | null;
   country?: string | null;
   dialCode?: string | null;
+  carrierName?: string | null;
   about?: string | null;
   businessCategory?: string | null;
   businessDescription?: string | null;
   businessAddress?: string | null;
   businessWebsite?: string | null;
   mutualGroupNames?: string[];
+  sharedPinDetails?: string[];
   chatSnippets?: string[];
   localLocationHint?: string | null;
   localLocationBasis?: string | null;
@@ -346,17 +360,22 @@ export async function assessProfileGenderWithAi(params: {
 
   const cleanName = (params.name || '').trim().slice(0, 80);
   const cleanSaved = (params.savedName || '').trim().slice(0, 80);
-  const cleanAbout = (params.about || '').trim().slice(0, 220);
+  const cleanAbout = (params.about || '').trim().slice(0, 240);
   const cleanBizCat = (params.businessCategory || '').trim().slice(0, 80);
-  const cleanBizDesc = (params.businessDescription || '').trim().slice(0, 180);
-  const cleanBizAddr = (params.businessAddress || '').trim().slice(0, 100);
+  const cleanBizDesc = (params.businessDescription || '').trim().slice(0, 200);
+  const cleanBizAddr = (params.businessAddress || '').trim().slice(0, 120);
   const cleanBizWeb = (params.businessWebsite || '').trim().slice(0, 80);
+  const cleanPins = (params.sharedPinDetails || [])
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .slice(0, 6);
   const hasPhoto = Boolean(params.imageBuffer && params.imageBuffer.length > 0 && params.imageBuffer.length <= 5 * 1024 * 1024);
 
   const hasSavedDiff = Boolean(cleanSaved && cleanSaved.toLowerCase() !== cleanName.toLowerCase());
   const hasAbout = Boolean(cleanAbout && cleanAbout !== 'Unavailable' && cleanAbout !== '—');
   const hasBiz = Boolean(cleanBizCat || cleanBizDesc || cleanBizAddr || cleanBizWeb);
   const hasGroups = Boolean(params.mutualGroupNames && params.mutualGroupNames.length > 0);
+  const hasPins = cleanPins.length > 0;
   const hasChats = Boolean(params.chatSnippets && params.chatSnippets.length > 0);
 
   const checkedSignals: string[] = [];
@@ -368,44 +387,53 @@ export async function assessProfileGenderWithAi(params: {
       params.dialCode ? `Dial Code (${params.dialCode})` : `Country (${params.country})`
     );
   }
+  if (params.carrierName) checkedSignals.push('Carrier Prefix');
   if (hasAbout) checkedSignals.push('Bio');
   if (hasBiz) checkedSignals.push('Business');
+  if (hasPins) checkedSignals.push('Shared Pin');
   if (hasGroups) checkedSignals.push('Mutual Groups');
   if (hasChats) checkedSignals.push('Recent Chats');
 
-  if (!hasPhoto && !cleanName && !hasSavedDiff && !hasAbout && !hasBiz && !hasGroups && !hasChats) {
+  if (!hasPhoto && !cleanName && !hasSavedDiff && !hasAbout && !hasBiz && !hasPins && !hasGroups && !hasChats) {
     return null;
   }
 
   const ai = getGeminiClient();
-  const defaultTimeout = params.isFullReport ? (hasPhoto ? 9500 : 6500) : hasPhoto ? 8000 : 5200;
-  const timeoutMs = Math.max(2000, Math.min(12_000, params.timeoutMs ?? defaultTimeout));
+  const defaultTimeout = params.isFullReport ? (hasPhoto ? 13_500 : 10_500) : hasPhoto ? 12_000 : 9_500;
+  const timeoutMs = Math.max(3000, Math.min(16_000, params.timeoutMs ?? defaultTimeout));
   const promptLines = [
-    'Analyze this WhatsApp user profile thoroughly and return an honest, grounded JSON assessment.',
-    '1. Estimate malePercent vs femalePercent (integers summing EXACTLY to 100) using country/dial code naming conventions FIRST, then display/saved names, bio/pronouns, Business info, and profile photo.',
+    'You are a sharp, observant profile analyst for WhatsApp. Reason carefully across EVERY signal and return a crisp, insightful, strictly grounded JSON assessment.',
+    '1. GENDER REASONING (malePercent + femalePercent MUST be integers summing EXACTLY to 100):',
+    '   - First anchor on the phone country/dial code and cultural naming conventions (e.g., Yoruba/Igbo/Hausa/Nigerian, Ghanaian, Kenyan, Arabic, South Asian, Western, plus diminutives, nicknames, and titles like Bro, Sis, Engr, Alhaji, Hajia, Chief, Mrs, Mr, Dr, Prince, Princess, Queen, King, Babalola, Chidi, Tunde, Amina, etc.).',
+    '   - Watch for genuinely unisex names (e.g., Damilola, Ayomide, Oluwaseun, Chika, Temitope, Blessing, Jordan, Taylor) — use bio wording, emojis, pronouns, group names, chat tone, AND the photo to break the tie decisively.',
+    '   - Do NOT lazily output 50/50 when real clues exist! If name + photo clearly agree, confidently return 85-98%. Only return 50/50 when it is a pure faceless brand/store OR signals truly conflict/are missing.',
     hasPhoto
-      ? '2. Inspect the attached profile photo carefully and COMPARE/CONTRAST it against the name & bio (match / contrast / non_person). Also check if there is any unmistakable public landmark, campus sign, or shopfront city cue in the photo.'
+      ? '2. PHOTO INSPECTION: Carefully examine the attached profile photo. State clearly in shortReason/deepSummary whether it shows a man, woman, couple, group, logo, flyer, cartoon, meme, or scenery, AND explicitly compare/contrast it with the name and bio (match / contrast / non_person). Also check for any unmistakable city/campus/business sign or landmark.'
       : '2. No profile photo was provided; set photoMatch to "none".',
-    '3. HONEST LOCATION RULE: NEVER guess random streets, landmarks (like "Toll Bridge"), or pretend this is live GPS! Only report a city/state/campus when clearly supported by Business address, Bio/website, Mutual group names, Recent chat snippets, or unmistakable photo signage. Otherwise return "<Country> (country only)" or "Unknown" with locationConfidence "Low".',
-    '4. Infer a concise personaHint (e.g. Student / Academic, Vendor / Business, Tech / Creator, Everyday User).',
-    '5. Only return 50/50 when clues are truly balanced, pure brand/business with no personal cue, or insufficient.',
+    '3. HONEST LOCATION (STATE / CITY / AREA):',
+    '   - Check EVERY real clue in priority order: (a) Shared WhatsApp map pin name/address, (b) Public WhatsApp Business address, (c) Bio/website city or campus mentions, (d) Mutual group names (e.g. "Ibadan Tech", "UNILAG 200L", "Lekki Market"), (e) Recent chat snippets (local slang, places, campus/LGA mentions), (f) Unmistakable signage in the photo.',
+    '   - Be sharp and specific when a real state/city/area/campus clue exists (e.g. "Ibadan, Oyo State", "Lekki, Lagos", "Wuse, Abuja").',
+    '   - STRICT HONESTY RULE: NEVER fabricate IP addresses, cell tower signals, SIM porting history, live GPS, or random street landmarks not present in the inputs! If only country dial code is known with no city clues, honestly return "<Country> (country only)" with locationConfidence "Low".',
+    '4. PERSONA & WRITING: Give a sharp, specific personaHint (e.g. "UI Student / Tech", "Lagos Gadget Vendor", "Abuja Real Estate Agent", "Campus Community Member") and make shortReason & deepSummary concrete, mentioning the exact clues that drove your conclusion (no vague filler).',
     '',
     `Display Name: ${cleanName || 'Unknown'}`,
     hasSavedDiff ? `Saved Contact Name: ${cleanSaved}` : null,
     `Country: ${params.country || 'Unknown'}${params.dialCode ? ` (${params.dialCode})` : ''}`,
+    params.carrierName ? `Original SIM Prefix Carrier: ${params.carrierName} (porting possible)` : null,
     hasAbout ? `About/Bio: ${cleanAbout}` : 'About/Bio: Unavailable',
     cleanBizCat ? `Business Category: ${cleanBizCat}` : null,
     cleanBizDesc ? `Business Description: ${cleanBizDesc}` : null,
     cleanBizAddr ? `Public Business Address: ${cleanBizAddr}` : null,
     cleanBizWeb ? `Business Website: ${cleanBizWeb}` : null,
+    hasPins ? `Shared WhatsApp Map Pins in Chat: ${cleanPins.join(' | ')}` : null,
     params.personaHint ? `Local Persona Baseline: ${params.personaHint}` : null,
     params.localLocationHint ? `Local Location Clue: ${params.localLocationHint} (${params.localLocationBasis || 'clue'})` : null,
-    hasGroups ? `Mutual Group Names: ${(params.mutualGroupNames || []).slice(0, 10).join(' | ')}` : null,
+    hasGroups ? `Mutual Group Names: ${(params.mutualGroupNames || []).slice(0, 15).join(' | ')}` : null,
     params.activityStyle ? `Recent Chat Style: ${params.activityStyle}` : null,
     hasChats
-      ? `Recent Messages by User:\n${(params.chatSnippets || [])
-          .slice(0, 18)
-          .map((s) => `- ${s.slice(0, 90)}`)
+      ? `Recent Messages by User (${(params.chatSnippets || []).length} samples):\n${(params.chatSnippets || [])
+          .slice(0, 35)
+          .map((s) => `- ${s.slice(0, 100)}`)
           .join('\n')}`
       : null,
   ].filter(Boolean);
@@ -438,8 +466,8 @@ export async function assessProfileGenderWithAi(params: {
     });
   };
 
-  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
-    const candidate = FAST_CHAT_MODELS[i];
+  for (let i = 0; i < DEEP_REPORT_MODELS.length; i += 1) {
+    const candidate = DEEP_REPORT_MODELS[i];
     const generationConfig = buildFastGenerationConfig(candidate);
     try {
       const interaction = await raceTimeout(
@@ -526,9 +554,10 @@ export async function assessProfileGenderWithAi(params: {
         candidate.model,
         err instanceof Error ? err.message.slice(0, 160) : 'error'
       );
-      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+      if (i < DEEP_REPORT_MODELS.length - 1 && isFallbackableModelError(err)) {
         continue;
       }
+      console.warn('[PHANTOM][profile-ai] falling back to local profile estimate.');
       return null;
     }
   }
@@ -702,27 +731,28 @@ export async function assessGroupReportWithAi(params: {
   const ai = getGeminiClient();
   const defaultTimeout = params.isFullReport
     ? hasPhoto
-      ? 9500
-      : 7000
+      ? 13_500
+      : 10_500
     : hasPhoto
-    ? 7500
-    : 5200;
-  const timeoutMs = Math.max(2500, Math.min(12_000, params.timeoutMs ?? defaultTimeout));
+    ? 12_000
+    : 9_500;
+  const timeoutMs = Math.max(3000, Math.min(16_000, params.timeoutMs ?? defaultTimeout));
 
   const profileOnly = !params.totalRecentMessages || params.totalRecentMessages < 3;
   const promptLines = [
-    'Generate a sharp, accurate, honest WhatsApp Group Report from ALL provided signals.',
+    'You are a sharp WhatsApp community analyst. Synthesize EVERY signal carefully and return an insightful, specific, strictly grounded JSON Group Report (avoid generic vague sentences!).',
     profileOnly
-      ? 'IMPORTANT: Very few or zero recent messages exist, so perform a DEEP PROFILE-FIRST analysis using the group name, description, rules, photo, settings/strictness, freshness, member countries, and sample member names. Explicitly note that the report is primarily profile-based.'
-      : 'Combine the group profile (name, bio, rules, photo, settings) with the real recent message statistics and snippets.',
-    'Estimate malePercent + femalePercent (integers summing EXACTLY to 100) using member countries/dial codes, sample member names, baseline local counts, bio wording (e.g. girls only, brothers, sisters), and photo.',
-    'Be honest with confidence (High/Medium/Low) — do NOT claim High confidence when only a few names are known.',
-    'If a photo is provided, inspect what it visibly shows (people, logo, school/flyer, meme, sports, religious graphic) and compare it to the group name/bio.',
-    'Never invent rules, countries, or facts not supported by the inputs.',
+      ? 'IMPORTANT: Very few or zero recent messages exist — run a DEEP PROFILE-FIRST analysis from the group name, description, rules, photo, settings/strictness, freshness, community link, member countries, and sample member names. State explicitly that this report is primarily profile-based.'
+      : 'Combine the group profile (name, bio, rules, photo, settings, freshness) with real message statistics and snippets to explain who runs this group, what actually happens in it, and its real vibe.',
+    'GENDER ESTIMATION (malePercent + femalePercent MUST sum EXACTLY to 100):',
+    '  - Weigh cultural naming conventions using the member countries (e.g. Nigerian Yoruba/Igbo/Hausa names, Ghanaian, Kenyan, Arabic, Western), the local tally, bio cues (e.g. "ladies only", "sisters", "bros", "boys", "gents", "co-ed"), AND the group photo.',
+    '  - Do NOT lazily output 50/50 when sample names or bio clearly lean one direction! Give honest confidence (High/Medium/Low).',
+    'PHOTO CHECK: If a photo is attached, describe concretely what it shows (faces, flyers, campus badge, logo, meme, religious/sports graphic) and compare/contrast it with the group name and bio.',
+    'TONE & VALUE: Be sharp, concrete, and honest — mention exact recurring topics, peak hours/energy, rules, moderation ratio, language/region slang, link risk/safety, and one practical recommendation for admins or members. Never invent facts not backed by inputs.',
     '',
     `Group Name: ${params.subject || 'Unknown'}${params.nameUpdatedLabel ? ` (updated ${params.nameUpdatedLabel})` : ''}`,
     params.desc?.trim()
-      ? `Description${params.descUpdatedLabel ? ` (updated ${params.descUpdatedLabel})` : ''}: ${params.desc.trim().slice(0, 500)}`
+      ? `Description${params.descUpdatedLabel ? ` (updated ${params.descUpdatedLabel})` : ''}: ${params.desc.trim().slice(0, 600)}`
       : 'Description: None',
     `Size: ${params.totalMembers} members (${params.adminCount} admins)${params.age ? ` · Age: ${params.age}` : ''}`,
     params.moderationRatioLabel ? `Admin Ratio: ${params.moderationRatioLabel}` : null,
@@ -739,7 +769,7 @@ export async function assessGroupReportWithAi(params: {
     params.languageRegionHint ? `Regional/Language Hint: ${params.languageRegionHint}` : null,
     `Local Name Gender Tally (${params.namedMembersCount} named members, baseline confidence ${params.confidenceBaseline || 'Low'}): ${params.maleCount} likely male, ${params.femaleCount} likely female`,
     params.sampleMemberNames.length > 0
-      ? `Sample Member Names: ${params.sampleMemberNames.slice(0, 35).join(', ')}`
+      ? `Sample Member Names: ${params.sampleMemberNames.slice(0, 45).join(', ')}`
       : null,
     params.activitySummary
       ? `Recent Activity Breakdown: ${params.activitySummary}`
@@ -754,8 +784,8 @@ export async function assessGroupReportWithAi(params: {
       : null,
     params.sampleSnippets.length > 0
       ? `Recent Message Snippets:\n${params.sampleSnippets
-          .slice(0, 30)
-          .map((s) => `- ${s.slice(0, 95)}`)
+          .slice(0, 35)
+          .map((s) => `- ${s.slice(0, 100)}`)
           .join('\n')}`
       : 'Recent Message Snippets: None cached yet',
   ].filter(Boolean);
@@ -789,8 +819,8 @@ export async function assessGroupReportWithAi(params: {
     });
   };
 
-  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
-    const candidate = FAST_CHAT_MODELS[i];
+  for (let i = 0; i < DEEP_REPORT_MODELS.length; i += 1) {
+    const candidate = DEEP_REPORT_MODELS[i];
     const generationConfig = buildFastGenerationConfig(candidate);
     try {
       const interaction = await raceTimeout(
@@ -903,9 +933,10 @@ export async function assessGroupReportWithAi(params: {
         candidate.model,
         err instanceof Error ? err.message.slice(0, 160) : 'error'
       );
-      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+      if (i < DEEP_REPORT_MODELS.length - 1 && isFallbackableModelError(err)) {
         continue;
       }
+      console.warn('[PHANTOM][group-ai] falling back to local group report.');
       return null;
     }
   }
