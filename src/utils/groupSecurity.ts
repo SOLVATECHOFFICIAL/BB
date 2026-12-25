@@ -1124,8 +1124,8 @@ export type ParsedUtilityCommand =
   | { kind: 'ai'; prompt: string }
   | { kind: 'read' }
   | { kind: 'link' }
-  | { kind: 'groupinfo' }
-  | { kind: 'profile' }
+  | { kind: 'groupinfo'; full?: boolean }
+  | { kind: 'profile'; full?: boolean }
   | { kind: 'pin'; durationSeconds: number }
   | { kind: 'del'; count: number }
   | { kind: 'admins' }
@@ -1210,10 +1210,21 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       return { kind: 'read' };
     case '.link':
       return { kind: 'link' };
-    case '.groupinfo':
-      return { kind: 'groupinfo' };
-    case '.profile':
-      return { kind: 'profile' };
+    case '.groupinfo': {
+      const arg = rest.toLowerCase();
+      return arg === 'full' || arg === 'report' || arg === 'deep'
+        ? { kind: 'groupinfo', full: true }
+        : { kind: 'groupinfo' };
+    }
+    case '.groupreport':
+      return { kind: 'groupinfo', full: true };
+    case '.profile': {
+      const tokens = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      const isFull = tokens.some((t) => t === 'full' || t === 'report' || t === 'deep');
+      return isFull ? { kind: 'profile', full: true } : { kind: 'profile' };
+    }
+    case '.profilereport':
+      return { kind: 'profile', full: true };
     case '.pin': {
       const arg = rest.toLowerCase();
       if (arg === '24h' || arg === '1d') return { kind: 'pin', durationSeconds: 86400 };

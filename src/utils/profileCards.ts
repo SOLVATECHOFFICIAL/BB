@@ -464,6 +464,687 @@ export function truncateCaptionSafely(text: string, maxLen = MAX_WHATSAPP_CAPTIO
   return `${text.slice(0, Math.max(0, maxLen - 3)).trimEnd()}...`;
 }
 
+export type GroupGenderConfidence = 'High' | 'Medium' | 'Low';
+export type GroupPhotoMatch = 'match' | 'contrast' | 'non_person' | 'none';
+
+export interface GroupCountryStat {
+  name: string;
+  flag: string;
+  count: number;
+  percent: number;
+}
+
+export interface GroupActivityStats {
+  totalMessages: number;
+  uniqueSenders: number;
+  textCount: number;
+  stickerCount: number;
+  mediaCount: number;
+  voiceCount: number;
+  linkCount: number;
+  docCount: number;
+  peakWindow?: string | null;
+  energyLabel?: string | null;
+  linkSharePercent?: number;
+  topKeywords?: string[];
+}
+
+export interface GroupReportAssessment {
+  source: 'ai' | 'local';
+  analysisMode: 'profile+chats' | 'profile_only';
+  category: string;
+  purpose: string;
+  audienceLabel: string;
+  malePercent: number;
+  femalePercent: number;
+  confidence: GroupGenderConfidence;
+  namedMembersCount: number;
+  topCountries: GroupCountryStat[];
+  languageRegionHint: string | null;
+  activityLine: string;
+  activityStyle: string | null;
+  energyLabel: string | null;
+  peakWindow: string | null;
+  uniqueSenders: number;
+  totalMessages: number;
+  topics: string[];
+  extractedRules: string[];
+  photoMatch: GroupPhotoMatch;
+  photoNote: string | null;
+  strictnessLabel: string;
+  moderationRatioLabel: string;
+  nameUpdatedLabel: string | null;
+  descUpdatedLabel: string | null;
+  communityLabel: string | null;
+  safetyNote: string | null;
+  reportSummary: string;
+  deepSummary: string | null;
+  recommendation: string | null;
+  checkedSignals: string[];
+}
+
+export function formatRelativeUpdateAge(
+  epochSec?: number | null,
+  nowMs = Date.now()
+): string | null {
+  if (typeof epochSec !== 'number' || !Number.isFinite(epochSec) || epochSec <= 0) {
+    return null;
+  }
+  const diffMs = Math.max(0, nowMs - epochSec * 1000);
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return mins <= 1 ? 'Just now' : `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  const weeks = Math.floor(days / 7);
+  if (days < 30) return `${weeks}w ago`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo ago`;
+  const years = Math.floor(months / 12);
+  return `${years}y ago`;
+}
+
+export function computeModerationRatio(totalMembers: number, adminCount: number): string {
+  const safeTotal = Math.max(0, Math.floor(totalMembers));
+  const safeAdmins = Math.max(0, Math.floor(adminCount));
+  if (safeAdmins <= 0) return 'No admins listed';
+  const ratio = Math.max(1, Math.round(safeTotal / safeAdmins));
+  const grade =
+    ratio <= 15
+      ? 'Tightly staffed'
+      : ratio <= 50
+      ? 'Well moderated'
+      : ratio <= 120
+      ? 'Lightly staffed'
+      : 'Stretched';
+  return `1:${ratio} (${grade})`;
+}
+
+export function computeStrictnessProfile(params: {
+  messagingAdminsOnly: boolean;
+  editInfoAdminsOnly: boolean;
+  joinApproval: boolean;
+  memberAddMode?: string | null;
+  ephemeralLabel?: string | null;
+  antiLink?: boolean;
+  antiSpam?: boolean;
+}): string {
+  const score =
+    (params.messagingAdminsOnly ? 2 : 0) +
+    (params.editInfoAdminsOnly ? 1 : 0) +
+    (params.joinApproval ? 2 : 0) +
+    (params.memberAddMode === 'Admins only' ? 1 : 0) +
+    (params.antiLink ? 1 : 0) +
+    (params.antiSpam ? 1 : 0);
+
+  const level =
+    params.messagingAdminsOnly
+      ? 'Broadcast / Admins-Only'
+      : score >= 5
+      ? 'Strictly controlled'
+      : score >= 3
+      ? 'Moderated'
+      : 'Open community';
+
+  const tags: string[] = [];
+  if (params.joinApproval) tags.push('Approval ON');
+  if (params.memberAddMode === 'Admins only') tags.push('Admin-add');
+  if (params.ephemeralLabel && params.ephemeralLabel !== 'OFF') {
+    tags.push(`Disap ${params.ephemeralLabel}`);
+  }
+  return tags.length > 0 ? `${level} (${tags.join(', ')})` : level;
+}
+
+export function extractRulesFromDescription(desc?: string | null): string[] {
+  if (!desc?.trim()) return [];
+  const lower = desc.toLowerCase();
+  const rules: string[] = [];
+  const checks: Array<{ pattern: RegExp; label: string }> = [
+    { pattern: /\bno\s+(?:external\s+)?links?\b|\bdon'?t\s+send\s+links?\b|\bno\s+urls?\b/i, label: 'No links' },
+    { pattern: /\bno\s+(?:ads?|advert(?:s|ising)?|promos?|promotion|self[-\s]?promo)\b/i, label: 'No ads/promo' },
+    { pattern: /\bno\s+stickers?\b/i, label: 'No stickers' },
+    { pattern: /\bno\s+spam(?:ming)?\b|\bno\s+flood/i, label: 'No spam' },
+    { pattern: /\bno\s+forward(?:s|ed|ing)?\b/i, label: 'No forwards' },
+    { pattern: /\bno\s+nsfw\b|\bno\s+porn|\bno\s+18\+\s*content/i, label: 'No NSFW' },
+    { pattern: /\b18\+\s*only\b|\badults?\s+only\b/i, label: '18+ only' },
+    { pattern: /\b(?:girls?|ladies|females?|women)\s+only\b/i, label: 'Females only' },
+    { pattern: /\b(?:boys?|guys|males?|men)\s+only\b/i, label: 'Males only' },
+    { pattern: /\bno\s+fighting\b|\bno\s+insults?\b|\bno\s+abuse|\bbe\s+respectful|\brespect\s+each\s+other/i, label: 'Respect required' },
+    { pattern: /\bno\s+dm(?:s|ing)?\b|\bdon'?t\s+dm\b/i, label: 'No unsolicited DMs' },
+    { pattern: /\bdm\s+(?:for|to)\s+(?:order|orders?|buy|price|info|book)/i, label: 'Orders via DM' },
+    { pattern: /\bno\s+voice\s*notes?\b|\bno\s+vn\b/i, label: 'No voice notes' },
+    { pattern: /\benglish\s+only\b/i, label: 'English only' },
+    { pattern: /\bactive\s+(?:members?\s+)?only\b|\bno\s+ghost(?:s|ing)?\b/i, label: 'Active members only' },
+    { pattern: /\bno\s+politics\b/i, label: 'No politics' },
+    { pattern: /\bno\s+religion\b/i, label: 'No religious debates' },
+    { pattern: /\badmins?\s+only\b/i, label: 'Admins-only posting' },
+    { pattern: /\bintroduce\s+yourself\b/i, label: 'Intro required' },
+  ];
+  for (const c of checks) {
+    if (c.pattern.test(lower) && !rules.includes(c.label)) {
+      rules.push(c.label);
+    }
+    if (rules.length >= 6) break;
+  }
+  return rules;
+}
+
+const KEYWORD_STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'this', 'with', 'have', 'from', 'your', 'about', 'they',
+  'will', 'would', 'there', 'their', 'what', 'when', 'where', 'which', 'were', 'been',
+  'just', 'like', 'know', 'some', 'more', 'very', 'only', 'also', 'into', 'than', 'then',
+  'here', 'good', 'guys', 'please', 'thank', 'thanks', 'hello', 'guys', 'everyone', 'group',
+  'make', 'time', 'come', 'want', 'need', 'cant', 'dont', 'didnt', 'does', 'doing', 'done',
+  'send', 'sent', 'tell', 'said', 'says', 'make', 'made', 'http', 'https', 'www', 'com',
+  'morning', 'afternoon', 'evening', 'night', 'today', 'tomorrow', 'yesterday', 'week',
+  'yeah', 'okay', 'sure', 'fine', 'well', 'much', 'many', 'even', 'back', 'going', 'still',
+  'abeg', 'omo', 'nah', 'sha', 'abi', 'una', 'dey', 'dem', 'wey', 'sef', 'you', 'all', 'are',
+  'our', 'not', 'but', 'can', 'has', 'was', 'his', 'her', 'she', 'him', 'out', 'who', 'how',
+  'why', 'one', 'two', 'now', 'get', 'got', 'see', 'any', 'let', 'its', 'may', 'new', 'old',
+  'use', 'try', 'ask', 'pls', 'plz', 'bro', 'sis', 'lol', 'lmao', 'haha', 'welcome', 'admin',
+  'admins', 'member', 'members', 'rules', 'rule', 'join', 'link', 'links', 'message', 'messages',
+]);
+
+export function extractTopKeywords(
+  snippets: string[],
+  subject?: string,
+  desc?: string | null
+): string[] {
+  const counts = new Map<string, number>();
+  const addText = (text: string, weight: number) => {
+    const words = text
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/);
+    for (const w of words) {
+      if (w.length < 4 || /^\d+$/.test(w) || KEYWORD_STOPWORDS.has(w)) continue;
+      counts.set(w, (counts.get(w) || 0) + weight);
+    }
+  };
+  for (const s of snippets) addText(s, 1);
+  if (subject) addText(subject, 2);
+  if (desc) addText(desc.slice(0, 260), 1);
+
+  return Array.from(counts.entries())
+    .filter(([, count]) => (snippets.length >= 4 ? count >= 2 : count >= 1))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([word]) => word.charAt(0).toUpperCase() + word.slice(1));
+}
+
+export function computePeakWindowAndEnergy(
+  timestampsSec: number[],
+  uniqueSenders: number,
+  totalMembers: number
+): { peakWindow: string | null; energyLabel: string } {
+  const totalMsgs = timestampsSec.length;
+  if (totalMsgs <= 0) {
+    return { peakWindow: null, energyLabel: 'Quiet / no recent chats' };
+  }
+
+  const buckets = {
+    'Late nights': 0,
+    Mornings: 0,
+    Afternoons: 0,
+    Evenings: 0,
+  };
+  let validTs = 0;
+  for (const ts of timestampsSec) {
+    if (!Number.isFinite(ts) || ts <= 0) continue;
+    validTs += 1;
+    const hour = new Date(ts * 1000).getUTCHours();
+    if (hour >= 0 && hour < 6) buckets['Late nights'] += 1;
+    else if (hour >= 6 && hour < 12) buckets.Mornings += 1;
+    else if (hour >= 12 && hour < 18) buckets.Afternoons += 1;
+    else buckets.Evenings += 1;
+  }
+
+  let peakWindow: string | null = null;
+  if (validTs >= 3) {
+    const sorted = Object.entries(buckets).sort((a, b) => b[1] - a[1]);
+    peakWindow = `${sorted[0][0]} (UTC)`;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const recent24h = timestampsSec.filter((ts) => ts > 0 && nowSec - ts <= 86_400).length;
+  const senderShare = totalMembers > 0 ? uniqueSenders / totalMembers : 0;
+
+  let energyLabel = 'Low activity';
+  if (recent24h >= 50 || (totalMsgs >= 80 && senderShare >= 0.12)) {
+    energyLabel = 'Very lively';
+  } else if (recent24h >= 15 || totalMsgs >= 40) {
+    energyLabel = 'Active';
+  } else if (recent24h >= 5 || totalMsgs >= 12) {
+    energyLabel = 'Moderate';
+  }
+  return { peakWindow, energyLabel };
+}
+
+export function computeGenderConfidence(params: {
+  namedMembersCount: number;
+  knownGenderTotal: number;
+  totalMembers: number;
+  hasPhoto: boolean;
+}): GroupGenderConfidence {
+  const coverage =
+    params.totalMembers > 0 ? params.knownGenderTotal / Math.max(1, params.totalMembers) : 0;
+  if (params.knownGenderTotal >= 20 || (params.knownGenderTotal >= 8 && coverage >= 0.35)) {
+    return 'High';
+  }
+  if (params.knownGenderTotal >= 5 || (params.namedMembersCount >= 4 && params.hasPhoto)) {
+    return 'Medium';
+  }
+  return 'Low';
+}
+
+export function inferLanguageRegionHint(
+  topCountries: GroupCountryStat[],
+  combinedText: string
+): string | null {
+  const lower = combinedText.toLowerCase();
+  const hasPidgin = /\b(abeg|omo|dey|wahala|gist|cruise|una|wetin|sabi|japa|sha|no vex)\b/.test(
+    lower
+  );
+  const hasHindi = /\b(bhai|yaar|hai|kaise|nahi|kya|accha|namaste)\b/.test(lower);
+  const hasSpanish = /\b(hola|gracias|buenos|grupo|amigo|vamos|bien)\b/.test(lower);
+  const hasFrench = /\b(bonjour|merci|salut|groupe|bienvenue|comment)\b/.test(lower);
+
+  const primaryCountry = topCountries[0];
+  const lang = hasPidgin
+    ? 'English / Pidgin'
+    : hasHindi
+    ? 'Hindi / English'
+    : hasSpanish
+    ? 'Spanish'
+    : hasFrench
+    ? 'French'
+    : 'English / Local';
+
+  if (primaryCountry && primaryCountry.percent >= 55) {
+    return `Mostly ${primaryCountry.name} · ${lang}`;
+  }
+  if (topCountries.length >= 2) {
+    return `Multi-region (${topCountries[0].flag}/${topCountries[1].flag}) · ${lang}`;
+  }
+  if (hasPidgin || hasHindi || hasSpanish || hasFrench) {
+    return lang;
+  }
+  return null;
+}
+
+export function buildSafetyTrustNote(params: {
+  desc?: string | null;
+  linkSharePercent: number;
+  totalMessages: number;
+  antiLink: boolean;
+  antiSpam: boolean;
+  joinApproval: boolean;
+  messagingAdminsOnly: boolean;
+  isAdminView: boolean;
+}): string {
+  const lower = (params.desc || '').toLowerCase();
+  const promoHeavy =
+    /\b(airdrop|crypto|forex|guaranteed|profit|investment|double your money|cashout|betting|fixed match|odds|giveaway|dm for)\b/.test(
+      lower
+    );
+
+  if (promoHeavy) {
+    return 'Contains promo/money keywords in bio — verify offers before trusting links or DMs.';
+  }
+  if (params.totalMessages >= 8 && params.linkSharePercent >= 35) {
+    return `Link-heavy recent chat (${params.linkSharePercent}% links) — watch for spam or external redirects.`;
+  }
+  if (params.isAdminView && (params.antiLink || params.antiSpam)) {
+    return 'Active PHANTOM shields help keep spam and unwanted links under control.';
+  }
+  if (params.messagingAdminsOnly && params.joinApproval) {
+    return 'Tightly gated announcement setup — low spam risk.';
+  }
+  if (params.joinApproval) {
+    return 'Join approval is ON — admins screen new members before entry.';
+  }
+  return 'Standard group profile — no obvious spam flags detected.';
+}
+
+export function formatActivityBreakdownLine(activity: GroupActivityStats): string {
+  if (activity.totalMessages <= 0) return 'No recent chat messages yet';
+  const parts: Array<{ label: string; count: number }> = [
+    { label: 'text', count: activity.textCount },
+    { label: 'stickers', count: activity.stickerCount },
+    { label: 'media', count: activity.mediaCount },
+    { label: 'voice', count: activity.voiceCount },
+    { label: 'docs', count: activity.docCount },
+  ]
+    .filter((p) => p.count > 0)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 3);
+  if (parts.length === 0) return `${activity.totalMessages} msgs`;
+  const total = activity.totalMessages;
+  const pctParts = parts.map((p) => `${Math.round((p.count / total) * 100)}% ${p.label}`);
+  return `${pctParts.join(' · ')} (${activity.totalMessages} msgs)`;
+}
+
+function detectLocalGroupCategory(text: string): { category: string; defaultPurpose: string } {
+  const lower = text.toLowerCase();
+  if (
+    /\b(school|study|exam|class|course|lecture|uni|university|college|campus|assignment|homework|student|tutorial|academic|faculty|department|cohort|maths?|science|notes?)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Academic & Study',
+      defaultPurpose: 'Courses, assignments, notes, and student updates',
+    };
+  }
+  if (
+    /\b(code|coding|dev|developer|tech|software|programming|javascript|python|ai|cyber|design|ui|ux|startup|it\b|gadget|laptop|phone)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Tech & Innovation',
+      defaultPurpose: 'Tech discussions, building, and product/tool updates',
+    };
+  }
+  if (
+    /\b(business|sales?|market|shop|store|promo|vendor|trade|crypto|forex|invest|money|finance|job|hustle|client|order|price|dm|delivery)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Business & Market',
+      defaultPurpose: 'Buying, selling, client inquiries, and promo updates',
+    };
+  }
+  if (
+    /\b(church|prayer|bible|quran|islam|muslim|christian|pastor|fellowship|faith|gospel|god|blessing|worship|mosque|ministry)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Faith & Fellowship',
+      defaultPurpose: 'Prayers, fellowship, teachings, and announcements',
+    };
+  }
+  if (
+    /\b(football|soccer|match|goal|club|sport|premier|fifa|bet|game|gaming|anime|movie|music|song)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Sports & Entertainment',
+      defaultPurpose: 'Matches, games, clips, and fan banter',
+    };
+  }
+  if (
+    /\b(news|update|alert|notice|announcement|official|info|community|estate|family|alumni|neighbors?|association)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Community & Updates',
+      defaultPurpose: 'Community notices, coordination, and shared updates',
+    };
+  }
+  if (
+    /\b(meme|sticker|cruise|bant|banter|vibes?|fun|gossip|gist|laugh|lol|lmao|chill|hangout|party)\b/.test(
+      lower
+    )
+  ) {
+    return {
+      category: 'Fun & Banter',
+      defaultPurpose: 'Casual chatting, stickers, memes, and hangouts',
+    };
+  }
+  return {
+    category: 'General Chat',
+    defaultPurpose: 'Everyday conversation and group updates',
+  };
+}
+
+export function buildLocalGroupReport(params: {
+  subject: string;
+  desc?: string | null;
+  totalMembers: number;
+  adminCount?: number;
+  maleCount: number;
+  femaleCount: number;
+  namedMembersCount: number;
+  topCountries: GroupCountryStat[];
+  activity: GroupActivityStats;
+  sampleSnippets: string[];
+  hasPhoto: boolean;
+  messagingAdminsOnly?: boolean;
+  editInfoAdminsOnly?: boolean;
+  joinApproval?: boolean;
+  memberAddMode?: string | null;
+  ephemeralLabel?: string | null;
+  nameUpdatedLabel?: string | null;
+  descUpdatedLabel?: string | null;
+  communityLabel?: string | null;
+  antiLink?: boolean;
+  antiSpam?: boolean;
+  isAdminView?: boolean;
+}): GroupReportAssessment {
+  const analysisMode: 'profile+chats' | 'profile_only' =
+    params.activity.totalMessages >= 3 ? 'profile+chats' : 'profile_only';
+
+  const checkedSignals: string[] = [];
+  if (params.hasPhoto) checkedSignals.push('Photo');
+  checkedSignals.push('Name');
+  if (params.desc?.trim()) checkedSignals.push('Bio');
+  if (params.namedMembersCount > 0) checkedSignals.push(`${params.namedMembersCount} Names`);
+  else checkedSignals.push('Members');
+  if (params.topCountries.length > 0) checkedSignals.push('Countries');
+  if (params.activity.totalMessages > 0) {
+    checkedSignals.push(`${params.activity.totalMessages} Chats`);
+  }
+
+  const knownGenderTotal = params.maleCount + params.femaleCount;
+  const { malePercent, femalePercent } =
+    knownGenderTotal > 0
+      ? normalizeAssessmentPercentages(params.maleCount, params.femaleCount)
+      : { malePercent: 50, femalePercent: 50 };
+
+  const confidence = computeGenderConfidence({
+    namedMembersCount: params.namedMembersCount,
+    knownGenderTotal,
+    totalMembers: params.totalMembers,
+    hasPhoto: params.hasPhoto,
+  });
+
+  let audienceLabel = 'Balanced / unclear mix';
+  if (knownGenderTotal >= 3) {
+    if (malePercent >= 70) audienceLabel = 'Mainly male';
+    else if (femalePercent >= 70) audienceLabel = 'Mainly female';
+    else if (malePercent >= 56) audienceLabel = 'Mixed (more male)';
+    else if (femalePercent >= 56) audienceLabel = 'Mixed (more female)';
+    else audienceLabel = 'Balanced mix';
+  } else if (knownGenderTotal > 0) {
+    audienceLabel =
+      malePercent > femalePercent
+        ? 'Leans male (few names)'
+        : femalePercent > malePercent
+        ? 'Leans female (few names)'
+        : 'Balanced (few names)';
+  }
+
+  const combinedText = [params.subject, params.desc || '', ...params.sampleSnippets].join(' ');
+  const { category, defaultPurpose } = detectLocalGroupCategory(combinedText);
+  const extractedRules = extractRulesFromDescription(params.desc);
+  const topics =
+    params.activity.topKeywords && params.activity.topKeywords.length > 0
+      ? params.activity.topKeywords.slice(0, 4)
+      : extractTopKeywords(params.sampleSnippets, params.subject, params.desc);
+  const activityLine = formatActivityBreakdownLine(params.activity);
+  const linkSharePercent =
+    typeof params.activity.linkSharePercent === 'number'
+      ? params.activity.linkSharePercent
+      : params.activity.totalMessages > 0
+      ? Math.round((params.activity.linkCount / params.activity.totalMessages) * 100)
+      : 0;
+
+  let stylePhrase = params.messagingAdminsOnly ? 'admin announcements' : 'profile-based assessment';
+  let activityStyle: string | null = params.messagingAdminsOnly
+    ? 'Announcements & updates'
+    : null;
+  if (params.activity.totalMessages > 0) {
+    if (params.activity.stickerCount / params.activity.totalMessages >= 0.35) {
+      stylePhrase = 'stickers & casual banter';
+      activityStyle = 'Stickers & banter';
+    } else if (params.activity.mediaCount / params.activity.totalMessages >= 0.35) {
+      stylePhrase = 'photos & video sharing';
+      activityStyle = 'Media sharing';
+    } else if (params.activity.voiceCount / params.activity.totalMessages >= 0.25) {
+      stylePhrase = 'voice notes & discussions';
+      activityStyle = 'Voice notes & talk';
+    } else if (linkSharePercent >= 25) {
+      stylePhrase = 'links & updates';
+      activityStyle = 'Links & updates';
+    } else {
+      stylePhrase = 'active text chatting';
+      activityStyle = 'Active text chat';
+    }
+  }
+
+  const moderationRatioLabel = computeModerationRatio(
+    params.totalMembers,
+    params.adminCount ?? 0
+  );
+  const strictnessLabel = computeStrictnessProfile({
+    messagingAdminsOnly: Boolean(params.messagingAdminsOnly),
+    editInfoAdminsOnly: Boolean(params.editInfoAdminsOnly),
+    joinApproval: Boolean(params.joinApproval),
+    memberAddMode: params.memberAddMode,
+    ephemeralLabel: params.ephemeralLabel,
+    antiLink: Boolean(params.antiLink),
+    antiSpam: Boolean(params.antiSpam),
+  });
+  const languageRegionHint = inferLanguageRegionHint(params.topCountries, combinedText);
+  const safetyNote = buildSafetyTrustNote({
+    desc: params.desc,
+    linkSharePercent,
+    totalMessages: params.activity.totalMessages,
+    antiLink: Boolean(params.antiLink),
+    antiSpam: Boolean(params.antiSpam),
+    joinApproval: Boolean(params.joinApproval),
+    messagingAdminsOnly: Boolean(params.messagingAdminsOnly),
+    isAdminView: Boolean(params.isAdminView),
+  });
+
+  const purpose = params.messagingAdminsOnly
+    ? `Broadcast / updates — ${defaultPurpose.toLowerCase()}`
+    : defaultPurpose;
+
+  const summaryAudience =
+    knownGenderTotal === 0
+      ? `group of ${params.totalMembers} members`
+      : malePercent >= 60
+      ? `mostly male group (${malePercent}%/${femalePercent}%)`
+      : femalePercent >= 60
+      ? `mostly female group (${femalePercent}%/${malePercent}%)`
+      : `mixed group (${malePercent}% M / ${femalePercent}% F)`;
+
+  const reportSummary =
+    analysisMode === 'profile_only'
+      ? `${params.totalMembers}-member ${summaryAudience}; profile points to ${category.toLowerCase()} (${strictnessLabel.split(' (')[0].toLowerCase()}).`.slice(
+          0,
+          140
+        )
+      : `${params.totalMembers}-member ${summaryAudience}, focused on ${category.toLowerCase()} with ${stylePhrase}.`.slice(
+          0,
+          140
+        );
+
+  const deepSummaryParts = [
+    `Based on ${analysisMode === 'profile_only' ? 'group profile details (few/no recent chats cached yet)' : `profile details and ${params.activity.totalMessages} recent messages`}, "${params.subject || 'this group'}" reads as a ${category} space centered on ${purpose.toLowerCase()}.`,
+    knownGenderTotal > 0
+      ? `Member names point to ~${malePercent}% male and ~${femalePercent}% female (${confidence.toLowerCase()} confidence across ${params.namedMembersCount} named members).`
+      : `Not enough saved/display names are available yet to estimate gender reliably (${confidence.toLowerCase()} confidence).`,
+  ];
+  if (extractedRules.length > 0) {
+    deepSummaryParts.push(`Description rules detected: ${extractedRules.join(', ')}.`);
+  }
+
+  return {
+    source: 'local',
+    analysisMode,
+    category,
+    purpose,
+    audienceLabel,
+    malePercent,
+    femalePercent,
+    confidence,
+    namedMembersCount: params.namedMembersCount,
+    topCountries: params.topCountries.slice(0, 3),
+    languageRegionHint,
+    activityLine,
+    activityStyle,
+    energyLabel: params.activity.energyLabel || (params.activity.totalMessages > 0 ? 'Active' : 'Quiet / no recent chats'),
+    peakWindow: params.activity.peakWindow || null,
+    uniqueSenders: params.activity.uniqueSenders,
+    totalMessages: params.activity.totalMessages,
+    topics,
+    extractedRules,
+    photoMatch: 'none',
+    photoNote: params.hasPhoto
+      ? 'Live group photo fetched (visual AI review unavailable in estimate mode).'
+      : 'No live group photo set.',
+    strictnessLabel,
+    moderationRatioLabel,
+    nameUpdatedLabel: params.nameUpdatedLabel ?? null,
+    descUpdatedLabel: params.descUpdatedLabel ?? null,
+    communityLabel: params.communityLabel ?? null,
+    safetyNote,
+    reportSummary,
+    deepSummary: deepSummaryParts.join(' '),
+    recommendation:
+      analysisMode === 'profile_only'
+        ? 'Once more messages arrive, re-run .groupreport to layer live chat topics and peak activity onto this profile report.'
+        : safetyNote,
+    checkedSignals,
+  };
+}
+
+export function formatGroupReportLines(report: GroupReportAssessment): string[] {
+  const modeSuffix = report.analysisMode === 'profile_only' ? ' · Profile' : '';
+  const header =
+    report.source === 'ai'
+      ? `▸ *AI GROUP REPORT*${modeSuffix}`
+      : `▸ *GROUP REPORT (Estimate)*${modeSuffix}`;
+  const lines: string[] = [
+    header,
+    `┃ Vibe: *${report.category}* · *${report.audienceLabel}*`,
+    `┃ Mix: *${report.malePercent}%* M · *${report.femalePercent}%* F (*${report.confidence}* conf${
+      report.namedMembersCount > 0 ? ` · ${report.namedMembersCount} named` : ''
+    })`,
+  ];
+  if (report.topCountries.length > 0) {
+    const regions = report.topCountries
+      .slice(0, 2)
+      .map((c) => `${c.flag} ${c.name} ${c.percent}%`)
+      .join(' · ');
+    lines.push(`┃ Regions: ${regions}`);
+  }
+  if (report.totalMessages > 0) {
+    const peakTag = report.peakWindow ? ` · ${report.peakWindow.replace(' (UTC)', '')}` : '';
+    lines.push(`┃ Activity: ${report.activityLine}${peakTag}`);
+  } else if (report.extractedRules.length > 0) {
+    lines.push(`┃ Rules: ${report.extractedRules.slice(0, 3).join(', ')}`);
+  } else {
+    lines.push(`┃ Setup: ${report.strictnessLabel.split(' (')[0]} · ${report.moderationRatioLabel.split(' (')[0]}`);
+  }
+  if (report.topics.length > 0 && report.totalMessages > 0) {
+    lines.push(`┃ Topics: ${report.topics.slice(0, 3).join(', ')}`);
+  }
+  if (report.reportSummary?.trim()) {
+    lines.push(`┃ _${report.reportSummary.trim().replace(/\s+/g, ' ').slice(0, 125)}_`);
+  }
+  return lines;
+}
+
 export interface GroupInfoCardInput {
   subject: string;
   id: string;
@@ -492,10 +1173,12 @@ export interface GroupInfoCardInput {
   warnLimit: number;
   mutedCount: number;
   usingFallbackAvatar: boolean;
+  report?: GroupReportAssessment | null;
 }
 
 export function formatGroupInfoCard(input: GroupInfoCardInput): string {
   const regularMembers = Math.max(0, input.totalMembers - input.adminCount);
+  const compact = Boolean(input.report);
   const lines: string[] = [
     `╭━━━ *${input.subject.trim() || 'WhatsApp Group'}* ━━━╮`,
     `┃ _Group Info · Live Snapshot_`,
@@ -503,43 +1186,47 @@ export function formatGroupInfoCard(input: GroupInfoCardInput): string {
   ];
 
   if (input.desc?.trim()) {
-    const cleanDesc = input.desc.trim().replace(/\s+/g, ' ').slice(0, 140);
-    lines.push(`_${cleanDesc}${input.desc.trim().length > 140 ? '…' : ''}_`);
+    const maxDesc = compact ? 65 : 140;
+    const cleanDesc = input.desc.trim().replace(/\s+/g, ' ').slice(0, maxDesc);
+    lines.push(`_${cleanDesc}${input.desc.trim().length > maxDesc ? '…' : ''}_`);
   }
 
   lines.push(
     '',
     '▸ *OVERVIEW*',
     `┃ Members: *${input.totalMembers}* (${regularMembers} regular · ${input.adminCount} admins)`,
-    `┃ Created: *${input.createdDate}* (${input.age})`,
-    `┃ ID: \`${input.id}\``,
-    '',
-    '▸ *LEADERSHIP*'
+    `┃ Created: *${input.createdDate}* (${input.age})`
   );
+  if (!compact) {
+    lines.push(`┃ ID: \`${input.id}\``);
+  }
+
+  lines.push('', '▸ *LEADERSHIP*');
 
   if (input.ownerTag) {
     lines.push(`┃ Owner: ${input.ownerTag}`);
   }
 
-  if (input.adminTags.length > 0) {
-    const suffix = input.extraAdminsCount > 0 ? ` +${input.extraAdminsCount} more` : '';
-    lines.push(`┃ Admins: ${input.adminTags.join(' ')}${suffix}`);
+  const maxAdminsShown = compact ? 5 : 12;
+  const shownTags = input.adminTags.slice(0, maxAdminsShown);
+  const extraAdmins = input.extraAdminsCount + Math.max(0, input.adminTags.length - shownTags.length);
+  if (shownTags.length > 0) {
+    const suffix = extraAdmins > 0 ? ` +${extraAdmins} more` : '';
+    lines.push(`┃ Admins: ${shownTags.join(' ')}${suffix}`);
   } else {
     lines.push('┃ Admins: _None listed_');
   }
 
   if (input.formerAdminTags.length > 0) {
-    lines.push(`┃ Former Admins: ${input.formerAdminTags.join(', ')}`);
+    lines.push(`┃ Former: ${input.formerAdminTags.slice(0, compact ? 3 : 5).join(', ')}`);
   }
 
   lines.push(
     '',
-    '▸ *RULES & FEATURES*',
-    `┃ Send Messages: *${input.messagingAdminsOnly ? 'Admins only' : 'All members'}*`,
-    `┃ Edit Info: *${input.editInfoAdminsOnly ? 'Admins only' : 'All members'}*`,
-    `┃ Join Approval: *${input.joinApproval ? 'ON' : 'OFF'}* · Disappearing: *${input.ephemeralLabel}*`
+    '▸ *RULES*',
+    `┃ Chat: *${input.messagingAdminsOnly ? 'Admins' : 'All'}* · Edit: *${input.editInfoAdminsOnly ? 'Admins' : 'All'}* · Approval: *${input.joinApproval ? 'ON' : 'OFF'}* · Disap: *${input.ephemeralLabel}*`
   );
-  if (input.memberAddMode) {
+  if (input.memberAddMode && !compact) {
     lines.push(`┃ Add Members: *${input.memberAddMode}*`);
   }
 
@@ -547,20 +1234,200 @@ export function formatGroupInfoCard(input: GroupInfoCardInput): string {
     lines.push(
       '',
       '▸ *PHANTOM STATUS*',
-      `┃ Shield: Link *${input.antiLink ? 'ON' : 'OFF'}* · Spam *${input.antiSpam ? 'ON' : 'OFF'}* · Bot *${input.antiBot ? 'ON' : 'OFF'}* · Status *${input.antiStatus ? 'ON' : 'OFF'}*`,
-      `┃ Recovery: Delete *${input.antiDelete ? 'ON' : 'OFF'}* · Edit *${input.antiEdit ? 'ON' : 'OFF'}*`,
-      `┃ Warnings: *${input.activeWarnings}* active (max *${input.warnLimit}*) · Muted: *${input.mutedCount}*`
+      `┃ Link *${input.antiLink ? 'ON' : 'OFF'}* · Spam *${input.antiSpam ? 'ON' : 'OFF'}* · Bot *${input.antiBot ? 'ON' : 'OFF'}* · Status *${input.antiStatus ? 'ON' : 'OFF'}*`,
+      `┃ Del *${input.antiDelete ? 'ON' : 'OFF'}* · Edit *${input.antiEdit ? 'ON' : 'OFF'}* · Warns *${input.activeWarnings}/${input.warnLimit}* · Muted *${input.mutedCount}*`
     );
+  }
+
+  if (input.report) {
+    lines.push('', ...formatGroupReportLines(input.report));
   }
 
   lines.push(
     '',
     input.usingFallbackAvatar
-      ? '_No group photo set · Showing PHANTOM group avatar_'
+      ? '_No group photo · .groupreport for full report_'
+      : input.report
+      ? '_Live · .groupreport for full deep report_'
       : '_Fetched live from WhatsApp_'
   );
 
   return truncateCaptionSafely(lines.join('\n'));
+}
+
+export interface FullGroupReportInput {
+  subject: string;
+  desc?: string | null;
+  createdDate: string;
+  age: string;
+  totalMembers: number;
+  adminCount: number;
+  formerAdminCount: number;
+  report: GroupReportAssessment;
+  showPhantomStatus: boolean;
+  antiLink: boolean;
+  antiSpam: boolean;
+  antiBot: boolean;
+  antiStatus: boolean;
+  antiDelete: boolean;
+  antiEdit: boolean;
+  linkSharePercent: number;
+}
+
+export function formatFullGroupReportMessage(input: FullGroupReportInput): string {
+  const { report } = input;
+  const sourceLabel = report.source === 'ai' ? 'AI Deep Report' : 'Estimate Report (AI unavailable)';
+  const modeLabel =
+    report.analysisMode === 'profile_only'
+      ? 'Profile-First (little/no recent chat history yet)'
+      : `Profile + Recent Chats (${report.totalMessages} msgs analyzed)`;
+
+  const lines: string[] = [
+    `╭━━━ *${input.subject.trim() || 'WhatsApp Group'}* ━━━╮`,
+    `┃ _Full Group Report · ${sourceLabel}_`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+    '',
+    '▸ *PROFILE & PURPOSE*',
+    `┃ Category: *${report.category}*`,
+    `┃ Purpose: ${report.purpose}`,
+    `┃ Basis: ${modeLabel}`,
+    `┃ Size: *${input.totalMembers}* members · *${input.adminCount}* admins · Created ${input.createdDate} (${input.age})`,
+    `┃ Structure: *${report.strictnessLabel}*`,
+  ];
+
+  if (report.communityLabel) {
+    lines.push(`┃ Community: ${report.communityLabel}`);
+  }
+  const freshnessParts: string[] = [];
+  if (report.nameUpdatedLabel) freshnessParts.push(`Name updated ${report.nameUpdatedLabel}`);
+  if (report.descUpdatedLabel) freshnessParts.push(`Bio updated ${report.descUpdatedLabel}`);
+  if (freshnessParts.length > 0) {
+    lines.push(`┃ Freshness: ${freshnessParts.join(' · ')}`);
+  }
+  if (report.extractedRules.length > 0) {
+    lines.push(`┃ Bio Rules: ${report.extractedRules.join(' · ')}`);
+  } else if (input.desc?.trim()) {
+    lines.push(`┃ Bio Excerpt: _"${input.desc.trim().replace(/\s+/g, ' ').slice(0, 180)}${input.desc.trim().length > 180 ? '…' : ''}"_`);
+  }
+
+  const photoBadge =
+    report.photoMatch === 'match'
+      ? 'Matches name/theme ✅'
+      : report.photoMatch === 'contrast'
+      ? 'Contrasts with name/theme ⚠️'
+      : report.photoMatch === 'non_person'
+      ? 'Logo / flyer / graphic'
+      : 'Not verified visually';
+  lines.push(
+    '',
+    '▸ *PHOTO VS NAME CHECK*',
+    `┃ Status: *${photoBadge}*`,
+    ...(report.photoNote ? [`┃ Note: ${report.photoNote}`] : [])
+  );
+
+  lines.push(
+    '',
+    '▸ *AUDIENCE & GENDER ANALYSIS*',
+    `┃ Breakdown: *${report.malePercent}%* Male · *${report.femalePercent}%* Female`,
+    `┃ Audience: *${report.audienceLabel}*`,
+    `┃ Confidence: *${report.confidence}* (${report.namedMembersCount} named members scanned)`
+  );
+
+  lines.push('', '▸ *REGIONS & LANGUAGE*');
+  if (report.topCountries.length > 0) {
+    lines.push(
+      `┃ Countries: ${report.topCountries
+        .map((c) => `${c.flag} ${c.name} *${c.percent}%* (${c.count})`)
+        .join(' · ')}`
+    );
+  } else {
+    lines.push('┃ Countries: _Phone dial codes hidden or unavailable_');
+  }
+  if (report.languageRegionHint) {
+    lines.push(`┃ Region / Lang: ${report.languageRegionHint}`);
+  }
+
+  lines.push('', '▸ *ACTIVITY, ENERGY & TOPICS*');
+  if (report.totalMessages > 0) {
+    lines.push(
+      `┃ Energy: *${report.energyLabel || 'Active'}* · *${report.uniqueSenders}* active senders`,
+      `┃ Breakdown: ${report.activityLine}`,
+      ...(report.activityStyle ? [`┃ Style: ${report.activityStyle}`] : []),
+      ...(report.peakWindow ? [`┃ Peak Hours: *${report.peakWindow}*`] : []),
+      `┃ Link Share: *${input.linkSharePercent}%* of recent messages`
+    );
+  } else {
+    lines.push(
+      '┃ Energy: *Quiet / no recent chats cached yet*',
+      '┃ Tip: _As messages flow in, PHANTOM will layer live chat breakdown, peak hours & topics here._'
+    );
+  }
+  if (report.topics.length > 0) {
+    lines.push(`┃ Top Topics: *${report.topics.join(', ')}*`);
+  }
+
+  lines.push(
+    '',
+    '▸ *SAFETY, TRUST & MODERATION*',
+    `┃ Admin Ratio: *${report.moderationRatioLabel}*${
+      input.formerAdminCount > 0 ? ` · ${input.formerAdminCount} former admin(s) tracked` : ''
+    }`,
+    ...(input.showPhantomStatus
+      ? [
+          `┃ PHANTOM Shields: Link *${input.antiLink ? 'ON' : 'OFF'}* · Spam *${input.antiSpam ? 'ON' : 'OFF'}* · Bot *${input.antiBot ? 'ON' : 'OFF'}* · Status *${input.antiStatus ? 'ON' : 'OFF'}* · Del *${input.antiDelete ? 'ON' : 'OFF'}* · Edit *${input.antiEdit ? 'ON' : 'OFF'}*`,
+        ]
+      : []),
+    ...(report.safetyNote ? [`┃ Trust Note: ${report.safetyNote}`] : [])
+  );
+
+  lines.push(
+    '',
+    '▸ *EXECUTIVE SUMMARY*',
+    `┃ ${(report.deepSummary || report.reportSummary).trim()}`,
+    ...(report.recommendation ? [`┃ Takeaway: _${report.recommendation.trim()}_`] : []),
+    '',
+    `_Checked: ${report.checkedSignals.join(' · ')}_`
+  );
+
+  return lines.join('\n');
+}
+
+export type ProfileConfidence = 'High' | 'Medium' | 'Low';
+export type ProfileLocationSource =
+  | 'business_address'
+  | 'shared_pin'
+  | 'bio'
+  | 'mutual_groups'
+  | 'recent_chats'
+  | 'photo'
+  | 'country_only'
+  | 'unknown';
+
+export interface MutualGroupSummary {
+  subject: string;
+  role: 'Owner' | 'Admin' | 'Member';
+}
+
+export interface ProfileActivityStats {
+  totalMessages: number;
+  textCount: number;
+  stickerCount: number;
+  mediaCount: number;
+  voiceCount: number;
+  docCount: number;
+  linkCount: number;
+  locationPinCount: number;
+  peakWindow: string | null;
+  styleLabel: string;
+  energyLabel: string;
+}
+
+export interface ProfileLocationEstimate {
+  label: string;
+  confidence: ProfileConfidence;
+  source: ProfileLocationSource;
+  basis: string;
+  clues: string[];
 }
 
 export interface ProfileAssessment {
@@ -568,9 +1435,370 @@ export interface ProfileAssessment {
   malePercent: number;
   femalePercent: number;
   winner: AvatarGender;
+  confidence?: ProfileConfidence;
   checkedSignals: string[];
   photoMatch?: 'match' | 'contrast' | 'non_person' | 'none';
   summary?: string | null;
+  personaHint?: string | null;
+  likelyLocation?: string | null;
+  locationConfidence?: ProfileConfidence | null;
+  locationBasis?: string | null;
+  deepSummary?: string | null;
+}
+
+const DIAL_CODE_TIMEZONES: Array<{ dialCode: string; tzLabel: string; offsetHours: number }> = [
+  { dialCode: '+234', tzLabel: 'WAT', offsetHours: 1 },
+  { dialCode: '+233', tzLabel: 'GMT', offsetHours: 0 },
+  { dialCode: '+237', tzLabel: 'WAT', offsetHours: 1 },
+  { dialCode: '+229', tzLabel: 'WAT', offsetHours: 1 },
+  { dialCode: '+228', tzLabel: 'GMT', offsetHours: 0 },
+  { dialCode: '+225', tzLabel: 'GMT', offsetHours: 0 },
+  { dialCode: '+221', tzLabel: 'GMT', offsetHours: 0 },
+  { dialCode: '+254', tzLabel: 'EAT', offsetHours: 3 },
+  { dialCode: '+255', tzLabel: 'EAT', offsetHours: 3 },
+  { dialCode: '+256', tzLabel: 'EAT', offsetHours: 3 },
+  { dialCode: '+251', tzLabel: 'EAT', offsetHours: 3 },
+  { dialCode: '+250', tzLabel: 'CAT', offsetHours: 2 },
+  { dialCode: '+27', tzLabel: 'SAST', offsetHours: 2 },
+  { dialCode: '+20', tzLabel: 'EET', offsetHours: 2 },
+  { dialCode: '+212', tzLabel: 'WET', offsetHours: 1 },
+  { dialCode: '+213', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+216', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+44', tzLabel: 'GMT/BST', offsetHours: 0 },
+  { dialCode: '+353', tzLabel: 'GMT/IST', offsetHours: 0 },
+  { dialCode: '+49', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+33', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+39', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+34', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+31', tzLabel: 'CET', offsetHours: 1 },
+  { dialCode: '+971', tzLabel: 'GST', offsetHours: 4 },
+  { dialCode: '+966', tzLabel: 'AST', offsetHours: 3 },
+  { dialCode: '+91', tzLabel: 'IST', offsetHours: 5.5 },
+  { dialCode: '+92', tzLabel: 'PKT', offsetHours: 5 },
+  { dialCode: '+880', tzLabel: 'BST', offsetHours: 6 },
+  { dialCode: '+63', tzLabel: 'PHT', offsetHours: 8 },
+  { dialCode: '+62', tzLabel: 'WIB', offsetHours: 7 },
+  { dialCode: '+60', tzLabel: 'MYT', offsetHours: 8 },
+  { dialCode: '+86', tzLabel: 'CST', offsetHours: 8 },
+  { dialCode: '+81', tzLabel: 'JST', offsetHours: 9 },
+  { dialCode: '+82', tzLabel: 'KST', offsetHours: 9 },
+  { dialCode: '+61', tzLabel: 'AEST', offsetHours: 10 },
+  { dialCode: '+55', tzLabel: 'BRT', offsetHours: -3 },
+  { dialCode: '+52', tzLabel: 'CST', offsetHours: -6 },
+  { dialCode: '+1', tzLabel: 'US/CA', offsetHours: -5 },
+];
+
+export function getLocalTimeHintFromDialCode(
+  dialCode?: string | null,
+  nowMs = Date.now()
+): { tzLabel: string; localTime: string } | null {
+  if (!dialCode) return null;
+  const hit = DIAL_CODE_TIMEZONES.find((z) => z.dialCode === dialCode);
+  if (!hit) return null;
+  const shifted = new Date(nowMs + hit.offsetHours * 3_600_000);
+  const hh = shifted.getUTCHours();
+  const mm = shifted.getUTCMinutes();
+  const suffix = hh >= 12 ? 'PM' : 'AM';
+  const h12 = hh % 12 === 0 ? 12 : hh % 12;
+  return {
+    tzLabel: hit.tzLabel,
+    localTime: `${h12}:${String(mm).padStart(2, '0')} ${suffix}`,
+  };
+}
+
+const KNOWN_PLACE_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+  // Nigeria cities, areas & major universities
+  { label: 'Lagos (Lekki)', pattern: /\blekki\b/i },
+  { label: 'Lagos (Ikeja)', pattern: /\bikeja\b/i },
+  { label: 'Lagos (Yaba)', pattern: /\byaba\b/i },
+  { label: 'Lagos (Surulere)', pattern: /\bsurulere\b/i },
+  { label: 'Lagos (Ikorodu)', pattern: /\bikorodu\b/i },
+  { label: 'Lagos (Ajah)', pattern: /\bajah\b/i },
+  { label: 'Lagos (Victoria Island)', pattern: /\bvictoria\s+island\b|\bv\.?i\.?\s+lagos\b/i },
+  { label: 'Lagos (Ikoyi)', pattern: /\bikoyi\b/i },
+  { label: 'Lagos (UNILAG)', pattern: /\bunilag\b/i },
+  { label: 'Lagos (LASU)', pattern: /\blasu\b/i },
+  { label: 'Lagos', pattern: /\blagos\b/i },
+  { label: 'Ibadan', pattern: /\bibadan\b|\boyo\s+state\b/i },
+  { label: 'Abuja', pattern: /\babuja\b|\bfct\b|\bgwarinpa\b|\bwuse\b|\bmaitama\b/i },
+  { label: 'Port Harcourt', pattern: /\bport\s*harcourt\b|\bp\.?h\.?\s+city\b|\buniport\b/i },
+  { label: 'Kano', pattern: /\bkano\b|\bbuk\s+kano\b/i },
+  { label: 'Kaduna', pattern: /\bkaduna\b|\bzaria\b/i },
+  { label: 'Enugu', pattern: /\benugu\b|\bunn\b/i },
+  { label: 'Benin City', pattern: /\bbenin\s+city\b|\buniben\b|\bedo\s+state\b/i },
+  { label: 'Owerri', pattern: /\bowerri\b|\bfuto\b|\bimo\s+state\b/i },
+  { label: 'Akure', pattern: /\bakure\b|\bfuta\b|\bondo\s+state\b/i },
+  { label: 'Abeokuta', pattern: /\babeokuta\b|\bfunaab\b|\bogun\s+state\b/i },
+  { label: 'Ilorin', pattern: /\bilorin\b|\bunilorin\b|\bkwara\b/i },
+  { label: 'Ile-Ife', pattern: /\bile[-\s]?ife\b|\boau\b/i },
+  { label: 'Osogbo', pattern: /\bosogbo\b|\bosun\s+state\b/i },
+  { label: 'Ogbomosho', pattern: /\bogbomos(?:h)?o\b|\blautech\b/i },
+  { label: 'Calabar', pattern: /\bcalabar\b|\bunical\b/i },
+  { label: 'Uyo', pattern: /\buyo\b|\buniuyo\b|\bakwa\s+ibom\b/i },
+  { label: 'Warri', pattern: /\bwarri\b|\bfupre\b|\bdelta\s+state\b/i },
+  { label: 'Asaba', pattern: /\basaba\b/i },
+  { label: 'Jos', pattern: /\bjos\b|\bunijos\b/i },
+  { label: 'Ota (Covenant)', pattern: /\bcovenant\s+uni|\bota\b/i },
+  // Ghana / Kenya / South Africa / Egypt
+  { label: 'Accra', pattern: /\baccra\b|\blegon\b/i },
+  { label: 'Kumasi', pattern: /\bkumasi\b|\bknust\b/i },
+  { label: 'Nairobi', pattern: /\bnairobi\b/i },
+  { label: 'Mombasa', pattern: /\bmombasa\b/i },
+  { label: 'Johannesburg', pattern: /\bjohannesburg\b|\bjoburg\b|\bsandton\b/i },
+  { label: 'Cape Town', pattern: /\bcape\s+town\b/i },
+  { label: 'Durban', pattern: /\bdurban\b/i },
+  { label: 'Pretoria', pattern: /\bpretoria\b/i },
+  { label: 'Cairo', pattern: /\bcairo\b/i },
+  // UK / US / Canada / Middle East / South Asia
+  { label: 'London', pattern: /\blondon\b/i },
+  { label: 'Manchester', pattern: /\bmanchester\b/i },
+  { label: 'Birmingham', pattern: /\bbirmingham\b/i },
+  { label: 'Toronto', pattern: /\btoronto\b/i },
+  { label: 'New York', pattern: /\bnew\s+york\b|\bbrooklyn\b|\bnyc\b/i },
+  { label: 'Houston', pattern: /\bhouston\b/i },
+  { label: 'Atlanta', pattern: /\batlanta\b/i },
+  { label: 'Dubai', pattern: /\bdubai\b/i },
+  { label: 'Mumbai', pattern: /\bmumbai\b/i },
+  { label: 'Delhi', pattern: /\bdelhi\b/i },
+  { label: 'Bangalore', pattern: /\bbangalore\b|\bbengaluru\b/i },
+  { label: 'Karachi', pattern: /\bkarachi\b/i },
+  { label: 'Lahore', pattern: /\blahore\b/i },
+];
+
+function findPlacesInText(text: string): string[] {
+  const hits: string[] = [];
+  for (const entry of KNOWN_PLACE_PATTERNS) {
+    if (entry.pattern.test(text) && !hits.includes(entry.label)) {
+      hits.push(entry.label);
+    }
+    if (hits.length >= 4) break;
+  }
+  return hits;
+}
+
+export function extractProfileLocationClues(params: {
+  businessAddress?: string | null;
+  bio?: string | null;
+  businessDescription?: string | null;
+  businessWebsite?: string | null;
+  mutualGroupNames?: string[];
+  chatSnippets?: string[];
+  locationPinCount?: number;
+  country?: CountryInfo | null;
+}): ProfileLocationEstimate {
+  const clues: string[] = [];
+  const cleanAddr = params.businessAddress?.trim() || '';
+  if (cleanAddr) {
+    const cityHits = findPlacesInText(cleanAddr);
+    const label = cityHits[0] || cleanAddr.slice(0, 48);
+    clues.push(`Public Business address: ${cleanAddr.slice(0, 56)}`);
+    return {
+      label,
+      confidence: 'High',
+      source: 'business_address',
+      basis: 'Public WhatsApp Business address',
+      clues,
+    };
+  }
+
+  const bioCombined = [params.bio && params.bio !== 'Unavailable' ? params.bio : '', params.businessDescription || '', params.businessWebsite || '']
+    .join(' ')
+    .trim();
+  const bioPlaces = bioCombined ? findPlacesInText(bioCombined) : [];
+  if (bioPlaces.length > 0) {
+    clues.push(`Profile/bio mentions: ${bioPlaces.join(', ')}`);
+  }
+
+  const groupPlaces = new Map<string, number>();
+  for (const gName of params.mutualGroupNames || []) {
+    for (const p of findPlacesInText(gName)) {
+      groupPlaces.set(p, (groupPlaces.get(p) || 0) + 1);
+    }
+  }
+  const topGroupPlaces = Array.from(groupPlaces.entries()).sort((a, b) => b[1] - a[1]);
+  if (topGroupPlaces.length > 0) {
+    clues.push(
+      `Mutual group names: ${topGroupPlaces
+        .slice(0, 2)
+        .map(([place, cnt]) => (cnt > 1 ? `${place} (${cnt})` : place))
+        .join(', ')}`
+    );
+  }
+
+  const chatPlaces = new Map<string, number>();
+  for (const snip of params.chatSnippets || []) {
+    for (const p of findPlacesInText(snip)) {
+      chatPlaces.set(p, (chatPlaces.get(p) || 0) + 1);
+    }
+  }
+  const topChatPlaces = Array.from(chatPlaces.entries()).sort((a, b) => b[1] - a[1]);
+  if (topChatPlaces.length > 0) {
+    clues.push(`Chat mentions: ${topChatPlaces.slice(0, 2).map(([p]) => p).join(', ')}`);
+  }
+
+  if (params.locationPinCount && params.locationPinCount > 0) {
+    clues.push(`${params.locationPinCount} location pin(s) shared in recent chat`);
+    const pinPlace = bioPlaces[0] || topGroupPlaces[0]?.[0] || topChatPlaces[0]?.[0];
+    return {
+      label: pinPlace || (params.country ? params.country.name : 'Pinned location shared'),
+      confidence: pinPlace ? 'High' : 'Medium',
+      source: 'shared_pin',
+      basis: 'Shared location pin in chat history',
+      clues,
+    };
+  }
+
+  if (bioPlaces.length > 0) {
+    return {
+      label: bioPlaces[0],
+      confidence: topGroupPlaces.some(([p]) => p === bioPlaces[0]) ? 'High' : 'Medium',
+      source: 'bio',
+      basis: topGroupPlaces.some(([p]) => p === bioPlaces[0])
+        ? 'Bio + mutual group names'
+        : 'Bio / Business text mention',
+      clues,
+    };
+  }
+
+  if (topGroupPlaces.length > 0) {
+    return {
+      label: topGroupPlaces[0][0],
+      confidence: topGroupPlaces[0][1] >= 2 ? 'High' : 'Medium',
+      source: 'mutual_groups',
+      basis: `Mutual group name clue${topGroupPlaces[0][1] >= 2 ? 's' : ''}`,
+      clues,
+    };
+  }
+
+  if (topChatPlaces.length > 0) {
+    return {
+      label: topChatPlaces[0][0],
+      confidence: topChatPlaces[0][1] >= 2 ? 'Medium' : 'Low',
+      source: 'recent_chats',
+      basis: 'Recent chat mention(s)',
+      clues,
+    };
+  }
+
+  if (params.country) {
+    return {
+      label: `${params.country.name} (country only)`,
+      confidence: 'Low',
+      source: 'country_only',
+      basis: `Dial code ${params.country.dialCode} — no city clues found`,
+      clues: [`Country from phone dial code (${params.country.dialCode})`],
+    };
+  }
+
+  return {
+    label: 'Unknown',
+    confidence: 'Low',
+    source: 'unknown',
+    basis: 'No phone number or city clues visible',
+    clues: ['No public location clues available'],
+  };
+}
+
+export function inferUserPersonaHint(params: {
+  bio?: string | null;
+  businessCategory?: string | null;
+  businessDescription?: string | null;
+  mutualGroupNames?: string[];
+  displayName?: string | null;
+  savedName?: string | null;
+}): string {
+  const biz = [params.businessCategory || '', params.businessDescription || ''].join(' ').trim();
+  if (biz) {
+    return params.businessCategory?.trim()
+      ? `Business / ${params.businessCategory.trim().slice(0, 26)}`
+      : 'Business / Vendor';
+  }
+  const text = [
+    params.bio && params.bio !== 'Unavailable' ? params.bio : '',
+    params.displayName || '',
+    params.savedName || '',
+    ...(params.mutualGroupNames || []).slice(0, 5),
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (/\b(student|uni|university|college|campus|200l|300l|400l|500l|100l|exam|unilag|oau|uniben|ui\b|lasu|futa|unilorin|nursing|medical|cohort|class of)\b/.test(text)) {
+    return 'Student / Academic';
+  }
+  if (/\b(dev|developer|coding|code|software|engineer|designer|ui\/ux|tech|programmer|cyber|ai\b|startup|founder)\b/.test(text)) {
+    return 'Tech / Creator';
+  }
+  if (/\b(shop|store|vendor|orders?|dm to buy|delivery|sales|ceo|brand|plug|fashion|hair|cakes|thrift|gadgets|phones)\b/.test(text)) {
+    return 'Vendor / Entrepreneur';
+  }
+  if (/\b(pastor|minister|prayer|bible|quran|islam|muslim|christian|church|fellowship|faith|gospel)\b/.test(text)) {
+    return 'Faith / Community';
+  }
+  if (/\b(doctor|nurse|pharmacist|med|clinic|health|fitness|coach)\b/.test(text)) {
+    return 'Health / Wellness';
+  }
+  if (/\b(photographer|videographer|music|artist|dj|content|creator|media|blog|editor)\b/.test(text)) {
+    return 'Media / Creative';
+  }
+  return 'Everyday User';
+}
+
+export function computeUserActivityStats(params: {
+  totalMessages: number;
+  textCount: number;
+  stickerCount: number;
+  mediaCount: number;
+  voiceCount: number;
+  docCount: number;
+  linkCount: number;
+  locationPinCount: number;
+  timestampsSec: number[];
+}): ProfileActivityStats {
+  if (params.totalMessages <= 0) {
+    return {
+      totalMessages: 0,
+      textCount: 0,
+      stickerCount: 0,
+      mediaCount: 0,
+      voiceCount: 0,
+      docCount: 0,
+      linkCount: 0,
+      locationPinCount: 0,
+      peakWindow: null,
+      styleLabel: 'No recent messages cached',
+      energyLabel: 'Quiet / not seen recently',
+    };
+  }
+  const { peakWindow } = computePeakWindowAndEnergy(params.timestampsSec, 1, 1);
+  let styleLabel = 'Text-focused';
+  if (params.stickerCount / params.totalMessages >= 0.35) styleLabel = 'Sticker lover';
+  else if (params.mediaCount / params.totalMessages >= 0.35) styleLabel = 'Media sharer';
+  else if (params.voiceCount / params.totalMessages >= 0.25) styleLabel = 'Voice note talker';
+  else if (params.docCount / params.totalMessages >= 0.25) styleLabel = 'Document sharer';
+  else if (params.linkCount / params.totalMessages >= 0.3) styleLabel = 'Link sharer';
+
+  const energyLabel =
+    params.totalMessages >= 25
+      ? 'Very active'
+      : params.totalMessages >= 10
+      ? 'Active'
+      : params.totalMessages >= 3
+      ? 'Moderate'
+      : 'Occasional';
+
+  return {
+    totalMessages: params.totalMessages,
+    textCount: params.textCount,
+    stickerCount: params.stickerCount,
+    mediaCount: params.mediaCount,
+    voiceCount: params.voiceCount,
+    docCount: params.docCount,
+    linkCount: params.linkCount,
+    locationPinCount: params.locationPinCount,
+    peakWindow,
+    styleLabel,
+    energyLabel,
+  };
 }
 
 export function normalizeAssessmentPercentages(
@@ -606,6 +1834,8 @@ export function buildLocalProfileAssessment(params: {
   about?: string | null;
   businessCategory?: string | null;
   hasPhoto?: boolean;
+  locationEstimate?: ProfileLocationEstimate | null;
+  personaHint?: string | null;
 }): ProfileAssessment {
   const checkedSignals: string[] = [];
   if (params.name?.trim()) checkedSignals.push('Name');
@@ -652,20 +1882,31 @@ export function buildLocalProfileAssessment(params: {
   const hasCountry = Boolean(params.country || params.dialCode);
   const malePercent = gender === 'male' ? (hasCountry ? 68 : 62) : gender === 'female' ? (hasCountry ? 32 : 38) : 50;
   const femalePercent = 100 - malePercent;
+  const confidence: ProfileConfidence =
+    gender !== 'neutral' && hasCountry && params.name?.trim() ? 'Medium' : 'Low';
+  const loc = params.locationEstimate;
 
   return {
     source: 'local',
     malePercent,
     femalePercent,
     winner: gender,
+    confidence,
     checkedSignals: checkedSignals.length > 0 ? checkedSignals : ['Basic Profile'],
-    photoMatch: params.hasPhoto ? 'none' : 'none',
+    photoMatch: 'none',
     summary:
       gender === 'neutral'
         ? 'Even split from local clues (50/50).'
         : params.hasPhoto
         ? 'Quick name/bio estimate (AI photo check unavailable).'
         : `Estimated from ${params.country ? `${params.country} ` : ''}name & bio clues.`,
+    personaHint: params.personaHint || null,
+    likelyLocation: loc?.label || (params.country ? `${params.country} (country only)` : 'Unknown'),
+    locationConfidence: loc?.confidence || 'Low',
+    locationBasis: loc?.basis || (params.dialCode ? `Dial code ${params.dialCode}` : 'No city clues found'),
+    deepSummary: `Profile clues point to ${params.personaHint || 'an everyday user'}${
+      loc && loc.source !== 'unknown' ? ` likely connected to ${loc.label} (${loc.confidence.toLowerCase()} confidence via ${loc.basis.toLowerCase()})` : ''
+    }. Gender estimate leans ${gender === 'neutral' ? '50/50 neutral' : `${gender} (${Math.max(malePercent, femalePercent)}%)`} with ${confidence.toLowerCase()} confidence.`,
   };
 }
 
@@ -675,6 +1916,7 @@ export interface ProfileCardInput {
   tag: string;
   phoneReadable: string;
   country: CountryInfo | null;
+  localTimeHint?: { tzLabel: string; localTime: string } | null;
   isBusiness: boolean;
   businessCategory?: string | null;
   businessDescription?: string | null;
@@ -685,11 +1927,16 @@ export interface ProfileCardInput {
   bioSetAt?: string | null;
   isGroup: boolean;
   roleText?: string | null;
+  isFormerAdminHere?: boolean;
   showAdminModeration: boolean;
   warnCount?: number;
   warnLimit?: number;
   muteLabel?: string | null;
   mutualGroupsCount?: number | null;
+  mutualGroups?: MutualGroupSummary[];
+  activity?: ProfileActivityStats | null;
+  locationEstimate?: ProfileLocationEstimate | null;
+  personaHint?: string | null;
   usingFallbackAvatar: boolean;
   avatarKind?: AvatarGender | null;
   assessment?: ProfileAssessment | null;
@@ -702,20 +1949,34 @@ export function formatProfileAssessmentLines(assessment: ProfileAssessment): str
     assessment.malePercent,
     assessment.femalePercent
   );
+  const confTag = assessment.confidence ? ` · *${assessment.confidence}* conf` : '';
 
   if (winner === 'male') {
-    lines.push(`┃ *Male* ✅  (*${malePercent}%* Male · *${femalePercent}%* Female)`);
-    lines.push(`┃ ${malePercent}% likely Male · ${femalePercent}% likely Female`);
+    lines.push(`┃ *Male* ✅  (*${malePercent}%* M · *${femalePercent}%* F${confTag})`);
+    if (!assessment.confidence) {
+      lines.push(`┃ ${malePercent}% likely Male · ${femalePercent}% likely Female`);
+    }
   } else if (winner === 'female') {
-    lines.push(`┃ *Female* ✅  (*${femalePercent}%* Female · *${malePercent}%* Male)`);
-    lines.push(`┃ ${femalePercent}% likely Female · ${malePercent}% likely Male`);
+    lines.push(`┃ *Female* ✅  (*${femalePercent}%* F · *${malePercent}%* M${confTag})`);
+    if (!assessment.confidence) {
+      lines.push(`┃ ${femalePercent}% likely Female · ${malePercent}% likely Male`);
+    }
   } else {
-    lines.push(`┃ *Neutral* (50/50 tie)`);
-    lines.push(`┃ 50% likely Male · 50% likely Female`);
+    lines.push(`┃ *Neutral* (50/50 tie${confTag})`);
+    if (!assessment.confidence) {
+      lines.push(`┃ 50% likely Male · 50% likely Female`);
+    }
   }
 
+  if (assessment.personaHint?.trim()) {
+    lines.push(`┃ Vibe: *${assessment.personaHint.trim()}*`);
+  }
+  if (assessment.likelyLocation?.trim()) {
+    const locConf = assessment.locationConfidence ? ` (*${assessment.locationConfidence}*)` : '';
+    lines.push(`┃ Region: *${assessment.likelyLocation.trim()}*${locConf}`);
+  }
   if (assessment.checkedSignals.length > 0) {
-    lines.push(`┃ Checked: ${assessment.checkedSignals.join(' · ')}`);
+    lines.push(`┃ Checked: ${assessment.checkedSignals.slice(0, 6).join(' · ')}`);
   }
 
   const contrastBadge =
@@ -724,7 +1985,7 @@ export function formatProfileAssessmentLines(assessment: ProfileAssessment): str
       : assessment.photoMatch === 'match'
       ? 'Photo matches name clues'
       : null;
-  const note = (assessment.summary || '').trim().replace(/\s+/g, ' ').slice(0, 95);
+  const note = (assessment.summary || '').trim().replace(/\s+/g, ' ').slice(0, 90);
   if (note && contrastBadge && !note.toLowerCase().includes('contrast') && !note.toLowerCase().includes('match')) {
     lines.push(`┃ _${contrastBadge} — ${note}_`);
   } else if (note) {
@@ -755,55 +2016,58 @@ export function formatProfileCard(input: ProfileCardInput): string {
     lines.push(`┃ Saved As: *${input.savedName.trim()}*`);
   }
 
-  lines.push(
-    `┃ Tag: ${input.tag}`,
-    `┃ Phone: *${input.phoneReadable}*`
-  );
+  lines.push(`┃ Tag: ${input.tag}`, `┃ Phone: *${input.phoneReadable}*`);
 
   if (input.country) {
-    lines.push(`┃ Country: ${input.country.flag} *${input.country.name}* (${input.country.dialCode})`);
+    const tzPart = input.localTimeHint
+      ? ` · ${input.localTimeHint.tzLabel} ${input.localTimeHint.localTime}`
+      : '';
+    lines.push(`┃ Country: ${input.country.flag} *${input.country.name}* (${input.country.dialCode})${tzPart}`);
   }
 
-  lines.push(
-    `┃ Account: *${input.isBusiness ? 'WhatsApp Business' : 'Personal'}*`
-  );
+  lines.push(`┃ Account: *${input.isBusiness ? 'WhatsApp Business' : 'Personal'}*`);
 
   if (input.isBusiness) {
     lines.push('', '▸ *BUSINESS*');
     if (input.businessCategory) lines.push(`┃ Category: *${input.businessCategory}*`);
     if (input.businessDescription) {
-      const d = input.businessDescription.trim().replace(/\s+/g, ' ').slice(0, 80);
-      lines.push(`┃ Info: _${d}${input.businessDescription.trim().length > 80 ? '…' : ''}_`);
+      const d = input.businessDescription.trim().replace(/\s+/g, ' ').slice(0, 56);
+      lines.push(`┃ Info: _${d}${input.businessDescription.trim().length > 56 ? '…' : ''}_`);
     }
-    if (input.businessWebsite) lines.push(`┃ Website: ${input.businessWebsite}`);
-    if (input.businessEmail) lines.push(`┃ Email: ${input.businessEmail}`);
-    if (input.businessAddress) lines.push(`┃ Address: ${input.businessAddress.slice(0, 60)}`);
+    if (input.businessWebsite && input.businessEmail) {
+      lines.push(`┃ Web: ${input.businessWebsite.slice(0, 32)} · ${input.businessEmail.slice(0, 28)}`);
+    } else if (input.businessWebsite) {
+      lines.push(`┃ Web: ${input.businessWebsite}`);
+    } else if (input.businessEmail) {
+      lines.push(`┃ Email: ${input.businessEmail}`);
+    }
+    if (input.businessAddress) lines.push(`┃ Address: ${input.businessAddress.slice(0, 48)}`);
   }
 
   lines.push(
     '',
     '▸ *ABOUT*',
-    `┃ _${(input.bio || 'Unavailable').trim().slice(0, 120)}_`
+    `┃ _${(input.bio || 'Unavailable').trim().slice(0, 80)}_${input.bioSetAt ? ` (${input.bioSetAt})` : ''}`
   );
-  if (input.bioSetAt) {
-    lines.push(`┃ Updated: *${input.bioSetAt}*`);
-  }
 
   if (input.isGroup) {
     lines.push('', '▸ *IN THIS GROUP*');
-    if (input.roleText) lines.push(`┃ Role: *${input.roleText}*`);
+    if (input.roleText) {
+      lines.push(
+        `┃ Role: *${input.roleText}*${input.isFormerAdminHere ? ' · Former Admin' : ''}`
+      );
+    }
     if (input.showAdminModeration) {
-      lines.push(`┃ Warnings: *${input.warnCount ?? 0}/${input.warnLimit ?? 3}*`);
-      lines.push(`┃ Mute: *${input.muteLabel || 'Not muted'}*`);
+      lines.push(`┃ Warnings: *${input.warnCount ?? 0}/${input.warnLimit ?? 3}* · ${input.muteLabel || 'Not muted'}`);
     }
   }
 
   if (typeof input.mutualGroupsCount === 'number' && input.mutualGroupsCount >= 0) {
-    lines.push(
-      '',
-      '▸ *CONNECTIONS*',
-      `┃ Mutual Groups: *${input.mutualGroupsCount}*`
-    );
+    const topGroupNames = (input.mutualGroups || [])
+      .slice(0, 2)
+      .map((g) => (g.role !== 'Member' ? `${g.subject.slice(0, 18)} (${g.role})` : g.subject.slice(0, 20)));
+    const suffix = topGroupNames.length > 0 ? ` — ${topGroupNames.join(', ')}` : '';
+    lines.push('', '▸ *CONNECTIONS*', `┃ Mutual Groups: *${input.mutualGroupsCount}*${suffix}`);
   }
 
   if (input.assessment) {
@@ -811,15 +2075,166 @@ export function formatProfileCard(input: ProfileCardInput): string {
   }
 
   const avatarNote = input.usingFallbackAvatar
-    ? `_No profile photo visible · Showing ${
+    ? `_Showing ${
         input.avatarKind === 'female'
           ? 'female'
           : input.avatarKind === 'male'
           ? 'male'
           : 'neutral'
-      } avatar_`
-    : '_Fetched live from WhatsApp_';
+      } avatar · .profilereport for full report_`
+    : '_Live · .profilereport for full report_';
   lines.push('', avatarNote);
 
   return truncateCaptionSafely(lines.join('\n'));
+}
+
+export function formatFullProfileReportMessage(input: ProfileCardInput): string {
+  const safeName = input.displayName.trim() || input.phoneReadable || 'WhatsApp User';
+  const a = input.assessment;
+  const sourceLabel = a?.source === 'ai' ? 'AI Deep Report' : 'Estimate Report (AI unavailable)';
+  const { malePercent, femalePercent, winner } = normalizeAssessmentPercentages(
+    a?.malePercent ?? 50,
+    a?.femalePercent ?? 50
+  );
+  const loc = input.locationEstimate;
+  const likelyLocLabel = a?.likelyLocation || loc?.label || 'Unknown';
+  const locConf = a?.locationConfidence || loc?.confidence || 'Low';
+  const locBasis = a?.locationBasis || loc?.basis || 'No public city clues visible';
+
+  const lines: string[] = [
+    `╭━━━ *${safeName}* ━━━╮`,
+    `┃ _Full Profile Report · ${sourceLabel}_`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+    '',
+    '▸ *IDENTITY & RELATIONSHIP*',
+    `┃ Display Name: *${safeName}*`,
+    `┃ Contact Status: ${
+      input.savedName && input.savedName.trim()
+        ? `Saved in your contacts as *${input.savedName.trim()}*`
+        : 'Not saved in your contacts'
+    }`,
+    `┃ Phone: *${input.phoneReadable}*`,
+    ...(input.country
+      ? [
+          `┃ Country: ${input.country.flag} *${input.country.name}* (${input.country.dialCode})${
+            input.localTimeHint ? ` · Local Time: ~*${input.localTimeHint.localTime}* (${input.localTimeHint.tzLabel})` : ''
+          }`,
+        ]
+      : []),
+    `┃ Account Type: *${input.isBusiness ? 'WhatsApp Business' : 'Personal'}*`,
+    `┃ About/Bio: _"${(input.bio || 'Unavailable').trim().slice(0, 180)}"_${
+      input.bioSetAt ? ` (updated ${input.bioSetAt})` : ''
+    }`,
+  ];
+
+  lines.push(
+    '',
+    '▸ *LIKELY LOCATION (HONEST ESTIMATE)*',
+    `┃ Likely Area: *${likelyLocLabel}*`,
+    `┃ Confidence: *${locConf}*`,
+    `┃ Basis: ${locBasis}`,
+    ...(loc && loc.clues.length > 0 ? [`┃ Clues: ${loc.clues.join(' · ')}`] : []),
+    '┃ _Note: WhatsApp never shares live GPS. City/region hints come strictly from public profile, bio, Business address, mutual groups & chat clues._'
+  );
+
+  const photoBadge =
+    a?.photoMatch === 'match'
+      ? 'Matches name/bio clues ✅'
+      : a?.photoMatch === 'contrast'
+      ? 'Contrasts with name/bio ⚠️'
+      : a?.photoMatch === 'non_person'
+      ? 'Logo / flyer / non-person graphic'
+      : 'Not verified visually';
+  const winnerLabel =
+    winner === 'male' ? '*Male* ✅' : winner === 'female' ? '*Female* ✅' : '*Neutral* (50/50 tie)';
+
+  lines.push(
+    '',
+    '▸ *AI GENDER, PHOTO & VIBE*',
+    `┃ Verdict: ${winnerLabel} (*${malePercent}%* Male · *${femalePercent}%* Female)`,
+    `┃ Confidence: *${a?.confidence || 'Low'}*`,
+    `┃ Photo Check: *${photoBadge}*`,
+    `┃ Role / Vibe: *${a?.personaHint || input.personaHint || 'Everyday User'}*`,
+    ...(a?.summary ? [`┃ Note: ${a.summary}`] : [])
+  );
+
+  if (input.isBusiness) {
+    const bizFieldsCount = [
+      input.businessCategory,
+      input.businessDescription,
+      input.businessWebsite,
+      input.businessEmail,
+      input.businessAddress,
+    ].filter(Boolean).length;
+    const trustNote =
+      bizFieldsCount >= 4
+        ? 'Complete public Business profile (category, contact & address listed).'
+        : bizFieldsCount >= 2
+        ? 'Partial Business profile — some details like address or website are missing.'
+        : 'Minimal Business profile — verify identity before transacting.';
+    lines.push(
+      '',
+      '▸ *BUSINESS & TRUST SNAPSHOT*',
+      ...(input.businessCategory ? [`┃ Category: *${input.businessCategory}*`] : []),
+      ...(input.businessDescription ? [`┃ Description: ${input.businessDescription.trim().slice(0, 180)}`] : []),
+      ...(input.businessWebsite ? [`┃ Website: ${input.businessWebsite}`] : []),
+      ...(input.businessEmail ? [`┃ Email: ${input.businessEmail}`] : []),
+      ...(input.businessAddress ? [`┃ Address: ${input.businessAddress}`] : []),
+      `┃ Trust Note: ${trustNote}`
+    );
+  }
+
+  lines.push('', '▸ *MUTUAL GROUPS & ROLES*');
+  if (typeof input.mutualGroupsCount === 'number' && input.mutualGroupsCount > 0) {
+    lines.push(`┃ Shared Groups: *${input.mutualGroupsCount}*`);
+    const shown = (input.mutualGroups || []).slice(0, 5);
+    if (shown.length > 0) {
+      lines.push(
+        `┃ Top Groups: ${shown
+          .map((g) => `${g.subject.slice(0, 28)} (*${g.role}*)`)
+          .join(' · ')}`
+      );
+    }
+  } else {
+    lines.push('┃ Shared Groups: *0* cached mutual groups');
+  }
+
+  lines.push('', '▸ *RECENT ACTIVITY FOOTPRINT*');
+  if (input.activity && input.activity.totalMessages > 0) {
+    lines.push(
+      `┃ Activity: *${input.activity.energyLabel}* (${input.activity.totalMessages} recent msgs)`,
+      `┃ Style: *${input.activity.styleLabel}*`,
+      `┃ Mix: Text ${input.activity.textCount} · Stickers ${input.activity.stickerCount} · Media ${input.activity.mediaCount} · Voice ${input.activity.voiceCount}`,
+      ...(input.activity.peakWindow ? [`┃ Peak Hours: *${input.activity.peakWindow}*`] : []),
+      ...(input.activity.locationPinCount > 0
+        ? [`┃ Location Pins Shared: *${input.activity.locationPinCount}*`]
+        : [])
+    );
+  } else {
+    lines.push('┃ _No recent messages from this user cached in this chat yet._');
+  }
+
+  if (input.isGroup) {
+    lines.push(
+      '',
+      '▸ *CURRENT GROUP STATUS*',
+      `┃ Role: *${input.roleText || 'Member'}*${input.isFormerAdminHere ? ' · Former Admin tracked' : ''}`,
+      ...(input.showAdminModeration
+        ? [
+            `┃ Warnings: *${input.warnCount ?? 0}/${input.warnLimit ?? 3}*`,
+            `┃ Mute Status: *${input.muteLabel || 'Not muted'}*`,
+          ]
+        : [])
+    );
+  }
+
+  const execSummary = (a?.deepSummary || a?.summary || '').trim();
+  if (execSummary) {
+    lines.push('', '▸ *EXECUTIVE SUMMARY*', `┃ ${execSummary}`);
+  }
+  if (a?.checkedSignals && a.checkedSignals.length > 0) {
+    lines.push('', `_Checked: ${a.checkedSignals.join(' · ')}_`);
+  }
+
+  return lines.join('\n');
 }

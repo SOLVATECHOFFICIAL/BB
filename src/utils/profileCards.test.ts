@@ -2,17 +2,36 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_FORMER_ADMINS_PER_GROUP,
+  buildLocalGroupReport,
   buildLocalProfileAssessment,
+  buildSafetyTrustNote,
+  computeGenderConfidence,
+  computeModerationRatio,
+  computePeakWindowAndEnergy,
+  computeStrictnessProfile,
+  computeUserActivityStats,
+  extractProfileLocationClues,
+  extractRulesFromDescription,
+  extractTopKeywords,
+  formatActivityBreakdownLine,
+  formatFullGroupReportMessage,
+  formatFullProfileReportMessage,
   formatGroupInfoCard,
+  formatGroupReportLines,
   formatProfileAssessmentLines,
   formatProfileCard,
+  formatRelativeUpdateAge,
+  getLocalTimeHintFromDialCode,
   inferAvatarGenderHeuristic,
+  inferLanguageRegionHint,
+  inferUserPersonaHint,
   normalizeAssessmentPercentages,
   recordFormerAdmin,
   removeFormerAdmin,
   resolveCountryFromPhone,
   truncateCaptionSafely,
 } from './profileCards.ts';
+import { parseExtendedCommand } from './groupSecurity.ts';
 
 test('resolveCountryFromPhone resolves international codes with longest-prefix priority', () => {
   assert.deepEqual(resolveCountryFromPhone('+2348012345678'), {
@@ -121,10 +140,10 @@ test('formatGroupInfoCard formats sections, hides PHANTOM status for non-admins,
   });
   assert.match(adminCard, /Devs HQ/);
   assert.match(adminCard, /36 regular · 4 admins/);
-  assert.match(adminCard, /Former Admins: FormerJoe/);
+  assert.match(adminCard, /Former: FormerJoe/);
   assert.match(adminCard, /PHANTOM STATUS/);
-  assert.match(adminCard, /Muted: \*2\*/);
-  assert.match(adminCard, /No group photo set/);
+  assert.match(adminCard, /Muted \*2\*/);
+  assert.match(adminCard, /No group photo/);
   assert.ok(adminCard.length <= 1000);
 
   const memberCard = formatGroupInfoCard({
@@ -256,3 +275,417 @@ test('normalizeAssessmentPercentages and formatProfileAssessmentLines handle win
   assert.equal(localFemale.malePercent + localFemale.femalePercent, 100);
   assert.ok(localFemale.checkedSignals.includes('Bio'));
 });
+
+test('formatActivityBreakdownLine and buildLocalGroupReport produce accurate group report estimates', () => {
+  assert.equal(
+    formatActivityBreakdownLine({
+      totalMessages: 0,
+      uniqueSenders: 0,
+      textCount: 0,
+      stickerCount: 0,
+      mediaCount: 0,
+      voiceCount: 0,
+      linkCount: 0,
+      docCount: 0,
+    }),
+    'No recent chat messages yet'
+  );
+
+  const activityLine = formatActivityBreakdownLine({
+    totalMessages: 100,
+    uniqueSenders: 18,
+    textCount: 50,
+    stickerCount: 35,
+    mediaCount: 15,
+    voiceCount: 0,
+    linkCount: 4,
+    docCount: 0,
+  });
+  assert.equal(activityLine, '50% text · 35% stickers · 15% media (100 msgs)');
+
+  const academicReport = buildLocalGroupReport({
+    subject: '200L Computer Science Study Group',
+    desc: 'Assignments, exam notes, and lecture updates',
+    totalMembers: 520,
+    maleCount: 6,
+    femaleCount: 4,
+    namedMembersCount: 12,
+    topCountries: [
+      { name: 'Nigeria', flag: '🇳🇬', count: 400, percent: 80 },
+      { name: 'Ghana', flag: '🇬🇭', count: 100, percent: 20 },
+    ],
+    activity: {
+      totalMessages: 40,
+      uniqueSenders: 10,
+      textCount: 22,
+      stickerCount: 14,
+      mediaCount: 4,
+      voiceCount: 0,
+      linkCount: 2,
+      docCount: 0,
+    },
+    sampleSnippets: ['Who has the maths assignment PDF?', 'Exam starts Monday morning'],
+    hasPhoto: true,
+  });
+  assert.equal(academicReport.source, 'local');
+  assert.equal(academicReport.category, 'Academic & Study');
+  assert.equal(academicReport.malePercent, 60);
+  assert.equal(academicReport.femalePercent, 40);
+  assert.equal(academicReport.audienceLabel, 'Mixed (more male)');
+  assert.match(academicReport.reportSummary, /520-member/);
+
+  const localText = formatGroupReportLines(academicReport).join('\n');
+  assert.match(localText, /GROUP REPORT \(Estimate\)/);
+  assert.match(localText, /🇳🇬 Nigeria 80%/);
+});
+
+test('formatGroupInfoCard compacts cleanly and stays <= 1000 chars with AI Group Report', () => {
+  const aiReport = {
+    source: 'ai' as const,
+    analysisMode: 'profile+chats' as const,
+    category: 'Academic & Study',
+    purpose: 'Exam prep, lecture updates, and study discussions',
+    audienceLabel: 'Mainly female',
+    malePercent: 32,
+    femalePercent: 68,
+    confidence: 'High' as const,
+    namedMembersCount: 28,
+    topCountries: [
+      { name: 'Nigeria', flag: '🇳🇬', count: 310, percent: 75 },
+      { name: 'United Kingdom', flag: '🇬🇧', count: 62, percent: 15 },
+      { name: 'Ghana', flag: '🇬🇭', count: 41, percent: 10 },
+    ],
+    languageRegionHint: 'Mostly Nigeria · English',
+    activityLine: '48% text · 32% stickers · 20% media (95 msgs)',
+    activityStyle: 'Study chat & stickers',
+    energyLabel: 'Very lively',
+    peakWindow: 'Evenings (UTC)',
+    uniqueSenders: 22,
+    totalMessages: 95,
+    topics: ['Exam', 'Handouts', 'Anatomy'],
+    extractedRules: ['No links', 'No ads/promo', 'Respect required'],
+    photoMatch: 'match' as const,
+    photoNote: 'Official nursing crest graphic matches the cohort name.',
+    strictnessLabel: 'Moderated (Approval ON)',
+    moderationRatioLabel: '1:41 (Well moderated)',
+    nameUpdatedLabel: '2mo ago',
+    descUpdatedLabel: '5d ago',
+    communityLabel: 'Linked to a WhatsApp Community',
+    safetyNote: 'Well moderated study space with approval enabled.',
+    reportSummary: 'Lively study circle of ~413 students sharing exam tips and playful stickers.',
+    deepSummary: 'Nursing Cohort 2026 is an active academic space with 68% likely female members across 28 named participants.',
+    recommendation: 'Follow bio rules and check pinned handouts before asking repeat questions.',
+    checkedSignals: ['Photo', 'Name', 'Bio', '28 Names', 'Countries', '95 Chats'],
+  };
+
+  const card = formatGroupInfoCard({
+    subject: 'Nursing Cohort 2026 Official Group',
+    id: '1234567890@g.us',
+    desc: 'Welcome everyone! '.repeat(20),
+    createdDate: '5/10/2023',
+    age: '3y',
+    totalMembers: 413,
+    adminCount: 10,
+    ownerTag: '@2348011111111',
+    adminTags: Array.from({ length: 10 }, (_, i) => `@23480000000${i}`),
+    extraAdminsCount: 0,
+    formerAdminTags: ['FormerA', 'FormerB', 'FormerC', 'FormerD'],
+    messagingAdminsOnly: false,
+    editInfoAdminsOnly: true,
+    joinApproval: true,
+    ephemeralLabel: '7d',
+    memberAddMode: 'Admins only',
+    showPhantomStatus: true,
+    antiLink: true,
+    antiSpam: true,
+    antiBot: true,
+    antiStatus: false,
+    antiDelete: true,
+    antiEdit: true,
+    activeWarnings: 5,
+    warnLimit: 3,
+    mutedCount: 1,
+    usingFallbackAvatar: false,
+    report: aiReport,
+  });
+
+  assert.match(card, /▸ \*AI GROUP REPORT\*/);
+  assert.match(card, /Academic & Study/);
+  assert.match(card, /Mainly female/);
+  assert.match(card, /32%\* M · \*68%\* F/);
+  assert.match(card, /\*High\* conf/);
+  assert.match(card, /🇳🇬 Nigeria 75%/);
+  assert.match(card, /48% text · 32% stickers · 20% media/);
+  assert.match(card, /Topics: Exam, Handouts, Anatomy/);
+  assert.match(card, /\.groupreport/);
+  assert.match(card, /PHANTOM STATUS/);
+  assert.ok(card.length <= 1000, `Expected card <= 1000 chars, got ${card.length}`);
+
+  const fullText = formatFullGroupReportMessage({
+    subject: 'Nursing Cohort 2026 Official Group',
+    desc: 'No links, no promo. Respect everyone.',
+    createdDate: '5/10/2023',
+    age: '3y',
+    totalMembers: 413,
+    adminCount: 10,
+    formerAdminCount: 4,
+    report: aiReport,
+    showPhantomStatus: true,
+    antiLink: true,
+    antiSpam: true,
+    antiBot: true,
+    antiStatus: false,
+    antiDelete: true,
+    antiEdit: true,
+    linkSharePercent: 4,
+  });
+  assert.match(fullText, /Full Group Report · AI Deep Report/);
+  assert.match(fullText, /Matches name\/theme ✅/);
+  assert.match(fullText, /Confidence: \*High\*/);
+  assert.match(fullText, /Peak Hours: \*Evenings \(UTC\)\*/);
+  assert.match(fullText, /Bio Rules: No links · No ads\/promo · Respect required/);
+  assert.match(fullText, /1:41 \(Well moderated\)/);
+  assert.match(fullText, /Linked to a WhatsApp Community/);
+  assert.match(fullText, /Checked: Photo · Name · Bio · 28 Names · Countries · 95 Chats/);
+});
+
+test('deep group report analyzers handle rules, freshness, ratios, peak hours, keywords, and profile-only mode', () => {
+  const nowMs = Date.UTC(2026, 11, 25, 18, 0, 0);
+  const nowSec = Math.floor(nowMs / 1000);
+  assert.equal(formatRelativeUpdateAge(nowSec - 3 * 86_400, nowMs), '3d ago');
+  assert.equal(formatRelativeUpdateAge(nowSec - 45 * 86_400, nowMs), '1mo ago');
+  assert.equal(formatRelativeUpdateAge(undefined, nowMs), null);
+
+  assert.equal(computeModerationRatio(400, 10), '1:40 (Well moderated)');
+  assert.equal(computeModerationRatio(500, 2), '1:250 (Stretched)');
+  assert.match(
+    computeStrictnessProfile({
+      messagingAdminsOnly: true,
+      editInfoAdminsOnly: true,
+      joinApproval: true,
+      memberAddMode: 'Admins only',
+      ephemeralLabel: '7d',
+    }),
+    /Broadcast \/ Admins-Only/
+  );
+
+  const rules = extractRulesFromDescription(
+    'Welcome ladies only! No links allowed, no stickers, no promo. Be respectful and no DMs.'
+  );
+  assert.ok(rules.includes('Females only'));
+  assert.ok(rules.includes('No links'));
+  assert.ok(rules.includes('No stickers'));
+  assert.ok(rules.includes('No ads/promo'));
+  assert.ok(rules.includes('Respect required'));
+  assert.ok(rules.includes('No unsolicited DMs'));
+
+  const keywords = extractTopKeywords(
+    ['Assignment due Friday', 'Submit assignment PDF tonight', 'Physics exam timetable dropped'],
+    'Physics Study Hub',
+    'Physics exams and assignments'
+  );
+  assert.ok(keywords.includes('Physics'));
+  assert.ok(keywords.includes('Assignment'));
+
+  const eveningTs = [
+    Date.UTC(2026, 11, 25, 19, 10, 0) / 1000,
+    Date.UTC(2026, 11, 25, 20, 5, 0) / 1000,
+    Date.UTC(2026, 11, 25, 21, 0, 0) / 1000,
+    Date.UTC(2026, 11, 25, 10, 0, 0) / 1000,
+  ];
+  const { peakWindow, energyLabel } = computePeakWindowAndEnergy(eveningTs, 3, 20);
+  assert.equal(peakWindow, 'Evenings (UTC)');
+  assert.ok(energyLabel.length > 0);
+
+  assert.equal(
+    computeGenderConfidence({ namedMembersCount: 25, knownGenderTotal: 22, totalMembers: 100, hasPhoto: true }),
+    'High'
+  );
+  assert.equal(
+    computeGenderConfidence({ namedMembersCount: 6, knownGenderTotal: 5, totalMembers: 100, hasPhoto: true }),
+    'Medium'
+  );
+  assert.equal(
+    computeGenderConfidence({ namedMembersCount: 2, knownGenderTotal: 1, totalMembers: 100, hasPhoto: false }),
+    'Low'
+  );
+
+  assert.equal(
+    inferLanguageRegionHint([{ name: 'Nigeria', flag: '🇳🇬', count: 90, percent: 90 }], 'Abeg omo wetin dey happen'),
+    'Mostly Nigeria · English / Pidgin'
+  );
+  assert.match(
+    buildSafetyTrustNote({
+      desc: 'Guaranteed daily crypto profit! DM for investment',
+      linkSharePercent: 0,
+      totalMessages: 0,
+      antiLink: false,
+      antiSpam: false,
+      joinApproval: false,
+      messagingAdminsOnly: false,
+      isAdminView: false,
+    }),
+    /promo\/money keywords/
+  );
+
+  const profileOnlyReport = buildLocalGroupReport({
+    subject: 'Sisters Prayer Circle',
+    desc: 'Females only. No links. Respect each other.',
+    totalMembers: 85,
+    adminCount: 4,
+    maleCount: 0,
+    femaleCount: 6,
+    namedMembersCount: 6,
+    topCountries: [{ name: 'Nigeria', flag: '🇳🇬', count: 80, percent: 100 }],
+    activity: {
+      totalMessages: 0,
+      uniqueSenders: 0,
+      textCount: 0,
+      stickerCount: 0,
+      mediaCount: 0,
+      voiceCount: 0,
+      linkCount: 0,
+      docCount: 0,
+    },
+    sampleSnippets: [],
+    hasPhoto: true,
+    messagingAdminsOnly: true,
+    joinApproval: true,
+  });
+  assert.equal(profileOnlyReport.analysisMode, 'profile_only');
+  assert.equal(profileOnlyReport.category, 'Faith & Fellowship');
+  assert.ok(profileOnlyReport.extractedRules.includes('Females only'));
+  const compactProfileLines = formatGroupReportLines(profileOnlyReport).join('\n');
+  assert.match(compactProfileLines, /GROUP REPORT \(Estimate\)\* · Profile/);
+  assert.match(compactProfileLines, /Rules:.*Females only/);
+
+  assert.deepEqual(parseExtendedCommand('.groupinfo'), { kind: 'groupinfo' });
+  assert.deepEqual(parseExtendedCommand('.groupinfo full'), { kind: 'groupinfo', full: true });
+  assert.deepEqual(parseExtendedCommand('.groupreport'), { kind: 'groupinfo', full: true });
+  assert.deepEqual(parseExtendedCommand('.profile'), { kind: 'profile' });
+  assert.deepEqual(parseExtendedCommand('.profile @2348012345678'), { kind: 'profile' });
+  assert.deepEqual(parseExtendedCommand('.profile full @2348012345678'), { kind: 'profile', full: true });
+  assert.deepEqual(parseExtendedCommand('.profilereport'), { kind: 'profile', full: true });
+});
+
+test('honest profile location clues, timezone, persona, activity, and full profile report work cleanly', () => {
+  const tz = getLocalTimeHintFromDialCode('+234', Date.UTC(2026, 11, 25, 12, 30, 0));
+  assert.deepEqual(tz, { tzLabel: 'WAT', localTime: '1:30 PM' });
+  assert.equal(getLocalTimeHintFromDialCode('+999'), null);
+
+  const ng = { name: 'Nigeria', dialCode: '+234', flag: '🇳🇬' };
+
+  const bizLoc = extractProfileLocationClues({
+    businessAddress: '14 Allen Avenue, Ikeja, Lagos',
+    country: ng,
+  });
+  assert.equal(bizLoc.label, 'Lagos (Ikeja)');
+  assert.equal(bizLoc.confidence, 'High');
+  assert.equal(bizLoc.source, 'business_address');
+
+  const groupLoc = extractProfileLocationClues({
+    mutualGroupNames: ['Ibadan Tech Vendors', 'Ibadan Weekend Hangout'],
+    country: ng,
+  });
+  assert.equal(groupLoc.label, 'Ibadan');
+  assert.equal(groupLoc.confidence, 'High');
+  assert.equal(groupLoc.source, 'mutual_groups');
+
+  const countryOnly = extractProfileLocationClues({ country: ng });
+  assert.equal(countryOnly.label, 'Nigeria (country only)');
+  assert.equal(countryOnly.confidence, 'Low');
+  assert.equal(countryOnly.source, 'country_only');
+
+  assert.equal(
+    inferUserPersonaHint({ bio: '300L CS student at UNILAG' }),
+    'Student / Academic'
+  );
+  assert.equal(
+    inferUserPersonaHint({ businessCategory: 'Electronics' }),
+    'Business / Electronics'
+  );
+
+  const activity = computeUserActivityStats({
+    totalMessages: 12,
+    textCount: 5,
+    stickerCount: 6,
+    mediaCount: 1,
+    voiceCount: 0,
+    docCount: 0,
+    linkCount: 0,
+    locationPinCount: 1,
+    timestampsSec: [
+      Date.UTC(2026, 11, 25, 19, 0, 0) / 1000,
+      Date.UTC(2026, 11, 25, 20, 0, 0) / 1000,
+      Date.UTC(2026, 11, 25, 21, 0, 0) / 1000,
+    ],
+  });
+  assert.equal(activity.styleLabel, 'Sticker lover');
+  assert.equal(activity.energyLabel, 'Active');
+  assert.equal(activity.peakWindow, 'Evenings (UTC)');
+
+  const profileInput = {
+    displayName: 'Tunde Adeyemi',
+    savedName: 'Tunde UI',
+    tag: '@2348012345678',
+    phoneReadable: '+2348012345678',
+    country: ng,
+    localTimeHint: tz,
+    isBusiness: true,
+    businessCategory: 'Electronics',
+    businessDescription: 'Laptop repairs and accessories',
+    businessWebsite: 'https://tundetech.example',
+    businessEmail: 'hi@tundetech.example',
+    businessAddress: 'Bodija, Ibadan',
+    bio: 'Always fixing things',
+    bioSetAt: '12/10/2026',
+    isGroup: true,
+    roleText: 'Member',
+    isFormerAdminHere: true,
+    showAdminModeration: true,
+    warnCount: 1,
+    warnLimit: 3,
+    muteLabel: 'Not muted',
+    mutualGroupsCount: 4,
+    mutualGroups: [
+      { subject: 'Ibadan Tech Hub', role: 'Admin' as const },
+      { subject: 'UI Alumni 2025', role: 'Member' as const },
+    ],
+    activity,
+    locationEstimate: bizLoc,
+    personaHint: 'Business / Electronics',
+    usingFallbackAvatar: false,
+    assessment: {
+      source: 'ai' as const,
+      malePercent: 92,
+      femalePercent: 8,
+      winner: 'male' as const,
+      confidence: 'High' as const,
+      checkedSignals: ['Photo', 'Name', 'Saved Name', 'Dial Code (+234)', 'Bio', 'Business', 'Mutual Groups'],
+      photoMatch: 'match' as const,
+      summary: 'Male name and clear photo align cleanly.',
+      personaHint: 'Business / Electronics',
+      likelyLocation: 'Ibadan',
+      locationConfidence: 'High' as const,
+      locationBasis: 'Public WhatsApp Business address',
+      deepSummary: 'Tunde runs a verified-looking Electronics repair shop in Ibadan with strong photo/name alignment.',
+    },
+  };
+
+  const compactCard = formatProfileCard(profileInput);
+  assert.match(compactCard, /WAT 1:30 PM/);
+  assert.match(compactCard, /Former Admin/);
+  assert.match(compactCard, /Region: \*Ibadan\* \(\*High\*\)/);
+  assert.match(compactCard, /\.profilereport/);
+  assert.ok(compactCard.length <= 1000, `Expected profile card <= 1000 chars, got ${compactCard.length}`);
+
+  const fullProfile = formatFullProfileReportMessage(profileInput);
+  assert.match(fullProfile, /Full Profile Report · AI Deep Report/);
+  assert.match(fullProfile, /LIKELY LOCATION \(HONEST ESTIMATE\)/);
+  assert.match(fullProfile, /never shares live GPS/);
+  assert.match(fullProfile, /Ibadan Tech Hub \(\*Admin\*\)/);
+  assert.match(fullProfile, /Sticker lover/);
+  assert.match(fullProfile, /Location Pins Shared: \*1\*/);
+  assert.match(fullProfile, /Complete public Business profile/);
+});
+

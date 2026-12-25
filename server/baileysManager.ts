@@ -390,14 +390,41 @@ import {
   repackStickerWebp,
   trimVideoForStatus,
 } from './mediaConverter.ts';
-import { assessProfileGenderWithAi, runAiAssistant, runImageOcr } from './geminiService.ts';
+import {
+  assessGroupReportWithAi,
+  assessProfileGenderWithAi,
+  runAiAssistant,
+  runImageOcr,
+} from './geminiService.ts';
 import {
   type AvatarGender,
   type FormerAdminRecord,
+  type GroupActivityStats,
+  type GroupCountryStat,
+  type GroupReportAssessment,
+  type MutualGroupSummary,
   type ProfileAssessment,
+  buildLocalGroupReport,
   buildLocalProfileAssessment,
+  buildSafetyTrustNote,
+  computeGenderConfidence,
+  computeModerationRatio,
+  computePeakWindowAndEnergy,
+  computeStrictnessProfile,
+  computeUserActivityStats,
+  extractProfileLocationClues,
+  extractRulesFromDescription,
+  extractTopKeywords,
+  formatActivityBreakdownLine,
+  formatFullGroupReportMessage,
+  formatFullProfileReportMessage,
   formatGroupInfoCard,
   formatProfileCard,
+  formatRelativeUpdateAge,
+  getLocalTimeHintFromDialCode,
+  inferAvatarGenderHeuristic,
+  inferLanguageRegionHint,
+  inferUserPersonaHint,
   recordFormerAdmin,
   removeFormerAdmin,
   resolveCountryFromPhone,
@@ -17264,6 +17291,333 @@ export class BaileysManager {
             .slice(0, 5)
             .map((entry) => entry.label);
 
+          // Build full member country & gender tally across all participants
+          const countryCounts = new Map<string, { name: string; flag: string; count: number }>();
+          let maleCount = 0;
+          let femaleCount = 0;
+          let namedMembersCount = 0;
+          const sampleMemberNames: string[] = [];
+          const seenNames = new Set<string>();
+
+          for (const p of meta.participants) {
+            const pnField = (p as { phoneNumber?: string }).phoneNumber;
+            const rawPn =
+              pnField && pnField.endsWith('@s.whatsapp.net')
+                ? pnField
+                : p.id.endsWith('@s.whatsapp.net')
+                ? p.id
+                : this.lidToPn.get(p.id) || null;
+            const pnDigits = rawPn ? rawPn.split('@')[0].split(':')[0] : '';
+            const memberCountry = pnDigits ? resolveCountryFromPhone(pnDigits) : null;
+            if (memberCountry) {
+              const existing = countryCounts.get(memberCountry.name);
+              if (existing) {
+                existing.count += 1;
+              } else {
+                countryCounts.set(memberCountry.name, {
+                  name: memberCountry.name,
+                  flag: memberCountry.flag,
+                  count: 1,
+                });
+              }
+            }
+
+            const mContact = this.lookupContactForSender(p.id, rawPn || p.id);
+            const mName = (
+              mContact?.notify?.trim() ||
+              mContact?.name?.trim() ||
+              ''
+            ).trim();
+            if (mName && !/^\+?\d{6,}$/.test(mName.replace(/\s+/g, ''))) {
+              namedMembersCount += 1;
+              const nameKey = mName.toLowerCase();
+              if (!seenNames.has(nameKey) && sampleMemberNames.length < 35) {
+                seenNames.add(nameKey);
+                sampleMemberNames.push(mName.slice(0, 32));
+              }
+              const guess = inferAvatarGenderHeuristic({
+                name: mName,
+                country: memberCountry?.name || null,
+              });
+              if (guess === 'male') maleCount += 1;
+              else if (guess === 'female') femaleCount += 1;
+            }
+          }
+
+          const totalCountryMatched = Array.from(countryCounts.values()).reduce(
+            (sum, item) => sum + item.count,
+            0
+          );
+          const topCountries: GroupCountryStat[] = Array.from(countryCounts.values())
+            .sort((a, b) => b.count - a.count)
+            .slice(0, 3)
+            .map((c) => ({
+              name: c.name,
+              flag: c.flag,
+              count: c.count,
+              percent:
+                totalCountryMatched > 0 ? Math.round((c.count / totalCountryMatched) * 100) : 0,
+            }));
+
+          const isFullReport = Boolean(cmd.full);
+          const metaExtra = meta as {
+            joinApprovalMode?: boolean;
+            memberAddMode?: boolean;
+            subjectTime?: number;
+            descTime?: number;
+            isCommunity?: boolean;
+            linkedParent?: string;
+          };
+          const nameUpdatedLabel = formatRelativeUpdateAge(metaExtra.subjectTime);
+          const descUpdatedLabel = formatRelativeUpdateAge(metaExtra.descTime);
+          const communityLabel = metaExtra.isCommunity
+            ? 'Community parent group'
+            : metaExtra.linkedParent
+            ? 'Linked to a WhatsApp Community'
+            : null;
+          const allFormerAdmins = (this.formerAdminsByGroup.get(chatJid) || []).filter(
+            (entry) => !currentAdminKeys.has(entry.jid.split('@')[0].split(':')[0])
+          );
+          const formerAdminsCount = allFormerAdmins.length;
+
+          const moderationRatioLabel = computeModerationRatio(
+            meta.participants.length,
+            admins.length
+          );
+          const strictnessLabel = computeStrictnessProfile({
+            messagingAdminsOnly: Boolean(meta.announce),
+            editInfoAdminsOnly: Boolean(meta.restrict),
+            joinApproval,
+            memberAddMode,
+            ephemeralLabel: ephemeralSec,
+            antiLink: sec.antiLinkEnabled,
+            antiSpam: sec.antiSpamEnabled,
+          });
+          const extractedRules = extractRulesFromDescription(meta.desc);
+
+          // Collect real recent group activity stats from in-memory msgStore (zero network cost)
+          const recentGroupMsgs: Array<{ ts: number; msg: WAMessage }> = [];
+          for (const stored of this.msgStore.values()) {
+            if (stored?.key?.remoteJid !== chatJid || !stored.message) continue;
+            const rawTs = stored.messageTimestamp;
+            const tsNum =
+              typeof rawTs === 'number'
+                ? rawTs
+                : rawTs && typeof rawTs === 'object' && 'toNumber' in rawTs
+                ? (rawTs as { toNumber: () => number }).toNumber()
+                : Number(rawTs || 0);
+            recentGroupMsgs.push({ ts: Number.isFinite(tsNum) ? tsNum : 0, msg: stored });
+          }
+          recentGroupMsgs.sort((a, b) => b.ts - a.ts);
+
+          const activity: GroupActivityStats = {
+            totalMessages: 0,
+            uniqueSenders: 0,
+            textCount: 0,
+            stickerCount: 0,
+            mediaCount: 0,
+            voiceCount: 0,
+            linkCount: 0,
+            docCount: 0,
+          };
+          const senderSet = new Set<string>();
+          const sampleSnippets: string[] = [];
+          const msgTimestamps: number[] = [];
+
+          for (const entry of recentGroupMsgs.slice(0, 160)) {
+            const inner = unwrapContainer(entry.msg.message as Record<string, unknown>) as
+              | Record<string, unknown>
+              | null;
+            if (!inner) continue;
+            const keys = Object.keys(inner).filter((k) => k !== 'messageContextInfo');
+            if (keys.length === 0) continue;
+            if (
+              keys.every(
+                (k) =>
+                  k === 'protocolMessage' ||
+                  k === 'reactionMessage' ||
+                  k === 'senderKeyDistributionMessage'
+              )
+            ) {
+              continue;
+            }
+
+            activity.totalMessages += 1;
+            if (entry.ts > 0) msgTimestamps.push(entry.ts);
+            const sender = entry.msg.key?.participant || (entry.msg.key?.fromMe ? 'self' : '');
+            if (sender) senderSet.add(sender.split('@')[0].split(':')[0]);
+
+            const text = extractMessageText(entry.msg.message).trim();
+            if (inner.stickerMessage) {
+              activity.stickerCount += 1;
+            } else if (inner.imageMessage || inner.videoMessage || inner.ptvMessage) {
+              activity.mediaCount += 1;
+            } else if (inner.audioMessage) {
+              activity.voiceCount += 1;
+            } else if (inner.documentMessage || inner.documentWithCaptionMessage) {
+              activity.docCount += 1;
+            } else if (text) {
+              activity.textCount += 1;
+            }
+
+            if (text && /https?:\/\/|chat\.whatsapp\.com|t\.me\//i.test(text)) {
+              activity.linkCount += 1;
+            }
+            if (
+              text &&
+              !text.startsWith('.') &&
+              text.length >= 4 &&
+              sampleSnippets.length < 30
+            ) {
+              sampleSnippets.push(text.replace(/\s+/g, ' ').slice(0, 95));
+            }
+          }
+          activity.uniqueSenders = senderSet.size;
+          const linkSharePercent =
+            activity.totalMessages > 0
+              ? Math.round((activity.linkCount / activity.totalMessages) * 100)
+              : 0;
+          const { peakWindow, energyLabel } = computePeakWindowAndEnergy(
+            msgTimestamps,
+            activity.uniqueSenders,
+            meta.participants.length
+          );
+          const topKeywords = extractTopKeywords(sampleSnippets, meta.subject, meta.desc);
+          activity.peakWindow = peakWindow;
+          activity.energyLabel = energyLabel;
+          activity.linkSharePercent = linkSharePercent;
+          activity.topKeywords = topKeywords;
+
+          const activityLine = formatActivityBreakdownLine(activity);
+          const topCountriesText =
+            topCountries.length > 0
+              ? topCountries.map((c) => `${c.flag} ${c.name} ${c.percent}% (${c.count})`).join(', ')
+              : null;
+          const combinedForLang = [meta.subject, meta.desc || '', ...sampleSnippets].join(' ');
+          const languageRegionHint = inferLanguageRegionHint(topCountries, combinedForLang);
+          const knownGenderTotal = maleCount + femaleCount;
+          const confidenceBaseline = computeGenderConfidence({
+            namedMembersCount,
+            knownGenderTotal,
+            totalMembers: meta.participants.length,
+            hasPhoto: Boolean(liveGroupPic),
+          });
+          const localSafetyNote = buildSafetyTrustNote({
+            desc: meta.desc,
+            linkSharePercent,
+            totalMessages: activity.totalMessages,
+            antiLink: sec.antiLinkEnabled,
+            antiSpam: sec.antiSpamEnabled,
+            joinApproval,
+            messagingAdminsOnly: Boolean(meta.announce),
+            isAdminView: roles.senderIsAdmin,
+          });
+          const analysisMode: 'profile+chats' | 'profile_only' =
+            activity.totalMessages >= 3 ? 'profile+chats' : 'profile_only';
+
+          const aiGroupReport = await assessGroupReportWithAi({
+            imageBuffer: liveGroupPic,
+            subject: meta.subject,
+            desc: meta.desc,
+            totalMembers: meta.participants.length,
+            adminCount: admins.length,
+            age,
+            nameUpdatedLabel,
+            descUpdatedLabel,
+            strictnessLabel,
+            moderationRatioLabel,
+            communityLabel,
+            formerAdminsCount,
+            hasPhantomShields: Boolean(sec.antiLinkEnabled || sec.antiSpamEnabled),
+            maleCount,
+            femaleCount,
+            namedMembersCount,
+            confidenceBaseline,
+            sampleMemberNames,
+            topCountriesText,
+            languageRegionHint,
+            extractedRules,
+            activitySummary: activity.totalMessages > 0 ? activityLine : null,
+            energyLabel,
+            peakWindow,
+            activeSenders: activity.uniqueSenders,
+            totalRecentMessages: activity.totalMessages,
+            linkSharePercent,
+            topKeywords,
+            sampleSnippets,
+            isFullReport,
+          });
+
+          const mergedRules = Array.from(
+            new Set([...(aiGroupReport?.extractedRules || []), ...extractedRules])
+          ).slice(0, 6);
+          const mergedTopics =
+            aiGroupReport?.topics && aiGroupReport.topics.length > 0
+              ? aiGroupReport.topics
+              : topKeywords;
+
+          const report: GroupReportAssessment = aiGroupReport
+            ? {
+                source: 'ai',
+                analysisMode,
+                category: aiGroupReport.category,
+                purpose: aiGroupReport.purpose,
+                audienceLabel: aiGroupReport.audienceLabel,
+                malePercent: aiGroupReport.malePercent,
+                femalePercent: aiGroupReport.femalePercent,
+                confidence: aiGroupReport.confidence,
+                namedMembersCount,
+                topCountries,
+                languageRegionHint: aiGroupReport.languageRegionHint || languageRegionHint,
+                activityLine:
+                  activity.totalMessages > 0
+                    ? activityLine
+                    : aiGroupReport.activityStyle,
+                activityStyle: aiGroupReport.activityStyle,
+                energyLabel,
+                peakWindow,
+                uniqueSenders: activity.uniqueSenders,
+                totalMessages: activity.totalMessages,
+                topics: mergedTopics,
+                extractedRules: mergedRules,
+                photoMatch: aiGroupReport.photoMatch,
+                photoNote: aiGroupReport.photoNote,
+                strictnessLabel,
+                moderationRatioLabel,
+                nameUpdatedLabel,
+                descUpdatedLabel,
+                communityLabel,
+                safetyNote: aiGroupReport.safetyNote || localSafetyNote,
+                reportSummary: aiGroupReport.reportSummary,
+                deepSummary: aiGroupReport.deepSummary,
+                recommendation: aiGroupReport.recommendation,
+                checkedSignals: aiGroupReport.checkedSignals,
+              }
+            : buildLocalGroupReport({
+                subject: meta.subject,
+                desc: meta.desc,
+                totalMembers: meta.participants.length,
+                adminCount: admins.length,
+                maleCount,
+                femaleCount,
+                namedMembersCount,
+                topCountries,
+                activity,
+                sampleSnippets,
+                hasPhoto: Boolean(liveGroupPic),
+                messagingAdminsOnly: Boolean(meta.announce),
+                editInfoAdminsOnly: Boolean(meta.restrict),
+                joinApproval,
+                memberAddMode,
+                ephemeralLabel: ephemeralSec,
+                nameUpdatedLabel,
+                descUpdatedLabel,
+                communityLabel,
+                antiLink: sec.antiLinkEnabled,
+                antiSpam: sec.antiSpamEnabled,
+                isAdminView: roles.senderIsAdmin,
+              });
+
           const caption = formatGroupInfoCard({
             subject: meta.subject,
             id: meta.id,
@@ -17292,6 +17646,7 @@ export class BaileysManager {
             warnLimit,
             mutedCount: activeMutedCount,
             usingFallbackAvatar: !liveGroupPic,
+            report,
           });
           const mentions = Array.from(
             new Set([
@@ -17300,6 +17655,8 @@ export class BaileysManager {
             ])
           );
           const photoBuf = liveGroupPic ?? (await this.loadFallbackAvatarBuffer('group'));
+          let quotedTarget: WAMessage = msg;
+          let sentPhotoCard = false;
           if (photoBuf) {
             try {
               const sent = await sock.sendMessage(
@@ -17315,12 +17672,53 @@ export class BaileysManager {
                   if (oldest) this.menuSentIds.delete(oldest);
                 }
               }
-              break;
+              if (sent) quotedTarget = sent;
+              sentPhotoCard = true;
             } catch {
               // Fall back to plain edit/text only if WhatsApp rejects image caption send
             }
           }
-          await editReply(caption, mentions);
+          if (!sentPhotoCard) {
+            await editReply(caption, mentions);
+          }
+
+          if (isFullReport) {
+            const fullText = formatFullGroupReportMessage({
+              subject: meta.subject,
+              desc: meta.desc,
+              createdDate: created,
+              age,
+              totalMembers: meta.participants.length,
+              adminCount: admins.length,
+              formerAdminCount: formerAdminsCount,
+              report,
+              showPhantomStatus: roles.senderIsAdmin,
+              antiLink: sec.antiLinkEnabled,
+              antiSpam: sec.antiSpamEnabled,
+              antiBot: sec.antiBotEnabled,
+              antiStatus: sec.antiStatusEnabled,
+              antiDelete: delOn,
+              antiEdit: editOn,
+              linkSharePercent,
+            });
+            try {
+              const sentFull = await sock.sendMessage(
+                chatJid,
+                { text: fullText },
+                { quoted: quotedTarget }
+              );
+              const fullId = sentFull?.key?.id;
+              if (fullId) {
+                this.menuSentIds.add(fullId);
+                if (this.menuSentIds.size > 500) {
+                  const oldest = this.menuSentIds.values().next().value;
+                  if (oldest) this.menuSentIds.delete(oldest);
+                }
+              }
+            } catch {
+              await editReply(fullText);
+            }
+          }
           break;
         }
 
@@ -17458,8 +17856,9 @@ export class BaileysManager {
               (bizObj.category || bizObj.description || bizObj.email || bizObj.address || (Array.isArray(bizObj.website) && bizObj.website.length > 0))
           );
 
-          // Mutual groups count across all known group metadata snapshots
+          // Mutual groups count + top group names & roles across known group metadata snapshots
           let mutualGroupsCount: number | null = null;
+          const mutualGroups: MutualGroupSummary[] = [];
           const candidateDigits = new Set(
             Array.from(expandedTargetSet)
               .map((j) => j.split('@')[0].split(':')[0])
@@ -17469,7 +17868,7 @@ export class BaileysManager {
           let matchedGroups = 0;
           for (const gMeta of this.groupMetadataCache.values()) {
             seenGroups += 1;
-            const inGroup = gMeta.participants.some((p) => {
+            const matchPart = gMeta.participants.find((p) => {
               const pPn = (p as { phoneNumber?: string }).phoneNumber;
               return (
                 expandedTargetSet.has(p.id) ||
@@ -17477,9 +17876,154 @@ export class BaileysManager {
                 candidateDigits.has(p.id.split('@')[0].split(':')[0])
               );
             });
-            if (inGroup) matchedGroups += 1;
+            if (matchPart) {
+              matchedGroups += 1;
+              const role: MutualGroupSummary['role'] =
+                matchPart.admin === 'superadmin'
+                  ? 'Owner'
+                  : matchPart.admin === 'admin'
+                  ? 'Admin'
+                  : 'Member';
+              if (gMeta.subject?.trim()) {
+                mutualGroups.push({ subject: gMeta.subject.trim(), role });
+              }
+            }
           }
+          // Sort Owner/Admin groups first so the most notable mutual groups show up
+          mutualGroups.sort((a, b) => {
+            const rank = (r: MutualGroupSummary['role']) => (r === 'Owner' ? 0 : r === 'Admin' ? 1 : 2);
+            return rank(a.role) - rank(b.role);
+          });
           if (seenGroups > 0) mutualGroupsCount = matchedGroups;
+
+          const isFormerAdminHere = isGroup
+            ? (this.formerAdminsByGroup.get(chatJid) || []).some((entry) =>
+                candidateDigits.has(entry.jid.split('@')[0].split(':')[0])
+              )
+            : false;
+
+          // Collect real recent activity for this user from in-memory msgStore (zero network cost)
+          const userMsgEntries: Array<{ ts: number; msg: WAMessage }> = [];
+          for (const stored of this.msgStore.values()) {
+            if (!stored?.message) continue;
+            const rJid = stored.key?.remoteJid || '';
+            const matchesCurrentChat = rJid === chatJid;
+            const matchesDm =
+              !rJid.endsWith('@g.us') &&
+              candidateDigits.has(rJid.split('@')[0].split(':')[0]);
+            if (!matchesCurrentChat && !matchesDm) continue;
+
+            const senderJid = isGroup
+              ? stored.key?.participant || (stored.key?.fromMe && isSelf ? resolvedPnJid || target : '')
+              : stored.key?.fromMe
+              ? isSelf
+                ? resolvedPnJid || target
+                : ''
+              : rJid;
+            if (!senderJid) continue;
+            const senderDigits = senderJid.split('@')[0].split(':')[0];
+            if (!candidateDigits.has(senderDigits) && !expandedTargetSet.has(senderJid)) continue;
+
+            const rawTs = stored.messageTimestamp;
+            const tsNum =
+              typeof rawTs === 'number'
+                ? rawTs
+                : rawTs && typeof rawTs === 'object' && 'toNumber' in rawTs
+                ? (rawTs as { toNumber: () => number }).toNumber()
+                : Number(rawTs || 0);
+            userMsgEntries.push({ ts: Number.isFinite(tsNum) ? tsNum : 0, msg: stored });
+          }
+          userMsgEntries.sort((a, b) => b.ts - a.ts);
+
+          let uTotal = 0;
+          let uText = 0;
+          let uSticker = 0;
+          let uMedia = 0;
+          let uVoice = 0;
+          let uDoc = 0;
+          let uLink = 0;
+          let uPins = 0;
+          const uTimestamps: number[] = [];
+          const userSnippets: string[] = [];
+
+          for (const entry of userMsgEntries.slice(0, 120)) {
+            const inner = unwrapContainer(entry.msg.message as Record<string, unknown>) as
+              | Record<string, unknown>
+              | null;
+            if (!inner) continue;
+            const keys = Object.keys(inner).filter((k) => k !== 'messageContextInfo');
+            if (keys.length === 0) continue;
+            if (
+              keys.every(
+                (k) =>
+                  k === 'protocolMessage' ||
+                  k === 'reactionMessage' ||
+                  k === 'senderKeyDistributionMessage'
+              )
+            ) {
+              continue;
+            }
+            uTotal += 1;
+            if (entry.ts > 0) uTimestamps.push(entry.ts);
+            const text = extractMessageText(entry.msg.message).trim();
+            if (inner.locationMessage || inner.liveLocationMessage) {
+              uPins += 1;
+            } else if (inner.stickerMessage) {
+              uSticker += 1;
+            } else if (inner.imageMessage || inner.videoMessage || inner.ptvMessage) {
+              uMedia += 1;
+            } else if (inner.audioMessage) {
+              uVoice += 1;
+            } else if (inner.documentMessage || inner.documentWithCaptionMessage) {
+              uDoc += 1;
+            } else if (text) {
+              uText += 1;
+            }
+            if (text && /https?:\/\/|chat\.whatsapp\.com|t\.me\//i.test(text)) {
+              uLink += 1;
+            }
+            if (
+              text &&
+              !text.startsWith('.') &&
+              text.length >= 4 &&
+              userSnippets.length < 18
+            ) {
+              userSnippets.push(text.replace(/\s+/g, ' ').slice(0, 90));
+            }
+          }
+
+          const activity = computeUserActivityStats({
+            totalMessages: uTotal,
+            textCount: uText,
+            stickerCount: uSticker,
+            mediaCount: uMedia,
+            voiceCount: uVoice,
+            docCount: uDoc,
+            linkCount: uLink,
+            locationPinCount: uPins,
+            timestampsSec: uTimestamps,
+          });
+          const localTimeHint = getLocalTimeHintFromDialCode(country?.dialCode ?? null);
+          const mutualGroupNames = mutualGroups.map((g) => g.subject);
+          const locationEstimate = extractProfileLocationClues({
+            businessAddress: bizObj?.address || null,
+            bio,
+            businessDescription: bizObj?.description || null,
+            businessWebsite: Array.isArray(bizObj?.website) && bizObj.website[0] ? bizObj.website[0] : null,
+            mutualGroupNames,
+            chatSnippets: userSnippets,
+            locationPinCount: uPins,
+            country,
+          });
+          const personaHint = inferUserPersonaHint({
+            bio,
+            businessCategory: bizObj?.category || null,
+            businessDescription: bizObj?.description || null,
+            mutualGroupNames,
+            displayName,
+            savedName,
+          });
+          const isFullProfile = Boolean(cmd.full);
 
           // Warnings & mute status (shown to admins inside groups)
           const groupWarnMap = isGroup ? this.groupSecurityConfig.warnings[chatJid] || {} : {};
@@ -17508,7 +18052,7 @@ export class BaileysManager {
             }
           }
 
-          // Full multimodal AI profile assessment (runs WITH live photo when available to contrast photo vs name/country/bio!)
+          // Full multimodal AI profile assessment (photo + name + country + bio + business + mutual groups + chats + honest region)
           const nameForAssessment =
             (pushName && pushName !== phoneReadable ? pushName : null) ||
             (savedName && savedName !== phoneReadable ? savedName : null) ||
@@ -17522,6 +18066,15 @@ export class BaileysManager {
             about: bio,
             businessCategory: bizObj?.category ?? null,
             businessDescription: bizObj?.description ?? null,
+            businessAddress: bizObj?.address ?? null,
+            businessWebsite: Array.isArray(bizObj?.website) && bizObj.website[0] ? bizObj.website[0] : null,
+            mutualGroupNames,
+            chatSnippets: userSnippets,
+            localLocationHint: locationEstimate.label,
+            localLocationBasis: locationEstimate.basis,
+            personaHint,
+            activityStyle: activity.totalMessages > 0 ? activity.styleLabel : null,
+            isFullReport: isFullProfile,
           });
           const assessment: ProfileAssessment = aiAssessment
             ? {
@@ -17529,9 +18082,15 @@ export class BaileysManager {
                 malePercent: aiAssessment.malePercent,
                 femalePercent: aiAssessment.femalePercent,
                 winner: aiAssessment.winner,
+                confidence: aiAssessment.confidence,
                 checkedSignals: aiAssessment.checkedSignals,
                 photoMatch: aiAssessment.photoMatch,
                 summary: aiAssessment.summary,
+                personaHint: aiAssessment.personaHint || personaHint,
+                likelyLocation: aiAssessment.likelyLocation || locationEstimate.label,
+                locationConfidence: aiAssessment.locationConfidence || locationEstimate.confidence,
+                locationBasis: aiAssessment.locationBasis || locationEstimate.basis,
+                deepSummary: aiAssessment.deepSummary || aiAssessment.summary,
               }
             : buildLocalProfileAssessment({
                 name: nameForAssessment,
@@ -17541,15 +18100,18 @@ export class BaileysManager {
                 about: bio,
                 businessCategory: bizObj?.category ?? null,
                 hasPhoto: Boolean(liveUserPic),
+                locationEstimate,
+                personaHint,
               });
           const avatarKind: AvatarGender | null = liveUserPic ? null : assessment.winner;
 
-          const caption = formatProfileCard({
+          const profileCardInput = {
             displayName,
             savedName,
             tag: `@${target.split('@')[0]}`,
             phoneReadable,
             country,
+            localTimeHint,
             isBusiness,
             businessCategory: bizObj?.category || null,
             businessDescription: bizObj?.description || null,
@@ -17560,18 +18122,26 @@ export class BaileysManager {
             bioSetAt,
             isGroup,
             roleText,
+            isFormerAdminHere,
             showAdminModeration: isGroup && roles.senderIsAdmin,
             warnCount,
             warnLimit,
             muteLabel,
             mutualGroupsCount,
+            mutualGroups,
+            activity,
+            locationEstimate,
+            personaHint,
             usingFallbackAvatar: !liveUserPic,
             avatarKind,
             assessment,
-          });
+          };
+          const caption = formatProfileCard(profileCardInput);
 
           const photoBuf =
             liveUserPic ?? (await this.loadFallbackAvatarBuffer(avatarKind || 'neutral'));
+          let quotedTarget: WAMessage = msg;
+          let sentPhotoCard = false;
           if (photoBuf) {
             try {
               const sent = await sock.sendMessage(
@@ -17587,12 +18157,36 @@ export class BaileysManager {
                   if (oldest) this.menuSentIds.delete(oldest);
                 }
               }
-              break;
+              if (sent) quotedTarget = sent;
+              sentPhotoCard = true;
             } catch {
               // Fall back to plain edit/text only if WhatsApp rejects image caption send
             }
           }
-          await editReply(caption, [target]);
+          if (!sentPhotoCard) {
+            await editReply(caption, [target]);
+          }
+
+          if (isFullProfile) {
+            const fullText = formatFullProfileReportMessage(profileCardInput);
+            try {
+              const sentFull = await sock.sendMessage(
+                chatJid,
+                { text: fullText },
+                { quoted: quotedTarget }
+              );
+              const fullId = sentFull?.key?.id;
+              if (fullId) {
+                this.menuSentIds.add(fullId);
+                if (this.menuSentIds.size > 500) {
+                  const oldest = this.menuSentIds.values().next().value;
+                  if (oldest) this.menuSentIds.delete(oldest);
+                }
+              }
+            } catch {
+              await editReply(fullText);
+            }
+          }
           break;
         }
 

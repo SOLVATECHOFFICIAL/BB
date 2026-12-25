@@ -216,9 +216,15 @@ export interface ProfileGenderAiAssessment {
   malePercent: number;
   femalePercent: number;
   winner: InferredAvatarGender;
+  confidence: 'High' | 'Medium' | 'Low';
   checkedSignals: string[];
   photoMatch: 'match' | 'contrast' | 'non_person' | 'none';
   summary: string;
+  personaHint: string | null;
+  likelyLocation: string | null;
+  locationConfidence: 'High' | 'Medium' | 'Low';
+  locationBasis: string | null;
+  deepSummary: string | null;
 }
 
 const PROFILE_ASSESSMENT_SCHEMA = {
@@ -232,17 +238,54 @@ const PROFILE_ASSESSMENT_SCHEMA = {
       type: 'integer',
       description: 'Likelihood percentage (0-100) that the user is female. malePercent + femalePercent MUST equal 100.',
     },
+    confidence: {
+      type: 'string',
+      enum: ['High', 'Medium', 'Low'],
+      description: 'Confidence in the gender estimate based on photo clarity, name, dial code, and bio clues.',
+    },
     photoMatch: {
       type: 'string',
       enum: ['match', 'contrast', 'non_person', 'none'],
       description: 'If an image was supplied: "match" if photo aligns with name/bio, "contrast" if photo and name/bio suggest different genders, "non_person" if photo is a logo/object/scenery/meme, or "none" if no photo was supplied.',
     },
+    personaHint: {
+      type: 'string',
+      description: 'Short role/vibe label (max 30 chars), e.g. "Student / Academic", "Vendor / Business", "Tech / Creator", "Everyday User".',
+    },
+    likelyLocation: {
+      type: 'string',
+      description: 'Likely city/region ONLY if supported by public Business address, bio, website, mutual group names, chat mentions, or visible photo landmark. Otherwise use "<Country> (country only)" or "Unknown". NEVER invent streets/landmarks or pretend live GPS.',
+    },
+    locationConfidence: {
+      type: 'string',
+      enum: ['High', 'Medium', 'Low'],
+      description: 'High only for public Business address / shared pin / strong multi-source match; Medium for bio or mutual group name clue; Low for country-only or single weak mention.',
+    },
+    locationBasis: {
+      type: 'string',
+      description: 'Short plain-English source for likelyLocation (max 65 chars), e.g. "Bio + mutual group names" or "Dial code +234 — no city clues".',
+    },
     shortReason: {
       type: 'string',
-      description: 'One concise plain-English sentence (under 85 chars) summarizing the strongest clue or any photo-vs-name contrast.',
+      description: 'One concise plain-English sentence (under 85 chars) summarizing the strongest gender clue or photo-vs-name contrast.',
+    },
+    deepSummary: {
+      type: 'string',
+      description: '2-3 crisp natural sentences (max 320 chars) combining identity, persona/vibe, honest region estimate, photo check, and gender confidence.',
     },
   },
-  required: ['malePercent', 'femalePercent', 'photoMatch', 'shortReason'],
+  required: [
+    'malePercent',
+    'femalePercent',
+    'confidence',
+    'photoMatch',
+    'personaHint',
+    'likelyLocation',
+    'locationConfidence',
+    'locationBasis',
+    'shortReason',
+    'deepSummary',
+  ],
 };
 
 function detectImageMimeType(buf: Buffer): 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' {
@@ -287,6 +330,15 @@ export async function assessProfileGenderWithAi(params: {
   about?: string | null;
   businessCategory?: string | null;
   businessDescription?: string | null;
+  businessAddress?: string | null;
+  businessWebsite?: string | null;
+  mutualGroupNames?: string[];
+  chatSnippets?: string[];
+  localLocationHint?: string | null;
+  localLocationBasis?: string | null;
+  personaHint?: string | null;
+  activityStyle?: string | null;
+  isFullReport?: boolean;
   timeoutMs?: number;
 }): Promise<ProfileGenderAiAssessment | null> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -294,14 +346,18 @@ export async function assessProfileGenderWithAi(params: {
 
   const cleanName = (params.name || '').trim().slice(0, 80);
   const cleanSaved = (params.savedName || '').trim().slice(0, 80);
-  const cleanAbout = (params.about || '').trim().slice(0, 180);
+  const cleanAbout = (params.about || '').trim().slice(0, 220);
   const cleanBizCat = (params.businessCategory || '').trim().slice(0, 80);
-  const cleanBizDesc = (params.businessDescription || '').trim().slice(0, 140);
+  const cleanBizDesc = (params.businessDescription || '').trim().slice(0, 180);
+  const cleanBizAddr = (params.businessAddress || '').trim().slice(0, 100);
+  const cleanBizWeb = (params.businessWebsite || '').trim().slice(0, 80);
   const hasPhoto = Boolean(params.imageBuffer && params.imageBuffer.length > 0 && params.imageBuffer.length <= 5 * 1024 * 1024);
 
   const hasSavedDiff = Boolean(cleanSaved && cleanSaved.toLowerCase() !== cleanName.toLowerCase());
   const hasAbout = Boolean(cleanAbout && cleanAbout !== 'Unavailable' && cleanAbout !== '—');
-  const hasBiz = Boolean(cleanBizCat || cleanBizDesc);
+  const hasBiz = Boolean(cleanBizCat || cleanBizDesc || cleanBizAddr || cleanBizWeb);
+  const hasGroups = Boolean(params.mutualGroupNames && params.mutualGroupNames.length > 0);
+  const hasChats = Boolean(params.chatSnippets && params.chatSnippets.length > 0);
 
   const checkedSignals: string[] = [];
   if (hasPhoto) checkedSignals.push('Photo');
@@ -314,25 +370,25 @@ export async function assessProfileGenderWithAi(params: {
   }
   if (hasAbout) checkedSignals.push('Bio');
   if (hasBiz) checkedSignals.push('Business');
+  if (hasGroups) checkedSignals.push('Mutual Groups');
+  if (hasChats) checkedSignals.push('Recent Chats');
 
-  if (!hasPhoto && !cleanName && !hasSavedDiff && !hasAbout && !hasBiz) {
+  if (!hasPhoto && !cleanName && !hasSavedDiff && !hasAbout && !hasBiz && !hasGroups && !hasChats) {
     return null;
   }
 
   const ai = getGeminiClient();
-  const timeoutMs = Math.max(2000, Math.min(12_000, params.timeoutMs ?? (hasPhoto ? 8000 : 5000)));
+  const defaultTimeout = params.isFullReport ? (hasPhoto ? 9500 : 6500) : hasPhoto ? 8000 : 5200;
+  const timeoutMs = Math.max(2000, Math.min(12_000, params.timeoutMs ?? defaultTimeout));
   const promptLines = [
-    'Analyze this WhatsApp user profile and estimate malePercent vs femalePercent (integers summing to EXACTLY 100).',
-    'Inspect ALL provided signals together:',
-    '1. First interpret the country & dial code to apply accurate cultural naming conventions (Nigerian, Ghanaian, Kenyan, South African, Arabic, Indian, Western, etc.).',
-    '2. Analyze the display/push name and saved contact name.',
-    '3. Read the Bio/About for clues (pronouns, roles, titles, emojis).',
-    '4. Consider Business category/description if present (note: small businesses often still belong to an individual).',
+    'Analyze this WhatsApp user profile thoroughly and return an honest, grounded JSON assessment.',
+    '1. Estimate malePercent vs femalePercent (integers summing EXACTLY to 100) using country/dial code naming conventions FIRST, then display/saved names, bio/pronouns, Business info, and profile photo.',
     hasPhoto
-      ? '5. Inspect the attached profile photo carefully and COMPARE/CONTRAST it against the name & bio! Set photoMatch to "match" (aligned), "contrast" (photo suggests different gender than name/bio — weigh both honestly), or "non_person" (logo/meme/pet/scenery/text).'
-      : '5. No profile photo was provided; set photoMatch to "none".',
-    'Only return 50 and 50 when clues are truly balanced, pure business/brand with no personal cue, or insufficient.',
-    'Keep shortReason concise (under 85 chars, plain English, no percentages or markdown needed).',
+      ? '2. Inspect the attached profile photo carefully and COMPARE/CONTRAST it against the name & bio (match / contrast / non_person). Also check if there is any unmistakable public landmark, campus sign, or shopfront city cue in the photo.'
+      : '2. No profile photo was provided; set photoMatch to "none".',
+    '3. HONEST LOCATION RULE: NEVER guess random streets, landmarks (like "Toll Bridge"), or pretend this is live GPS! Only report a city/state/campus when clearly supported by Business address, Bio/website, Mutual group names, Recent chat snippets, or unmistakable photo signage. Otherwise return "<Country> (country only)" or "Unknown" with locationConfidence "Low".',
+    '4. Infer a concise personaHint (e.g. Student / Academic, Vendor / Business, Tech / Creator, Everyday User).',
+    '5. Only return 50/50 when clues are truly balanced, pure brand/business with no personal cue, or insufficient.',
     '',
     `Display Name: ${cleanName || 'Unknown'}`,
     hasSavedDiff ? `Saved Contact Name: ${cleanSaved}` : null,
@@ -340,6 +396,18 @@ export async function assessProfileGenderWithAi(params: {
     hasAbout ? `About/Bio: ${cleanAbout}` : 'About/Bio: Unavailable',
     cleanBizCat ? `Business Category: ${cleanBizCat}` : null,
     cleanBizDesc ? `Business Description: ${cleanBizDesc}` : null,
+    cleanBizAddr ? `Public Business Address: ${cleanBizAddr}` : null,
+    cleanBizWeb ? `Business Website: ${cleanBizWeb}` : null,
+    params.personaHint ? `Local Persona Baseline: ${params.personaHint}` : null,
+    params.localLocationHint ? `Local Location Clue: ${params.localLocationHint} (${params.localLocationBasis || 'clue'})` : null,
+    hasGroups ? `Mutual Group Names: ${(params.mutualGroupNames || []).slice(0, 10).join(' | ')}` : null,
+    params.activityStyle ? `Recent Chat Style: ${params.activityStyle}` : null,
+    hasChats
+      ? `Recent Messages by User:\n${(params.chatSnippets || [])
+          .slice(0, 18)
+          .map((s) => `- ${s.slice(0, 90)}`)
+          .join('\n')}`
+      : null,
   ].filter(Boolean);
 
   const promptText = promptLines.join('\n');
@@ -393,8 +461,14 @@ export async function assessProfileGenderWithAi(params: {
       const parsed = JSON.parse(rawText) as {
         malePercent?: unknown;
         femalePercent?: unknown;
+        confidence?: string;
         photoMatch?: string;
+        personaHint?: string;
+        likelyLocation?: string;
+        locationConfidence?: string;
+        locationBasis?: string;
         shortReason?: string;
+        deepSummary?: string;
       };
       const mRaw = Number(parsed.malePercent);
       const fRaw = Number(parsed.femalePercent);
@@ -407,6 +481,18 @@ export async function assessProfileGenderWithAi(params: {
       const femalePercent = 100 - malePercent;
       const winner: InferredAvatarGender =
         malePercent > femalePercent ? 'male' : femalePercent > malePercent ? 'female' : 'neutral';
+      const confidence: 'High' | 'Medium' | 'Low' =
+        parsed.confidence === 'High' || parsed.confidence === 'Medium' || parsed.confidence === 'Low'
+          ? parsed.confidence
+          : hasPhoto && cleanName
+          ? 'Medium'
+          : 'Low';
+      const locationConfidence: 'High' | 'Medium' | 'Low' =
+        parsed.locationConfidence === 'High' ||
+        parsed.locationConfidence === 'Medium' ||
+        parsed.locationConfidence === 'Low'
+          ? parsed.locationConfidence
+          : 'Low';
       const photoMatch: ProfileGenderAiAssessment['photoMatch'] =
         parsed.photoMatch === 'match' ||
         parsed.photoMatch === 'contrast' ||
@@ -424,9 +510,15 @@ export async function assessProfileGenderWithAi(params: {
         malePercent,
         femalePercent,
         winner,
+        confidence,
         checkedSignals,
         photoMatch: hasPhoto ? photoMatch : 'none',
         summary,
+        personaHint: parsed.personaHint?.trim().slice(0, 34) || params.personaHint || null,
+        likelyLocation: parsed.likelyLocation?.trim().slice(0, 56) || params.localLocationHint || null,
+        locationConfidence,
+        locationBasis: parsed.locationBasis?.trim().slice(0, 75) || params.localLocationBasis || null,
+        deepSummary: parsed.deepSummary?.trim().replace(/\s+/g, ' ').slice(0, 340) || summary,
       };
     } catch (err) {
       console.warn(
@@ -444,4 +536,379 @@ export async function assessProfileGenderWithAi(params: {
   return null;
 }
 
+export interface GroupReportAiResult {
+  category: string;
+  purpose: string;
+  audienceLabel: string;
+  malePercent: number;
+  femalePercent: number;
+  confidence: 'High' | 'Medium' | 'Low';
+  photoMatch: 'match' | 'contrast' | 'non_person' | 'none';
+  photoNote: string | null;
+  activityStyle: string;
+  languageRegionHint: string | null;
+  topics: string[];
+  extractedRules: string[];
+  safetyNote: string | null;
+  reportSummary: string;
+  deepSummary: string;
+  recommendation: string | null;
+  checkedSignals: string[];
+}
 
+const GROUP_REPORT_SCHEMA = {
+  type: 'object',
+  properties: {
+    category: {
+      type: 'string',
+      description: 'Short group vibe/purpose label, e.g. "Academic & Study", "Fun & Banter", "Tech & Dev", "Business & Sales", "Faith & Fellowship", "Sports", "Community & Updates".',
+    },
+    purpose: {
+      type: 'string',
+      description: 'Short clear phrase (max 80 chars) describing what the group is for based on name, bio, photo, and chats.',
+    },
+    audienceLabel: {
+      type: 'string',
+      description: 'Short gender mix label, e.g. "Mainly male", "Mainly female", "Mixed (mostly boys)", "Mixed (mostly girls)", "Balanced mix".',
+    },
+    malePercent: {
+      type: 'integer',
+      description: 'Estimated percentage (0-100) of male members. malePercent + femalePercent MUST equal 100.',
+    },
+    femalePercent: {
+      type: 'integer',
+      description: 'Estimated percentage (0-100) of female members. malePercent + femalePercent MUST equal 100.',
+    },
+    confidence: {
+      type: 'string',
+      enum: ['High', 'Medium', 'Low'],
+      description: 'Confidence in the gender estimate based on named members count, country clues, bio wording, and photo.',
+    },
+    photoMatch: {
+      type: 'string',
+      enum: ['match', 'contrast', 'non_person', 'none'],
+      description: 'match if the group photo matches the name/theme, contrast if it clashes, non_person if it is a logo/flyer/abstract/meme graphic, none if no photo provided.',
+    },
+    photoNote: {
+      type: 'string',
+      description: '1 short sentence (max 110 chars) describing what the group photo shows and how it fits the name/description.',
+    },
+    activityStyle: {
+      type: 'string',
+      description: 'Short label for what members mostly do, e.g. "Chat & stickers", "Media & updates", "Academic Q&A", "Voice & banter", "Broadcast notices".',
+    },
+    languageRegionHint: {
+      type: 'string',
+      description: 'Short regional/language vibe, e.g. "Mostly Nigeria · English / Pidgin" or "Global · English".',
+    },
+    topics: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Up to 4 short recurring topic words/phrases from the bio and recent messages.',
+    },
+    extractedRules: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Up to 5 concise rules explicitly written in the description (e.g. "No links", "No promo", "Females only"). Empty array if none.',
+    },
+    safetyNote: {
+      type: 'string',
+      description: '1 crisp sentence (max 115 chars) assessing trust/promo/moderation posture (no exaggerated claims).',
+    },
+    reportSummary: {
+      type: 'string',
+      description: 'Crisp 1-sentence photo-card summary (max 125 chars) highlighting audience, vibe, and key pattern.',
+    },
+    deepSummary: {
+      type: 'string',
+      description: '2-3 natural, precise sentences (max 340 chars) explaining what the group profile, photo, member mix, settings, and recent chats reveal — especially detailed when chats are scarce.',
+    },
+    recommendation: {
+      type: 'string',
+      description: '1 short practical takeaway (max 120 chars) for someone joining or moderating this group.',
+    },
+  },
+  required: [
+    'category',
+    'purpose',
+    'audienceLabel',
+    'malePercent',
+    'femalePercent',
+    'confidence',
+    'photoMatch',
+    'activityStyle',
+    'reportSummary',
+    'deepSummary',
+  ],
+};
+
+/**
+ * Multimodal Gemini AI Group Report generator.
+ * Combines group photo, subject, description + rules, freshness, settings/strictness,
+ * community status, member countries, sample names + baseline gender tally & confidence,
+ * real message stats, peak hours, energy, link share, top keywords, and chat snippets.
+ */
+export async function assessGroupReportWithAi(params: {
+  imageBuffer?: Buffer | null;
+  subject: string;
+  desc?: string | null;
+  totalMembers: number;
+  adminCount: number;
+  age?: string | null;
+  nameUpdatedLabel?: string | null;
+  descUpdatedLabel?: string | null;
+  strictnessLabel?: string | null;
+  moderationRatioLabel?: string | null;
+  communityLabel?: string | null;
+  formerAdminsCount?: number;
+  hasPhantomShields?: boolean;
+  maleCount: number;
+  femaleCount: number;
+  namedMembersCount: number;
+  confidenceBaseline?: 'High' | 'Medium' | 'Low';
+  sampleMemberNames: string[];
+  topCountriesText?: string | null;
+  languageRegionHint?: string | null;
+  extractedRules?: string[];
+  activitySummary?: string | null;
+  energyLabel?: string | null;
+  peakWindow?: string | null;
+  activeSenders?: number;
+  totalRecentMessages?: number;
+  linkSharePercent?: number;
+  topKeywords?: string[];
+  sampleSnippets: string[];
+  isFullReport?: boolean;
+  timeoutMs?: number;
+}): Promise<GroupReportAiResult | null> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const hasPhoto = Boolean(
+    params.imageBuffer && params.imageBuffer.length > 0 && params.imageBuffer.length <= 5 * 1024 * 1024
+  );
+  const checkedSignals: string[] = [];
+  if (hasPhoto) checkedSignals.push('Photo');
+  checkedSignals.push('Name');
+  if (params.desc?.trim()) checkedSignals.push('Bio');
+  checkedSignals.push(
+    params.namedMembersCount > 0 ? `${params.namedMembersCount} Names` : 'Members'
+  );
+  if (params.topCountriesText) checkedSignals.push('Countries');
+  if (params.totalRecentMessages && params.totalRecentMessages > 0) {
+    checkedSignals.push(`${params.totalRecentMessages} Chats`);
+  }
+
+  const ai = getGeminiClient();
+  const defaultTimeout = params.isFullReport
+    ? hasPhoto
+      ? 9500
+      : 7000
+    : hasPhoto
+    ? 7500
+    : 5200;
+  const timeoutMs = Math.max(2500, Math.min(12_000, params.timeoutMs ?? defaultTimeout));
+
+  const profileOnly = !params.totalRecentMessages || params.totalRecentMessages < 3;
+  const promptLines = [
+    'Generate a sharp, accurate, honest WhatsApp Group Report from ALL provided signals.',
+    profileOnly
+      ? 'IMPORTANT: Very few or zero recent messages exist, so perform a DEEP PROFILE-FIRST analysis using the group name, description, rules, photo, settings/strictness, freshness, member countries, and sample member names. Explicitly note that the report is primarily profile-based.'
+      : 'Combine the group profile (name, bio, rules, photo, settings) with the real recent message statistics and snippets.',
+    'Estimate malePercent + femalePercent (integers summing EXACTLY to 100) using member countries/dial codes, sample member names, baseline local counts, bio wording (e.g. girls only, brothers, sisters), and photo.',
+    'Be honest with confidence (High/Medium/Low) — do NOT claim High confidence when only a few names are known.',
+    'If a photo is provided, inspect what it visibly shows (people, logo, school/flyer, meme, sports, religious graphic) and compare it to the group name/bio.',
+    'Never invent rules, countries, or facts not supported by the inputs.',
+    '',
+    `Group Name: ${params.subject || 'Unknown'}${params.nameUpdatedLabel ? ` (updated ${params.nameUpdatedLabel})` : ''}`,
+    params.desc?.trim()
+      ? `Description${params.descUpdatedLabel ? ` (updated ${params.descUpdatedLabel})` : ''}: ${params.desc.trim().slice(0, 500)}`
+      : 'Description: None',
+    `Size: ${params.totalMembers} members (${params.adminCount} admins)${params.age ? ` · Age: ${params.age}` : ''}`,
+    params.moderationRatioLabel ? `Admin Ratio: ${params.moderationRatioLabel}` : null,
+    typeof params.formerAdminsCount === 'number' && params.formerAdminsCount > 0
+      ? `Former Admins Tracked: ${params.formerAdminsCount}`
+      : null,
+    params.strictnessLabel ? `Group Settings/Strictness: ${params.strictnessLabel}` : null,
+    params.communityLabel ? `Community Link: ${params.communityLabel}` : null,
+    params.hasPhantomShields ? 'Active Bot Moderation: PHANTOM anti-link/spam shields enabled' : null,
+    params.extractedRules && params.extractedRules.length > 0
+      ? `Pre-detected Bio Rules: ${params.extractedRules.join(', ')}`
+      : null,
+    params.topCountriesText ? `Top Member Countries: ${params.topCountriesText}` : null,
+    params.languageRegionHint ? `Regional/Language Hint: ${params.languageRegionHint}` : null,
+    `Local Name Gender Tally (${params.namedMembersCount} named members, baseline confidence ${params.confidenceBaseline || 'Low'}): ${params.maleCount} likely male, ${params.femaleCount} likely female`,
+    params.sampleMemberNames.length > 0
+      ? `Sample Member Names: ${params.sampleMemberNames.slice(0, 35).join(', ')}`
+      : null,
+    params.activitySummary
+      ? `Recent Activity Breakdown: ${params.activitySummary}`
+      : 'Recent Activity Breakdown: None cached yet',
+    params.energyLabel ? `Activity Energy: ${params.energyLabel}${params.activeSenders ? ` (${params.activeSenders} active senders)` : ''}` : null,
+    params.peakWindow ? `Peak Active Window: ${params.peakWindow}` : null,
+    typeof params.linkSharePercent === 'number' && params.totalRecentMessages
+      ? `Link Share: ${params.linkSharePercent}% of recent messages`
+      : null,
+    params.topKeywords && params.topKeywords.length > 0
+      ? `Recurring Keywords: ${params.topKeywords.join(', ')}`
+      : null,
+    params.sampleSnippets.length > 0
+      ? `Recent Message Snippets:\n${params.sampleSnippets
+          .slice(0, 30)
+          .map((s) => `- ${s.slice(0, 95)}`)
+          .join('\n')}`
+      : 'Recent Message Snippets: None cached yet',
+  ].filter(Boolean);
+
+  const promptText = promptLines.join('\n');
+  const input =
+    hasPhoto && params.imageBuffer
+      ? [
+          {
+            type: 'image' as const,
+            mime_type: detectImageMimeType(params.imageBuffer),
+            data: params.imageBuffer.toString('base64'),
+          },
+          {
+            type: 'text' as const,
+            text: promptText,
+          },
+        ]
+      : promptText;
+
+  const raceTimeout = <T,>(promise: Promise<T>): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('group_ai_timeout')), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  };
+
+  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
+    const candidate = FAST_CHAT_MODELS[i];
+    const generationConfig = buildFastGenerationConfig(candidate);
+    try {
+      const interaction = await raceTimeout(
+        ai.interactions.create({
+          model: candidate.model,
+          input,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: GROUP_REPORT_SCHEMA,
+          },
+          ...(generationConfig ? { generation_config: generationConfig } : {}),
+          store: false,
+        })
+      );
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) continue;
+      const parsed = JSON.parse(rawText) as {
+        category?: string;
+        purpose?: string;
+        audienceLabel?: string;
+        malePercent?: unknown;
+        femalePercent?: unknown;
+        confidence?: string;
+        photoMatch?: string;
+        photoNote?: string;
+        activityStyle?: string;
+        languageRegionHint?: string;
+        topics?: unknown;
+        extractedRules?: unknown;
+        safetyNote?: string;
+        reportSummary?: string;
+        deepSummary?: string;
+        recommendation?: string;
+      };
+      const mRaw = Number(parsed.malePercent);
+      const fRaw = Number(parsed.femalePercent);
+      const total =
+        Number.isFinite(mRaw) && Number.isFinite(fRaw) && mRaw + fRaw > 0 ? mRaw + fRaw : 0;
+      const malePercent =
+        total > 0 ? Math.min(100, Math.max(0, Math.round((Math.max(0, mRaw) / total) * 100))) : 50;
+      const femalePercent = 100 - malePercent;
+
+      const confRaw = parsed.confidence;
+      const confidence: 'High' | 'Medium' | 'Low' =
+        confRaw === 'High' || confRaw === 'Medium' || confRaw === 'Low'
+          ? confRaw
+          : params.confidenceBaseline || 'Low';
+
+      const pmRaw = parsed.photoMatch;
+      const photoMatch: 'match' | 'contrast' | 'non_person' | 'none' = !hasPhoto
+        ? 'none'
+        : pmRaw === 'match' || pmRaw === 'contrast' || pmRaw === 'non_person' || pmRaw === 'none'
+        ? pmRaw
+        : 'none';
+
+      const cleanList = (val: unknown, maxItems: number, maxLen: number): string[] => {
+        if (!Array.isArray(val)) return [];
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const item of val) {
+          const s = String(item || '').trim().replace(/\s+/g, ' ').slice(0, maxLen);
+          if (!s) continue;
+          const k = s.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(s);
+          if (out.length >= maxItems) break;
+        }
+        return out;
+      };
+
+      const reportSummary = (parsed.reportSummary || '').trim().replace(/\s+/g, ' ').slice(0, 125);
+      const deepSummary = (parsed.deepSummary || reportSummary)
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 360);
+
+      return {
+        category: (parsed.category || 'General Chat').trim().slice(0, 32),
+        purpose: (parsed.purpose || 'Everyday group conversation').trim().slice(0, 90),
+        audienceLabel: (parsed.audienceLabel || 'Balanced mix').trim().slice(0, 28),
+        malePercent,
+        femalePercent,
+        confidence,
+        photoMatch,
+        photoNote: parsed.photoNote
+          ? parsed.photoNote.trim().replace(/\s+/g, ' ').slice(0, 120)
+          : null,
+        activityStyle: (parsed.activityStyle || 'Active chat').trim().slice(0, 36),
+        languageRegionHint: parsed.languageRegionHint
+          ? parsed.languageRegionHint.trim().replace(/\s+/g, ' ').slice(0, 60)
+          : null,
+        topics: cleanList(parsed.topics, 4, 24),
+        extractedRules: cleanList(parsed.extractedRules, 5, 28),
+        safetyNote: parsed.safetyNote
+          ? parsed.safetyNote.trim().replace(/\s+/g, ' ').slice(0, 125)
+          : null,
+        reportSummary,
+        deepSummary,
+        recommendation: parsed.recommendation
+          ? parsed.recommendation.trim().replace(/\s+/g, ' ').slice(0, 130)
+          : null,
+        checkedSignals,
+      };
+    } catch (err) {
+      console.warn(
+        '[PHANTOM][group-ai] model failed:',
+        candidate.model,
+        err instanceof Error ? err.message.slice(0, 160) : 'error'
+      );
+      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+        continue;
+      }
+      return null;
+    }
+  }
+
+  return null;
+}
