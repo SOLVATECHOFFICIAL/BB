@@ -12,6 +12,7 @@ export const BROADCAST_OFFLINE_EXPIRE_MS = 6 * 60 * 60_000;
 export const BROADCAST_MAX_MESSAGE_LEN = 3_500;
 export const BROADCAST_MAX_TITLE_LEN = 80;
 export const BROADCAST_MAX_SCHEDULES_PER_USER = 25;
+export const BROADCAST_MAX_VARIANTS = 4;
 
 /** Smart disconnect / overdue reminders across the 6-hour pause window (first waits 25s to ignore tiny blips). */
 export const BROADCAST_REMINDER_MARKS_MS = [
@@ -85,6 +86,10 @@ export interface BroadcastDirectChatsPage {
   hasMore: boolean;
   fetchedAt: string;
   connected: boolean;
+  syncing?: boolean;
+  savedContactsCount?: number;
+  lastSyncedAt?: string | null;
+  includeSaved?: boolean;
 }
 
 export interface BroadcastAvatarsResponse {
@@ -111,6 +116,10 @@ export interface BroadcastRecord {
   ownerUid: string;
   title: string;
   message: string;
+  /** Optional shuffled variations sent ONLY to 1-on-1 chats. */
+  directTemplates?: string[];
+  /** Optional shuffled variations sent ONLY to WhatsApp groups. */
+  groupTemplates?: string[];
   directRecipients: BroadcastRecipientItem[];
   groupRecipients: BroadcastRecipientItem[];
   totalSelected: number;
@@ -593,4 +602,229 @@ export function watDateTimeInputToIso(value: string): string | null {
   const ms = Date.parse(`${match[1]}T${match[2]}:00+01:00`);
   if (!Number.isFinite(ms)) return null;
   return new Date(ms).toISOString();
+}
+
+export function sanitizeBroadcastTemplates(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, BROADCAST_MAX_MESSAGE_LEN);
+    if (!trimmed) continue;
+    out.push(trimmed);
+    if (out.length >= BROADCAST_MAX_VARIANTS) break;
+  }
+  return out;
+}
+
+export function getEffectiveTemplates(
+  record: Pick<BroadcastRecord, 'message' | 'directTemplates' | 'groupTemplates'>,
+  kind: 'direct' | 'group'
+): string[] {
+  const specific =
+    kind === 'direct'
+      ? sanitizeBroadcastTemplates(record.directTemplates)
+      : sanitizeBroadcastTemplates(record.groupTemplates);
+  if (specific.length > 0) return specific;
+  const fallback = typeof record.message === 'string' ? record.message.trim() : '';
+  return fallback ? [fallback] : [];
+}
+
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Picks a message variation strictly from the matching audience list (1-on-1 vs Group)
+ * and cycles through a seeded shuffle order so consecutive recipients get natural variety.
+ */
+export function pickBroadcastTemplateVariant(params: {
+  record: Pick<BroadcastRecord, 'message' | 'directTemplates' | 'groupTemplates'>;
+  kind: 'direct' | 'group';
+  index: number;
+  seed?: string;
+}): { template: string; variantIndex: number; variantCount: number } {
+  const variants = getEffectiveTemplates(params.record, params.kind);
+  if (variants.length === 0) {
+    return { template: '', variantIndex: 0, variantCount: 0 };
+  }
+  if (variants.length === 1) {
+    return { template: variants[0], variantIndex: 0, variantCount: 1 };
+  }
+  const n = variants.length;
+  const safeIdx = Math.max(0, Math.floor(params.index));
+  const cycle = Math.floor(safeIdx / n);
+  const posInCycle = safeIdx % n;
+  const order = Array.from({ length: n }, (_, i) => i);
+  let state = hashSeed(`${params.seed || ''}:${params.kind}:${cycle}`);
+  for (let i = n - 1; i > 0; i -= 1) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = order[i];
+    order[i] = order[j];
+    order[j] = tmp;
+  }
+  const chosenIdx = order[posInCycle];
+  return {
+    template: variants[chosenIdx],
+    variantIndex: chosenIdx,
+    variantCount: n,
+  };
+}
+
+const DIRECT_CHAT_APP_STATE_INDEX_NAMES = new Set([
+  'pin',
+  'pin_v1',
+  'archive',
+  'mute',
+  'markchatasread',
+  'mark_chat_as_read',
+  'clearchat',
+  'clear_chat',
+  'deletechat',
+  'delete_chat',
+  'chatlock',
+  'lockchat',
+  'lock_chat',
+  'star',
+  'deletemessageforme',
+  'delete_message_for_me',
+  'label_jid',
+  'note_action',
+  'userstatusmute',
+  'user_status_mute',
+]);
+
+function toTimestampMs(raw: unknown): number {
+  let num = NaN;
+  if (typeof raw === 'number') {
+    num = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    num = Number(raw);
+  } else if (raw && typeof raw === 'object') {
+    const maybe = raw as { toNumber?: () => number; low?: number };
+    if (typeof maybe.toNumber === 'function') {
+      try {
+        num = maybe.toNumber();
+      } catch {
+        num = NaN;
+      }
+    } else if (typeof maybe.low === 'number') {
+      num = maybe.low;
+    }
+  }
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num < 10_000_000_000 ? num * 1000 : num;
+}
+
+/**
+ * Extracts real 1-on-1 chat JIDs and timestamps from WhatsApp App-State sync mutations
+ * (pin, archive, mute, markChatAsRead, clearChat, deleteChat, star, deleteMessageForMe, etc.)
+ * so already-paired accounts discover their active 1-on-1 chats without full history sync.
+ */
+export function extractDirectChatJidsFromAppStateMutations(
+  mutations: unknown[]
+): Array<{ jid: string; timestampMs: number }> {
+  const best = new Map<string, number>();
+  for (const raw of mutations) {
+    if (!raw || typeof raw !== 'object') continue;
+    const mutation = raw as {
+      index?: Array<unknown> | null;
+      syncAction?: {
+        index?: Array<unknown> | Uint8Array | string | null;
+        value?: {
+          timestamp?: unknown;
+          pinAction?: unknown;
+          archiveChatAction?: { messageRange?: { lastMessageTimestamp?: unknown } | null } | null;
+          muteAction?: unknown;
+          markChatAsReadAction?: { messageRange?: { lastMessageTimestamp?: unknown } | null } | null;
+          clearChatAction?: { messageRange?: { lastMessageTimestamp?: unknown } | null } | null;
+          deleteChatAction?: { messageRange?: { lastMessageTimestamp?: unknown } | null } | null;
+          starAction?: unknown;
+          deleteMessageForMeAction?: { messageTimestamp?: unknown } | null;
+          lockChatAction?: unknown;
+          labelAssociationAction?: unknown;
+        } | null;
+      } | null;
+    };
+
+    let parts: Array<unknown> | null = null;
+    if (Array.isArray(mutation.index)) {
+      parts = mutation.index;
+    } else {
+      const idxRaw = mutation.syncAction?.index;
+      if (Array.isArray(idxRaw)) {
+        parts = idxRaw;
+      } else if (
+        idxRaw &&
+        typeof idxRaw === 'object' &&
+        typeof (idxRaw as Uint8Array).byteLength === 'number'
+      ) {
+        try {
+          const parsed = JSON.parse(new TextDecoder('utf-8').decode(idxRaw as Uint8Array));
+          if (Array.isArray(parsed)) parts = parsed;
+        } catch {
+          parts = null;
+        }
+      } else if (typeof idxRaw === 'string' && idxRaw.trim().startsWith('[')) {
+        try {
+          const parsed = JSON.parse(idxRaw);
+          if (Array.isArray(parsed)) parts = parsed;
+        } catch {
+          parts = null;
+        }
+      }
+    }
+
+    const indexName = typeof parts?.[0] === 'string' ? parts[0].trim().toLowerCase() : '';
+    const value = mutation.syncAction?.value;
+    const hasChatAction = Boolean(
+      value?.pinAction ||
+        value?.archiveChatAction ||
+        value?.muteAction ||
+        value?.markChatAsReadAction ||
+        value?.clearChatAction ||
+        value?.deleteChatAction ||
+        value?.starAction ||
+        value?.deleteMessageForMeAction ||
+        value?.lockChatAction ||
+        value?.labelAssociationAction
+    );
+    if (!DIRECT_CHAT_APP_STATE_INDEX_NAMES.has(indexName) && !hasChatAction) continue;
+
+    const rawJid = typeof parts?.[1] === 'string' ? parts[1].trim() : '';
+    if (!rawJid) continue;
+    const lower = rawJid.toLowerCase();
+    if (
+      lower.endsWith('@g.us') ||
+      lower.endsWith('@newsletter') ||
+      lower.endsWith('@broadcast') ||
+      lower === 'status@broadcast'
+    ) {
+      continue;
+    }
+    if (!lower.endsWith('@s.whatsapp.net') && !lower.endsWith('@lid')) continue;
+
+    const key = normalizeBroadcastKey(rawJid);
+    if (!key) continue;
+
+    const ts = Math.max(
+      toTimestampMs(value?.archiveChatAction?.messageRange?.lastMessageTimestamp),
+      toTimestampMs(value?.markChatAsReadAction?.messageRange?.lastMessageTimestamp),
+      toTimestampMs(value?.clearChatAction?.messageRange?.lastMessageTimestamp),
+      toTimestampMs(value?.deleteChatAction?.messageRange?.lastMessageTimestamp),
+      toTimestampMs(value?.deleteMessageForMeAction?.messageTimestamp),
+      toTimestampMs(value?.timestamp)
+    );
+    const prev = best.get(key) ?? 0;
+    if (ts >= prev) {
+      best.set(key, ts);
+    }
+  }
+  return Array.from(best.entries()).map(([jid, timestampMs]) => ({ jid, timestampMs }));
 }

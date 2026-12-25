@@ -6,13 +6,16 @@ import {
   canResumeBroadcast,
   canSendBroadcastNow,
   dedupeDirectContacts,
+  extractDirectChatJidsFromAppStateMutations,
   findNextAvailableBroadcastSlot,
   getActiveRestBufferUntilMs,
   getBestRescheduleSlot,
   getBroadcastInitials,
   isBroadcastLockedForEdit,
   isoToWatDateTimeInput,
+  pickBroadcastTemplateVariant,
   renderBroadcastMessage,
+  sanitizeBroadcastTemplates,
   splitBroadcastRecipients,
   validateBroadcastScheduleTime,
   watDateTimeInputToIso,
@@ -310,4 +313,76 @@ test('dedupeDirectContacts preserves newest lastChatAt and avatarUrl while sorti
   assert.equal(getBroadcastInitials('Ada Obi'), 'AO');
   assert.equal(getBroadcastInitials('Chidi'), 'CH');
   assert.equal(getBroadcastInitials('', '+2348012345678'), '78');
+});
+
+test('pickBroadcastTemplateVariant strictly separates 1-on-1 chats from groups and shuffles cleanly across variations', () => {
+  const b = makeBroadcast({
+    id: 'bc_shuffle_1',
+    message: 'Fallback',
+    directTemplates: ['DM style A {name}', 'DM style B {name}'],
+    groupTemplates: ['Group style 1 {group}', 'Group style 2 {group}'],
+  });
+
+  const d0 = pickBroadcastTemplateVariant({ record: b, kind: 'direct', index: 0, seed: b.id });
+  const d1 = pickBroadcastTemplateVariant({ record: b, kind: 'direct', index: 1, seed: b.id });
+  assert.ok(d0.template.startsWith('DM style'));
+  assert.ok(d1.template.startsWith('DM style'));
+  assert.notEqual(d0.variantIndex, d1.variantIndex);
+
+  const g0 = pickBroadcastTemplateVariant({ record: b, kind: 'group', index: 0, seed: b.id });
+  const g1 = pickBroadcastTemplateVariant({ record: b, kind: 'group', index: 1, seed: b.id });
+  assert.ok(g0.template.startsWith('Group style'));
+  assert.ok(g1.template.startsWith('Group style'));
+  assert.notEqual(g0.variantIndex, g1.variantIndex);
+
+  assert.deepEqual(sanitizeBroadcastTemplates(['  one ', '', 'two', 'three', 'four', 'five']), [
+    'one',
+    'two',
+    'three',
+    'four',
+  ]);
+});
+
+test('extractDirectChatJidsFromAppStateMutations extracts 1-on-1 chat JIDs and timestamps while excluding groups and newsletters', () => {
+  const encodedIdx = new TextEncoder().encode(
+    JSON.stringify(['archive', '2348012345678@s.whatsapp.net'])
+  );
+  const res = extractDirectChatJidsFromAppStateMutations([
+    {
+      syncAction: {
+        index: encodedIdx,
+        value: {
+          archiveChatAction: {
+            messageRange: { lastMessageTimestamp: 1735000000 },
+          },
+        },
+      },
+    },
+    {
+      index: ['pin_v1', '999888777@lid'],
+      syncAction: {
+        value: {
+          pinAction: { pinned: true },
+          timestamp: 1735000500,
+        },
+      },
+    },
+    {
+      index: ['mute', '120363000000@g.us'],
+      syncAction: { value: { muteAction: { muted: true } } },
+    },
+    {
+      index: ['markChatAsRead', '120363999@newsletter'],
+      syncAction: { value: { markChatAsReadAction: {} } },
+    },
+    {
+      index: ['archive', 'status@broadcast'],
+      syncAction: { value: { archiveChatAction: {} } },
+    },
+  ]);
+
+  assert.equal(res.length, 2);
+  const byJid = new Map(res.map((r) => [r.jid, r.timestampMs]));
+  assert.equal(byJid.get('2348012345678@s.whatsapp.net'), 1735000000 * 1000);
+  assert.equal(byJid.get('999888777@lid'), 1735000500 * 1000);
 });

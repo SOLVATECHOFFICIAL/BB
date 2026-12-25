@@ -252,6 +252,7 @@ import {
   BROADCAST_AVATAR_BATCH_SIZE,
   BROADCAST_CHAT_PAGE_SIZE,
   dedupeDirectContacts,
+  extractDirectChatJidsFromAppStateMutations,
   normalizeBroadcastKey,
   type BroadcastAudienceDirect,
   type BroadcastAudienceGroup,
@@ -1313,6 +1314,9 @@ export class BaileysManager {
     string,
     { url: string | null; fetchedAtMs: number }
   >();
+  private broadcastChatsSyncPromise: Promise<number> | null = null;
+  private broadcastChatsLastSyncedAt: string | null = null;
+  private broadcastChatsLastAttemptMs = 0;
   private userDevicesCache = createLongTtlDeviceCache();
   private statusPrivacyConfig: StatusPrivacySettings = { ...DEFAULT_STATUS_PRIVACY_SETTINGS };
   private groupMutedMembers: Record<string, Record<string, MutedMemberRecord>> = {};
@@ -4595,16 +4599,16 @@ export class BaileysManager {
             typeof chat?.id === 'string' &&
             (chat.id.endsWith('@s.whatsapp.net') || chat.id.endsWith('@lid'))
           ) {
-            const rawTs = Number(
-              (chat as { conversationTimestamp?: number | { toNumber?: () => number } })
-                .conversationTimestamp || 0
-            );
+            const rawTsMs =
+              this.parseMessageTimestampMs(
+                (chat as { conversationTimestamp?: unknown }).conversationTimestamp
+              ) ?? 0;
             this.recordContactEntry({
               id: chat.id,
               ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
             });
             this.recordDirectChat(chat.id, {
-              timestampMs: Number.isFinite(rawTs) && rawTs > 0 ? rawTs * 1000 : 0,
+              timestampMs: rawTsMs,
               nameHint: typeof chat.name === 'string' ? chat.name : undefined,
             });
           }
@@ -4612,9 +4616,9 @@ export class BaileysManager {
       }
       for (const m of messages) {
         this.recordMessageContactMeta(m);
-        const msgTs = Number(m?.messageTimestamp || 0);
+        const msgTsMs = this.parseMessageTimestampMs(m?.messageTimestamp) ?? 0;
         this.recordDirectChat(m?.key?.remoteJid, {
-          timestampMs: Number.isFinite(msgTs) && msgTs > 0 ? msgTs * 1000 : 0,
+          timestampMs: msgTsMs,
           pushName: !m?.key?.fromMe && m?.pushName ? m.pushName : undefined,
         });
         this.indexStoredMessage(m, false, true);
@@ -4683,6 +4687,13 @@ export class BaileysManager {
             id: chat.id,
             ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
           });
+          this.recordDirectChat(chat.id, {
+            timestampMs:
+              this.parseMessageTimestampMs(
+                (chat as { conversationTimestamp?: unknown }).conversationTimestamp
+              ) ?? 0,
+            nameHint: typeof chat.name === 'string' ? chat.name : undefined,
+          });
           contactsAdded = true;
         }
       }
@@ -4711,6 +4722,13 @@ export class BaileysManager {
           this.recordContactEntry({
             id: chat.id,
             ...(typeof chat.name === 'string' && chat.name.trim() ? { name: chat.name } : {}),
+          });
+          this.recordDirectChat(chat.id, {
+            timestampMs:
+              this.parseMessageTimestampMs(
+                (chat as { conversationTimestamp?: unknown }).conversationTimestamp
+              ) ?? 0,
+            nameHint: typeof chat.name === 'string' ? chat.name : undefined,
           });
           contactsAdded = true;
         }
@@ -5282,9 +5300,9 @@ export class BaileysManager {
       }
       for (const m of messages) {
         this.recordMessageContactMeta(m);
-        const msgTs = Number(m?.messageTimestamp || 0);
+        const msgTsMs = this.parseMessageTimestampMs(m?.messageTimestamp) ?? Date.now();
         this.recordDirectChat(m?.key?.remoteJid, {
-          timestampMs: Number.isFinite(msgTs) && msgTs > 0 ? msgTs * 1000 : Date.now(),
+          timestampMs: msgTsMs,
           pushName: !m?.key?.fromMe && m?.pushName ? m.pushName : undefined,
         });
         this.indexStoredMessage(m, false, false);
@@ -10814,6 +10832,13 @@ export class BaileysManager {
             const contactRecords = extractContactRecordsFromMutations(collectedMutations);
             for (const rec of contactRecords) {
               this.recordContactEntry(rec);
+              syncedContactsCount++;
+            }
+
+            // Also harvest real 1-on-1 chats from WhatsApp App-State mutations (pin/archive/mute/read/clear/star/etc.)
+            const discoveredChats = extractDirectChatJidsFromAppStateMutations(collectedMutations);
+            for (const dc of discoveredChats) {
+              this.recordDirectChat(dc.jid, { timestampMs: dc.timestampMs });
               syncedContactsCount++;
             }
 
@@ -18542,11 +18567,65 @@ export class BaileysManager {
     }
   }
 
+  public isBroadcastChatsSyncing(): boolean {
+    return Boolean(this.broadcastChatsSyncPromise || this.statusHiddenScanPromise);
+  }
+
+  public getBroadcastChatsLastSyncedAt(): string | null {
+    return this.broadcastChatsLastSyncedAt || this.statusHiddenState.lastScannedAt || null;
+  }
+
+  /**
+   * Triggers a safe WhatsApp App-State sync (regular_high / regular_low / regular / critical_unblock_low)
+   * plus msgStore backfill so already-paired accounts immediately discover real 1-on-1 chats.
+   */
+  public async syncBroadcastDirectChats(force = false): Promise<number> {
+    if (this.broadcastChatsSyncPromise) {
+      return this.broadcastChatsSyncPromise;
+    }
+    const nowMs = Date.now();
+    if (!force && nowMs - this.broadcastChatsLastAttemptMs < 30_000) {
+      return this.getBroadcastDirectChats().length;
+    }
+    this.broadcastChatsLastAttemptMs = nowMs;
+
+    const run = async () => {
+      try {
+        // Backfill from msgStore first (instant, zero network)
+        for (const msg of this.msgStore.values()) {
+          const remoteJid = msg?.key?.remoteJid;
+          if (!remoteJid) continue;
+          const tsMs = this.parseMessageTimestampMs(msg?.messageTimestamp) ?? 0;
+          this.recordDirectChat(remoteJid, {
+            timestampMs: tsMs,
+            pushName: !msg?.key?.fromMe && msg?.pushName ? msg.pushName : undefined,
+          });
+        }
+        if (this.isBroadcastSocketLive()) {
+          await this.scanHiddenStatuses(true, { maxPages: 20 });
+          this.broadcastChatsLastSyncedAt = new Date().toISOString();
+          this.schedulePersistContacts();
+        }
+      } catch {
+        // Keep whatever chats are already discovered locally
+      } finally {
+        this.broadcastChatsSyncPromise = null;
+      }
+      return this.getBroadcastDirectChats().length;
+    };
+
+    this.broadcastChatsSyncPromise = run();
+    return this.broadcastChatsSyncPromise;
+  }
+
   /**
    * Freshly collects ONLY real interacted 1v1 chats (never random group members).
+   * Optional includeSavedContacts adds saved WhatsApp contacts with real names (still excludes bare group members).
    * Display name priority: Saved contact name -> Username / WhatsApp display name -> Verified name -> Phone.
    */
-  public getBroadcastDirectChats(): BroadcastAudienceDirect[] {
+  public getBroadcastDirectChats(opts?: {
+    includeSavedContacts?: boolean;
+  }): BroadcastAudienceDirect[] {
     const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
     const ownerLidNorm = normalizeOwnerDmJid(
       (this.sock?.user as { lid?: string } | undefined)?.lid
@@ -18591,6 +18670,7 @@ export class BaileysManager {
     const buildItem = (
       rawJid: string,
       lastChatAt: number,
+      hasChatted: boolean,
       nameHint?: string,
       pushName?: string
     ): BroadcastAudienceDirect | null => {
@@ -18616,7 +18696,7 @@ export class BaileysManager {
         jid: canonical,
         name: displayName || canonical,
         phone,
-        hasChatted: true,
+        hasChatted,
         ...(lastChatAt > 0 ? { lastChatAt } : {}),
         avatarUrl: getCachedAvatar(canonical),
       };
@@ -18624,9 +18704,9 @@ export class BaileysManager {
 
     const rawItems: BroadcastAudienceDirect[] = [];
 
-    // 1) Persistent 1v1 chat registry (keeps chats even after msgStore evicts old messages)
+    // 1) Persistent 1v1 chat registry (populated by history sync, chats.upsert/update, messages.upsert, and App-State chat mutations)
     for (const [jidKey, meta] of this.knownDirectChats.entries()) {
-      const item = buildItem(jidKey, meta.lastChatAt, meta.nameHint, meta.pushName);
+      const item = buildItem(jidKey, meta.lastChatAt, true, meta.nameHint, meta.pushName);
       if (item) rawItems.push(item);
     }
 
@@ -18634,26 +18714,76 @@ export class BaileysManager {
     for (const msg of this.msgStore.values()) {
       const remoteJid = msg?.key?.remoteJid;
       if (!remoteJid || isExcluded(remoteJid)) continue;
-      const msgTs = Number(msg?.messageTimestamp || 0);
-      const tsMs = Number.isFinite(msgTs) && msgTs > 0 ? msgTs * 1000 : 0;
+      const tsMs = this.parseMessageTimestampMs(msg?.messageTimestamp) ?? 0;
       const item = buildItem(
         remoteJid,
         tsMs,
+        true,
         undefined,
         !msg.key?.fromMe && msg.pushName ? msg.pushName : undefined
       );
       if (item) rawItems.push(item);
     }
 
+    // 3) Optional: saved WhatsApp contacts with real names (never bare unsaved group members)
+    if (opts?.includeSavedContacts) {
+      for (const [jidKey, entry] of this.contactDirectory.entries()) {
+        if (isExcluded(jidKey)) continue;
+        const hasRealName = Boolean(
+          entry?.name?.trim() || entry?.username?.trim() || entry?.verifiedName?.trim()
+        );
+        if (!hasRealName) continue;
+        const item = buildItem(jidKey, 0, false, entry.name);
+        if (item) rawItems.push(item);
+      }
+    }
+
     return dedupeDirectContacts(rawItems);
+  }
+
+  private countSavedNamedContacts(): number {
+    const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
+    const ownerLidNorm = normalizeOwnerDmJid(
+      (this.sock?.user as { lid?: string } | undefined)?.lid
+    );
+    const ownKeys = new Set<string>();
+    if (ownerDmNorm) ownKeys.add(normalizeBroadcastKey(ownerDmNorm));
+    if (ownerLidNorm) ownKeys.add(normalizeBroadcastKey(ownerLidNorm));
+
+    const seen = new Set<string>();
+    for (const [jidKey, entry] of this.contactDirectory.entries()) {
+      const lower = jidKey.trim().toLowerCase();
+      if (
+        !lower ||
+        lower.endsWith('@g.us') ||
+        lower.endsWith('@newsletter') ||
+        lower.endsWith('@broadcast') ||
+        lower === 'status@broadcast'
+      ) {
+        continue;
+      }
+      const hasRealName = Boolean(
+        entry?.name?.trim() || entry?.username?.trim() || entry?.verifiedName?.trim()
+      );
+      if (!hasRealName) continue;
+      const canonical =
+        lower.endsWith('@lid') ? this.lidToPn.get(lower) || lower : lower;
+      const key = normalizeBroadcastKey(canonical);
+      if (!key || ownKeys.has(key)) continue;
+      seen.add(key);
+    }
+    return seen.size;
   }
 
   public getBroadcastDirectChatsPage(params?: {
     offset?: number;
     limit?: number;
     search?: string;
+    includeSavedContacts?: boolean;
   }): BroadcastDirectChatsPage {
-    const all = this.getBroadcastDirectChats();
+    const all = this.getBroadcastDirectChats({
+      includeSavedContacts: params?.includeSavedContacts,
+    });
     const q = (params?.search || '').trim().toLowerCase();
     const filtered = q
       ? all.filter(
@@ -18676,6 +18806,10 @@ export class BaileysManager {
       hasMore: offset + slice.length < filtered.length,
       fetchedAt: new Date().toISOString(),
       connected: this.isBroadcastSocketLive(),
+      syncing: this.isBroadcastChatsSyncing(),
+      savedContactsCount: this.countSavedNamedContacts(),
+      lastSyncedAt: this.getBroadcastChatsLastSyncedAt(),
+      includeSaved: Boolean(params?.includeSavedContacts),
     };
   }
 

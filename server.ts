@@ -4845,7 +4845,34 @@ async function bootstrap() {
       const offset = Number(req.query.offset ?? 0) || 0;
       const limit = Number(req.query.limit ?? 25) || 25;
       const search = typeof req.query.search === 'string' ? req.query.search : '';
-      res.json(baileys.getBroadcastDirectChatsPage({ offset, limit, search }));
+      const forceSync = String(req.query.sync || '') === '1';
+      const includeSavedContacts = String(req.query.includeSaved || '') === '1';
+
+      if (forceSync && baileys.isBroadcastSocketLive()) {
+        await baileys.syncBroadcastDirectChats(true);
+      }
+
+      let page = baileys.getBroadcastDirectChatsPage({
+        offset,
+        limit,
+        search,
+        includeSavedContacts,
+      });
+
+      // Automatically trigger a background WhatsApp App-State chat sync if empty on an already-paired account
+      if (
+        !forceSync &&
+        !search &&
+        offset === 0 &&
+        page.total === 0 &&
+        baileys.isBroadcastSocketLive() &&
+        !baileys.isBroadcastChatsSyncing()
+      ) {
+        void baileys.syncBroadcastDirectChats(false);
+        page = { ...page, syncing: true };
+      }
+
+      res.json(page);
     } catch (err) {
       sendBroadcastError(res, err, 'Failed to load 1v1 chats.');
     }
@@ -4953,16 +4980,24 @@ async function bootstrap() {
       const body = (req.body ?? {}) as {
         prompt?: unknown;
         tone?: unknown;
+        target?: unknown;
+        variantCount?: unknown;
         directCount?: unknown;
         groupCount?: unknown;
       };
-      const text = await broadcastService.generateTemplateWithAi({
+      const target =
+        body.target === 'direct' || body.target === 'group' || body.target === 'both'
+          ? body.target
+          : undefined;
+      const result = await broadcastService.generateTemplateWithAi({
         prompt: typeof body.prompt === 'string' ? body.prompt : '',
         tone: typeof body.tone === 'string' ? body.tone : undefined,
+        target,
+        variantCount: typeof body.variantCount === 'number' ? body.variantCount : 2,
         directCount: typeof body.directCount === 'number' ? body.directCount : undefined,
         groupCount: typeof body.groupCount === 'number' ? body.groupCount : undefined,
       });
-      res.json({ message: text });
+      res.json(result);
     } catch (err) {
       sendBroadcastError(res, err, 'Could not generate message template.');
     }

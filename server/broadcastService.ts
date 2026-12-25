@@ -9,6 +9,7 @@ import {
   BROADCAST_MAX_SCHEDULES_PER_USER,
   BROADCAST_MAX_SEND_MS,
   BROADCAST_MAX_TITLE_LEN,
+  BROADCAST_MAX_VARIANTS,
   BROADCAST_OFFLINE_EXPIRE_MS,
   BROADCAST_REMINDER_MARKS_MS,
   BROADCAST_SLOT_GAP_MS,
@@ -16,9 +17,12 @@ import {
   canSendBroadcastNow,
   estimateBroadcastDurationMs,
   getActiveRestBufferUntilMs,
+  getEffectiveTemplates,
   isBroadcastLockedForEdit,
   normalizeBroadcastKey,
+  pickBroadcastTemplateVariant,
   renderBroadcastMessage,
+  sanitizeBroadcastTemplates,
   validateBroadcastScheduleTime,
   type BroadcastListResponse,
   type BroadcastRecipientItem,
@@ -281,6 +285,8 @@ class BroadcastService {
     payload: {
       title?: unknown;
       message?: unknown;
+      directTemplates?: unknown;
+      groupTemplates?: unknown;
       directRecipients?: unknown;
       groupRecipients?: unknown;
       scheduledAt?: unknown;
@@ -289,18 +295,27 @@ class BroadcastService {
   ): Promise<BroadcastListResponse> {
     const list = await this.loadUserBroadcasts(uid);
     const title = typeof payload.title === 'string' ? payload.title.trim().slice(0, BROADCAST_MAX_TITLE_LEN) : '';
-    const message =
+    const directTemplates = sanitizeBroadcastTemplates(payload.directTemplates);
+    const groupTemplates = sanitizeBroadcastTemplates(payload.groupTemplates);
+    const rawMessage =
       typeof payload.message === 'string'
         ? payload.message.trim().slice(0, BROADCAST_MAX_MESSAGE_LEN)
         : '';
+    const message = rawMessage || directTemplates[0] || groupTemplates[0] || '';
     const directRecipients = sanitizeRecipients(payload.directRecipients, 'direct');
     const groupRecipients = sanitizeRecipients(payload.groupRecipients, 'group');
     const totalSelected = directRecipients.length + groupRecipients.length;
     const sendNow = Boolean(payload.sendNow);
 
     if (!title) throw makeError('Enter a title for this broadcast.');
-    if (!message) throw makeError('Write or generate a message template.');
     if (totalSelected === 0) throw makeError('Select at least 1 chat or group.');
+    if (directRecipients.length > 0 && directTemplates.length === 0 && !rawMessage) {
+      throw makeError('Write or generate at least 1 message for your 1-on-1 chats.');
+    }
+    if (groupRecipients.length > 0 && groupTemplates.length === 0 && !rawMessage) {
+      throw makeError('Write or generate at least 1 message for your groups.');
+    }
+    if (!message) throw makeError('Write or generate a message template.');
     if (totalSelected > BROADCAST_MAX_RECIPIENTS) {
       throw makeError(
         `Maximum ${BROADCAST_MAX_RECIPIENTS} total recipients per batch (${totalSelected} selected). Split the rest into another batch.`
@@ -343,6 +358,8 @@ class BroadcastService {
       ownerUid: uid,
       title,
       message,
+      ...(directTemplates.length > 0 ? { directTemplates } : {}),
+      ...(groupTemplates.length > 0 ? { groupTemplates } : {}),
       directRecipients,
       groupRecipients,
       totalSelected,
@@ -380,6 +397,8 @@ class BroadcastService {
     payload: {
       title?: unknown;
       message?: unknown;
+      directTemplates?: unknown;
+      groupTemplates?: unknown;
       directRecipients?: unknown;
       groupRecipients?: unknown;
       scheduledAt?: unknown;
@@ -402,10 +421,22 @@ class BroadcastService {
       typeof payload.title === 'string'
         ? payload.title.trim().slice(0, BROADCAST_MAX_TITLE_LEN)
         : target.title;
-    const message =
+    const nextDirectTemplates =
+      payload.directTemplates !== undefined
+        ? sanitizeBroadcastTemplates(payload.directTemplates)
+        : sanitizeBroadcastTemplates(target.directTemplates);
+    const nextGroupTemplates =
+      payload.groupTemplates !== undefined
+        ? sanitizeBroadcastTemplates(payload.groupTemplates)
+        : sanitizeBroadcastTemplates(target.groupTemplates);
+    const rawMessage =
       typeof payload.message === 'string'
         ? payload.message.trim().slice(0, BROADCAST_MAX_MESSAGE_LEN)
-        : target.message;
+        : undefined;
+    const message =
+      rawMessage !== undefined
+        ? rawMessage || nextDirectTemplates[0] || nextGroupTemplates[0] || ''
+        : nextDirectTemplates[0] || nextGroupTemplates[0] || target.message;
     const directRecipients =
       payload.directRecipients !== undefined
         ? sanitizeRecipients(payload.directRecipients, 'direct')
@@ -417,8 +448,22 @@ class BroadcastService {
     const totalSelected = directRecipients.length + groupRecipients.length;
 
     if (!title) throw makeError('Enter a title for this broadcast.');
-    if (!message) throw makeError('Write or generate a message template.');
     if (totalSelected === 0) throw makeError('Select at least 1 chat or group.');
+    if (
+      directRecipients.length > 0 &&
+      nextDirectTemplates.length === 0 &&
+      !(rawMessage ?? target.message).trim()
+    ) {
+      throw makeError('Write or generate at least 1 message for your 1-on-1 chats.');
+    }
+    if (
+      groupRecipients.length > 0 &&
+      nextGroupTemplates.length === 0 &&
+      !(rawMessage ?? target.message).trim()
+    ) {
+      throw makeError('Write or generate at least 1 message for your groups.');
+    }
+    if (!message) throw makeError('Write or generate a message template.');
     if (totalSelected > BROADCAST_MAX_RECIPIENTS) {
       throw makeError(
         `Maximum ${BROADCAST_MAX_RECIPIENTS} total recipients per batch (${totalSelected} selected).`
@@ -441,6 +486,8 @@ class BroadcastService {
       payload.directRecipients !== undefined || payload.groupRecipients !== undefined;
     target.title = title;
     target.message = message;
+    target.directTemplates = nextDirectTemplates.length > 0 ? nextDirectTemplates : undefined;
+    target.groupTemplates = nextGroupTemplates.length > 0 ? nextGroupTemplates : undefined;
     target.directRecipients = directRecipients;
     target.groupRecipients = groupRecipients;
     target.totalSelected = totalSelected;
@@ -572,32 +619,45 @@ class BroadcastService {
   public async generateTemplateWithAi(params: {
     prompt: string;
     tone?: string;
+    target?: 'direct' | 'group' | 'both';
+    variantCount?: number;
     directCount?: number;
     groupCount?: number;
-  }): Promise<string> {
+  }): Promise<{ directTemplates: string[]; groupTemplates: string[]; message: string }> {
     const promptText = params.prompt.trim().slice(0, 600);
     if (!promptText) {
       throw makeError('Describe the message you want AI to write.');
     }
-    const ai = getGeminiClient();
-    const audienceHint =
-      (params.directCount ?? 0) > 0 && (params.groupCount ?? 0) > 0
-        ? 'It will be sent to both individual contacts and WhatsApp groups.'
-        : (params.groupCount ?? 0) > 0
-        ? 'It will be sent to WhatsApp groups.'
-        : 'It will be sent to individual WhatsApp contacts.';
+    const wantDirect =
+      params.target === 'direct' ||
+      params.target === 'both' ||
+      (!params.target && (params.directCount ?? 0) > 0) ||
+      (!params.target && (params.directCount ?? 0) === 0 && (params.groupCount ?? 0) === 0);
+    const wantGroup =
+      params.target === 'group' ||
+      params.target === 'both' ||
+      (!params.target && (params.groupCount ?? 0) > 0);
+    const count = Math.max(1, Math.min(BROADCAST_MAX_VARIANTS, Math.floor(params.variantCount ?? 2)));
     const toneHint = params.tone?.trim() ? `Preferred tone: ${params.tone.trim()}.` : '';
+
     const systemInstruction = [
-      'You write clean, warm, natural WhatsApp broadcast messages.',
-      'Return ONLY the message text ready to send — no intro, no quotes, no markdown fences, no commentary.',
-      'Keep it concise and readable on a phone.',
-      'You may use {name} for individual greetings or {group} for groups when natural.',
-      audienceHint,
+      'You write natural, warm, distinct WhatsApp broadcast message variations.',
+      'Return STRICT JSON ONLY — no markdown fences, no commentary, no extra text.',
+      'Schema: {"directTemplates": string[], "groupTemplates": string[]}.',
+      wantDirect
+        ? `Generate exactly ${count} DISTINCT messages in "directTemplates" written STRICTLY for private 1-on-1 chats (speak personally to one person, you may use {name} naturally; NEVER mention groups, members, or "everyone").`
+        : 'Set "directTemplates" to [].',
+      wantGroup
+        ? `Generate exactly ${count} DISTINCT messages in "groupTemplates" written STRICTLY for WhatsApp groups (warm collective wording, you may use {group} naturally; make the wording and greeting clearly different from the 1-on-1 messages so people in both a group and a private chat do not read the exact same text).`
+        : 'Set "groupTemplates" to [].',
+      'Vary openings, phrasing, and closing warmth across every variation so consecutive recipients read fresh, natural wording.',
+      'Keep each message concise and easy to read on a phone.',
       toneHint,
     ]
       .filter(Boolean)
       .join(' ');
 
+    const ai = getGeminiClient();
     let lastErr: unknown;
     for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
       const candidate = FAST_CHAT_MODELS[i];
@@ -610,8 +670,42 @@ class BroadcastService {
           ...(genConfig ? { generation_config: genConfig } : {}),
           store: false,
         });
-        const text = res.output_text?.trim();
-        if (text) return text.slice(0, BROADCAST_MAX_MESSAGE_LEN);
+        const raw = res.output_text?.trim() || '';
+        if (!raw) {
+          lastErr = new Error('AI returned an empty template.');
+          continue;
+        }
+        const cleaned = raw
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        let directTemplates: string[] = [];
+        let groupTemplates: string[] = [];
+        try {
+          const parsed = JSON.parse(cleaned) as {
+            directTemplates?: unknown;
+            groupTemplates?: unknown;
+          };
+          directTemplates = wantDirect ? sanitizeBroadcastTemplates(parsed?.directTemplates) : [];
+          groupTemplates = wantGroup ? sanitizeBroadcastTemplates(parsed?.groupTemplates) : [];
+        } catch {
+          // Graceful plain-text fallback if model ignored JSON format
+          if (wantDirect && !wantGroup) {
+            directTemplates = [raw.slice(0, BROADCAST_MAX_MESSAGE_LEN)];
+          } else if (wantGroup && !wantDirect) {
+            groupTemplates = [raw.slice(0, BROADCAST_MAX_MESSAGE_LEN)];
+          } else {
+            directTemplates = [raw.slice(0, BROADCAST_MAX_MESSAGE_LEN)];
+            groupTemplates = [raw.slice(0, BROADCAST_MAX_MESSAGE_LEN)];
+          }
+        }
+        if (directTemplates.length > 0 || groupTemplates.length > 0) {
+          return {
+            directTemplates,
+            groupTemplates,
+            message: directTemplates[0] || groupTemplates[0] || '',
+          };
+        }
         lastErr = new Error('AI returned an empty template.');
       } catch (err) {
         lastErr = err;
@@ -809,6 +903,19 @@ class BroadcastService {
 
     const sentSet = new Set(target.sentKeys);
     const failedKeys = new Set(target.failedItems.map((f) => normalizeBroadcastKey(f.jid)));
+    // Seed per-audience shuffle counters from already-processed recipients so Resume stays varied
+    let directSendIdx = target.preparedQueue.filter(
+      (r) =>
+        r.kind === 'direct' &&
+        (sentSet.has(normalizeBroadcastKey(r.jid)) ||
+          failedKeys.has(normalizeBroadcastKey(r.jid)))
+    ).length;
+    let groupSendIdx = target.preparedQueue.filter(
+      (r) =>
+        r.kind === 'group' &&
+        (sentSet.has(normalizeBroadcastKey(r.jid)) ||
+          failedKeys.has(normalizeBroadcastKey(r.jid)))
+    ).length;
 
     const step = async () => {
       if (cancelled) return;
@@ -902,7 +1009,19 @@ class BroadcastService {
 
       const key = normalizeBroadcastKey(nextRecipient.jid);
       try {
-        const personalized = renderBroadcastMessage(target.message, {
+        const variantIdx =
+          nextRecipient.kind === 'group' ? groupSendIdx++ : directSendIdx++;
+        const picked = pickBroadcastTemplateVariant({
+          record: target,
+          kind: nextRecipient.kind,
+          index: variantIdx,
+          seed: target.id,
+        });
+        const template =
+          picked.template ||
+          getEffectiveTemplates(target, nextRecipient.kind)[0] ||
+          target.message;
+        const personalized = renderBroadcastMessage(template, {
           kind: nextRecipient.kind,
           name: nextRecipient.name,
         });

@@ -19,6 +19,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Shuffle,
   Sparkles,
   Trash2,
   Users,
@@ -33,6 +34,7 @@ import {
   BROADCAST_MAX_MESSAGE_LEN,
   BROADCAST_MAX_RECIPIENTS,
   BROADCAST_MAX_TITLE_LEN,
+  BROADCAST_MAX_VARIANTS,
   BROADCAST_OFFLINE_EXPIRE_MS,
   canResumeBroadcast,
   canSendBroadcastNow,
@@ -43,10 +45,12 @@ import {
   formatWatShortTime,
   getBestRescheduleSlot,
   getBroadcastInitials,
+  getEffectiveTemplates,
   isBroadcastLockedForEdit,
   isoToWatDateTimeInput,
   normalizeBroadcastKey,
   renderBroadcastMessage,
+  sanitizeBroadcastTemplates,
   splitBroadcastRecipients,
   validateBroadcastScheduleTime,
   watDateTimeInputToIso,
@@ -73,6 +77,8 @@ type WizardStep = 1 | 2 | 3 | 4;
 interface PendingBatch2Draft {
   title: string;
   message: string;
+  directTemplates?: string[];
+  groupTemplates?: string[];
   directRecipients: BroadcastRecipientItem[];
   groupRecipients: BroadcastRecipientItem[];
   suggestedIso: string;
@@ -182,6 +188,12 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   const [directHasMore, setDirectHasMore] = useState(false);
   const [directLoading, setDirectLoading] = useState(false);
   const [directLoadingMore, setDirectLoadingMore] = useState(false);
+  const [directSyncing, setDirectSyncing] = useState(false);
+  const [savedContactsCount, setSavedContactsCount] = useState(0);
+  const [includeSavedContacts, setIncludeSavedContacts] = useState(false);
+  const [directLastSyncedAt, setDirectLastSyncedAt] = useState<string | null>(null);
+  const syncPollTimerRef = useRef<number | null>(null);
+  const syncPollAttemptsRef = useRef(0);
   const [directError, setDirectError] = useState<string | null>(null);
   const [directSearch, setDirectSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -207,7 +219,8 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   );
 
   const [title, setTitle] = useState('');
-  const [message, setMessage] = useState('');
+  const [directTemplates, setDirectTemplates] = useState<string[]>(['', '']);
+  const [groupTemplates, setGroupTemplates] = useState<string[]>(['', '']);
   const [scheduleMode, setScheduleMode] = useState<'schedule' | 'now'>('schedule');
   const [dateTimeInput, setDateTimeInput] = useState(() => isoToWatDateTimeInput(null));
   const [saving, setSaving] = useState(false);
@@ -217,11 +230,12 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   const [aiOpen, setAiOpen] = useState(false);
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiTone, setAiTone] = useState<(typeof AI_TONES)[number]>('Warm');
+  const [aiTarget, setAiTarget] = useState<'both' | 'direct' | 'group'>('both');
   const [aiGenerating, setAiGenerating] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
 
   // Test send to self
-  const [testSending, setTestSending] = useState(false);
+  const [testSendingKey, setTestSendingKey] = useState<string | null>(null);
   const [testFeedback, setTestFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null
   );
@@ -274,19 +288,44 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     return () => window.clearTimeout(id);
   }, [directSearch]);
 
+  useEffect(() => {
+    return () => {
+      if (syncPollTimerRef.current !== null) {
+        window.clearTimeout(syncPollTimerRef.current);
+      }
+    };
+  }, []);
+
   const fetchChatsPage = useCallback(
-    async (opts: { offset: number; search: string; append: boolean }) => {
+    async (opts: {
+      offset: number;
+      search: string;
+      append: boolean;
+      sync?: boolean;
+      includeSaved?: boolean;
+    }) => {
+      if (syncPollTimerRef.current !== null) {
+        window.clearTimeout(syncPollTimerRef.current);
+        syncPollTimerRef.current = null;
+      }
       if (opts.append) {
         setDirectLoadingMore(true);
       } else {
         setDirectLoading(true);
       }
+      if (opts.sync) {
+        setDirectSyncing(true);
+        syncPollAttemptsRef.current = 0;
+      }
       setDirectError(null);
+      const useSaved = opts.includeSaved ?? includeSavedContacts;
       try {
         const qs = new URLSearchParams({
           offset: String(opts.offset),
           limit: String(BROADCAST_CHAT_PAGE_SIZE),
           ...(opts.search ? { search: opts.search } : {}),
+          ...(opts.sync ? { sync: '1' } : {}),
+          ...(useSaved ? { includeSaved: '1' } : {}),
         });
         const res = await authFetch(`/api/broadcasts/chats?${qs.toString()}`);
         const body = (await res.json().catch(() => ({}))) as Partial<BroadcastDirectChatsPage> & {
@@ -296,7 +335,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           throw new Error(body.error || 'Could not load your 1v1 chats.');
         }
         const incoming = Array.isArray(body.directChats) ? body.directChats : [];
-        // Seed any already-cached avatar URLs straight into avatarMap
         setAvatarMap((prev) => {
           let changed = false;
           const next = { ...prev };
@@ -323,18 +361,39 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           }
           return merged;
         });
-        setDirectTotal(Number(body.total ?? incoming.length) || 0);
+        const total = Number(body.total ?? incoming.length) || 0;
+        const serverSyncing = Boolean(body.syncing);
+        setDirectTotal(total);
         setDirectHasMore(Boolean(body.hasMore));
+        setDirectSyncing(serverSyncing);
+        setSavedContactsCount(Number(body.savedContactsCount ?? 0) || 0);
+        setDirectLastSyncedAt(body.lastSyncedAt ?? null);
+
+        // If server kicked off an automatic WhatsApp App-State sync, poll gently until it finishes
+        if (serverSyncing && !opts.append && syncPollAttemptsRef.current < 6) {
+          syncPollAttemptsRef.current += 1;
+          syncPollTimerRef.current = window.setTimeout(() => {
+            void fetchChatsPage({
+              offset: 0,
+              search: opts.search,
+              append: false,
+              includeSaved: useSaved,
+            });
+          }, 2500);
+        } else if (!serverSyncing) {
+          syncPollAttemptsRef.current = 0;
+        }
       } catch (err) {
         setDirectError(
           err instanceof Error ? err.message : 'Could not load your 1v1 chats.'
         );
+        setDirectSyncing(false);
       } finally {
         setDirectLoading(false);
         setDirectLoadingMore(false);
       }
     },
-    [authFetch]
+    [authFetch, includeSavedContacts]
   );
 
   // Fetch initial/search chunk when full-page builder opens on Step 1
@@ -533,9 +592,27 @@ export const BroadcastTabView = memo(function BroadcastTabView({
 
       if (prefill) {
         setTitle(prefill.title || '');
-        setMessage(prefill.message || '');
         const dArr = 'directRecipients' in prefill ? prefill.directRecipients : prefill.direct || [];
         const gArr = 'groupRecipients' in prefill ? prefill.groupRecipients : prefill.groups || [];
+        const preDirectTpls =
+          'directTemplates' in prefill ? sanitizeBroadcastTemplates(prefill.directTemplates) : [];
+        const preGroupTpls =
+          'groupTemplates' in prefill ? sanitizeBroadcastTemplates(prefill.groupTemplates) : [];
+        const fallbackMsg = prefill.message || '';
+        setDirectTemplates(
+          preDirectTpls.length >= 2
+            ? preDirectTpls
+            : preDirectTpls.length === 1
+            ? [preDirectTpls[0], '']
+            : [fallbackMsg, '']
+        );
+        setGroupTemplates(
+          preGroupTpls.length >= 2
+            ? preGroupTpls
+            : preGroupTpls.length === 1
+            ? [preGroupTpls[0], '']
+            : [fallbackMsg, '']
+        );
         for (const d of dArr) {
           const k = normalizeBroadcastKey(d.jid);
           if (k) nextDirect.set(k, d);
@@ -555,7 +632,8 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         setDateTimeInput(isoToWatDateTimeInput(suggested));
       } else {
         setTitle('');
-        setMessage('');
+        setDirectTemplates(['', '']);
+        setGroupTemplates(['', '']);
         const suggested = findNextAvailableBroadcastSlot({
           afterMs: nowMs + 5 * 60_000,
           existing: broadcasts,
@@ -598,7 +676,18 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       setGroupFilter('all');
       setScheduleMode('schedule');
       setTitle(record.title);
-      setMessage(record.message);
+      const savedDirectTpls = getEffectiveTemplates(record, 'direct');
+      const savedGroupTpls = getEffectiveTemplates(record, 'group');
+      setDirectTemplates(
+        savedDirectTpls.length >= 2
+          ? savedDirectTpls
+          : [savedDirectTpls[0] || '', '']
+      );
+      setGroupTemplates(
+        savedGroupTpls.length >= 2
+          ? savedGroupTpls
+          : [savedGroupTpls[0] || '', '']
+      );
 
       const nextDirect = new Map<string, BroadcastRecipientItem>();
       for (const d of record.directRecipients) {
@@ -885,9 +974,13 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         existing: broadcasts,
         nowMs,
       });
+      const cleanDirectTpls = sanitizeBroadcastTemplates(directTemplates);
+      const cleanGroupTpls = sanitizeBroadcastTemplates(groupTemplates);
       pendingSplitForWizardRef.current = {
         title: title.trim() ? `${title.trim().slice(0, 68)} (Batch 2)` : 'Broadcast (Batch 2)',
-        message,
+        message: cleanDirectTpls[0] || cleanGroupTpls[0] || '',
+        directTemplates: cleanDirectTpls,
+        groupTemplates: cleanGroupTpls,
         directRecipients: split.batch2Direct,
         groupRecipients: split.batch2Groups,
         suggestedIso,
@@ -897,67 +990,109 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         `Moved ${overflowCount} extra recipients to a Batch 2 draft. Finish saving this batch to schedule Batch 2.`
       );
     }
-  }, [broadcasts, dateTimeInput, message, nowMs, selectedDirectMap, selectedGroupMap, title]);
+  }, [broadcasts, dateTimeInput, directTemplates, groupTemplates, nowMs, selectedDirectMap, selectedGroupMap, title]);
 
-  const handleGenerateAi = useCallback(async () => {
-    const cleanPrompt = aiPrompt.trim();
-    if (!cleanPrompt) {
-      setAiError('Describe what you want to say first.');
-      return;
+  // Keep AI target default aligned with whichever audiences the user selected
+  useEffect(() => {
+    if (directSelectedCount > 0 && groupSelectedCount > 0) {
+      setAiTarget('both');
+    } else if (groupSelectedCount > 0) {
+      setAiTarget('group');
+    } else {
+      setAiTarget('direct');
     }
-    setAiGenerating(true);
-    setAiError(null);
-    try {
-      const res = await authFetch('/api/broadcasts/generate-template', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: cleanPrompt,
-          tone: aiTone,
-          directCount: directSelectedCount,
-          groupCount: groupSelectedCount,
-        }),
-      });
-      const body = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
-      if (!res.ok || !body.message) {
-        throw new Error(body.error || 'Could not generate a message right now.');
+  }, [directSelectedCount, groupSelectedCount]);
+
+  const handleGenerateAi = useCallback(
+    async (overrideTarget?: 'both' | 'direct' | 'group') => {
+      const cleanPrompt = aiPrompt.trim();
+      if (!cleanPrompt) {
+        setAiError('Describe what you want to say first.');
+        setAiOpen(true);
+        return;
       }
-      setMessage(body.message.slice(0, BROADCAST_MAX_MESSAGE_LEN));
+      const chosenTarget = overrideTarget ?? aiTarget;
+      setAiGenerating(true);
+      setAiError(null);
+      try {
+        const res = await authFetch('/api/broadcasts/generate-template', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: cleanPrompt,
+            tone: aiTone,
+            target: chosenTarget,
+            variantCount: 2,
+            directCount: directSelectedCount,
+            groupCount: groupSelectedCount,
+          }),
+        });
+        const body = (await res.json().catch(() => ({}))) as {
+          directTemplates?: string[];
+          groupTemplates?: string[];
+          message?: string;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(body.error || 'Could not generate messages right now.');
+        }
+        const nextDirect = sanitizeBroadcastTemplates(body.directTemplates);
+        const nextGroup = sanitizeBroadcastTemplates(body.groupTemplates);
+        if (nextDirect.length === 0 && nextGroup.length === 0 && !body.message) {
+          throw new Error('Could not generate messages right now.');
+        }
+        if (chosenTarget === 'direct' || chosenTarget === 'both') {
+          const filled = nextDirect.length > 0 ? nextDirect : body.message ? [body.message] : [];
+          if (filled.length > 0) {
+            setDirectTemplates(filled.length >= 2 ? filled : [filled[0], '']);
+          }
+        }
+        if (chosenTarget === 'group' || chosenTarget === 'both') {
+          const filled = nextGroup.length > 0 ? nextGroup : body.message ? [body.message] : [];
+          if (filled.length > 0) {
+            setGroupTemplates(filled.length >= 2 ? filled : [filled[0], '']);
+          }
+        }
+        setTestFeedback(null);
+      } catch (err) {
+        setAiError(err instanceof Error ? err.message : 'Could not generate messages right now.');
+      } finally {
+        setAiGenerating(false);
+      }
+    },
+    [aiPrompt, aiTarget, aiTone, authFetch, directSelectedCount, groupSelectedCount]
+  );
+
+  const handleSendTest = useCallback(
+    async (rawText: string, testKey: string) => {
+      if (!rawText.trim()) {
+        setTestFeedback({ kind: 'err', text: 'Write a message first before sending a test.' });
+        return;
+      }
+      setTestSendingKey(testKey);
       setTestFeedback(null);
-    } catch (err) {
-      setAiError(err instanceof Error ? err.message : 'Could not generate a message right now.');
-    } finally {
-      setAiGenerating(false);
-    }
-  }, [aiPrompt, aiTone, authFetch, directSelectedCount, groupSelectedCount]);
-
-  const handleSendTest = useCallback(async () => {
-    if (!message.trim()) {
-      setTestFeedback({ kind: 'err', text: 'Write a message first before sending a test.' });
-      return;
-    }
-    setTestSending(true);
-    setTestFeedback(null);
-    try {
-      const res = await authFetch('/api/broadcasts/test-send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message }),
-      });
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      if (!res.ok) {
-        throw new Error(body.error || 'Could not send test message.');
+      try {
+        const res = await authFetch('/api/broadcasts/test-send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ message: rawText }),
+        });
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          throw new Error(body.error || 'Could not send test message.');
+        }
+        setTestFeedback({ kind: 'ok', text: 'Test message sent to your WhatsApp.' });
+      } catch (err) {
+        setTestFeedback({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Could not send test message.',
+        });
+      } finally {
+        setTestSendingKey(null);
       }
-      setTestFeedback({ kind: 'ok', text: 'Test message sent to your WhatsApp.' });
-    } catch (err) {
-      setTestFeedback({
-        kind: 'err',
-        text: err instanceof Error ? err.message : 'Could not send test message.',
-      });
-    } finally {
-      setTestSending(false);
-    }
-  }, [authFetch, message]);
+    },
+    [authFetch]
+  );
 
   const scheduleIso = useMemo(() => watDateTimeInputToIso(dateTimeInput), [dateTimeInput]);
 
@@ -1000,7 +1135,18 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       setWizardError(`Keep total recipients at ${BROADCAST_MAX_RECIPIENTS} or fewer per batch.`);
       return;
     }
-    if (!message.trim()) {
+    const cleanDirectTpls = sanitizeBroadcastTemplates(directTemplates);
+    const cleanGroupTpls = sanitizeBroadcastTemplates(groupTemplates);
+    if (directSelectedCount > 0 && cleanDirectTpls.length === 0) {
+      setWizardError('Write or generate at least 1 message for your 1-on-1 chats.');
+      return;
+    }
+    if (groupSelectedCount > 0 && cleanGroupTpls.length === 0) {
+      setWizardError('Write or generate at least 1 message for your groups.');
+      return;
+    }
+    const primaryMessage = cleanDirectTpls[0] || cleanGroupTpls[0] || '';
+    if (!primaryMessage) {
       setWizardError('Write or generate a message first.');
       return;
     }
@@ -1017,7 +1163,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     try {
       const payload = {
         title: title.trim(),
-        message: message.trim(),
+        message: primaryMessage,
+        directTemplates: cleanDirectTpls,
+        groupTemplates: cleanGroupTpls,
         directRecipients: Array.from(selectedDirectMap.values()),
         groupRecipients: Array.from(selectedGroupMap.values()),
         ...(scheduleMode === 'now' ? { sendNow: true } : { scheduledAt: scheduleIso }),
@@ -1060,10 +1208,14 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           existing: (body.broadcasts ?? []) as BroadcastRecord[],
           nowMs,
         });
+        const cleanDirectTpls = sanitizeBroadcastTemplates(directTemplates);
+        const cleanGroupTpls = sanitizeBroadcastTemplates(groupTemplates);
         setPendingBatch2({
           ...splitDraft,
           title: title.trim() ? `${title.trim().slice(0, 68)} (Batch 2)` : splitDraft.title,
-          message: message.trim() || splitDraft.message,
+          message: cleanDirectTpls[0] || cleanGroupTpls[0] || splitDraft.message,
+          directTemplates: cleanDirectTpls,
+          groupTemplates: cleanGroupTpls,
           suggestedIso: nextSuggested,
         });
         setNoticeMsg(
@@ -1092,10 +1244,13 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   }, [
     applyListResponse,
     authFetch,
+    directSelectedCount,
+    directTemplates,
     editingId,
     fetchBroadcasts,
+    groupSelectedCount,
+    groupTemplates,
     isOverCap,
-    message,
     nowMs,
     scheduleIso,
     scheduleMode,
@@ -1160,9 +1315,22 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     return first?.name || 'Community Updates';
   }, [selectedGroupMap]);
 
+  const cleanDirectTplsCount = useMemo(
+    () => sanitizeBroadcastTemplates(directTemplates).length,
+    [directTemplates]
+  );
+  const cleanGroupTplsCount = useMemo(
+    () => sanitizeBroadcastTemplates(groupTemplates).length,
+    [groupTemplates]
+  );
+  const messagesReady =
+    (directSelectedCount === 0 || cleanDirectTplsCount > 0) &&
+    (groupSelectedCount === 0 || cleanGroupTplsCount > 0) &&
+    (cleanDirectTplsCount > 0 || cleanGroupTplsCount > 0);
+
   const canGoNextFromStep1 = !isOverCap;
   const canGoNextFromStep2 = totalSelected > 0 && !isOverCap;
-  const canGoNextFromStep3 = message.trim().length > 0;
+  const canGoNextFromStep3 = messagesReady;
   const loadedSyncPct =
     directTotal > 0 ? Math.min(100, Math.round((directList.length / directTotal) * 100)) : 0;
 
@@ -1222,7 +1390,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
               [
                 { n: 1, label: '1v1 Chats', sub: `${directSelectedCount} picked` },
                 { n: 2, label: 'Groups', sub: `${groupSelectedCount} picked` },
-                { n: 3, label: 'Message', sub: message.trim() ? 'Ready' : 'Write or AI' },
+                { n: 3, label: 'Message', sub: messagesReady ? 'Ready' : 'Write or AI' },
                 { n: 4, label: 'Schedule', sub: scheduleMode === 'now' ? 'Send Now' : 'Set time' },
               ] as const
             ).map((s) => (
@@ -1362,17 +1530,46 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                   >
                     Selected ({directSelectedCount})
                   </button>
+                  {savedContactsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !includeSavedContacts;
+                        setIncludeSavedContacts(next);
+                        void fetchChatsPage({
+                          offset: 0,
+                          search: debouncedSearch,
+                          append: false,
+                          includeSaved: next,
+                        });
+                      }}
+                      className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                        includeSavedContacts
+                          ? 'bg-emerald-500/20 text-emerald-200'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      + Saved ({savedContactsCount})
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"
                   onClick={() =>
-                    void fetchChatsPage({ offset: 0, search: debouncedSearch, append: false })
+                    void fetchChatsPage({
+                      offset: 0,
+                      search: debouncedSearch,
+                      append: false,
+                      sync: true,
+                    })
                   }
-                  disabled={directLoading}
+                  disabled={directLoading || directSyncing}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 bg-[#161622] px-3 py-2.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-50"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${directLoading ? 'animate-spin' : ''}`} />
-                  Refresh
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${directLoading || directSyncing ? 'animate-spin' : ''}`}
+                  />
+                  {directSyncing ? 'Syncing...' : 'Refresh'}
                 </button>
               </div>
 
@@ -1410,23 +1607,74 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                 </div>
               )}
 
-              {directLoading && visibleDirectContacts.length === 0 ? (
-                <div className="flex items-center justify-center py-16 text-xs text-zinc-400">
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
-                  Loading your 1-on-1 chats...
+              {(directLoading || (directSyncing && visibleDirectContacts.length === 0)) ? (
+                <div className="flex flex-col items-center justify-center py-16 text-center text-xs text-zinc-400">
+                  <Loader2 className="mb-2.5 h-5 w-5 animate-spin text-violet-400" />
+                  <p className="font-medium text-zinc-200">
+                    {directSyncing
+                      ? 'Syncing your 1-on-1 chats from WhatsApp...'
+                      : 'Loading your 1-on-1 chats...'}
+                  </p>
+                  {directSyncing && (
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Checking your active, pinned, archived, and recent private chats.
+                    </p>
+                  )}
                 </div>
               ) : visibleDirectContacts.length === 0 ? (
-                <div className="rounded-xl border border-zinc-800/80 bg-[#0C0C13] py-14 text-center text-xs text-zinc-400">
+                <div className="rounded-xl border border-zinc-800/80 bg-[#0C0C13] py-14 px-4 text-center text-xs text-zinc-400">
                   <MessageSquare className="mx-auto mb-2.5 h-6 w-6 text-zinc-500" />
                   <p className="font-medium text-zinc-200">
                     {directFilter === 'selected'
                       ? 'No selected 1-on-1 chats match'
                       : 'No 1-on-1 chats synced yet'}
                   </p>
-                  <p className="mx-auto mt-1 max-w-sm text-[11px] text-zinc-500">
-                    Chats appear here automatically as your bot sees 1-on-1 messages. You can still
-                    continue to Groups.
+                  <p className="mx-auto mt-1 max-w-md text-[11px] text-zinc-500">
+                    {connected
+                      ? 'Tap Sync Chats to pull your WhatsApp chat state now. New 1-on-1 messages also appear here automatically.'
+                      : 'Connect your WhatsApp bot first to sync your 1-on-1 chats.'}
                   </p>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    {connected && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void fetchChatsPage({
+                            offset: 0,
+                            search: debouncedSearch,
+                            append: false,
+                            sync: true,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Sync Chats from WhatsApp
+                      </button>
+                    )}
+                    {savedContactsCount > 0 && !includeSavedContacts && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIncludeSavedContacts(true);
+                          void fetchChatsPage({
+                            offset: 0,
+                            search: debouncedSearch,
+                            append: false,
+                            includeSaved: true,
+                          });
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-[#161622] px-4 py-2 text-xs font-medium text-zinc-200 hover:border-zinc-600"
+                      >
+                        Show {savedContactsCount} Saved Contacts
+                      </button>
+                    )}
+                  </div>
+                  {directLastSyncedAt && (
+                    <p className="mt-3 text-[10px] text-zinc-600">
+                      Last checked {formatRelativeChatTime(Date.parse(directLastSyncedAt)) || 'just now'}
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -1477,7 +1725,11 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                           </p>
                           <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
                             <span className="truncate">
-                              {c.phone && c.name && c.name !== c.phone ? c.phone : '1-on-1 chat'}
+                              {c.phone && c.name && c.name !== c.phone
+                                ? c.phone
+                                : c.hasChatted
+                                ? '1-on-1 chat'
+                                : 'Saved contact'}
                             </span>
                             {timeLabel && <span className="shrink-0 text-[10px]">{timeLabel}</span>}
                           </div>
@@ -1653,7 +1905,18 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           )}
 
           {wizardStep === 3 && (
-            <div className="mx-auto max-w-3xl space-y-4">
+            <div className="mx-auto max-w-4xl space-y-5">
+              {/* Smart shuffle explainer */}
+              <div className="flex flex-wrap items-center gap-2.5 rounded-xl border border-zinc-800 bg-[#0C0C13] px-3.5 py-2.5 text-xs text-zinc-400">
+                <Shuffle className="h-4 w-4 shrink-0 text-violet-400" />
+                <span>
+                  Keep <strong className="text-zinc-200">1-on-1 chat</strong> messages and{' '}
+                  <strong className="text-zinc-200">group</strong> messages separate so nobody reads
+                  the exact same wording in both places. Add 2 or more variations per section to
+                  shuffle automatically as your broadcast sends.
+                </span>
+              </div>
+
               {/* Optional AI helper */}
               <div className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3.5">
                 <button
@@ -1663,7 +1926,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5" />
-                    Write with AI (optional)
+                    Write variations with AI (optional)
                   </span>
                   {aiOpen ? (
                     <ChevronUp className="h-4 w-4" />
@@ -1673,7 +1936,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                 </button>
 
                 {aiOpen && (
-                  <div className="mt-3 space-y-2.5 border-t border-violet-500/20 pt-3">
+                  <div className="mt-3 space-y-3 border-t border-violet-500/20 pt-3">
                     <input
                       type="text"
                       value={aiPrompt}
@@ -1681,6 +1944,29 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                       placeholder="e.g. Happy New Year greeting thanking everyone for a great year"
                       className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500"
                     />
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <span className="mr-1 text-zinc-400">Write for:</span>
+                      {(
+                        [
+                          { id: 'both', label: 'Both (2 Chat + 2 Group)' },
+                          { id: 'direct', label: '1-on-1 Chats only (2)' },
+                          { id: 'group', label: 'Groups only (2)' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAiTarget(opt.id)}
+                          className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                            aiTarget === opt.id
+                              ? 'bg-violet-600/30 text-violet-100 border border-violet-500/50'
+                              : 'bg-zinc-900 text-zinc-400 border border-zinc-800 hover:text-zinc-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1">
                         {AI_TONES.map((tone) => (
@@ -1717,96 +2003,280 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                 )}
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-semibold text-zinc-200">Message Template</label>
-                  <div className="flex items-center gap-1.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{name}`)
-                      }
-                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:text-white"
-                    >
-                      + {'{name}'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{group}`)
-                      }
-                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:text-white"
-                    >
-                      + {'{group}'}
-                    </button>
+              {testFeedback && (
+                <p
+                  className={`rounded-xl border px-3 py-2 text-xs ${
+                    testFeedback.kind === 'ok'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                  }`}
+                >
+                  {testFeedback.text}
+                </p>
+              )}
+
+              {/* 1-on-1 Chat Messages */}
+              {directSelectedCount > 0 && (
+                <div className="space-y-3 rounded-2xl border border-violet-500/25 bg-[#12121B] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-zinc-100">
+                        1-on-1 Chat Messages ({directSelectedCount} selected)
+                      </h4>
+                      <p className="text-[11px] text-zinc-400">
+                        Sent only to private chats — shuffled across filled variations.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {aiPrompt.trim() && (
+                        <button
+                          type="button"
+                          disabled={aiGenerating}
+                          onClick={() => void handleGenerateAi('direct')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-violet-500/40 bg-violet-500/10 px-2.5 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-500/20 disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          AI 2 Chat Styles
+                        </button>
+                      )}
+                      {directTemplates.length < BROADCAST_MAX_VARIANTS && (
+                        <button
+                          type="button"
+                          onClick={() => setDirectTemplates((prev) => [...prev, ''])}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-600"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Add variation
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {directTemplates.map((tpl, idx) => {
+                      const testKey = `direct-${idx}`;
+                      return (
+                        <div
+                          key={testKey}
+                          className="space-y-1.5 rounded-xl border border-zinc-800 bg-[#0D0D15] p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-violet-300">
+                              Chat Message {idx + 1}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setDirectTemplates((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? `${item}${item && !item.endsWith(' ') ? ' ' : ''}{name}`
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                              >
+                                + {'{name}'}
+                              </button>
+                              {directTemplates.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setDirectTemplates((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="text-zinc-500 hover:text-rose-300"
+                                  aria-label={`Remove chat message ${idx + 1}`}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <textarea
+                            rows={5}
+                            maxLength={BROADCAST_MAX_MESSAGE_LEN}
+                            value={tpl}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setDirectTemplates((prev) =>
+                                prev.map((item, i) => (i === idx ? next : item))
+                              );
+                              setTestFeedback(null);
+                            }}
+                            placeholder={
+                              idx === 0
+                                ? 'e.g. Hey {name}, wishing you a wonderful evening!'
+                                : 'e.g. Hi {name}, hope your day is going great — sending warm wishes!'
+                            }
+                            className="w-full rounded-lg border border-zinc-800 bg-[#12121B] p-2.5 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500"
+                          />
+                          <div className="flex items-center justify-between text-[10px] text-zinc-500">
+                            <span>
+                              {tpl.length} / {BROADCAST_MAX_MESSAGE_LEN}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={testSendingKey === testKey || !connected || !tpl.trim()}
+                              onClick={() => void handleSendTest(tpl, testKey)}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-[#161622] px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                            >
+                              {testSendingKey === testKey ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Send className="h-2.5 w-2.5" />
+                              )}
+                              Test
+                            </button>
+                          </div>
+                          {tpl.trim() && (
+                            <div className="rounded-lg bg-zinc-900/90 px-2.5 py-2 text-[11px] whitespace-pre-wrap text-zinc-300">
+                              <span className="mb-0.5 block text-[9px] font-semibold uppercase tracking-wide text-violet-300/80">
+                                Preview · {sampleDirectName}
+                              </span>
+                              {renderBroadcastMessage(tpl, {
+                                kind: 'direct',
+                                name: sampleDirectName,
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
-                <textarea
-                  rows={8}
-                  maxLength={BROADCAST_MAX_MESSAGE_LEN}
-                  value={message}
-                  onChange={(e) => {
-                    setMessage(e.target.value);
-                    setTestFeedback(null);
-                  }}
-                  placeholder="Type your broadcast message here, or use Write with AI above and edit it to your style..."
-                  className="w-full rounded-xl border border-zinc-800 bg-[#12121B] p-3.5 text-sm leading-relaxed text-zinc-100 placeholder:text-zinc-500"
-                />
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-                  <span>
-                    {message.length} / {BROADCAST_MAX_MESSAGE_LEN}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={testSending || !connected || !message.trim()}
-                    onClick={() => void handleSendTest()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
-                  >
-                    {testSending ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Send className="h-3 w-3" />
-                    )}
-                    Send Test to Me
-                  </button>
-                </div>
-                {testFeedback && (
-                  <p
-                    className={`text-xs ${
-                      testFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'
-                    }`}
-                  >
-                    {testFeedback.text}
-                  </p>
-                )}
-              </div>
+              )}
 
-              {message.trim() && (
-                <div className="space-y-2.5 rounded-xl border border-zinc-800/80 bg-[#12121B] p-4">
-                  <p className="text-xs font-medium text-zinc-400">Preview</p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {directSelectedCount > 0 && (
-                      <div className="rounded-xl bg-zinc-900/90 px-3.5 py-3 text-xs whitespace-pre-wrap text-zinc-200">
-                        <span className="mb-1.5 block text-[10px] font-semibold text-violet-300">
-                          1-on-1 · {sampleDirectName}
-                        </span>
-                        {renderBroadcastMessage(message, {
-                          kind: 'direct',
-                          name: sampleDirectName,
-                        })}
-                      </div>
-                    )}
-                    {groupSelectedCount > 0 && (
-                      <div className="rounded-xl bg-zinc-900/90 px-3.5 py-3 text-xs whitespace-pre-wrap text-zinc-200">
-                        <span className="mb-1.5 block text-[10px] font-semibold text-indigo-300">
-                          Group · {sampleGroupName}
-                        </span>
-                        {renderBroadcastMessage(message, {
-                          kind: 'group',
-                          name: sampleGroupName,
-                        })}
-                      </div>
-                    )}
+              {/* Group Messages */}
+              {groupSelectedCount > 0 && (
+                <div className="space-y-3 rounded-2xl border border-indigo-500/25 bg-[#12121B] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-semibold text-zinc-100">
+                        Group Messages ({groupSelectedCount} selected)
+                      </h4>
+                      <p className="text-[11px] text-zinc-400">
+                        Sent only to groups — kept distinct from your 1-on-1 chat messages.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {aiPrompt.trim() && (
+                        <button
+                          type="button"
+                          disabled={aiGenerating}
+                          onClick={() => void handleGenerateAi('group')}
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/20 disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          AI 2 Group Styles
+                        </button>
+                      )}
+                      {groupTemplates.length < BROADCAST_MAX_VARIANTS && (
+                        <button
+                          type="button"
+                          onClick={() => setGroupTemplates((prev) => [...prev, ''])}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-600"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Add variation
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {groupTemplates.map((tpl, idx) => {
+                      const testKey = `group-${idx}`;
+                      return (
+                        <div
+                          key={testKey}
+                          className="space-y-1.5 rounded-xl border border-zinc-800 bg-[#0D0D15] p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-indigo-300">
+                              Group Message {idx + 1}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setGroupTemplates((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx
+                                        ? `${item}${item && !item.endsWith(' ') ? ' ' : ''}{group}`
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                              >
+                                + {'{group}'}
+                              </button>
+                              {groupTemplates.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setGroupTemplates((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="text-zinc-500 hover:text-rose-300"
+                                  aria-label={`Remove group message ${idx + 1}`}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <textarea
+                            rows={5}
+                            maxLength={BROADCAST_MAX_MESSAGE_LEN}
+                            value={tpl}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setGroupTemplates((prev) =>
+                                prev.map((item, i) => (i === idx ? next : item))
+                              );
+                              setTestFeedback(null);
+                            }}
+                            placeholder={
+                              idx === 0
+                                ? 'e.g. Good evening {group}! Wishing everyone a blessed and peaceful season.'
+                                : 'e.g. Warm greetings to the whole {group} family — grateful for you all!'
+                            }
+                            className="w-full rounded-lg border border-zinc-800 bg-[#12121B] p-2.5 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500"
+                          />
+                          <div className="flex items-center justify-between text-[10px] text-zinc-500">
+                            <span>
+                              {tpl.length} / {BROADCAST_MAX_MESSAGE_LEN}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={testSendingKey === testKey || !connected || !tpl.trim()}
+                              onClick={() => void handleSendTest(tpl, testKey)}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-700 bg-[#161622] px-2 py-0.5 text-[10px] font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                            >
+                              {testSendingKey === testKey ? (
+                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                              ) : (
+                                <Send className="h-2.5 w-2.5" />
+                              )}
+                              Test
+                            </button>
+                          </div>
+                          {tpl.trim() && (
+                            <div className="rounded-lg bg-zinc-900/90 px-2.5 py-2 text-[11px] whitespace-pre-wrap text-zinc-300">
+                              <span className="mb-0.5 block text-[9px] font-semibold uppercase tracking-wide text-indigo-300/80">
+                                Preview · {sampleGroupName}
+                              </span>
+                              {renderBroadcastMessage(tpl, {
+                                kind: 'group',
+                                name: sampleGroupName,
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}
