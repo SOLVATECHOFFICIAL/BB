@@ -9,6 +9,7 @@ import {
   findNextAvailableBroadcastSlot,
   getActiveRestBufferUntilMs,
   getBestRescheduleSlot,
+  getBroadcastInitials,
   isBroadcastLockedForEdit,
   isoToWatDateTimeInput,
   renderBroadcastMessage,
@@ -292,4 +293,21 @@ test('getActiveRestBufferUntilMs and getBestRescheduleSlot respect manual/yielde
   });
   assert.ok(Date.parse(slot.iso) >= Date.parse(upcoming410.scheduledAt!) + BROADCAST_SLOT_GAP_MS);
   assert.ok(slot.label.length > 0);
+});
+
+test('dedupeDirectContacts preserves newest lastChatAt and avatarUrl while sorting recent first, and getBroadcastInitials handles names and phones', () => {
+  const list = dedupeDirectContacts([
+    { jid: '2348011111111@s.whatsapp.net', name: 'Old Chat', phone: '+2348011111111', hasChatted: true, lastChatAt: 1000, avatarUrl: null },
+    { jid: '2348022222222@s.whatsapp.net', name: 'New Chat', phone: '+2348022222222', hasChatted: true, lastChatAt: 5000, avatarUrl: 'https://img.example/a.jpg' },
+    { jid: '2348022222222@s.whatsapp.net', name: '', phone: '+2348022222222', hasChatted: true, lastChatAt: 9000, avatarUrl: null },
+  ]);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].name, 'New Chat');
+  assert.equal(list[0].lastChatAt, 9000);
+  assert.equal(list[0].avatarUrl, 'https://img.example/a.jpg');
+  assert.equal(list[1].name, 'Old Chat');
+
+  assert.equal(getBroadcastInitials('Ada Obi'), 'AO');
+  assert.equal(getBroadcastInitials('Chidi'), 'CH');
+  assert.equal(getBroadcastInitials('', '+2348012345678'), '78');
 });

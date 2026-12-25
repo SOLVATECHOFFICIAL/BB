@@ -56,6 +56,9 @@ export interface BroadcastAudienceDirect {
   name: string;
   phone: string;
   hasChatted: boolean;
+  lastChatAt?: number;
+  /** undefined = not fetched yet, null = confirmed no photo / hidden, string = preview thumbnail URL */
+  avatarUrl?: string | null;
 }
 
 export interface BroadcastAudienceGroup {
@@ -64,6 +67,7 @@ export interface BroadcastAudienceGroup {
   participantCount: number;
   isAdmin: boolean;
   announce: boolean;
+  pictureUrl?: string | null;
 }
 
 export interface BroadcastAudienceSnapshot {
@@ -71,6 +75,35 @@ export interface BroadcastAudienceSnapshot {
   groups: BroadcastAudienceGroup[];
   fetchedAt: string;
   connected: boolean;
+}
+
+export interface BroadcastDirectChatsPage {
+  directChats: BroadcastAudienceDirect[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  fetchedAt: string;
+  connected: boolean;
+}
+
+export interface BroadcastAvatarsResponse {
+  avatars: Record<string, string | null>;
+}
+
+export const BROADCAST_CHAT_PAGE_SIZE = 25;
+export const BROADCAST_AVATAR_BATCH_SIZE = 5;
+
+export function getBroadcastInitials(name?: string | null, fallback?: string | null): string {
+  const source = (name || fallback || '').trim();
+  if (!source) return '?';
+  if (/^\+?\d[\d\s-]{5,}$/.test(source)) {
+    const digits = source.replace(/\D/g, '');
+    return digits.slice(-2) || '#';
+  }
+  const parts = source.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] || ''}${parts[parts.length - 1][0] || ''}`.toUpperCase();
 }
 
 export interface BroadcastRecord {
@@ -143,22 +176,33 @@ export function dedupeDirectContacts(
       seen.set(key, item);
       continue;
     }
-    // Prefer @s.whatsapp.net JID, chatted entries, and real names over placeholders
+    // Prefer @s.whatsapp.net JID, chatted entries, higher lastChatAt, and real names over placeholders
+    const nextTs = item.lastChatAt ?? 0;
+    const prevTs = existing.lastChatAt ?? 0;
     const preferNext =
       (item.jid.endsWith('@s.whatsapp.net') && !existing.jid.endsWith('@s.whatsapp.net')) ||
       (item.hasChatted && !existing.hasChatted) ||
+      nextTs > prevTs ||
       (!existing.name && Boolean(item.name));
+    const mergedAvatarUrl =
+      item.avatarUrl || existing.avatarUrl || (item.avatarUrl === null || existing.avatarUrl === null ? null : undefined);
     if (preferNext) {
       seen.set(key, {
         ...item,
         name: item.name || existing.name,
         phone: item.phone || existing.phone,
         hasChatted: item.hasChatted || existing.hasChatted,
+        lastChatAt: Math.max(nextTs, prevTs) || undefined,
+        avatarUrl: mergedAvatarUrl,
       });
+    } else if (mergedAvatarUrl !== existing.avatarUrl) {
+      seen.set(key, { ...existing, avatarUrl: mergedAvatarUrl });
     }
   }
   return Array.from(seen.values()).sort((a, b) => {
     if (a.hasChatted !== b.hasChatted) return a.hasChatted ? -1 : 1;
+    const tsDiff = (b.lastChatAt ?? 0) - (a.lastChatAt ?? 0);
+    if (tsDiff !== 0) return tsDiff;
     return (a.name || a.phone || a.jid).localeCompare(b.name || b.phone || b.jid);
   });
 }

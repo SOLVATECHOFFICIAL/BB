@@ -4827,14 +4827,45 @@ async function bootstrap() {
       if (refresh && baileys.isBroadcastSocketLive()) {
         await baileys.refreshGroups().catch(() => undefined);
       }
+      const page = baileys.getBroadcastDirectChatsPage({ offset: 0, limit: 25 });
       res.json({
-        directChats: baileys.getBroadcastDirectChats(),
+        directChats: page.directChats,
         groups: baileys.getBroadcastGroups(),
         fetchedAt: new Date().toISOString(),
         connected: baileys.isBroadcastSocketLive(),
       });
     } catch (err) {
       sendBroadcastError(res, err, 'Failed to load chats and groups.');
+    }
+  });
+
+  app.get('/api/broadcasts/chats', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const offset = Number(req.query.offset ?? 0) || 0;
+      const limit = Number(req.query.limit ?? 25) || 25;
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      res.json(baileys.getBroadcastDirectChatsPage({ offset, limit, search }));
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to load 1v1 chats.');
+    }
+  });
+
+  app.post('/api/broadcasts/avatars', async (req, res) => {
+    try {
+      const rawJids = Array.isArray(req.body?.jids) ? req.body.jids : [];
+      const jids = rawJids
+        .filter((j: unknown): j is string => typeof j === 'string')
+        .slice(0, 5);
+      if (jids.length === 0) {
+        res.json({ avatars: {} });
+        return;
+      }
+      const baileys = await getCustomerWorker(req);
+      const avatars = await baileys.fetchBroadcastProfilePictures(jids);
+      res.json({ avatars });
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to load profile pictures.');
     }
   });
 

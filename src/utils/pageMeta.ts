@@ -399,6 +399,16 @@ export function parsePageFromLocation(pathname: string, search = ''): ParsedPage
     return { key: 'hud', tab: 'autoreply', hudCode: queryHud, isShortPath: false };
   }
 
+  // 2b) Full-page Broadcast Builder routes: /broadcast/new, /broadcast/edit/:id
+  if (
+    cleanPath === '/broadcast/new' ||
+    cleanPath === '/broadcasts/new' ||
+    cleanPath === '/b/new' ||
+    /^\/(?:broadcast|broadcasts|b)\/edit\/[a-z0-9_-]{3,80}$/i.test(cleanPath)
+  ) {
+    return { key: 'broadcast', tab: 'broadcast', hudCode: null, isShortPath: true };
+  }
+
   // 3) Explicit short route like /g, /p, /a, /s, /sec, /v, /c, /set, /n, /adm, /co, /d, /u
   if (cleanPath !== '/' && cleanPath in SHORT_PATH_TO_KEY) {
     const key = SHORT_PATH_TO_KEY[cleanPath];

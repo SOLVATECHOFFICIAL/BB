@@ -25,7 +25,10 @@ import {
   X,
 } from 'lucide-react';
 import { ModalPortal } from './ModalPortal';
+import type { WhatsAppGroupSummary } from '../utils/autoReact';
 import {
+  BROADCAST_AVATAR_BATCH_SIZE,
+  BROADCAST_CHAT_PAGE_SIZE,
   BROADCAST_LOCK_BEFORE_MS,
   BROADCAST_MAX_MESSAGE_LEN,
   BROADCAST_MAX_RECIPIENTS,
@@ -39,6 +42,7 @@ import {
   formatBroadcastDurationLabel,
   formatWatShortTime,
   getBestRescheduleSlot,
+  getBroadcastInitials,
   isBroadcastLockedForEdit,
   isoToWatDateTimeInput,
   normalizeBroadcastKey,
@@ -48,7 +52,8 @@ import {
   watDateTimeInputToIso,
   type BroadcastAudienceDirect,
   type BroadcastAudienceGroup,
-  type BroadcastAudienceSnapshot,
+  type BroadcastAvatarsResponse,
+  type BroadcastDirectChatsPage,
   type BroadcastListResponse,
   type BroadcastRecipientItem,
   type BroadcastRecord,
@@ -56,6 +61,9 @@ import {
 
 interface BroadcastTabViewProps {
   connected: boolean;
+  groups: WhatsAppGroupSummary[];
+  groupsLoading?: boolean;
+  onRefreshGroups?: () => void;
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   onGoToPair: () => void;
 }
@@ -88,8 +96,57 @@ function pauseReasonLabel(reason: BroadcastRecord['pauseReason']): string {
   }
 }
 
+function parseBroadcastSubRoute(): { mode: 'list' | 'create' | 'edit'; editId: string | null } {
+  try {
+    const clean = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+    if (clean === '/broadcast/new' || clean === '/broadcasts/new' || clean === '/b/new') {
+      return { mode: 'create', editId: null };
+    }
+    const editMatch = clean.match(/^\/(?:broadcast|broadcasts|b)\/edit\/([a-z0-9_-]{3,80})$/i);
+    if (editMatch) {
+      return { mode: 'edit', editId: editMatch[1] };
+    }
+  } catch {
+    // Ignore window errors
+  }
+  return { mode: 'list', editId: null };
+}
+
+function pushBroadcastRoute(path: string, replace = false): void {
+  try {
+    if (window.location.pathname === path) return;
+    if (replace) {
+      window.history.replaceState({}, '', path);
+    } else {
+      window.history.pushState({}, '', path);
+    }
+  } catch {
+    // Ignore history API errors
+  }
+}
+
+function formatRelativeChatTime(ts?: number): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return '';
+  const diffMs = Date.now() - ts;
+  if (diffMs < 60_000) return 'Just now';
+  if (diffMs < 3_600_000) return `${Math.floor(diffMs / 60_000)}m ago`;
+  if (diffMs < 86_400_000) return `${Math.floor(diffMs / 3_600_000)}h ago`;
+  if (diffMs < 7 * 86_400_000) return `${Math.floor(diffMs / 86_400_000)}d ago`;
+  try {
+    return new Intl.DateTimeFormat('en-NG', {
+      month: 'short',
+      day: 'numeric',
+    }).format(new Date(ts));
+  } catch {
+    return '';
+  }
+}
+
 export const BroadcastTabView = memo(function BroadcastTabView({
   connected,
+  groups,
+  groupsLoading = false,
+  onRefreshGroups,
   authFetch,
   onGoToPair,
 }: BroadcastTabViewProps) {
@@ -102,29 +159,43 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedDetailsId, setExpandedDetailsId] = useState<string | null>(null);
 
-  // Server clock offset so countdowns & T-10s guard align accurately
   const serverOffsetRef = useRef(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Delete caution modal
+  // Delete caution modal (kept compact since it's a confirmation prompt)
   const [deleteTarget, setDeleteTarget] = useState<BroadcastRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // Pending Batch 2 overflow kept strictly client-side until Batch 1 saves cleanly
+  // Pending Batch 2 overflow kept client-side until Batch 1 saves cleanly
   const [pendingBatch2, setPendingBatch2] = useState<PendingBatch2Draft | null>(null);
   const pendingSplitForWizardRef = useRef<PendingBatch2Draft | null>(null);
 
-  // 4-step wizard state
-  const [wizardOpen, setWizardOpen] = useState(false);
+  // Full-page Broadcast Builder state (synced to /broadcast, /broadcast/new, /broadcast/edit/:id)
+  const [builderOpen, setBuilderOpen] = useState(false);
   const [wizardStep, setWizardStep] = useState<WizardStep>(1);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [audienceLoading, setAudienceLoading] = useState(false);
-  const [audienceError, setAudienceError] = useState<string | null>(null);
-  const [directList, setDirectList] = useState<BroadcastAudienceDirect[]>([]);
-  const [groupList, setGroupList] = useState<BroadcastAudienceGroup[]>([]);
+  const initialRouteHandledRef = useRef(false);
 
+  // Chunked 1v1 chats state (loaded 25 at a time — never freezes)
+  const [directList, setDirectList] = useState<BroadcastAudienceDirect[]>([]);
+  const [directTotal, setDirectTotal] = useState(0);
+  const [directHasMore, setDirectHasMore] = useState(false);
+  const [directLoading, setDirectLoading] = useState(false);
+  const [directLoadingMore, setDirectLoadingMore] = useState(false);
+  const [directError, setDirectError] = useState<string | null>(null);
   const [directSearch, setDirectSearch] = useState('');
-  const [directFilter, setDirectFilter] = useState<'all' | 'chatted' | 'selected'>('all');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [directFilter, setDirectFilter] = useState<'all' | 'selected'>('all');
+
+  // 5-by-5 profile picture preview loader state
+  const [avatarMap, setAvatarMap] = useState<Record<string, string | null>>({});
+  const avatarMapRef = useRef<Record<string, string | null>>({});
+  avatarMapRef.current = avatarMap;
+  const avatarFetchingRef = useRef<Set<string>>(new Set());
+  const [avatarLoadingKeys, setAvatarLoadingKeys] = useState<Set<string>>(() => new Set());
+  const avatarQueueTimerRef = useRef<number | null>(null);
+
+  // Groups search/filter (copies directly from existing Groups tab prop — instant!)
   const [groupSearch, setGroupSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState<'all' | 'open' | 'selected'>('all');
 
@@ -195,6 +266,164 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     void fetchBroadcasts(false);
   }, [fetchBroadcasts]);
 
+  // Debounce 1v1 chat search for crisp chunked queries
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      setDebouncedSearch(directSearch.trim());
+    }, 240);
+    return () => window.clearTimeout(id);
+  }, [directSearch]);
+
+  const fetchChatsPage = useCallback(
+    async (opts: { offset: number; search: string; append: boolean }) => {
+      if (opts.append) {
+        setDirectLoadingMore(true);
+      } else {
+        setDirectLoading(true);
+      }
+      setDirectError(null);
+      try {
+        const qs = new URLSearchParams({
+          offset: String(opts.offset),
+          limit: String(BROADCAST_CHAT_PAGE_SIZE),
+          ...(opts.search ? { search: opts.search } : {}),
+        });
+        const res = await authFetch(`/api/broadcasts/chats?${qs.toString()}`);
+        const body = (await res.json().catch(() => ({}))) as Partial<BroadcastDirectChatsPage> & {
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(body.error || 'Could not load your 1v1 chats.');
+        }
+        const incoming = Array.isArray(body.directChats) ? body.directChats : [];
+        // Seed any already-cached avatar URLs straight into avatarMap
+        setAvatarMap((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const c of incoming) {
+            const key = normalizeBroadcastKey(c.jid);
+            if (key && c.avatarUrl !== undefined && !(key in next)) {
+              next[key] = c.avatarUrl;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+
+        setDirectList((prev) => {
+          if (!opts.append) return incoming;
+          const seen = new Set(prev.map((p) => normalizeBroadcastKey(p.jid)));
+          const merged = [...prev];
+          for (const c of incoming) {
+            const k = normalizeBroadcastKey(c.jid);
+            if (k && !seen.has(k)) {
+              seen.add(k);
+              merged.push(c);
+            }
+          }
+          return merged;
+        });
+        setDirectTotal(Number(body.total ?? incoming.length) || 0);
+        setDirectHasMore(Boolean(body.hasMore));
+      } catch (err) {
+        setDirectError(
+          err instanceof Error ? err.message : 'Could not load your 1v1 chats.'
+        );
+      } finally {
+        setDirectLoading(false);
+        setDirectLoadingMore(false);
+      }
+    },
+    [authFetch]
+  );
+
+  // Fetch initial/search chunk when full-page builder opens on Step 1
+  useEffect(() => {
+    if (!builderOpen || wizardStep !== 1) return;
+    void fetchChatsPage({ offset: 0, search: debouncedSearch, append: false });
+  }, [builderOpen, wizardStep, debouncedSearch, fetchChatsPage]);
+
+  // Smooth 5-by-5 background profile picture loader for visible 1v1 chats
+  useEffect(() => {
+    if (!builderOpen || wizardStep !== 1 || !connected) return;
+    const missing = directList
+      .map((c) => c.jid)
+      .filter((jid) => {
+        const key = normalizeBroadcastKey(jid);
+        return key && !(key in avatarMapRef.current) && !avatarFetchingRef.current.has(key);
+      });
+
+    if (missing.length === 0) return;
+
+    const batch = missing.slice(0, BROADCAST_AVATAR_BATCH_SIZE);
+    const batchKeys = batch.map((j) => normalizeBroadcastKey(j));
+    for (const k of batchKeys) avatarFetchingRef.current.add(k);
+    setAvatarLoadingKeys((prev) => {
+      const next = new Set(prev);
+      for (const k of batchKeys) next.add(k);
+      return next;
+    });
+
+    let cancelled = false;
+    avatarQueueTimerRef.current = window.setTimeout(async () => {
+      try {
+        const res = await authFetch('/api/broadcasts/avatars', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jids: batch }),
+        });
+        const body = (await res.json().catch(() => ({}))) as Partial<BroadcastAvatarsResponse>;
+        if (!cancelled && res.ok && body.avatars && typeof body.avatars === 'object') {
+          setAvatarMap((prev) => {
+            const next = { ...prev };
+            for (const jid of batch) {
+              const key = normalizeBroadcastKey(jid);
+              const val = body.avatars![jid];
+              next[key] = typeof val === 'string' && val.trim() ? val.trim() : null;
+            }
+            return next;
+          });
+        } else if (!cancelled) {
+          // Mark batch as null to prevent infinite retries on transient error
+          setAvatarMap((prev) => {
+            const next = { ...prev };
+            for (const k of batchKeys) {
+              if (!(k in next)) next[k] = null;
+            }
+            return next;
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setAvatarMap((prev) => {
+            const next = { ...prev };
+            for (const k of batchKeys) {
+              if (!(k in next)) next[k] = null;
+            }
+            return next;
+          });
+        }
+      } finally {
+        for (const k of batchKeys) avatarFetchingRef.current.delete(k);
+        if (!cancelled) {
+          setAvatarLoadingKeys((prev) => {
+            const next = new Set(prev);
+            for (const k of batchKeys) next.delete(k);
+            return next;
+          });
+        }
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      if (avatarQueueTimerRef.current !== null) {
+        window.clearTimeout(avatarQueueTimerRef.current);
+        avatarQueueTimerRef.current = null;
+      }
+    };
+  }, [authFetch, avatarMap, builderOpen, connected, directList, wizardStep]);
+
   // Poll live progress quickly when active or preparing, gently when scheduled items exist
   const hasActiveRun = useMemo(
     () => broadcasts.some((b) => b.status === 'sending' || b.status === 'preparing'),
@@ -222,9 +451,8 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     return () => window.clearInterval(id);
   }, [hasActiveRun, hasTimedItems, fetchBroadcasts]);
 
-  // Gate 1s visual clock tick strictly on active countdowns / open edit or delete guard
   const needsSecondTick =
-    hasTimedItems || Boolean(wizardOpen && editingId) || Boolean(deleteTarget);
+    hasTimedItems || Boolean(builderOpen && editingId) || Boolean(deleteTarget);
 
   useEffect(() => {
     if (!needsSecondTick) return;
@@ -235,21 +463,22 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     return () => window.clearInterval(id);
   }, [needsSecondTick]);
 
-  // Enforce T-10s guard inside Edit mode — NEVER auto-save; discard draft and keep saved version
+  // Enforce T-10s guard inside Edit mode — NEVER auto-save; discard draft and return to /broadcast
   useEffect(() => {
-    if (!wizardOpen || !editingId) return;
+    if (!builderOpen || !editingId) return;
     const target = broadcasts.find((b) => b.id === editingId);
     if (!target) return;
     if (isBroadcastLockedForEdit(target, nowMs)) {
       pendingSplitForWizardRef.current = null;
-      setWizardOpen(false);
+      setBuilderOpen(false);
       setEditingId(null);
       setWizardError(null);
+      pushBroadcastRoute('/broadcast', true);
       setNoticeMsg(
         `"${target.title}" reached the 10-second pre-send window. Unsaved changes were discarded and the last saved version was kept.`
       );
     }
-  }, [wizardOpen, editingId, broadcasts, nowMs]);
+  }, [builderOpen, editingId, broadcasts, nowMs]);
 
   // Auto-close Delete caution popup if a scheduled broadcast enters T-10s lock while open
   useEffect(() => {
@@ -273,30 +502,17 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     }
   }, [deleteTarget, broadcasts, nowMs]);
 
-  const loadAudience = useCallback(async () => {
-    setAudienceLoading(true);
-    setAudienceError(null);
-    try {
-      const res = await authFetch('/api/broadcasts/audience?refresh=1');
-      const body = (await res.json().catch(() => ({}))) as Partial<BroadcastAudienceSnapshot> & {
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(body.error || 'Could not load your WhatsApp chats and groups.');
-      }
-      setDirectList(Array.isArray(body.directChats) ? body.directChats : []);
-      setGroupList(Array.isArray(body.groups) ? body.groups : []);
-    } catch (err) {
-      setAudienceError(
-        err instanceof Error ? err.message : 'Could not load your WhatsApp chats and groups.'
-      );
-    } finally {
-      setAudienceLoading(false);
-    }
-  }, [authFetch]);
-
-  const openCreateWizard = useCallback(
-    (prefill?: PendingBatch2Draft | { title?: string; message?: string; direct?: BroadcastRecipientItem[]; groups?: BroadcastRecipientItem[] }) => {
+  const openCreateBuilder = useCallback(
+    (
+      prefill?:
+        | PendingBatch2Draft
+        | {
+            title?: string;
+            message?: string;
+            direct?: BroadcastRecipientItem[];
+            groups?: BroadcastRecipientItem[];
+          }
+    ) => {
       pendingSplitForWizardRef.current = null;
       setEditingId(null);
       setWizardStep(1);
@@ -306,6 +522,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       setAiOpen(false);
       setAiPrompt('');
       setDirectSearch('');
+      setDebouncedSearch('');
       setGroupSearch('');
       setDirectFilter('all');
       setGroupFilter('all');
@@ -349,13 +566,18 @@ export const BroadcastTabView = memo(function BroadcastTabView({
 
       setSelectedDirectMap(nextDirect);
       setSelectedGroupMap(nextGroup);
-      setWizardOpen(true);
-      void loadAudience();
+      setBuilderOpen(true);
+      pushBroadcastRoute('/broadcast/new');
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {
+        // Ignore scroll errors
+      }
     },
-    [broadcasts, loadAudience, nowMs]
+    [broadcasts, nowMs]
   );
 
-  const openEditWizard = useCallback(
+  const openEditBuilder = useCallback(
     (record: BroadcastRecord, options?: { step?: WizardStep; overrideIso?: string }) => {
       if (isBroadcastLockedForEdit(record, Date.now() + serverOffsetRef.current)) {
         setNoticeMsg('This broadcast is locked and preparing to send.');
@@ -370,6 +592,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       setAiOpen(false);
       setAiPrompt('');
       setDirectSearch('');
+      setDebouncedSearch('');
       setGroupSearch('');
       setDirectFilter('all');
       setGroupFilter('all');
@@ -401,45 +624,82 @@ export const BroadcastTabView = memo(function BroadcastTabView({
             })
           : record.scheduledAt);
       setDateTimeInput(isoToWatDateTimeInput(fallbackIso));
-      setWizardOpen(true);
-      void loadAudience();
+      setBuilderOpen(true);
+      pushBroadcastRoute(`/broadcast/edit/${encodeURIComponent(record.id)}`);
+      try {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } catch {
+        // Ignore scroll errors
+      }
     },
-    [broadcasts, loadAudience, nowMs]
+    [broadcasts, nowMs]
   );
 
-  const closeWizard = useCallback(() => {
+  const closeBuilder = useCallback((replaceUrl = false) => {
     pendingSplitForWizardRef.current = null;
-    setWizardOpen(false);
+    setBuilderOpen(false);
     setEditingId(null);
     setWizardError(null);
+    pushBroadcastRoute('/broadcast', replaceUrl);
   }, []);
 
-  // Merge live audience with any previously selected items so editing never silently drops selections
-  const mergedDirectContacts = useMemo(() => {
-    const map = new Map<string, BroadcastAudienceDirect>();
-    for (const item of directList) {
-      const k = normalizeBroadcastKey(item.jid);
-      if (k) map.set(k, item);
-    }
-    for (const [k, saved] of selectedDirectMap.entries()) {
-      if (!map.has(k)) {
-        map.set(k, {
-          jid: saved.jid,
-          name: saved.name || saved.jid,
-          phone: saved.subtitle || '',
-          hasChatted: true,
-        });
+  // Support direct page reload on /broadcast/new or /broadcast/edit/:id
+  useEffect(() => {
+    if (loading || initialRouteHandledRef.current) return;
+    initialRouteHandledRef.current = true;
+    const sub = parseBroadcastSubRoute();
+    if (sub.mode === 'create') {
+      openCreateBuilder();
+    } else if (sub.mode === 'edit' && sub.editId) {
+      const target = broadcasts.find((b) => b.id === sub.editId);
+      if (target && !isBroadcastLockedForEdit(target, nowMs)) {
+        openEditBuilder(target);
+      } else {
+        pushBroadcastRoute('/broadcast', true);
       }
     }
-    return Array.from(map.values());
-  }, [directList, selectedDirectMap]);
+  }, [broadcasts, loading, nowMs, openCreateBuilder, openEditBuilder]);
 
-  const mergedGroups = useMemo(() => {
+  // Keep browser Back/Forward synced cleanly
+  useEffect(() => {
+    const onPopState = () => {
+      const sub = parseBroadcastSubRoute();
+      if (sub.mode === 'list') {
+        pendingSplitForWizardRef.current = null;
+        setBuilderOpen(false);
+        setEditingId(null);
+        setWizardError(null);
+      } else if (sub.mode === 'create') {
+        setEditingId(null);
+        setBuilderOpen(true);
+      } else if (sub.mode === 'edit' && sub.editId) {
+        const target = broadcasts.find((b) => b.id === sub.editId);
+        if (target) {
+          openEditBuilder(target);
+        }
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [broadcasts, openEditBuilder]);
+
+  // Copy Groups straight from the existing Groups tab prop (zero extra fetch!)
+  const copiedGroups = useMemo<BroadcastAudienceGroup[]>(() => {
     const map = new Map<string, BroadcastAudienceGroup>();
-    for (const g of groupList) {
+    for (const g of groups) {
+      if (!g?.jid || !g.jid.endsWith('@g.us')) continue;
       const k = normalizeBroadcastKey(g.jid);
-      if (k) map.set(k, g);
+      if (!k) continue;
+      map.set(k, {
+        jid: g.jid,
+        subject: g.subject || g.jid,
+        participantCount: g.participantCount || 0,
+        isAdmin: Boolean(g.isAdmin),
+        announce: Boolean(g.announce),
+        pictureUrl: g.pictureUrl ?? null,
+      });
     }
+    // Preserve any previously selected groups when editing even if not in live snapshot
     for (const [k, saved] of selectedGroupMap.entries()) {
       if (!map.has(k)) {
         map.set(k, {
@@ -448,37 +708,53 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           participantCount: 0,
           isAdmin: true,
           announce: false,
+          pictureUrl: null,
         });
       }
     }
-    return Array.from(map.values());
-  }, [groupList, selectedGroupMap]);
+    return Array.from(map.values()).sort((a, b) => a.subject.localeCompare(b.subject));
+  }, [groups, selectedGroupMap]);
 
-  const filteredDirectContacts = useMemo(() => {
-    const q = directSearch.trim().toLowerCase();
-    return mergedDirectContacts.filter((c) => {
-      const key = normalizeBroadcastKey(c.jid);
-      if (directFilter === 'chatted' && !c.hasChatted) return false;
-      if (directFilter === 'selected' && !selectedDirectMap.has(key)) return false;
-      if (!q) return true;
-      return (
-        c.name.toLowerCase().includes(q) ||
-        c.phone.toLowerCase().includes(q) ||
-        c.jid.toLowerCase().includes(q)
-      );
-    });
-  }, [mergedDirectContacts, directSearch, directFilter, selectedDirectMap]);
+  // Combine loaded chunked chats with any already-selected chats when viewing "Selected" filter
+  const visibleDirectContacts = useMemo(() => {
+    if (directFilter === 'selected') {
+      const q = directSearch.trim().toLowerCase();
+      const loadedByKey = new Map<string, BroadcastAudienceDirect>();
+      for (const c of directList) loadedByKey.set(normalizeBroadcastKey(c.jid), c);
+      return Array.from(selectedDirectMap.values())
+        .map((saved): BroadcastAudienceDirect => {
+          const found = loadedByKey.get(normalizeBroadcastKey(saved.jid));
+          return (
+            found ?? {
+              jid: saved.jid,
+              name: saved.name || saved.jid,
+              phone: saved.subtitle || '',
+              hasChatted: true,
+            }
+          );
+        })
+        .filter((c) => {
+          if (!q) return true;
+          return (
+            c.name.toLowerCase().includes(q) ||
+            c.phone.toLowerCase().includes(q) ||
+            c.jid.toLowerCase().includes(q)
+          );
+        });
+    }
+    return directList;
+  }, [directFilter, directList, directSearch, selectedDirectMap]);
 
   const filteredGroups = useMemo(() => {
     const q = groupSearch.trim().toLowerCase();
-    return mergedGroups.filter((g) => {
+    return copiedGroups.filter((g) => {
       const key = normalizeBroadcastKey(g.jid);
       if (groupFilter === 'open' && g.announce && !g.isAdmin) return false;
       if (groupFilter === 'selected' && !selectedGroupMap.has(key)) return false;
       if (!q) return true;
       return g.subject.toLowerCase().includes(q) || g.jid.toLowerCase().includes(q);
     });
-  }, [mergedGroups, groupSearch, groupFilter, selectedGroupMap]);
+  }, [copiedGroups, groupSearch, groupFilter, selectedGroupMap]);
 
   const directSelectedCount = selectedDirectMap.size;
   const groupSelectedCount = selectedGroupMap.size;
@@ -526,10 +802,10 @@ export const BroadcastTabView = memo(function BroadcastTabView({
     });
   }, []);
 
-  const handleSelectAllDirect = useCallback(() => {
+  const handleSelectAllVisibleDirect = useCallback(() => {
     setSelectedDirectMap((prev) => {
       const next = new Map(prev);
-      for (const c of filteredDirectContacts) {
+      for (const c of visibleDirectContacts) {
         const key = normalizeBroadcastKey(c.jid);
         if (!key) continue;
         next.set(key, {
@@ -541,20 +817,20 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       }
       return next;
     });
-  }, [filteredDirectContacts]);
+  }, [visibleDirectContacts]);
 
   const handleClearDirect = useCallback(() => {
     setSelectedDirectMap((prev) => {
       if (directSearch.trim() || directFilter !== 'all') {
         const next = new Map(prev);
-        for (const c of filteredDirectContacts) {
+        for (const c of visibleDirectContacts) {
           next.delete(normalizeBroadcastKey(c.jid));
         }
         return next;
       }
       return new Map();
     });
-  }, [directSearch, directFilter, filteredDirectContacts]);
+  }, [directSearch, directFilter, visibleDirectContacts]);
 
   const handleSelectAllGroups = useCallback(() => {
     setSelectedGroupMap((prev) => {
@@ -700,7 +976,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       excludeId: editingId,
       nowMs,
     });
-  }, [scheduleMode, scheduleIso, broadcasts, editingId, nowMs]);
+  }, [scheduleMode, scheduleIso, broadcasts, editingId, totalSelected, nowMs]);
 
   const handleUseNextOpenSlot = useCallback(() => {
     const baseMs = scheduleIso ? Date.parse(scheduleIso) : nowMs + 5 * 60_000;
@@ -744,9 +1020,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         message: message.trim(),
         directRecipients: Array.from(selectedDirectMap.values()),
         groupRecipients: Array.from(selectedGroupMap.values()),
-        ...(scheduleMode === 'now'
-          ? { sendNow: true }
-          : { scheduledAt: scheduleIso }),
+        ...(scheduleMode === 'now' ? { sendNow: true } : { scheduledAt: scheduleIso }),
       };
 
       const url = editingId ? `/api/broadcasts/${editingId}` : '/api/broadcasts';
@@ -763,8 +1037,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
       if (!res.ok) {
         if (body.code === 'LOCKED_FOR_SEND') {
           pendingSplitForWizardRef.current = null;
-          setWizardOpen(false);
+          setBuilderOpen(false);
           setEditingId(null);
+          pushBroadcastRoute('/broadcast', true);
           setNoticeMsg(
             body.error ||
               'This broadcast entered pre-send preparation. Unsaved edits were discarded and the last saved version was kept.'
@@ -777,7 +1052,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
 
       applyListResponse(body as BroadcastListResponse);
 
-      // Only promote the Batch 2 draft AFTER Batch 1 has saved successfully on the server
       const splitDraft = pendingSplitForWizardRef.current;
       pendingSplitForWizardRef.current = null;
       if (splitDraft) {
@@ -807,8 +1081,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         );
       }
 
-      setWizardOpen(false);
+      setBuilderOpen(false);
       setEditingId(null);
+      pushBroadcastRoute('/broadcast', true);
     } catch (err) {
       setWizardError(err instanceof Error ? err.message : 'Could not save broadcast.');
     } finally {
@@ -888,16 +1163,840 @@ export const BroadcastTabView = memo(function BroadcastTabView({
   const canGoNextFromStep1 = !isOverCap;
   const canGoNextFromStep2 = totalSelected > 0 && !isOverCap;
   const canGoNextFromStep3 = message.trim().length > 0;
+  const loadedSyncPct =
+    directTotal > 0 ? Math.min(100, Math.round((directList.length / directTotal) * 100)) : 0;
 
+  // =========================================================================
+  // FULL-PAGE BROADCAST BUILDER (/broadcast/new & /broadcast/edit/:id)
+  // =========================================================================
+  if (builderOpen) {
+    return (
+      <div className="space-y-4 pb-8">
+        {/* Top page header */}
+        <div className="rounded-2xl border border-zinc-800/85 bg-[#101018] p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => closeBuilder(false)}
+                className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-zinc-800 bg-[#161622] text-zinc-300 transition hover:border-zinc-700 hover:text-white"
+                aria-label="Back to broadcasts"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </button>
+              <div>
+                <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
+                  {editingId ? 'Edit Broadcast' : 'New Broadcast'}
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  Step {wizardStep} of 4 ·{' '}
+                  {wizardStep === 1
+                    ? 'Pick your 1-on-1 chats'
+                    : wizardStep === 2
+                    ? 'Pick your groups'
+                    : wizardStep === 3
+                    ? 'Write or generate your message'
+                    : 'Set title & schedule time'}
+                </p>
+              </div>
+            </div>
+
+            <div
+              className={`rounded-xl border px-3 py-1.5 text-xs ${
+                isOverCap
+                  ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                  : 'border-zinc-800 bg-[#14141F] text-zinc-300'
+              }`}
+            >
+              <strong className={isOverCap ? 'text-rose-100' : 'text-zinc-100'}>
+                {totalSelected}
+              </strong>{' '}
+              / {BROADCAST_MAX_RECIPIENTS} selected ·{' '}
+              <span className="text-zinc-400">{formatBroadcastDurationLabel(estDurationMs)}</span>
+            </div>
+          </div>
+
+          {/* Spacious 4-step bar */}
+          <div className="mt-4 grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+            {(
+              [
+                { n: 1, label: '1v1 Chats', sub: `${directSelectedCount} picked` },
+                { n: 2, label: 'Groups', sub: `${groupSelectedCount} picked` },
+                { n: 3, label: 'Message', sub: message.trim() ? 'Ready' : 'Write or AI' },
+                { n: 4, label: 'Schedule', sub: scheduleMode === 'now' ? 'Send Now' : 'Set time' },
+              ] as const
+            ).map((s) => (
+              <button
+                key={s.n}
+                type="button"
+                disabled={s.n > wizardStep && isOverCap}
+                onClick={() => {
+                  if (s.n <= wizardStep || (s.n === 2 && canGoNextFromStep1)) {
+                    setWizardError(null);
+                    setWizardStep(s.n);
+                  }
+                }}
+                className={`flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition ${
+                  wizardStep === s.n
+                    ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
+                    : wizardStep > s.n
+                    ? 'border-zinc-800 bg-[#141420] text-emerald-200 hover:border-zinc-700'
+                    : 'border-zinc-800/75 bg-[#0C0C13] text-zinc-500'
+                }`}
+              >
+                <span
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[11px] font-semibold ${
+                    wizardStep === s.n
+                      ? 'bg-violet-600 text-white'
+                      : wizardStep > s.n
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  {wizardStep > s.n ? <Check className="h-3.5 w-3.5" /> : s.n}
+                </span>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold">{s.label}</p>
+                  <p className="truncate text-[10px] opacity-75">{s.sub}</p>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {isOverCap && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+              <span>
+                You selected <strong>{totalSelected}</strong> recipients — max{' '}
+                {BROADCAST_MAX_RECIPIENTS} per batch ({totalSelected - BROADCAST_MAX_RECIPIENTS}{' '}
+                over). Uncheck extras or split them into Batch 2.
+              </span>
+              <button
+                type="button"
+                onClick={handleSplitOverflow}
+                className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-400"
+              >
+                Split into Batch 2
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Notices inside builder */}
+        {noticeMsg && (
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3.5 py-2.5 text-xs text-violet-100">
+            <span>{noticeMsg}</span>
+            <button
+              type="button"
+              onClick={() => setNoticeMsg(null)}
+              className="text-violet-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Full-width Step Content */}
+        <div className="rounded-2xl border border-zinc-800/85 bg-[#101018] p-4 sm:p-5">
+          {wizardStep === 1 && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-100">1-on-1 Chats</h3>
+                  <p className="text-xs text-zinc-400">
+                    Only people you’ve chatted with 1-on-1 (replied or not). Newest first, photos
+                    sync 5 at a time.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllVisibleDirect}
+                    disabled={visibleDirectContacts.length === 0}
+                    className="rounded-xl border border-zinc-700 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                  >
+                    Select Loaded
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearDirect}
+                    disabled={directSelectedCount === 0}
+                    className="rounded-xl border border-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 disabled:opacity-45"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              {/* Search + filter row */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={directSearch}
+                    onChange={(e) => setDirectSearch(e.target.value)}
+                    placeholder="Search saved name, username, or phone number..."
+                    className="w-full rounded-xl border border-zinc-800 bg-[#14141F] py-2.5 pl-9 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+                  />
+                </div>
+                <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-[#0C0C13] p-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setDirectFilter('all')}
+                    className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                      directFilter === 'all'
+                        ? 'bg-violet-600/25 text-violet-200'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    All ({directTotal})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDirectFilter('selected')}
+                    className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                      directFilter === 'selected'
+                        ? 'bg-violet-600/25 text-violet-200'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    Selected ({directSelectedCount})
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void fetchChatsPage({ offset: 0, search: debouncedSearch, append: false })
+                  }
+                  disabled={directLoading}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 bg-[#161622] px-3 py-2.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${directLoading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+
+              {/* Sync progress meter */}
+              {directFilter === 'all' && directTotal > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-zinc-800/80 bg-[#0C0C13] px-3.5 py-2.5 text-[11px] text-zinc-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong className="text-zinc-200">{directList.length}</strong> / {directTotal}{' '}
+                      chats loaded
+                      {avatarLoadingKeys.size > 0
+                        ? ` · Syncing ${avatarLoadingKeys.size} photos...`
+                        : ''}
+                    </span>
+                    <span>{loadedSyncPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+                    <div
+                      className="h-full rounded-full bg-violet-500 transition-all duration-300"
+                      style={{ width: `${loadedSyncPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {directError && (
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+                  {directError}
+                </div>
+              )}
+
+              {!connected && (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                  Connect WhatsApp to fetch live profile pictures. Saved chat names are still shown.
+                </div>
+              )}
+
+              {directLoading && visibleDirectContacts.length === 0 ? (
+                <div className="flex items-center justify-center py-16 text-xs text-zinc-400">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
+                  Loading your 1-on-1 chats...
+                </div>
+              ) : visibleDirectContacts.length === 0 ? (
+                <div className="rounded-xl border border-zinc-800/80 bg-[#0C0C13] py-14 text-center text-xs text-zinc-400">
+                  <MessageSquare className="mx-auto mb-2.5 h-6 w-6 text-zinc-500" />
+                  <p className="font-medium text-zinc-200">
+                    {directFilter === 'selected'
+                      ? 'No selected 1-on-1 chats match'
+                      : 'No 1-on-1 chats synced yet'}
+                  </p>
+                  <p className="mx-auto mt-1 max-w-sm text-[11px] text-zinc-500">
+                    Chats appear here automatically as your bot sees 1-on-1 messages. You can still
+                    continue to Groups.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {visibleDirectContacts.map((c) => {
+                    const key = normalizeBroadcastKey(c.jid);
+                    const checked = selectedDirectMap.has(key);
+                    const avatarUrl = avatarMap[key];
+                    const isAvatarLoading = avatarLoadingKeys.has(key);
+                    const timeLabel = formatRelativeChatTime(c.lastChatAt);
+
+                    return (
+                      <label
+                        key={key}
+                        className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition ${
+                          checked
+                            ? 'border-violet-500/55 bg-violet-500/10'
+                            : 'border-zinc-800/85 bg-[#13131E] hover:border-zinc-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleDirect(c)}
+                          className="h-4 w-4 shrink-0 rounded border-zinc-600 bg-zinc-900 accent-violet-600"
+                        />
+
+                        {/* Avatar preview thumbnail (or shimmer while loading, or crisp initials) */}
+                        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-full bg-zinc-800">
+                          {avatarUrl ? (
+                            <img
+                              src={avatarUrl}
+                              alt={c.name || c.phone}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : isAvatarLoading ? (
+                            <div className="h-full w-full animate-pulse bg-zinc-700/70" />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-violet-600/35 to-indigo-600/30 text-xs font-semibold text-violet-100">
+                              {getBroadcastInitials(c.name, c.phone)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-zinc-100">
+                            {c.name || c.phone || c.jid}
+                          </p>
+                          <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                            <span className="truncate">
+                              {c.phone && c.name && c.name !== c.phone ? c.phone : '1-on-1 chat'}
+                            </span>
+                            {timeLabel && <span className="shrink-0 text-[10px]">{timeLabel}</span>}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Chunked Load More */}
+              {directFilter === 'all' && directHasMore && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={directLoadingMore}
+                    onClick={() =>
+                      void fetchChatsPage({
+                        offset: directList.length,
+                        search: debouncedSearch,
+                        append: true,
+                      })
+                    }
+                    className="inline-flex items-center gap-2 rounded-xl border border-zinc-700 bg-[#161622] px-5 py-2.5 text-xs font-semibold text-zinc-100 transition hover:border-violet-500/60 hover:bg-[#1b1b2b] disabled:opacity-60"
+                  >
+                    {directLoadingMore && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    Load next {Math.min(BROADCAST_CHAT_PAGE_SIZE, directTotal - directList.length)}{' '}
+                    chats ({directList.length} / {directTotal})
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {wizardStep === 2 && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-zinc-100">Groups</h3>
+                  <p className="text-xs text-zinc-400">
+                    Synced instantly from your Groups tab. Restricted groups are skipped
+                    automatically at send time.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {onRefreshGroups && (
+                    <button
+                      type="button"
+                      onClick={onRefreshGroups}
+                      disabled={groupsLoading || !connected}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${groupsLoading ? 'animate-spin' : ''}`} />
+                      Sync Groups
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSelectAllGroups}
+                    disabled={filteredGroups.length === 0}
+                    className="rounded-xl border border-zinc-700 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClearGroups}
+                    disabled={groupSelectedCount === 0}
+                    className="rounded-xl border border-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-400 hover:text-zinc-200 disabled:opacity-45"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={groupSearch}
+                    onChange={(e) => setGroupSearch(e.target.value)}
+                    placeholder="Search groups..."
+                    className="w-full rounded-xl border border-zinc-800 bg-[#14141F] py-2.5 pl-9 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500"
+                  />
+                </div>
+                <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-[#0C0C13] p-1 text-xs">
+                  {(['all', 'open', 'selected'] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setGroupFilter(f)}
+                      className={`rounded-lg px-3 py-1.5 font-medium capitalize transition ${
+                        groupFilter === f
+                          ? 'bg-violet-600/25 text-violet-200'
+                          : 'text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {f === 'open' ? 'Can Send' : f}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {filteredGroups.length === 0 ? (
+                <div className="rounded-xl border border-zinc-800/80 bg-[#0C0C13] py-14 text-center text-xs text-zinc-400">
+                  <Users className="mx-auto mb-2.5 h-6 w-6 text-zinc-500" />
+                  <p className="font-medium text-zinc-200">No groups available</p>
+                  <p className="mt-1 text-[11px] text-zinc-500">
+                    Open the Groups tab or tap Sync Groups to update your group list.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {filteredGroups.map((g) => {
+                    const key = normalizeBroadcastKey(g.jid);
+                    const checked = selectedGroupMap.has(key);
+                    const locked = g.announce && !g.isAdmin;
+
+                    return (
+                      <label
+                        key={key}
+                        className={`flex cursor-pointer items-center gap-3 rounded-xl border p-3 transition ${
+                          checked
+                            ? 'border-violet-500/55 bg-violet-500/10'
+                            : 'border-zinc-800/85 bg-[#13131E] hover:border-zinc-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleGroup(g)}
+                          className="h-4 w-4 shrink-0 rounded border-zinc-600 bg-zinc-900 accent-violet-600"
+                        />
+
+                        <div className="h-10 w-10 shrink-0 overflow-hidden rounded-full bg-zinc-800">
+                          {g.pictureUrl ? (
+                            <img
+                              src={g.pictureUrl}
+                              alt={g.subject}
+                              loading="lazy"
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center bg-gradient-to-br from-indigo-600/35 to-violet-600/30 text-xs font-semibold text-indigo-100">
+                              {getBroadcastInitials(g.subject)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-zinc-100">
+                            {g.subject}
+                          </p>
+                          <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+                            <span>
+                              {g.participantCount} members
+                              {g.isAdmin ? ' · Admin' : ''}
+                            </span>
+                            {locked && (
+                              <span className="shrink-0 text-[10px] font-medium text-amber-300/85">
+                                Auto-skip
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {wizardStep === 3 && (
+            <div className="mx-auto max-w-3xl space-y-4">
+              {/* Optional AI helper */}
+              <div className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3.5">
+                <button
+                  type="button"
+                  onClick={() => setAiOpen((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs font-semibold text-violet-200"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Write with AI (optional)
+                  </span>
+                  {aiOpen ? (
+                    <ChevronUp className="h-4 w-4" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4" />
+                  )}
+                </button>
+
+                {aiOpen && (
+                  <div className="mt-3 space-y-2.5 border-t border-violet-500/20 pt-3">
+                    <input
+                      type="text"
+                      value={aiPrompt}
+                      onChange={(e) => setAiPrompt(e.target.value)}
+                      placeholder="e.g. Happy New Year greeting thanking everyone for a great year"
+                      className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {AI_TONES.map((tone) => (
+                          <button
+                            key={tone}
+                            type="button"
+                            onClick={() => setAiTone(tone)}
+                            className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                              aiTone === tone
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {tone}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={aiGenerating}
+                        onClick={() => void handleGenerateAi()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-60"
+                      >
+                        {aiGenerating ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        Generate
+                      </button>
+                    </div>
+                    {aiError && <p className="text-[11px] text-rose-300">{aiError}</p>}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-zinc-200">Message Template</label>
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{name}`)
+                      }
+                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:text-white"
+                    >
+                      + {'{name}'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{group}`)
+                      }
+                      className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-zinc-300 hover:text-white"
+                    >
+                      + {'{group}'}
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  rows={8}
+                  maxLength={BROADCAST_MAX_MESSAGE_LEN}
+                  value={message}
+                  onChange={(e) => {
+                    setMessage(e.target.value);
+                    setTestFeedback(null);
+                  }}
+                  placeholder="Type your broadcast message here, or use Write with AI above and edit it to your style..."
+                  className="w-full rounded-xl border border-zinc-800 bg-[#12121B] p-3.5 text-sm leading-relaxed text-zinc-100 placeholder:text-zinc-500"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+                  <span>
+                    {message.length} / {BROADCAST_MAX_MESSAGE_LEN}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={testSending || !connected || !message.trim()}
+                    onClick={() => void handleSendTest()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
+                  >
+                    {testSending ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Send className="h-3 w-3" />
+                    )}
+                    Send Test to Me
+                  </button>
+                </div>
+                {testFeedback && (
+                  <p
+                    className={`text-xs ${
+                      testFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    {testFeedback.text}
+                  </p>
+                )}
+              </div>
+
+              {message.trim() && (
+                <div className="space-y-2.5 rounded-xl border border-zinc-800/80 bg-[#12121B] p-4">
+                  <p className="text-xs font-medium text-zinc-400">Preview</p>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    {directSelectedCount > 0 && (
+                      <div className="rounded-xl bg-zinc-900/90 px-3.5 py-3 text-xs whitespace-pre-wrap text-zinc-200">
+                        <span className="mb-1.5 block text-[10px] font-semibold text-violet-300">
+                          1-on-1 · {sampleDirectName}
+                        </span>
+                        {renderBroadcastMessage(message, {
+                          kind: 'direct',
+                          name: sampleDirectName,
+                        })}
+                      </div>
+                    )}
+                    {groupSelectedCount > 0 && (
+                      <div className="rounded-xl bg-zinc-900/90 px-3.5 py-3 text-xs whitespace-pre-wrap text-zinc-200">
+                        <span className="mb-1.5 block text-[10px] font-semibold text-indigo-300">
+                          Group · {sampleGroupName}
+                        </span>
+                        {renderBroadcastMessage(message, {
+                          kind: 'group',
+                          name: sampleGroupName,
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {wizardStep === 4 && (
+            <div className="mx-auto max-w-2xl space-y-5">
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-zinc-200">Broadcast Title</label>
+                <input
+                  type="text"
+                  maxLength={BROADCAST_MAX_TITLE_LEN}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="e.g. New Year Greeting"
+                  className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500"
+                />
+              </div>
+
+              {!editingId && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setScheduleMode('schedule')}
+                    className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-xs font-semibold transition ${
+                      scheduleMode === 'schedule'
+                        ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
+                        : 'border-zinc-800 bg-[#12121B] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <CalendarClock className="h-4 w-4" />
+                    Schedule for later
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScheduleMode('now')}
+                    className={`flex items-center justify-center gap-2 rounded-xl border px-4 py-3 text-xs font-semibold transition ${
+                      scheduleMode === 'now'
+                        ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
+                        : 'border-zinc-800 bg-[#12121B] text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <Send className="h-4 w-4" />
+                    Send Now
+                  </button>
+                </div>
+              )}
+
+              {scheduleMode === 'schedule' && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-zinc-200">
+                      Date &amp; Time (WAT · UTC+1)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleUseNextOpenSlot}
+                      className="text-xs font-medium text-violet-300 hover:text-violet-200"
+                    >
+                      Use next open slot
+                    </button>
+                  </div>
+                  <input
+                    type="datetime-local"
+                    value={dateTimeInput}
+                    onChange={(e) => {
+                      setDateTimeInput(e.target.value);
+                      setWizardError(null);
+                    }}
+                    className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3.5 py-2.5 text-sm text-zinc-100"
+                  />
+                  <p className="text-[11px] text-zinc-500">
+                    Up to 30 days ahead · Minimum 30 minutes apart from other schedules.
+                  </p>
+                </div>
+              )}
+
+              {!scheduleValidation.ok && (
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                  {scheduleValidation.error}
+                </div>
+              )}
+
+              <div className="space-y-2 rounded-xl border border-zinc-800/85 bg-[#12121B] p-4 text-xs">
+                <p className="font-semibold text-zinc-100">Summary</p>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Recipients</span>
+                  <span className="text-zinc-200">
+                    {totalSelected} total ({directSelectedCount} 1-on-1 · {groupSelectedCount}{' '}
+                    groups)
+                  </span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Estimated duration</span>
+                  <span className="text-zinc-200">
+                    {formatBroadcastDurationLabel(estDurationMs)}
+                  </span>
+                </div>
+                <div className="flex justify-between text-zinc-400">
+                  <span>Final list check</span>
+                  <span className="text-zinc-200">10s before start</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {wizardError && (
+            <div className="mt-4 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
+              {wizardError}
+            </div>
+          )}
+        </div>
+
+        {/* Sticky Bottom Navigation Bar inside the Full Page */}
+        <div className="sticky bottom-3 z-20 flex items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-[#0E0E16]/95 px-4 py-3 shadow-xl backdrop-blur-md">
+          <button
+            type="button"
+            onClick={() => {
+              if (wizardStep === 1) {
+                closeBuilder(false);
+              } else {
+                setWizardError(null);
+                setWizardStep((s) => (s - 1) as WizardStep);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700/80 px-4 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800/70"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            {wizardStep === 1 ? 'Cancel' : 'Back'}
+          </button>
+
+          {wizardStep < 4 ? (
+            <button
+              type="button"
+              disabled={
+                (wizardStep === 1 && !canGoNextFromStep1) ||
+                (wizardStep === 2 && !canGoNextFromStep2) ||
+                (wizardStep === 3 && !canGoNextFromStep3)
+              }
+              onClick={() => {
+                setWizardError(null);
+                setWizardStep((s) => (s + 1) as WizardStep);
+                try {
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                } catch {
+                  // Ignore
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Next: {wizardStep === 1 ? 'Groups' : wizardStep === 2 ? 'Message' : 'Schedule'}
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={
+                saving ||
+                !title.trim() ||
+                !scheduleValidation.ok ||
+                (scheduleMode === 'now' && !connected)
+              }
+              onClick={() => void handleSaveBroadcast()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {editingId
+                ? 'Save Changes'
+                : scheduleMode === 'now'
+                ? 'Start Broadcast'
+                : 'Save Schedule'}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // BROADCAST LIST VIEW (/broadcast)
+  // =========================================================================
   return (
     <div className="space-y-4">
-      {/* Header */}
       <div className="rounded-2xl border border-zinc-800/85 bg-[#101018] p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-1">
             <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Broadcast</h2>
             <p className="text-xs text-zinc-400">
-              Schedule messages to your chats &amp; groups — up to {BROADCAST_MAX_RECIPIENTS}{' '}
+              Schedule messages to your 1-on-1 chats &amp; groups — up to {BROADCAST_MAX_RECIPIENTS}{' '}
               recipients per batch, spaced 30 min apart.
             </p>
           </div>
@@ -913,7 +2012,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
             </button>
             <button
               type="button"
-              onClick={() => openCreateWizard()}
+              onClick={() => openCreateBuilder()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-violet-500"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -924,7 +2023,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
 
         {!connected && (
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
-            <span>Connect your WhatsApp bot to send broadcasts and load live chats/groups.</span>
+            <span>Connect your WhatsApp bot to send broadcasts and sync profile photos.</span>
             <button
               type="button"
               onClick={onGoToPair}
@@ -936,7 +2035,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         )}
       </div>
 
-      {/* Notices & errors */}
       {noticeMsg && (
         <div className="flex items-start justify-between gap-3 rounded-xl border border-violet-500/30 bg-violet-500/10 px-3.5 py-2.5 text-xs text-violet-100">
           <span>{noticeMsg}</span>
@@ -965,7 +2063,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         </div>
       )}
 
-      {/* Pending Batch 2 draft */}
       {pendingBatch2 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-500/35 bg-indigo-500/10 p-4">
           <div className="space-y-0.5">
@@ -973,7 +2070,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
               {pendingBatch2.title} ready to schedule
             </p>
             <p className="text-xs text-indigo-200/80">
-              {pendingBatch2.directRecipients.length} 1v1 chats ·{' '}
+              {pendingBatch2.directRecipients.length} 1-on-1 chats ·{' '}
               {pendingBatch2.groupRecipients.length} groups carried over from your split.
             </p>
           </div>
@@ -990,7 +2087,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
               onClick={() => {
                 const draft = pendingBatch2;
                 setPendingBatch2(null);
-                openCreateWizard(draft);
+                openCreateBuilder(draft);
               }}
               className="rounded-xl bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-400"
             >
@@ -1000,7 +2097,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         </div>
       )}
 
-      {/* List */}
       {loading ? (
         <div className="flex items-center justify-center rounded-2xl border border-zinc-800/85 bg-[#101018] py-16 text-xs text-zinc-400">
           <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
@@ -1013,12 +2109,12 @@ export const BroadcastTabView = memo(function BroadcastTabView({
           </div>
           <p className="text-sm font-semibold text-zinc-100">No broadcasts yet</p>
           <p className="mx-auto mt-1 max-w-sm text-xs text-zinc-400">
-            Select your 1v1 chats and groups, write your message or draft it with AI, and schedule
-            it up to 30 days ahead.
+            Select your 1-on-1 chats and groups, write your message or draft it with AI, and
+            schedule it up to 30 days ahead.
           </p>
           <button
             type="button"
-            onClick={() => openCreateWizard()}
+            onClick={() => openCreateBuilder()}
             className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -1035,7 +2131,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
               b.preparedQueue.length > 0 ? b.preparedQueue.length : b.totalSelected;
             const remainingCount = Math.max(0, queueTotal - sentCount - failedCount);
             const progressPct =
-              queueTotal > 0 ? Math.min(100, Math.round(((sentCount + failedCount) / queueTotal) * 100)) : 0;
+              queueTotal > 0
+                ? Math.min(100, Math.round(((sentCount + failedCount) / queueTotal) * 100))
+                : 0;
 
             const schedMs = b.scheduledAt ? Date.parse(b.scheduledAt) : 0;
             const insideLock =
@@ -1119,7 +2217,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                     </div>
 
                     <p className="text-xs text-zinc-400">
-                      {b.directRecipients.length} 1v1 · {b.groupRecipients.length} groups
+                      {b.directRecipients.length} 1-on-1 · {b.groupRecipients.length} groups
                       {b.scheduledAt && b.status === 'scheduled'
                         ? ` · ${formatWatShortTime(schedMs)}`
                         : ''}
@@ -1127,7 +2225,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                         ? ` · ${formatBroadcastDurationLabel(estimateBroadcastDurationMs(b.totalSelected))} est.`
                         : ''}
                       {offlineExpiresInMs !== null && offlineExpiresInMs > 0
-                        ? ` · Reconnect within ${Math.max(1, Math.ceil(offlineExpiresInMs / 3_600_000))}h`
+                        ? ` · Expires in ${Math.max(1, Math.ceil(offlineExpiresInMs / 3_600_000))}h`
                         : ''}
                     </p>
 
@@ -1157,7 +2255,13 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                         <button
                           type="button"
                           disabled={isBusy || !connected || !sendNowCheck.ok}
-                          title={!connected ? 'Connect WhatsApp first' : !sendNowCheck.ok ? sendNowCheck.error : 'Start sending immediately'}
+                          title={
+                            !connected
+                              ? 'Connect WhatsApp first'
+                              : !sendNowCheck.ok
+                              ? sendNowCheck.error
+                              : 'Start sending immediately'
+                          }
                           onClick={() => void handleAction(b.id, 'send-now')}
                           className="inline-flex items-center gap-1 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
                         >
@@ -1167,7 +2271,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => openEditWizard(b)}
+                          onClick={() => openEditBuilder(b)}
                           className="inline-flex items-center gap-1 rounded-xl border border-zinc-700/80 bg-[#161622] px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600"
                         >
                           <Edit3 className="h-3 w-3" />
@@ -1191,7 +2295,11 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                           <button
                             type="button"
                             disabled={isBusy || !connected}
-                            title={!connected ? 'Reconnect WhatsApp to resume' : 'Continue sending remaining recipients'}
+                            title={
+                              !connected
+                                ? 'Reconnect WhatsApp to resume'
+                                : 'Continue sending remaining recipients'
+                            }
                             onClick={() => void handleAction(b.id, 'resume')}
                             className="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-45"
                           >
@@ -1217,7 +2325,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() =>
-                                  openEditWizard(b, {
+                                  openEditBuilder(b, {
                                     step: 4,
                                     overrideIso: nextSlotForPaused.iso,
                                   })
@@ -1247,7 +2355,7 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                         <button
                           type="button"
                           onClick={() =>
-                            openCreateWizard({
+                            openCreateBuilder({
                               title: `${b.title.slice(0, 68)} (Copy)`,
                               message: b.message,
                               direct: b.directRecipients,
@@ -1272,7 +2380,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                   </div>
                 </div>
 
-                {/* Progress bar for active, paused, completed */}
                 {(b.status === 'sending' ||
                   b.status === 'paused' ||
                   b.status === 'completed') && (
@@ -1349,651 +2456,6 @@ export const BroadcastTabView = memo(function BroadcastTabView({
         </div>
       )}
 
-      {/* 4-Step Broadcast Wizard Modal */}
-      {wizardOpen && (
-        <ModalPortal>
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-xs">
-            <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-[#0F0F17] shadow-2xl">
-              {/* Wizard header */}
-              <div className="flex items-center justify-between border-b border-zinc-800/85 px-4 py-3.5 sm:px-5">
-                <div>
-                  <h3 className="text-sm font-semibold text-zinc-100">
-                    {editingId ? 'Edit Broadcast' : 'New Broadcast'}
-                  </h3>
-                  <p className="text-[11px] text-zinc-400">
-                    Step {wizardStep} of 4 ·{' '}
-                    {wizardStep === 1
-                      ? 'Select 1v1 chats'
-                      : wizardStep === 2
-                      ? 'Select groups'
-                      : wizardStep === 3
-                      ? 'Write or generate message'
-                      : 'Title & schedule time'}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={closeWizard}
-                  className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                  aria-label="Close wizard"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              {/* Step indicator */}
-              <div className="grid grid-cols-4 border-b border-zinc-800/75 bg-[#0C0C13] text-[11px]">
-                {(
-                  [
-                    { n: 1, label: '1v1 Chats' },
-                    { n: 2, label: 'Groups' },
-                    { n: 3, label: 'Message' },
-                    { n: 4, label: 'Schedule' },
-                  ] as const
-                ).map((s) => (
-                  <button
-                    key={s.n}
-                    type="button"
-                    disabled={s.n > wizardStep && isOverCap}
-                    onClick={() => {
-                      if (s.n <= wizardStep) setWizardStep(s.n);
-                    }}
-                    className={`flex items-center justify-center gap-1.5 py-2.5 font-medium transition ${
-                      wizardStep === s.n
-                        ? 'border-b-2 border-violet-500 text-violet-200'
-                        : wizardStep > s.n
-                        ? 'text-emerald-300/90 hover:text-emerald-200'
-                        : 'text-zinc-500'
-                    }`}
-                  >
-                    {wizardStep > s.n ? (
-                      <Check className="h-3 w-3" />
-                    ) : (
-                      <span>{s.n}.</span>
-                    )}
-                    <span className="truncate">{s.label}</span>
-                  </button>
-                ))}
-              </div>
-
-              {/* Wizard body */}
-              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">
-                {/* Persistent recipient capacity meter on steps 1 & 2 */}
-                {(wizardStep === 1 || wizardStep === 2) && (
-                  <div
-                    className={`mb-3 rounded-xl border px-3 py-2.5 text-xs ${
-                      isOverCap
-                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                        : 'border-zinc-800 bg-[#14141F] text-zinc-300'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        <strong className={isOverCap ? 'text-rose-100' : 'text-zinc-100'}>
-                          {totalSelected}
-                        </strong>{' '}
-                        / {BROADCAST_MAX_RECIPIENTS} selected ({directSelectedCount} 1v1 ·{' '}
-                        {groupSelectedCount} groups)
-                      </span>
-                      <span className="text-[11px] opacity-80">
-                        {formatBroadcastDurationLabel(estDurationMs)} est.
-                      </span>
-                    </div>
-                    {isOverCap && (
-                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-rose-500/25 pt-2">
-                        <span className="text-[11px]">
-                          Over the {BROADCAST_MAX_RECIPIENTS}-recipient batch cap by{' '}
-                          {totalSelected - BROADCAST_MAX_RECIPIENTS}. Uncheck extras or split into
-                          Batch 2.
-                        </span>
-                        <button
-                          type="button"
-                          onClick={handleSplitOverflow}
-                          className="rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
-                        >
-                          Split into Batch 2
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {wizardStep === 1 && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="relative flex-1 min-w-[180px]">
-                        <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                        <input
-                          type="text"
-                          value={directSearch}
-                          onChange={(e) => setDirectSearch(e.target.value)}
-                          placeholder="Search name or phone..."
-                          className="w-full rounded-xl border border-zinc-800 bg-[#14141F] py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleSelectAllDirect}
-                        className="rounded-xl border border-zinc-700 bg-[#161622] px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:border-zinc-600"
-                      >
-                        Select All
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleClearDirect}
-                        className="rounded-xl border border-zinc-800 px-2.5 py-2 text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
-                      >
-                        Clear
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 text-[11px]">
-                      {(['all', 'chatted', 'selected'] as const).map((f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          onClick={() => setDirectFilter(f)}
-                          className={`rounded-lg px-2.5 py-1 capitalize transition ${
-                            directFilter === f
-                              ? 'bg-violet-600/25 text-violet-200'
-                              : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {f}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => void loadAudience()}
-                        className="ml-auto inline-flex items-center gap-1 text-zinc-400 hover:text-zinc-200"
-                      >
-                        <RefreshCw className={`h-3 w-3 ${audienceLoading ? 'animate-spin' : ''}`} />
-                        Reload
-                      </button>
-                    </div>
-
-                    {audienceError && (
-                      <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                        {audienceError}
-                      </div>
-                    )}
-
-                    {audienceLoading && mergedDirectContacts.length === 0 ? (
-                      <div className="flex items-center justify-center py-10 text-xs text-zinc-400">
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin text-violet-400" />
-                        Loading your chats...
-                      </div>
-                    ) : filteredDirectContacts.length === 0 ? (
-                      <div className="rounded-xl border border-zinc-800/80 bg-[#12121B] py-10 text-center text-xs text-zinc-400">
-                        <MessageSquare className="mx-auto mb-2 h-5 w-5 text-zinc-500" />
-                        No 1v1 chats found yet. You can skip ahead and select groups.
-                      </div>
-                    ) : (
-                      <div className="max-h-72 divide-y divide-zinc-800/70 overflow-y-auto rounded-xl border border-zinc-800/85 bg-[#12121B]">
-                        {filteredDirectContacts.map((c) => {
-                          const key = normalizeBroadcastKey(c.jid);
-                          const checked = selectedDirectMap.has(key);
-                          return (
-                            <label
-                              key={key}
-                              className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2.5 text-xs transition hover:bg-zinc-800/40"
-                            >
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleDirect(c)}
-                                  className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 text-violet-600 accent-violet-600"
-                                />
-                                <div className="min-w-0">
-                                  <p className="truncate font-medium text-zinc-100">
-                                    {c.name || c.phone || c.jid}
-                                  </p>
-                                  {c.phone && c.name && c.name !== c.phone && (
-                                    <p className="truncate text-[11px] text-zinc-500">{c.phone}</p>
-                                  )}
-                                </div>
-                              </div>
-                              {c.hasChatted && (
-                                <span className="shrink-0 text-[10px] font-medium text-emerald-300/85">
-                                  Chatted
-                                </span>
-                              )}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {wizardStep === 2 && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <div className="relative flex-1 min-w-[180px]">
-                        <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
-                        <input
-                          type="text"
-                          value={groupSearch}
-                          onChange={(e) => setGroupSearch(e.target.value)}
-                          placeholder="Search groups..."
-                          className="w-full rounded-xl border border-zinc-800 bg-[#14141F] py-2 pl-8 pr-3 text-xs text-zinc-100 placeholder:text-zinc-500"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleSelectAllGroups}
-                        className="rounded-xl border border-zinc-700 bg-[#161622] px-2.5 py-2 text-[11px] font-medium text-zinc-200 hover:border-zinc-600"
-                      >
-                        Select All
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleClearGroups}
-                        className="rounded-xl border border-zinc-800 px-2.5 py-2 text-[11px] font-medium text-zinc-400 hover:text-zinc-200"
-                      >
-                        Clear
-                      </button>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 text-[11px]">
-                      {(['all', 'open', 'selected'] as const).map((f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          onClick={() => setGroupFilter(f)}
-                          className={`rounded-lg px-2.5 py-1 capitalize transition ${
-                            groupFilter === f
-                              ? 'bg-violet-600/25 text-violet-200'
-                              : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          {f === 'open' ? 'Can Send' : f}
-                        </button>
-                      ))}
-                      <span className="ml-auto text-[10px] text-zinc-500">
-                        Restricted groups auto-skip at send time
-                      </span>
-                    </div>
-
-                    {filteredGroups.length === 0 ? (
-                      <div className="rounded-xl border border-zinc-800/80 bg-[#12121B] py-10 text-center text-xs text-zinc-400">
-                        <Users className="mx-auto mb-2 h-5 w-5 text-zinc-500" />
-                        No groups found. Make sure WhatsApp is connected.
-                      </div>
-                    ) : (
-                      <div className="max-h-72 divide-y divide-zinc-800/70 overflow-y-auto rounded-xl border border-zinc-800/85 bg-[#12121B]">
-                        {filteredGroups.map((g) => {
-                          const key = normalizeBroadcastKey(g.jid);
-                          const checked = selectedGroupMap.has(key);
-                          const locked = g.announce && !g.isAdmin;
-                          return (
-                            <label
-                              key={key}
-                              className="flex cursor-pointer items-center justify-between gap-3 px-3 py-2.5 text-xs transition hover:bg-zinc-800/40"
-                            >
-                              <div className="flex min-w-0 items-center gap-2.5">
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleGroup(g)}
-                                  className="h-4 w-4 rounded border-zinc-600 bg-zinc-900 text-violet-600 accent-violet-600"
-                                />
-                                <div className="min-w-0">
-                                  <p className="truncate font-medium text-zinc-100">{g.subject}</p>
-                                  <p className="text-[11px] text-zinc-500">
-                                    {g.participantCount} members
-                                    {locked ? ' · Admins only' : g.isAdmin ? ' · Admin' : ''}
-                                  </p>
-                                </div>
-                              </div>
-                              {locked && (
-                                <span className="shrink-0 text-[10px] font-medium text-amber-300/85">
-                                  Auto-skip
-                                </span>
-                              )}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {wizardStep === 3 && (
-                  <div className="space-y-3">
-                    {/* Optional AI helper */}
-                    <div className="rounded-xl border border-violet-500/25 bg-violet-500/5 p-3">
-                      <button
-                        type="button"
-                        onClick={() => setAiOpen((v) => !v)}
-                        className="flex w-full items-center justify-between text-xs font-medium text-violet-200"
-                      >
-                        <span className="inline-flex items-center gap-1.5">
-                          <Sparkles className="h-3.5 w-3.5" />
-                          Write with AI (optional)
-                        </span>
-                        {aiOpen ? (
-                          <ChevronUp className="h-3.5 w-3.5" />
-                        ) : (
-                          <ChevronDown className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-
-                      {aiOpen && (
-                        <div className="mt-3 space-y-2.5 border-t border-violet-500/20 pt-3">
-                          <input
-                            type="text"
-                            value={aiPrompt}
-                            onChange={(e) => setAiPrompt(e.target.value)}
-                            placeholder="e.g. Happy New Year greeting thanking everyone for a great year"
-                            className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500"
-                          />
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1">
-                              {AI_TONES.map((tone) => (
-                                <button
-                                  key={tone}
-                                  type="button"
-                                  onClick={() => setAiTone(tone)}
-                                  className={`rounded-lg px-2 py-1 text-[11px] transition ${
-                                    aiTone === tone
-                                      ? 'bg-violet-600 text-white'
-                                      : 'bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                                  }`}
-                                >
-                                  {tone}
-                                </button>
-                              ))}
-                            </div>
-                            <button
-                              type="button"
-                              disabled={aiGenerating}
-                              onClick={() => void handleGenerateAi()}
-                              className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-60"
-                            >
-                              {aiGenerating ? (
-                                <Loader2 className="h-3 w-3 animate-spin" />
-                              ) : (
-                                <Sparkles className="h-3 w-3" />
-                              )}
-                              Generate
-                            </button>
-                          </div>
-                          {aiError && <p className="text-[11px] text-rose-300">{aiError}</p>}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Message editor */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="text-xs font-medium text-zinc-200">
-                          Message Template
-                        </label>
-                        <div className="flex items-center gap-1.5 text-[11px]">
-                          <button
-                            type="button"
-                            onClick={() => setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{name}`)}
-                            className="rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-300 hover:text-white"
-                          >
-                            + {'{name}'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setMessage((m) => `${m}${m && !m.endsWith(' ') ? ' ' : ''}{group}`)}
-                            className="rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-300 hover:text-white"
-                          >
-                            + {'{group}'}
-                          </button>
-                        </div>
-                      </div>
-                      <textarea
-                        rows={6}
-                        maxLength={BROADCAST_MAX_MESSAGE_LEN}
-                        value={message}
-                        onChange={(e) => {
-                          setMessage(e.target.value);
-                          setTestFeedback(null);
-                        }}
-                        placeholder="Type your broadcast message here, or use Write with AI above and edit it to your style..."
-                        className="w-full rounded-xl border border-zinc-800 bg-[#12121B] p-3 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500"
-                      />
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-                        <span>
-                          {message.length} / {BROADCAST_MAX_MESSAGE_LEN}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={testSending || !connected || !message.trim()}
-                          onClick={() => void handleSendTest()}
-                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#161622] px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-zinc-600 disabled:opacity-45"
-                        >
-                          {testSending ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <Send className="h-3 w-3" />
-                          )}
-                          Send Test to Me
-                        </button>
-                      </div>
-                      {testFeedback && (
-                        <p
-                          className={`text-[11px] ${
-                            testFeedback.kind === 'ok' ? 'text-emerald-300' : 'text-rose-300'
-                          }`}
-                        >
-                          {testFeedback.text}
-                        </p>
-                      )}
-                    </div>
-
-                    {/* Preview */}
-                    {message.trim() && (
-                      <div className="space-y-2 rounded-xl border border-zinc-800/80 bg-[#12121B] p-3">
-                        <p className="text-[11px] font-medium text-zinc-400">Preview</p>
-                        {directSelectedCount > 0 && (
-                          <div className="rounded-lg bg-zinc-900/90 px-3 py-2 text-xs whitespace-pre-wrap text-zinc-200">
-                            <span className="mb-1 block text-[10px] font-medium text-violet-300">
-                              1v1 · {sampleDirectName}
-                            </span>
-                            {renderBroadcastMessage(message, {
-                              kind: 'direct',
-                              name: sampleDirectName,
-                            })}
-                          </div>
-                        )}
-                        {groupSelectedCount > 0 && (
-                          <div className="rounded-lg bg-zinc-900/90 px-3 py-2 text-xs whitespace-pre-wrap text-zinc-200">
-                            <span className="mb-1 block text-[10px] font-medium text-indigo-300">
-                              Group · {sampleGroupName}
-                            </span>
-                            {renderBroadcastMessage(message, {
-                              kind: 'group',
-                              name: sampleGroupName,
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {wizardStep === 4 && (
-                  <div className="space-y-4">
-                    <div className="space-y-1.5">
-                      <label className="text-xs font-medium text-zinc-200">Broadcast Title</label>
-                      <input
-                        type="text"
-                        maxLength={BROADCAST_MAX_TITLE_LEN}
-                        value={title}
-                        onChange={(e) => setTitle(e.target.value)}
-                        placeholder="e.g. New Year Greeting"
-                        className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3 py-2.5 text-xs text-zinc-100 placeholder:text-zinc-500"
-                      />
-                    </div>
-
-                    {!editingId && (
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setScheduleMode('schedule')}
-                          className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-medium transition ${
-                            scheduleMode === 'schedule'
-                              ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
-                              : 'border-zinc-800 bg-[#12121B] text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          <CalendarClock className="h-3.5 w-3.5" />
-                          Schedule for later
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setScheduleMode('now')}
-                          className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-medium transition ${
-                            scheduleMode === 'now'
-                              ? 'border-violet-500/60 bg-violet-500/15 text-violet-100'
-                              : 'border-zinc-800 bg-[#12121B] text-zinc-400 hover:text-zinc-200'
-                          }`}
-                        >
-                          <Send className="h-3.5 w-3.5" />
-                          Send Now
-                        </button>
-                      </div>
-                    )}
-
-                    {scheduleMode === 'schedule' && (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <label className="text-xs font-medium text-zinc-200">
-                            Date &amp; Time (WAT · UTC+1)
-                          </label>
-                          <button
-                            type="button"
-                            onClick={handleUseNextOpenSlot}
-                            className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
-                          >
-                            Use next open slot
-                          </button>
-                        </div>
-                        <input
-                          type="datetime-local"
-                          value={dateTimeInput}
-                          onChange={(e) => {
-                            setDateTimeInput(e.target.value);
-                            setWizardError(null);
-                          }}
-                          className="w-full rounded-xl border border-zinc-800 bg-[#12121B] px-3 py-2.5 text-xs text-zinc-100"
-                        />
-                        <p className="text-[11px] text-zinc-500">
-                          Up to 30 days ahead · Minimum 30 minutes apart from other schedules.
-                        </p>
-                      </div>
-                    )}
-
-                    {!scheduleValidation.ok && (
-                      <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                        {scheduleValidation.error}
-                      </div>
-                    )}
-
-                    <div className="space-y-1.5 rounded-xl border border-zinc-800/85 bg-[#12121B] p-3.5 text-xs">
-                      <p className="font-semibold text-zinc-200">Summary</p>
-                      <div className="flex justify-between text-zinc-400">
-                        <span>Recipients</span>
-                        <span className="text-zinc-200">
-                          {totalSelected} total ({directSelectedCount} 1v1 · {groupSelectedCount}{' '}
-                          groups)
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-zinc-400">
-                        <span>Estimated duration</span>
-                        <span className="text-zinc-200">
-                          {formatBroadcastDurationLabel(estDurationMs)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-zinc-400">
-                        <span>Final list check</span>
-                        <span className="text-zinc-200">10s before start</span>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {wizardError && (
-                  <div className="mt-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                    {wizardError}
-                  </div>
-                )}
-              </div>
-
-              {/* Wizard footer */}
-              <div className="flex items-center justify-between border-t border-zinc-800/85 bg-[#0C0C13] px-4 py-3 sm:px-5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (wizardStep === 1) {
-                      closeWizard();
-                    } else {
-                      setWizardError(null);
-                      setWizardStep((s) => (s - 1) as WizardStep);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-xl border border-zinc-700/80 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-800/70"
-                >
-                  {wizardStep === 1 ? (
-                    'Cancel'
-                  ) : (
-                    <>
-                      <ArrowLeft className="h-3.5 w-3.5" />
-                      Back
-                    </>
-                  )}
-                </button>
-
-                {wizardStep < 4 ? (
-                  <button
-                    type="button"
-                    disabled={
-                      (wizardStep === 1 && !canGoNextFromStep1) ||
-                      (wizardStep === 2 && !canGoNextFromStep2) ||
-                      (wizardStep === 3 && !canGoNextFromStep3)
-                    }
-                    onClick={() => {
-                      setWizardError(null);
-                      setWizardStep((s) => (s + 1) as WizardStep);
-                    }}
-                    className="inline-flex items-center gap-1 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-40"
-                  >
-                    Next
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={
-                      saving ||
-                      !title.trim() ||
-                      !scheduleValidation.ok ||
-                      (scheduleMode === 'now' && !connected)
-                    }
-                    onClick={() => void handleSaveBroadcast()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
-                  >
-                    {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    {editingId
-                      ? 'Save Changes'
-                      : scheduleMode === 'now'
-                      ? 'Start Broadcast'
-                      : 'Save Schedule'}
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </ModalPortal>
-      )}
-
       {/* Delete Caution Modal */}
       {deleteTarget && (
         <ModalPortal>
@@ -2007,7 +2469,9 @@ export const BroadcastTabView = memo(function BroadcastTabView({
                   <h3 className="text-sm font-semibold text-zinc-100">Delete broadcast?</h3>
                   <p className="text-xs leading-relaxed text-zinc-400">
                     Are you sure you want to permanently remove{' '}
-                    <span className="font-medium text-zinc-200">&ldquo;{deleteTarget.title}&rdquo;</span>{' '}
+                    <span className="font-medium text-zinc-200">
+                      &ldquo;{deleteTarget.title}&rdquo;
+                    </span>{' '}
                     ({deleteTarget.totalSelected} recipients)? This cannot be undone.
                   </p>
                 </div>

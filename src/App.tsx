@@ -4119,6 +4119,9 @@ export default function App() {
             ) : (
             <BroadcastTabView
               connected={isReallyConnected}
+              groups={whatsappState.groups}
+              groupsLoading={whatsappState.groupsLoading}
+              onRefreshGroups={handleRefreshGroups}
               authFetch={apiFetch}
               onGoToPair={handleGoToPair}
             />
