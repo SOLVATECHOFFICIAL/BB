@@ -1,5 +1,7 @@
-export const FAKE_TYPING_MIN_MS = 3_000;
-export const FAKE_TYPING_MAX_MS = 5_000;
+export const FAKE_TYPING_MIN_MS = 8_000;
+export const FAKE_TYPING_MAX_MS = 14_000;
+export const FAKE_TYPING_KEEPALIVE_MS = 4_000;
+export const FAKE_TYPING_AUTOREPLY_WAIT_MS = 15_500;
 export const FAKE_TYPING_RESET_GAP_MS = 5_000;
 export const FAKE_TYPING_MAX_BURST_QUEUE = 3;
 
@@ -123,7 +125,7 @@ export function applyFakeTypingPatch(
 }
 
 /**
- * Random natural typing pulse duration between 3,000 ms and 5,000 ms (inclusive).
+ * Random natural typing pulse duration between 8,000 ms and 14,000 ms (inclusive).
  */
 export function pickFakeTypingDurationMs(randomFn: () => number = Math.random): number {
   const r = Math.max(0, Math.min(0.999999, randomFn()));
@@ -131,6 +133,37 @@ export function pickFakeTypingDurationMs(randomFn: () => number = Math.random): 
     FAKE_TYPING_MIN_MS +
     Math.floor(r * (FAKE_TYPING_MAX_MS - FAKE_TYPING_MIN_MS + 1))
   );
+}
+
+/**
+ * Broad TagAll detector for Fake Typing:
+ * - Native WhatsApp @all / @everyone (`nonJidMentions` / `groupMentions`) always counts.
+ * - Large mention lists (>=3 and >=55% of group, or when group size isn't loaded yet) count
+ *   even if the bot's own JID was missed due to an unmapped LID or split exclusion.
+ * - When the bot IS matched in `mentionedJid`, a softer 40% threshold handles split tag lists
+ *   and stale member counts, and small 2–4 member groups match when tagging most members.
+ */
+export function isGroupTagAllMatch(params: {
+  mentionedCount: number;
+  participantCount: number;
+  isMentionedOwner: boolean;
+  hasGroupBroadcastMention: boolean;
+}): boolean {
+  if (params.hasGroupBroadcastMention) return true;
+  const mentioned = Math.max(0, Math.floor(params.mentionedCount));
+  const members = Math.max(0, Math.floor(params.participantCount));
+  if (mentioned >= 3 && (members <= 0 || mentioned >= Math.max(3, Math.floor(members * 0.55)))) {
+    return true;
+  }
+  if (params.isMentionedOwner) {
+    if (mentioned >= 3 && (members <= 0 || mentioned >= Math.max(2, Math.floor(members * 0.4)))) {
+      return true;
+    }
+    if (members > 0 && members <= 4 && mentioned >= Math.max(2, members - 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export type FakeTypingTriggerReason =
@@ -241,7 +274,7 @@ export function formatFakeTypingSummary(config: FakeTypingConfig): string {
 
 export function formatFakeTypingStatusReply(config: FakeTypingConfig): string {
   const lines = [
-    `⌨️ *Fake Typing:* *${config.enabled ? 'ON' : 'OFF'}*`,
+    `⌨️ *Fake Typing:* *${config.enabled ? 'ON' : 'OFF'}* (8–14s random pulse)`,
     `• 1-on-1 Chats: *${config.directEnabled ? 'ON' : 'OFF'}* (5s gap)`,
   ];
   if (config.groupEveryone) {

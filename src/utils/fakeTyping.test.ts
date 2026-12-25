@@ -2,14 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_FAKE_TYPING_CONFIG,
+  FAKE_TYPING_AUTOREPLY_WAIT_MS,
+  FAKE_TYPING_KEEPALIVE_MS,
   FAKE_TYPING_MAX_MS,
   FAKE_TYPING_MIN_MS,
   applyFakeTypingPatch,
   classifyFakeTypingTrigger,
+  formatFakeTypingStatusReply,
   formatFakeTypingSummary,
+  isGroupTagAllMatch,
   pickFakeTypingDurationMs,
   sanitizeFakeTypingConfig,
 } from './fakeTyping.ts';
+import { hasGroupBroadcastMention } from './autoReact.ts';
 
 test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with 1v1 + Reply/TagAll/Mention', () => {
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.enabled, true);
@@ -42,11 +47,104 @@ test('applyFakeTypingPatch enforces mutual exclusion between groupEveryone and t
   assert.equal(bothReplyAndMention.groupTagAll, false);
 });
 
-test('pickFakeTypingDurationMs stays strictly within 3000-5000ms inclusive', () => {
+test('pickFakeTypingDurationMs stays strictly within 8000-14000ms inclusive and wait cap covers max duration', () => {
+  assert.equal(FAKE_TYPING_MIN_MS, 8_000);
+  assert.equal(FAKE_TYPING_MAX_MS, 14_000);
+  assert.ok(FAKE_TYPING_KEEPALIVE_MS > 0 && FAKE_TYPING_KEEPALIVE_MS < FAKE_TYPING_MIN_MS);
+  assert.ok(FAKE_TYPING_AUTOREPLY_WAIT_MS > FAKE_TYPING_MAX_MS);
   assert.equal(pickFakeTypingDurationMs(() => 0), FAKE_TYPING_MIN_MS);
   assert.equal(pickFakeTypingDurationMs(() => 0.999999), FAKE_TYPING_MAX_MS);
   const mid = pickFakeTypingDurationMs(() => 0.5);
   assert.ok(mid >= FAKE_TYPING_MIN_MS && mid <= FAKE_TYPING_MAX_MS);
+  assert.match(formatFakeTypingStatusReply(DEFAULT_FAKE_TYPING_CONFIG), /8–14s/);
+});
+
+test('isGroupTagAllMatch handles native @all/@everyone, large lists without owner match, split lists, and small groups', () => {
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 0,
+      participantCount: 50,
+      isMentionedOwner: false,
+      hasGroupBroadcastMention: true,
+    }),
+    true
+  );
+  // Large mention list (>=55% of group) triggers even if owner LID was missed
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 28,
+      participantCount: 50,
+      isMentionedOwner: false,
+      hasGroupBroadcastMention: false,
+    }),
+    true
+  );
+  // Split TagAll list (>=40%) triggers when owner is matched
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 20,
+      participantCount: 50,
+      isMentionedOwner: true,
+      hasGroupBroadcastMention: false,
+    }),
+    true
+  );
+  // Casual 2-person mention in large group does NOT trigger TagAll
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 2,
+      participantCount: 50,
+      isMentionedOwner: true,
+      hasGroupBroadcastMention: false,
+    }),
+    false
+  );
+  // Tiny 3-person group tagging 2 people incl. owner counts as TagAll
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 2,
+      participantCount: 3,
+      isMentionedOwner: true,
+      hasGroupBroadcastMention: false,
+    }),
+    true
+  );
+  // Missing participantCount falls back cleanly when >=3 people tagged
+  assert.equal(
+    isGroupTagAllMatch({
+      mentionedCount: 3,
+      participantCount: 0,
+      isMentionedOwner: false,
+      hasGroupBroadcastMention: false,
+    }),
+    true
+  );
+});
+
+test('hasGroupBroadcastMention detects nonJidMentions and groupMentions across message wrappers', () => {
+  assert.equal(hasGroupBroadcastMention({ conversation: 'hello @all' }), false);
+  assert.equal(
+    hasGroupBroadcastMention({
+      extendedTextMessage: { text: '@everyone', contextInfo: { nonJidMentions: 1 } },
+    }),
+    true
+  );
+  assert.equal(
+    hasGroupBroadcastMention({
+      ephemeralMessage: {
+        message: {
+          imageMessage: { contextInfo: { groupMentions: [{ groupJid: '123@g.us' }] } },
+        },
+      },
+    }),
+    true
+  );
+  assert.equal(
+    hasGroupBroadcastMention({
+      extendedTextMessage: { text: 'hi', contextInfo: { nonJidMentions: 0, groupMentions: [] } },
+    }),
+    false
+  );
 });
 
 test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone, instant to Reply/TagAll/Mention, and skips stickers in Everyone', () => {

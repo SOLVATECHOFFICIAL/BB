@@ -195,6 +195,36 @@ export function extractMentionedJids(message: unknown): string[] {
   return Array.from(mentions);
 }
 
+/**
+ * Detects WhatsApp's newer @all / @everyone metadata flags (`nonJidMentions` / `groupMentions`)
+ * inside any message variant's `contextInfo`.
+ */
+export function hasGroupBroadcastMention(message: unknown): boolean {
+  const rec = asRecord(message);
+  if (!rec) return false;
+
+  const unwrapped = unwrapContainer(rec);
+  if (!unwrapped) return false;
+
+  const hasFlagOn = (node: unknown): boolean => {
+    const obj = asRecord(node);
+    const ctx = asRecord(obj?.contextInfo);
+    if (!ctx) return false;
+    const nonJid = ctx.nonJidMentions;
+    if (typeof nonJid === 'number' && nonJid > 0) return true;
+    if (typeof nonJid === 'boolean' && nonJid) return true;
+    if (typeof nonJid === 'string' && nonJid.trim() && nonJid.trim() !== '0') return true;
+    if (Array.isArray(ctx.groupMentions) && ctx.groupMentions.length > 0) return true;
+    return false;
+  };
+
+  if (hasFlagOn(unwrapped)) return true;
+  for (const val of Object.values(unwrapped)) {
+    if (hasFlagOn(val)) return true;
+  }
+  return false;
+}
+
 export function isReactableContentMessage(message: unknown): boolean {
   const rec = asRecord(message);
   if (!rec) return false;

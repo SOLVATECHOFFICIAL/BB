@@ -1965,7 +1965,7 @@ export const AutomationTabView = memo(function AutomationTabView({
               {expandedCards.fakeTyping && (
                 <div className="pt-1 space-y-2.5">
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Shows a natural random 3–5s typing indicator on live incoming messages. Leaves chats unread. Toggle anytime on WhatsApp with <strong className="text-zinc-200">.typing on</strong> or <strong className="text-zinc-200">.typing off</strong>.
+                    Shows a natural random 8–14s typing indicator on live incoming messages. Leaves chats unread. Toggle anytime on WhatsApp with <strong className="text-zinc-200">.typing on</strong> or <strong className="text-zinc-200">.typing off</strong>.
                   </p>
 
                   {/* 1-on-1 Chats */}

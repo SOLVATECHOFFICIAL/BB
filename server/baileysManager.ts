@@ -187,6 +187,7 @@ import {
   type WhatsAppGroupSummary,
   evaluateAutoReactTrigger,
   extractMentionedJids,
+  hasGroupBroadcastMention,
   isOwnerAdminInParticipants,
   parseEmojiPool,
   pickRandomEmoji,
@@ -264,12 +265,15 @@ import {
 import { userDirectoryStore } from './userDirectoryStore.ts';
 import {
   DEFAULT_FAKE_TYPING_CONFIG,
+  FAKE_TYPING_AUTOREPLY_WAIT_MS,
+  FAKE_TYPING_KEEPALIVE_MS,
   FAKE_TYPING_MAX_BURST_QUEUE,
   FAKE_TYPING_RESET_GAP_MS,
   applyFakeTypingPatch,
   classifyFakeTypingTrigger,
   formatFakeTypingStatusReply,
   formatFakeTypingSummary,
+  isGroupTagAllMatch,
   pickFakeTypingDurationMs,
   sanitizeFakeTypingConfig,
   type FakeTypingConfig,
@@ -1107,6 +1111,7 @@ export class BaileysManager {
     void userDirectoryStore.flushUser(this.ownerUid);
     this.fakeTypingChatQueues.clear();
     this.fakeTypingInstantActive.clear();
+    this.fakeTypingActivePulses.clear();
     if (this.statusSchedulerTimer) {
       clearInterval(this.statusSchedulerTimer);
       this.statusSchedulerTimer = null;
@@ -1278,6 +1283,10 @@ export class BaileysManager {
     }
   >();
   private fakeTypingInstantActive = new Map<string, Promise<void>>();
+  private fakeTypingActivePulses = new Map<
+    string,
+    { targetEndAtMs: number; promise: Promise<void>; activeJid: string }
+  >();
   private botMenuPicCache: { jid: string; buf: Buffer | null; fetchedAtMs: number } | null = null;
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
   private statusHiddenJids = new Set<string>();
@@ -12376,16 +12385,7 @@ export class BaileysManager {
     let isReplyToOwner = false;
 
     if (isGroupChat && !msg.key?.fromMe) {
-      const ownerJids = new Set<string>();
-      for (const raw of [
-        sock.user?.id,
-        (sock.user as { lid?: string } | undefined)?.lid,
-      ]) {
-        const norm = normalizeParticipantId(normalizeOwnerDmJid(raw) || raw);
-        if (norm) ownerJids.add(norm);
-        const dmNorm = normalizeOwnerDmJid(raw);
-        if (dmNorm) ownerJids.add(dmNorm);
-      }
+      const ownerJids = this.collectOwnerIdentityJids(sock);
 
       const quotedCtx = extractQuotedContext(msg.message);
       const storedOriginal = quotedCtx.stanzaId
@@ -12484,13 +12484,14 @@ export class BaileysManager {
       // Wait for any active Fake Typing pulse on this chat to finish before replying
       // so the typing bubble feels natural and isn't cancelled after 0.2s.
       const pendingTyping =
+        this.fakeTypingActivePulses.get(chatJid)?.promise ??
         this.fakeTypingInstantActive.get(chatJid) ??
         this.fakeTypingChatQueues.get(chatJid)?.activePromise ??
         null;
       if (pendingTyping) {
         await Promise.race([
           pendingTyping.catch(() => undefined),
-          new Promise<void>((resolve) => setTimeout(resolve, 6_500)),
+          new Promise<void>((resolve) => setTimeout(resolve, FAKE_TYPING_AUTOREPLY_WAIT_MS)),
         ]);
       }
 
@@ -19293,24 +19294,155 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
-  private async runFakeTypingPulse(sock: WASocket, chatJid: string): Promise<void> {
-    if (this.disposed || !this.isSocketLive() || this.sock !== sock) return;
+  private collectOwnerIdentityJids(sock: WASocket): Set<string> {
+    const ownerJids = new Set<string>();
+    const addVariants = (raw: string | undefined | null) => {
+      if (!raw) return;
+      const norm = normalizeParticipantId(normalizeOwnerDmJid(raw) || raw);
+      if (norm) ownerJids.add(norm);
+      const rawNorm = normalizeParticipantId(raw);
+      if (rawNorm) ownerJids.add(rawNorm);
+      const dmNorm = normalizeOwnerDmJid(raw);
+      if (dmNorm) ownerJids.add(dmNorm);
+    };
+
+    addVariants(sock.user?.id);
+    addVariants((sock.user as { lid?: string } | undefined)?.lid);
+    addVariants(this.connectedUser?.jid);
+
+    // Cross-match known LID <-> PN mappings so group mentions/replies match either form
+    const initial = Array.from(ownerJids);
+    for (const id of initial) {
+      const mappedPn = this.lidToPn.get(id);
+      if (mappedPn) addVariants(mappedPn);
+    }
+    if (this.lidToPn.size > 0) {
+      for (const [lid, pn] of this.lidToPn.entries()) {
+        const lidNorm = normalizeParticipantId(lid);
+        const pnNorm = normalizeParticipantId(pn);
+        if ((lidNorm && ownerJids.has(lidNorm)) || (pnNorm && ownerJids.has(pnNorm))) {
+          addVariants(lid);
+          addVariants(pn);
+        }
+      }
+    }
+
+    return ownerJids;
+  }
+
+  private async sendPresenceWithRetry(
+    sock: WASocket,
+    state: 'composing' | 'paused',
+    chatJid: string
+  ): Promise<string | null> {
+    if (this.disposed || !this.isSocketLive() || this.sock !== sock) return null;
+    try {
+      await sock.sendPresenceUpdate(state, chatJid);
+      return chatJid;
+    } catch (firstErr) {
+      if (state === 'paused') return null;
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      // Transient cold-start / fresh @lid presence failure: retry once quickly, then try PN fallback if known
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 600);
+        if (typeof t.unref === 'function') t.unref();
+      });
+      if (this.disposed || !this.isSocketLive() || this.sock !== sock) return null;
+      try {
+        await sock.sendPresenceUpdate(state, chatJid);
+        return chatJid;
+      } catch (retryErr) {
+        const chatNorm = normalizeParticipantId(chatJid);
+        const fallbackPn =
+          chatJid.endsWith('@lid') && chatNorm ? this.lidToPn.get(chatNorm) ?? null : null;
+        if (fallbackPn && fallbackPn !== chatJid) {
+          try {
+            await sock.sendPresenceUpdate(state, fallbackPn);
+            return fallbackPn;
+          } catch (fbErr) {
+            console.warn('[PHANTOM][fake-typing] presence failed (primary + PN fallback):', {
+              chatJid,
+              fallbackPn,
+              firstError: firstMsg,
+              retryError: retryErr instanceof Error ? retryErr.message : String(retryErr),
+              fallbackError: fbErr instanceof Error ? fbErr.message : String(fbErr),
+            });
+            return null;
+          }
+        }
+        console.warn('[PHANTOM][fake-typing] composing presence failed:', {
+          chatJid,
+          firstError: firstMsg,
+          retryError: retryErr instanceof Error ? retryErr.message : String(retryErr),
+        });
+        return null;
+      }
+    }
+  }
+
+  private runFakeTypingPulse(sock: WASocket, chatJid: string): Promise<void> {
+    if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+      return Promise.resolve();
+    }
     const durationMs = pickFakeTypingDurationMs();
-    try {
-      await sock.sendPresenceUpdate('composing', chatJid);
-    } catch {
-      return;
+    const desiredEndAtMs = Date.now() + durationMs;
+
+    // Coordinate overlapping triggers on the same chat so an earlier pulse never sends 'paused' mid-way
+    const existing = this.fakeTypingActivePulses.get(chatJid);
+    if (existing) {
+      existing.targetEndAtMs = Math.max(existing.targetEndAtMs, desiredEndAtMs);
+      return existing.promise;
     }
-    await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, durationMs);
-      if (typeof t.unref === 'function') t.unref();
-    });
-    if (this.disposed || !this.isSocketLive() || this.sock !== sock) return;
-    try {
-      await sock.sendPresenceUpdate('paused', chatJid);
-    } catch {
-      // Ignore transient presence errors
-    }
+
+    const pulseState = {
+      targetEndAtMs: desiredEndAtMs,
+      activeJid: chatJid,
+      promise: Promise.resolve(),
+    };
+
+    const promise = (async () => {
+      try {
+        const activeJid = await this.sendPresenceWithRetry(sock, 'composing', chatJid);
+        if (!activeJid) return;
+        pulseState.activeJid = activeJid;
+
+        while (!this.disposed && this.isSocketLive() && this.sock === sock && this.fakeTypingConfig.enabled) {
+          const remainingMs = pulseState.targetEndAtMs - Date.now();
+          if (remainingMs <= 0) break;
+          const sleepMs = Math.min(FAKE_TYPING_KEEPALIVE_MS, remainingMs);
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, sleepMs);
+            if (typeof t.unref === 'function') t.unref();
+          });
+          if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+            return;
+          }
+          // Refresh 'composing' every ~4s so WhatsApp never drops the typing bubble early
+          if (pulseState.targetEndAtMs - Date.now() > 800) {
+            try {
+              await sock.sendPresenceUpdate('composing', pulseState.activeJid);
+            } catch (keepaliveErr) {
+              console.warn('[PHANTOM][fake-typing] keepalive composing failed:', {
+                chatJid: pulseState.activeJid,
+                error: keepaliveErr instanceof Error ? keepaliveErr.message : String(keepaliveErr),
+              });
+            }
+          }
+        }
+
+        if (!this.disposed && this.isSocketLive() && this.sock === sock) {
+          await this.sendPresenceWithRetry(sock, 'paused', pulseState.activeJid);
+        }
+      } finally {
+        if (this.fakeTypingActivePulses.get(chatJid) === pulseState) {
+          this.fakeTypingActivePulses.delete(chatJid);
+        }
+      }
+    })();
+
+    pulseState.promise = promise;
+    this.fakeTypingActivePulses.set(chatJid, pulseState);
+    return promise;
   }
 
   private enqueueFakeTypingForMessage(
@@ -19349,16 +19481,7 @@ export class BaileysManager {
     let isTagAll = false;
 
     if (isGroup && !isIgnoredEvent) {
-      const ownerJids = new Set<string>();
-      for (const raw of [
-        sock.user?.id,
-        (sock.user as { lid?: string } | undefined)?.lid,
-      ]) {
-        const norm = normalizeParticipantId(normalizeOwnerDmJid(raw) || raw);
-        if (norm) ownerJids.add(norm);
-        const dmNorm = normalizeOwnerDmJid(raw);
-        if (dmNorm) ownerJids.add(dmNorm);
-      }
+      const ownerJids = this.collectOwnerIdentityJids(sock);
 
       const quotedCtx = extractQuotedContext(msg.message);
       const storedOriginal = quotedCtx.stanzaId
@@ -19376,14 +19499,16 @@ export class BaileysManager {
       }
 
       const mentionedJids = extractMentionedJids(msg.message);
+      const broadcastMention = hasGroupBroadcastMention(msg.message);
       isMentionedOwner = isBotMentionedInJids(mentionedJids, ownerJids);
-      if (isMentionedOwner) {
-        const groupInfo = this.groups.find((g) => g.jid === chatJid);
-        const participantCount = groupInfo?.participantCount || 0;
-        isTagAll =
-          mentionedJids.length >= 3 &&
-          (participantCount <= 0 || mentionedJids.length >= Math.max(3, Math.floor(participantCount * 0.55)));
-      }
+      const groupInfo = this.groups.find((g) => g.jid === chatJid);
+      const participantCount = groupInfo?.participantCount || 0;
+      isTagAll = isGroupTagAllMatch({
+        mentionedCount: mentionedJids.length,
+        participantCount,
+        isMentionedOwner,
+        hasGroupBroadcastMention: broadcastMention,
+      });
     }
 
     const decision = classifyFakeTypingTrigger({

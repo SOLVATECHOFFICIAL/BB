@@ -359,7 +359,7 @@ CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
   - **System**: Health & Storage (Swap to Mongo, Recycle Bin, Metrics, Storage Check, Safe Cleanup), Audit Log
 
 LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
-- **Fake Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** and toggled on WhatsApp with \`.typing on|off|status\` (alias \`.faketyping\`). Uses randomized **3–5s** typing pulses locked in the backend (no slider), keeps chats unread, and waits cleanly with Auto-Reply so the typing bubble finishes before sending.
+- **Fake Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** and toggled on WhatsApp with \`.typing on|off|status\` (alias \`.faketyping\`). Uses randomized **8–14s** typing pulses locked in the backend (no slider), keeps chats unread, and waits cleanly with Auto-Reply so the typing bubble finishes before sending.
   - **1-on-1 Chats**: separate **5s reset gap** per person between queued pulses.
   - **Groups (4 switches, mutual exclusion)**: **Everyone** (uses **5s reset gap** per group and **skips stickers**) automatically turns OFF **Reply To**, **TagAll**, and **Mention** when switched ON. Turning ANY of **Reply To**, **TagAll**, or **Mention** ON automatically turns OFF **Everyone** and fires **instantly** (no 5s timer).
   - **NO Ghost Mode / NO Read Mode**: a linked bot cannot block official WhatsApp phone read receipts, so Ghost Mode does not exist.
@@ -406,7 +406,7 @@ CONTEXT:
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
 - New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Broadcast, Users, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
-- Highlights: **Fake Typing** (ON by default, 3–5s random pulses, \`.typing on|off|status\`, no Ghost Mode), permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
+- Highlights: **Fake Typing** (ON by default, 8–14s random pulses, \`.typing on|off|status\`, no Ghost Mode), permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
 - Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/broadcast\` (Broadcast), \`/users\` (Users), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds).
 `;
@@ -1239,7 +1239,7 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
     type: 'function',
     name: 'setFakeTyping',
     description:
-      'Turn Fake Typing master switch or individual scopes ON/OFF. Random 3–5s pulse is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
+      'Turn Fake Typing master switch or individual scopes ON/OFF. Random 8–14s pulse is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
     parameters: {
       type: 'object',
       properties: {
