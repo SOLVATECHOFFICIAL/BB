@@ -109,6 +109,8 @@ import {
   updateVideoGuideChannelSettings,
   verifyYouTubeVideoUrl,
 } from './server/videoGuidesService.ts';
+import { broadcastService } from './server/broadcastService.ts';
+import { renderBroadcastMessage } from './src/utils/broadcast.ts';
 import {
   FreeAccessScheduleError,
   activateFreeAccess,
@@ -4776,6 +4778,191 @@ async function bootstrap() {
             ? err.message
             : 'Failed to delete scheduled status.',
       });
+    }
+  });
+
+  // Customer Broadcast Scheduler Routes (Bot -> Broadcast)
+  broadcastService.attachSessionLookup({
+    getWorkerIfLive: (uid) => {
+      const worker = sessionManager.getExistingWorker(uid);
+      if (
+        !worker ||
+        !worker.isBroadcastSocketLive ||
+        !worker.prepareBroadcastRecipients ||
+        !worker.sendBroadcastText
+      ) {
+        return null;
+      }
+      if (!worker.isBroadcastSocketLive()) return null;
+      return {
+        isSocketLive: () => Boolean(worker.isBroadcastSocketLive?.()),
+        prepareBroadcastRecipients: (direct, groups) =>
+          worker.prepareBroadcastRecipients!(direct, groups),
+        sendBroadcastText: (jid, text) => worker.sendBroadcastText!(jid, text),
+      };
+    },
+  });
+
+  const sendBroadcastError = (res: express.Response, err: unknown, fallback: string) => {
+    const statusCode =
+      typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : 400;
+    const code =
+      typeof (err as { code?: unknown })?.code === 'string'
+        ? (err as { code: string }).code
+        : 'BROADCAST_ERROR';
+    res.status(statusCode).json({
+      error: err instanceof Error ? err.message : fallback,
+      code,
+    });
+  };
+
+  app.use('/api/broadcasts', requireVerifiedUser);
+
+  app.get('/api/broadcasts/audience', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const refresh = String(req.query.refresh || '') === '1';
+      if (refresh && baileys.isBroadcastSocketLive()) {
+        await baileys.refreshGroups().catch(() => undefined);
+      }
+      res.json({
+        directChats: baileys.getBroadcastDirectChats(),
+        groups: baileys.getBroadcastGroups(),
+        fetchedAt: new Date().toISOString(),
+        connected: baileys.isBroadcastSocketLive(),
+      });
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to load chats and groups.');
+    }
+  });
+
+  app.get('/api/broadcasts', async (req, res) => {
+    try {
+      const result = await broadcastService.listBroadcasts(req.authUser!.uid);
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to load broadcasts.');
+    }
+  });
+
+  app.post('/api/broadcasts', async (req, res) => {
+    try {
+      const result = await broadcastService.createBroadcast(req.authUser!.uid, req.body ?? {});
+      res.status(201).json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to save broadcast.');
+    }
+  });
+
+  app.put('/api/broadcasts/:id', async (req, res) => {
+    try {
+      const result = await broadcastService.updateBroadcast(
+        req.authUser!.uid,
+        String(req.params.id || ''),
+        req.body ?? {}
+      );
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to update broadcast.');
+    }
+  });
+
+  app.delete('/api/broadcasts/:id', async (req, res) => {
+    try {
+      const result = await broadcastService.deleteBroadcast(
+        req.authUser!.uid,
+        String(req.params.id || '')
+      );
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to delete broadcast.');
+    }
+  });
+
+  app.post('/api/broadcasts/:id/send-now', async (req, res) => {
+    try {
+      const result = await broadcastService.triggerSendNow(
+        req.authUser!.uid,
+        String(req.params.id || '')
+      );
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to start broadcast.');
+    }
+  });
+
+  app.post('/api/broadcasts/:id/pause', async (req, res) => {
+    try {
+      const result = await broadcastService.pauseBroadcast(
+        req.authUser!.uid,
+        String(req.params.id || '')
+      );
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to pause broadcast.');
+    }
+  });
+
+  app.post('/api/broadcasts/:id/resume', async (req, res) => {
+    try {
+      const result = await broadcastService.resumeBroadcast(
+        req.authUser!.uid,
+        String(req.params.id || '')
+      );
+      res.json(result);
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to resume broadcast.');
+    }
+  });
+
+  app.post('/api/broadcasts/generate-template', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        prompt?: unknown;
+        tone?: unknown;
+        directCount?: unknown;
+        groupCount?: unknown;
+      };
+      const text = await broadcastService.generateTemplateWithAi({
+        prompt: typeof body.prompt === 'string' ? body.prompt : '',
+        tone: typeof body.tone === 'string' ? body.tone : undefined,
+        directCount: typeof body.directCount === 'number' ? body.directCount : undefined,
+        groupCount: typeof body.groupCount === 'number' ? body.groupCount : undefined,
+      });
+      res.json({ message: text });
+    } catch (err) {
+      sendBroadcastError(res, err, 'Could not generate message template.');
+    }
+  });
+
+  app.post('/api/broadcasts/test-send', async (req, res) => {
+    try {
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+      if (!rawMessage) {
+        res.status(400).json({ error: 'Write a message first before sending a test.' });
+        return;
+      }
+      const baileys = await getCustomerWorker(req);
+      if (!baileys.isBroadcastSocketLive()) {
+        res.status(400).json({ error: 'Connect your WhatsApp bot first to send a test.' });
+        return;
+      }
+      const snap = baileys.getSnapshot();
+      const ownJid = snap.connectedUser?.jid;
+      if (!ownJid) {
+        res.status(400).json({ error: 'Could not detect your connected WhatsApp number.' });
+        return;
+      }
+      const rendered = renderBroadcastMessage(rawMessage, {
+        kind: 'direct',
+        name: snap.connectedUser?.name || 'there',
+      });
+      await baileys.sendBroadcastText(ownJid, rendered);
+      res.json({ ok: true });
+    } catch (err) {
+      sendBroadcastError(res, err, 'Failed to send test message.');
     }
   });
 

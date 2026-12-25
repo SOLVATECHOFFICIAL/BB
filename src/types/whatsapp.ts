@@ -63,6 +63,7 @@ export type AppTabId =
   | 'security'
   | 'vault'
   | 'channel_check'
+  | 'broadcast'
   | 'subscription'
   | 'guides'
   | 'admin'

@@ -1,0 +1,552 @@
+export const BROADCAST_MAX_RECIPIENTS = 600;
+export const BROADCAST_INTERVAL_MS = 2_000;
+export const BROADCAST_MAX_SEND_MS = 25 * 60_000;
+/** Exact 5 min 1 sec rest buffer between broadcasts (after finish/yield and before next schedule). */
+export const BROADCAST_COOLDOWN_MS = 5 * 60_000 + 1_000;
+/** Option A spacing: schedules must be at least 30 minutes apart on both sides. */
+export const BROADCAST_SLOT_GAP_MS = 30 * 60_000;
+export const BROADCAST_LOCK_BEFORE_MS = 10_000;
+export const BROADCAST_MAX_AHEAD_MS = 30 * 24 * 60 * 60_000;
+export const BROADCAST_MIN_AHEAD_MS = 60_000;
+export const BROADCAST_OFFLINE_EXPIRE_MS = 6 * 60 * 60_000;
+export const BROADCAST_MAX_MESSAGE_LEN = 3_500;
+export const BROADCAST_MAX_TITLE_LEN = 80;
+export const BROADCAST_MAX_SCHEDULES_PER_USER = 25;
+
+/** Smart disconnect / overdue reminders across the 6-hour pause window (first waits 25s to ignore tiny blips). */
+export const BROADCAST_REMINDER_MARKS_MS = [
+  25_000,
+  30 * 60_000,
+  2 * 60 * 60_000,
+  5 * 60 * 60_000,
+] as const;
+
+export type BroadcastStatus =
+  | 'scheduled'
+  | 'preparing'
+  | 'sending'
+  | 'paused'
+  | 'completed'
+  | 'expired';
+
+export type BroadcastPauseReason =
+  | 'manual'
+  | 'disconnected'
+  | 'yielded'
+  | 'missed_window'
+  | 'server_restart'
+  | null;
+
+export interface BroadcastRecipientItem {
+  jid: string;
+  kind: 'direct' | 'group';
+  name: string;
+  subtitle?: string;
+}
+
+export interface BroadcastSkippedItem {
+  jid: string;
+  name: string;
+  kind: 'direct' | 'group';
+  reason: string;
+}
+
+export interface BroadcastAudienceDirect {
+  jid: string;
+  name: string;
+  phone: string;
+  hasChatted: boolean;
+}
+
+export interface BroadcastAudienceGroup {
+  jid: string;
+  subject: string;
+  participantCount: number;
+  isAdmin: boolean;
+  announce: boolean;
+}
+
+export interface BroadcastAudienceSnapshot {
+  directChats: BroadcastAudienceDirect[];
+  groups: BroadcastAudienceGroup[];
+  fetchedAt: string;
+  connected: boolean;
+}
+
+export interface BroadcastRecord {
+  id: string;
+  ownerUid: string;
+  title: string;
+  message: string;
+  directRecipients: BroadcastRecipientItem[];
+  groupRecipients: BroadcastRecipientItem[];
+  totalSelected: number;
+  status: BroadcastStatus;
+  pauseReason: BroadcastPauseReason;
+  scheduledAt: string | null;
+  startedAt: string | null;
+  activeSendStartedAt: string | null;
+  pausedAt: string | null;
+  completedAt: string | null;
+  cooldownUntil: string | null;
+  offlineSinceAt: string | null;
+  remindersSentCount: number;
+  /** Prepared queue captured during the 10-second pre-send lock (strictly a subset of saved selection). */
+  preparedQueue: BroadcastRecipientItem[];
+  sentKeys: string[];
+  failedItems: BroadcastSkippedItem[];
+  skippedItems: BroadcastSkippedItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BroadcastListResponse {
+  broadcasts: BroadcastRecord[];
+  activeBroadcastId: string | null;
+  serverNowMs: number;
+  limits: {
+    maxRecipients: number;
+    slotGapMinutes: number;
+    maxSendMinutes: number;
+    cooldownMinutes: number;
+    maxAheadDays: number;
+    lockBeforeSeconds: number;
+  };
+}
+
+export function normalizeBroadcastKey(rawJid: string): string {
+  const trimmed = String(rawJid || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.endsWith('@g.us')) return trimmed.toLowerCase();
+  const [userPart, domainPart] = trimmed.split('@');
+  const cleanUser = (userPart || '').split(':')[0]?.trim() || '';
+  if (!cleanUser) return '';
+  const domain = (domainPart || 's.whatsapp.net').toLowerCase();
+  if (domain === 's.whatsapp.net' || domain === 'c.us') {
+    const digits = cleanUser.replace(/\D/g, '');
+    return digits ? `${digits}@s.whatsapp.net` : '';
+  }
+  return `${cleanUser}@${domain}`;
+}
+
+export function dedupeDirectContacts(
+  items: BroadcastAudienceDirect[]
+): BroadcastAudienceDirect[] {
+  const seen = new Map<string, BroadcastAudienceDirect>();
+  for (const item of items) {
+    const key = item.phone
+      ? item.phone.replace(/\D/g, '')
+      : normalizeBroadcastKey(item.jid);
+    if (!key) continue;
+    const existing = seen.get(key);
+    if (!existing) {
+      seen.set(key, item);
+      continue;
+    }
+    // Prefer @s.whatsapp.net JID, chatted entries, and real names over placeholders
+    const preferNext =
+      (item.jid.endsWith('@s.whatsapp.net') && !existing.jid.endsWith('@s.whatsapp.net')) ||
+      (item.hasChatted && !existing.hasChatted) ||
+      (!existing.name && Boolean(item.name));
+    if (preferNext) {
+      seen.set(key, {
+        ...item,
+        name: item.name || existing.name,
+        phone: item.phone || existing.phone,
+        hasChatted: item.hasChatted || existing.hasChatted,
+      });
+    }
+  }
+  return Array.from(seen.values()).sort((a, b) => {
+    if (a.hasChatted !== b.hasChatted) return a.hasChatted ? -1 : 1;
+    return (a.name || a.phone || a.jid).localeCompare(b.name || b.phone || b.jid);
+  });
+}
+
+export function getReservedBlockMs(b: BroadcastRecord): number | null {
+  if (b.status === 'scheduled' || b.status === 'preparing') {
+    if (!b.scheduledAt) return null;
+    const ms = Date.parse(b.scheduledAt);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (b.status === 'sending') {
+    const ms = Date.parse(b.startedAt || b.scheduledAt || '');
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+export function validateBroadcastScheduleTime(params: {
+  scheduledAtIso: string | null | undefined;
+  existing: BroadcastRecord[];
+  excludeId?: string | null;
+  nowMs?: number;
+}): { ok: true; scheduledMs: number; scheduledIso: string } | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const raw = String(params.scheduledAtIso || '').trim();
+  if (!raw) {
+    return { ok: false, error: 'Choose a valid date and time.' };
+  }
+  const scheduledMs = Date.parse(raw);
+  if (!Number.isFinite(scheduledMs)) {
+    return { ok: false, error: 'Invalid schedule date or time.' };
+  }
+  if (scheduledMs < nowMs + BROADCAST_MIN_AHEAD_MS) {
+    return { ok: false, error: 'Schedule time must be at least 1 minute from now.' };
+  }
+  if (scheduledMs > nowMs + BROADCAST_MAX_AHEAD_MS) {
+    return { ok: false, error: 'You can schedule up to 30 days (1 month) ahead.' };
+  }
+
+  for (const other of params.existing) {
+    if (params.excludeId && other.id === params.excludeId) continue;
+    // Completed broadcasts only block during their brief 5-minute cooldown window
+    if (other.status === 'completed') {
+      const cooldownMs = other.cooldownUntil ? Date.parse(other.cooldownUntil) : 0;
+      if (Number.isFinite(cooldownMs) && scheduledMs < cooldownMs) {
+        return {
+          ok: false,
+          error: `Please wait until ${formatWatShortTime(cooldownMs)} while the previous broadcast cools down.`,
+        };
+      }
+      continue;
+    }
+    if (other.status === 'paused' || other.status === 'expired') continue;
+    const otherMs = getReservedBlockMs(other);
+    if (otherMs === null) continue;
+    if (Math.abs(scheduledMs - otherMs) < BROADCAST_SLOT_GAP_MS) {
+      const blockedStart = otherMs - BROADCAST_SLOT_GAP_MS + 60_000;
+      const blockedEnd = otherMs + BROADCAST_SLOT_GAP_MS - 60_000;
+      return {
+        ok: false,
+        error: `Conflicts with "${other.title}" (${formatWatShortTime(otherMs)}). Keep at least 30 minutes apart — avoid ${formatWatShortTime(blockedStart)} to ${formatWatShortTime(blockedEnd)}.`,
+      };
+    }
+  }
+
+  return { ok: true, scheduledMs, scheduledIso: new Date(scheduledMs).toISOString() };
+}
+
+export function findNextAvailableBroadcastSlot(params: {
+  afterMs: number;
+  existing: BroadcastRecord[];
+  excludeId?: string | null;
+  nowMs?: number;
+}): string {
+  const nowMs = params.nowMs ?? Date.now();
+  // Round up to next clean minute
+  let candidateMs = Math.max(
+    Math.ceil(params.afterMs / 60_000) * 60_000,
+    Math.ceil((nowMs + 2 * 60_000) / 60_000) * 60_000
+  );
+  const maxMs = nowMs + BROADCAST_MAX_AHEAD_MS;
+  for (let i = 0; i < 1500 && candidateMs <= maxMs; i += 1) {
+    const check = validateBroadcastScheduleTime({
+      scheduledAtIso: new Date(candidateMs).toISOString(),
+      existing: params.existing,
+      excludeId: params.excludeId,
+      nowMs,
+    });
+    if (check.ok) return check.scheduledIso;
+    candidateMs += 5 * 60_000;
+  }
+  return new Date(Math.min(maxMs, nowMs + BROADCAST_SLOT_GAP_MS)).toISOString();
+}
+
+/**
+ * Returns the latest active 5 min 1 sec rest buffer timestamp (in ms) across all
+ * completed or paused broadcasts, or null if no rest buffer is currently active.
+ */
+export function getActiveRestBufferUntilMs(
+  existing: BroadcastRecord[],
+  nowMs = Date.now(),
+  excludeId?: string | null
+): number | null {
+  let latest: number | null = null;
+  for (const b of existing) {
+    if (excludeId && b.id === excludeId) continue;
+    if ((b.status === 'completed' || b.status === 'paused') && b.cooldownUntil) {
+      const cdMs = Date.parse(b.cooldownUntil);
+      if (Number.isFinite(cdMs) && cdMs > nowMs) {
+        if (latest === null || cdMs > latest) latest = cdMs;
+      }
+    }
+  }
+  return latest;
+}
+
+/**
+ * Suggests the next valid 30-min-spaced slot for a paused broadcast that cannot resume right now.
+ */
+export function getBestRescheduleSlot(params: {
+  target: BroadcastRecord;
+  existing: BroadcastRecord[];
+  nowMs?: number;
+}): { iso: string; label: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const restUntil = getActiveRestBufferUntilMs(params.existing, nowMs);
+  const earliestMs = Math.max(
+    nowMs + 2 * 60_000,
+    restUntil !== null ? restUntil + 60_000 : 0
+  );
+  const iso = findNextAvailableBroadcastSlot({
+    afterMs: earliestMs,
+    existing: params.existing,
+    excludeId: params.target.id,
+    nowMs,
+  });
+  return { iso, label: formatWatShortTime(Date.parse(iso)) };
+}
+
+export function canSendBroadcastNow(params: {
+  existing: BroadcastRecord[];
+  excludeId?: string | null;
+  estimatedDurationMs?: number;
+  nowMs?: number;
+}): { ok: true } | { ok: false; error: string } {
+  const nowMs = params.nowMs ?? Date.now();
+  const minClearWindowMs =
+    typeof params.estimatedDurationMs === 'number' && params.estimatedDurationMs > 0
+      ? params.estimatedDurationMs + BROADCAST_COOLDOWN_MS + BROADCAST_LOCK_BEFORE_MS
+      : BROADCAST_SLOT_GAP_MS;
+
+  for (const other of params.existing) {
+    if (params.excludeId && other.id === params.excludeId) continue;
+    if (other.status === 'preparing' || other.status === 'sending') {
+      return {
+        ok: false,
+        error: `Wait for "${other.title}" to finish or pause it before starting another broadcast.`,
+      };
+    }
+    if ((other.status === 'completed' || other.status === 'paused') && other.cooldownUntil) {
+      const cdMs = Date.parse(other.cooldownUntil);
+      if (Number.isFinite(cdMs) && nowMs < cdMs) {
+        const secs = Math.max(1, Math.ceil((cdMs - nowMs) / 1000));
+        const waitLabel =
+          secs >= 60
+            ? `${Math.floor(secs / 60)}m ${secs % 60}s`
+            : `${secs}s`;
+        return {
+          ok: false,
+          error: `Rest buffer active (${waitLabel} left) before starting another broadcast.`,
+        };
+      }
+    }
+    if (other.status === 'scheduled' && other.scheduledAt) {
+      const ms = Date.parse(other.scheduledAt);
+      if (Number.isFinite(ms) && ms >= nowMs - 60_000 && ms - nowMs < minClearWindowMs) {
+        const mins = Math.max(1, Math.ceil((ms - nowMs) / 60_000));
+        return {
+          ok: false,
+          error: `"${other.title}" is scheduled in ${mins} min. Wait until after it completes and rests 5 min.`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function canResumeBroadcast(params: {
+  target: BroadcastRecord;
+  existing: BroadcastRecord[];
+  nowMs?: number;
+}): { ok: true } | { ok: false; error: string } {
+  if (params.target.status !== 'paused') {
+    return { ok: false, error: 'Only a paused broadcast can be resumed.' };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+
+  // Check if the paused broadcast itself is still in a yield rest buffer
+  if (params.target.cooldownUntil) {
+    const selfCdMs = Date.parse(params.target.cooldownUntil);
+    if (Number.isFinite(selfCdMs) && nowMs < selfCdMs) {
+      const secs = Math.max(1, Math.ceil((selfCdMs - nowMs) / 1000));
+      const waitLabel =
+        secs >= 60
+          ? `${Math.floor(secs / 60)}m ${secs % 60}s`
+          : `${secs}s`;
+      return {
+        ok: false,
+        error: `Rest buffer active (${waitLabel} left) before resuming.`,
+      };
+    }
+  }
+
+  const totalPlanned =
+    params.target.preparedQueue.length > 0
+      ? params.target.preparedQueue.length
+      : params.target.totalSelected;
+  const remainingCount = Math.max(
+    1,
+    totalPlanned - params.target.sentKeys.length - params.target.failedItems.length
+  );
+  const estRemainingMs = estimateBroadcastDurationMs(remainingCount);
+  const requiredWindowMs = estRemainingMs + BROADCAST_COOLDOWN_MS + BROADCAST_LOCK_BEFORE_MS;
+
+  for (const other of params.existing) {
+    if (other.id === params.target.id) continue;
+    if (other.status === 'preparing' || other.status === 'sending') {
+      return {
+        ok: false,
+        error: `Another broadcast ("${other.title}") is currently running. Resume unlocks after it finishes and rests 5 min.`,
+      };
+    }
+    if ((other.status === 'completed' || other.status === 'paused') && other.cooldownUntil) {
+      const cdMs = Date.parse(other.cooldownUntil);
+      if (Number.isFinite(cdMs) && nowMs < cdMs) {
+        const secs = Math.max(1, Math.ceil((cdMs - nowMs) / 1000));
+        const waitLabel =
+          secs >= 60
+            ? `${Math.floor(secs / 60)}m ${secs % 60}s`
+            : `${secs}s`;
+        return {
+          ok: false,
+          error: `Rest buffer active (${waitLabel} left) after "${other.title}".`,
+        };
+      }
+    }
+    if (other.status === 'scheduled' && other.scheduledAt) {
+      const ms = Date.parse(other.scheduledAt);
+      if (Number.isFinite(ms) && ms >= nowMs - 60_000 && ms - nowMs < requiredWindowMs) {
+        const minsLeft = Math.max(1, Math.ceil((ms - nowMs) / 60_000));
+        return {
+          ok: false,
+          error: `"${other.title}" starts in ${minsLeft} min. Resume unlocks after it finishes and rests 5 min.`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+export function isBroadcastLockedForEdit(
+  b: Pick<BroadcastRecord, 'status' | 'scheduledAt'>,
+  nowMs = Date.now()
+): boolean {
+  if (b.status === 'preparing' || b.status === 'sending' || b.status === 'completed' || b.status === 'expired') {
+    return true;
+  }
+  if (b.status === 'scheduled' && b.scheduledAt) {
+    const ms = Date.parse(b.scheduledAt);
+    if (Number.isFinite(ms) && ms - nowMs <= BROADCAST_LOCK_BEFORE_MS) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function splitBroadcastRecipients(params: {
+  direct: BroadcastRecipientItem[];
+  groups: BroadcastRecipientItem[];
+  maxPerBatch?: number;
+}): {
+  batch1Direct: BroadcastRecipientItem[];
+  batch1Groups: BroadcastRecipientItem[];
+  batch2Direct: BroadcastRecipientItem[];
+  batch2Groups: BroadcastRecipientItem[];
+} {
+  const max = params.maxPerBatch ?? BROADCAST_MAX_RECIPIENTS;
+  const batch1Direct: BroadcastRecipientItem[] = [];
+  const batch1Groups: BroadcastRecipientItem[] = [];
+  const batch2Direct: BroadcastRecipientItem[] = [];
+  const batch2Groups: BroadcastRecipientItem[] = [];
+  let used = 0;
+
+  for (const item of params.direct) {
+    if (used < max) {
+      batch1Direct.push(item);
+      used += 1;
+    } else {
+      batch2Direct.push(item);
+    }
+  }
+  for (const item of params.groups) {
+    if (used < max) {
+      batch1Groups.push(item);
+      used += 1;
+    } else {
+      batch2Groups.push(item);
+    }
+  }
+  return { batch1Direct, batch1Groups, batch2Direct, batch2Groups };
+}
+
+export function renderBroadcastMessage(
+  template: string,
+  recipient: { kind: 'direct' | 'group'; name: string }
+): string {
+  const cleanName = recipient.name.trim();
+  const safeDirectName =
+    cleanName && !/^\+?\d{7,}$/.test(cleanName) ? cleanName.split(/\s+/)[0] || cleanName : 'there';
+  const safeGroupName = cleanName || 'everyone';
+  return template
+    .replace(/\{name\}/gi, recipient.kind === 'direct' ? safeDirectName : safeGroupName)
+    .replace(/\{group\}/gi, recipient.kind === 'group' ? safeGroupName : 'our chat');
+}
+
+export function estimateBroadcastDurationMs(totalRecipients: number): number {
+  const count = Math.max(0, Math.floor(totalRecipients));
+  if (count === 0) return 0;
+  // 2s spacing + ~0.4s average dispatch overhead per recipient
+  return Math.round(count * (BROADCAST_INTERVAL_MS + 400));
+}
+
+export function formatBroadcastDurationLabel(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  if (totalSec < 60) return `~${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `~${mins}m ${secs}s` : `~${mins}m`;
+}
+
+export function formatBroadcastCountdown(targetIso: string | null, nowMs = Date.now()): string {
+  if (!targetIso) return '—';
+  const targetMs = Date.parse(targetIso);
+  if (!Number.isFinite(targetMs)) return '—';
+  const diffMs = Math.max(0, targetMs - nowMs);
+  const totalSec = Math.floor(diffMs / 1000);
+  if (totalSec <= 0) return '0s';
+  const days = Math.floor(totalSec / 86_400);
+  const hrs = Math.floor((totalSec % 86_400) / 3_600);
+  const mins = Math.floor((totalSec % 3_600) / 60);
+  const secs = totalSec % 60;
+  if (days > 0) return `${days}d ${hrs}h ${mins}m`;
+  if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+/** Formats a timestamp in Africa/Lagos (WAT, UTC+1) cleanly for conflict & reminder text. */
+export function formatWatShortTime(ms: number): string {
+  try {
+    return new Intl.DateTimeFormat('en-NG', {
+      timeZone: 'Africa/Lagos',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(ms));
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+/** Convert ISO UTC timestamp to WAT datetime-local input value (YYYY-MM-DDTHH:mm). */
+export function isoToWatDateTimeInput(iso: string | null): string {
+  const ms = iso ? Date.parse(iso) : Date.now() + 10 * 60_000;
+  const safeMs = Number.isFinite(ms) ? ms : Date.now() + 10 * 60_000;
+  // Nigeria is UTC+1 year-round (no DST)
+  const wat = new Date(safeMs + 3_600_000);
+  return wat.toISOString().slice(0, 16);
+}
+
+/** Convert WAT datetime-local input value (YYYY-MM-DDTHH:mm) to UTC ISO string. */
+export function watDateTimeInputToIso(value: string): string | null {
+  const trimmed = value.trim();
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const ms = Date.parse(`${match[1]}T${match[2]}:00+01:00`);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}

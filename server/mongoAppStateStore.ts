@@ -707,4 +707,27 @@ export async function mongoDeleteCollectionDoc(
   }
 }
 
+export async function mongoListCollectionDocs(
+  collectionName: string,
+  idPrefix = ''
+): Promise<Array<{ id: string; data: Record<string, unknown> }>> {
+  const db = await getMongoAppDb();
+  if (!db) return [];
+  try {
+    const filter = idPrefix
+      ? { _id: { $regex: `^${idPrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` } }
+      : {};
+    const docs = await db
+      .collection<MongoMirroredDoc>(collectionName)
+      .find(filter)
+      .limit(2000)
+      .toArray();
+    return docs.map((d) => ({ id: d._id, data: d.data ?? {} }));
+  } catch (err) {
+    handleMongoStateError(err);
+    return [];
+  }
+}
+
+
 

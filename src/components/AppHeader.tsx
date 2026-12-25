@@ -111,6 +111,7 @@ export function AppHeader({
       ? 'Channel Check'
       : activeTab === 'automation' ||
         activeTab === 'autoreply' ||
+        activeTab === 'broadcast' ||
         activeTab === 'security' ||
         activeTab === 'vault'
       ? 'Bot'

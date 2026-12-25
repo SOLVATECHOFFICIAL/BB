@@ -154,6 +154,21 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     secondaryHex: '#6366F1',
     iconKey: 'vault',
   },
+  broadcast: {
+    key: 'broadcast',
+    tab: 'broadcast',
+    shortPath: '/broadcast',
+    badgeLabel: 'BROADCAST',
+    headline: 'Scheduled Broadcasts',
+    subtitle: 'Send tailored messages to selected chats and groups',
+    title: 'Broadcast Scheduler · PHANTOM',
+    description:
+      'Compose, preview, and schedule WhatsApp broadcast messages to your selected 1v1 chats and groups with smart batching and live progress.',
+    ogImage: '/og/automation.png',
+    accentHex: '#8B5CF6',
+    secondaryHex: '#6366F1',
+    iconKey: 'broadcast',
+  },
   channel_check: {
     key: 'channel_check',
     tab: 'channel_check',
@@ -280,6 +295,9 @@ const SHORT_PATH_TO_KEY: Record<string, PageMetaKey> = {
   '/security': 'security',
   '/v': 'vault',
   '/vault': 'vault',
+  '/b': 'broadcast',
+  '/broadcast': 'broadcast',
+  '/broadcasts': 'broadcast',
   '/c': 'channel_check',
   '/channels': 'channel_check',
   '/channel': 'channel_check',
@@ -306,6 +324,7 @@ const VALID_TAB_SET = new Set<AppTabId>([
   'groups',
   'automation',
   'autoreply',
+  'broadcast',
   'security',
   'vault',
   'channel_check',
@@ -461,4 +480,4 @@ export function syncDocumentMeta(meta: PageMetaEntry, fullUrl?: string): void {
 }
 
 export const SHORT_LINK_PATHS_REGEX_FRAGMENT =
-  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';
+  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|b|broadcast|broadcasts|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';

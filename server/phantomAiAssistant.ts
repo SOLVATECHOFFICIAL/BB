@@ -84,6 +84,7 @@ const TAB_LABELS: Record<AppTabId, string> = {
   settings: 'Account',
   automation: 'Bot (Status & Auto)',
   autoreply: 'Bot → Auto-Reply',
+  broadcast: 'Bot → Broadcast',
   security: 'Bot → Security',
   vault: 'Bot → Vault',
   channel_check: 'Channel Check',

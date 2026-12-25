@@ -270,6 +270,7 @@ const VALID_NAV_TABS = new Set<AppTabId>([
   'settings',
   'automation',
   'autoreply',
+  'broadcast',
   'security',
   'vault',
   'channel_check',
@@ -307,6 +308,14 @@ export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
   }
   if (cleaned === ('auto_reply' as AppTabId) || cleaned === ('reply' as AppTabId)) {
     return 'autoreply';
+  }
+  if (
+    cleaned === ('broadcasts' as AppTabId) ||
+    cleaned === ('bulk' as AppTabId) ||
+    cleaned === ('announcement' as AppTabId) ||
+    cleaned === ('announcements' as AppTabId)
+  ) {
+    return 'broadcast';
   }
   if (
     cleaned === ('plans' as AppTabId) ||

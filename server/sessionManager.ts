@@ -51,6 +51,15 @@ export interface ManagedWorkerHandle {
   forceReconnectWithAuthOnDisk?(): Promise<WhatsAppStateSnapshot>;
   updateLicenseConfig(config: Record<string, unknown>): Promise<unknown>;
   sendDirectTextMessage?(phoneOrJid: string, text: string): Promise<void>;
+  isBroadcastSocketLive?(): boolean;
+  prepareBroadcastRecipients?(
+    direct: Array<{ jid: string; kind: 'direct' | 'group'; name: string; subtitle?: string }>,
+    groups: Array<{ jid: string; kind: 'direct' | 'group'; name: string; subtitle?: string }>
+  ): Promise<{
+    valid: Array<{ jid: string; kind: 'direct' | 'group'; name: string; subtitle?: string }>;
+    skipped: Array<{ jid: string; name: string; kind: 'direct' | 'group'; reason: string }>;
+  }>;
+  sendBroadcastText?(jid: string, text: string): Promise<void>;
   shutdown(): Promise<void>;
 }
 

@@ -10,6 +10,7 @@ import { PairTabView } from './components/PairTabView';
 import { GroupsTabView } from './components/GroupsTabView';
 import { AutomationTabView, type AutomationSubTab } from './components/AutomationTabView';
 import { VaultTabView } from './components/VaultTabView';
+import { BroadcastTabView } from './components/BroadcastTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
 import { CompanyHubView } from './components/CompanyHubView';
@@ -203,6 +204,7 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'notifications' ||
     value === 'automation' ||
     value === 'autoreply' ||
+    value === 'broadcast' ||
     value === 'settings' ||
     value === 'security' ||
     value === 'vault' ||
@@ -3883,6 +3885,7 @@ export default function App() {
           {emailVerified &&
             (activeTab === 'automation' ||
               activeTab === 'autoreply' ||
+              activeTab === 'broadcast' ||
               activeTab === 'security' ||
               activeTab === 'vault') && (
               <div
@@ -3907,6 +3910,12 @@ export default function App() {
                       label: 'Auto-Reply',
                       active: activeTab === 'autoreply',
                       onClick: () => handleNavigateTab('autoreply'),
+                    },
+                    {
+                      id: 'broadcast',
+                      label: 'Broadcast',
+                      active: activeTab === 'broadcast',
+                      onClick: () => handleNavigateTab('broadcast'),
                     },
                     {
                       id: 'security',
@@ -4101,6 +4110,17 @@ export default function App() {
               vivLogs={whatsappState.vivLogs}
               onDeleteMedia={handleDeleteMedia}
               authFetch={apiFetch}
+            />
+            ))}
+
+          {activeTab === 'broadcast' &&
+            (!emailVerified ? (
+              <VerifyEmailBanner variant="card" featureLabel="Broadcast Scheduler" />
+            ) : (
+            <BroadcastTabView
+              connected={isReallyConnected}
+              authFetch={apiFetch}
+              onGoToPair={handleGoToPair}
             />
             ))}
 

@@ -249,6 +249,14 @@ import {
   resolveSendTargetJid,
 } from '../src/utils/sendStatus.ts';
 import {
+  dedupeDirectContacts,
+  normalizeBroadcastKey,
+  type BroadcastAudienceDirect,
+  type BroadcastAudienceGroup,
+  type BroadcastRecipientItem,
+  type BroadcastSkippedItem,
+} from '../src/utils/broadcast.ts';
+import {
   type AntiEditConfig,
   type AntiEditLogEntry,
   buildAntiEditReport,
@@ -18437,6 +18445,247 @@ export class BaileysManager {
       baseOrigin: getRegisteredPrimaryOrigin(),
     });
     const sent = await sock.sendMessage(targetJid, payload);
+    const sentId = sent?.key?.id;
+    if (sentId) {
+      this.sendSentIds.add(sentId);
+      if (this.sendSentIds.size > 500) {
+        const oldest = this.sendSentIds.values().next().value;
+        if (oldest) this.sendSentIds.delete(oldest);
+      }
+    }
+  }
+
+  public isBroadcastSocketLive(): boolean {
+    return Boolean(this.sock && this.isSocketLive() && this.status === 'connected');
+  }
+
+  /**
+   * Freshly collects interacted 1v1 chats and saved contacts for the Broadcast wizard.
+   * Deduplicates @lid / phone-number pairs and excludes self, groups, channels, and status.
+   */
+  public getBroadcastDirectChats(): BroadcastAudienceDirect[] {
+    const ownerDmNorm = normalizeOwnerDmJid(this.sock?.user?.id || this.connectedUser?.jid);
+    const ownerLidNorm = normalizeOwnerDmJid(
+      (this.sock?.user as { lid?: string } | undefined)?.lid
+    );
+    const ownKeys = new Set<string>();
+    if (ownerDmNorm) ownKeys.add(normalizeBroadcastKey(ownerDmNorm));
+    if (ownerLidNorm) ownKeys.add(normalizeBroadcastKey(ownerLidNorm));
+
+    const isExcluded = (raw: string): boolean => {
+      const lower = raw.trim().toLowerCase();
+      if (!lower) return true;
+      if (
+        lower.endsWith('@g.us') ||
+        lower.endsWith('@newsletter') ||
+        lower.endsWith('@broadcast') ||
+        lower === 'status@broadcast'
+      ) {
+        return true;
+      }
+      const key = normalizeBroadcastKey(lower);
+      return !key || ownKeys.has(key);
+    };
+
+    const resolveCanonical = (rawJid: string): string => {
+      const norm = normalizeOwnerDmJid(rawJid);
+      if (norm && norm.endsWith('@lid')) {
+        const mapped = this.lidToPn.get(norm);
+        if (mapped && mapped.endsWith('@s.whatsapp.net')) return mapped;
+      }
+      return norm || rawJid;
+    };
+
+    const chattedKeys = new Set<string>();
+    const rawItems: BroadcastAudienceDirect[] = [];
+
+    // 1) All 1v1 chats we have stored messages for (incoming or outgoing, replied or not)
+    for (const msg of this.msgStore.values()) {
+      const remoteJid = msg?.key?.remoteJid;
+      if (!remoteJid || isExcluded(remoteJid)) continue;
+      const canonical = resolveCanonical(remoteJid);
+      if (isExcluded(canonical)) continue;
+      const key = normalizeBroadcastKey(canonical);
+      if (!key) continue;
+      chattedKeys.add(key);
+
+      const entry = this.lookupContactForSender(remoteJid, canonical);
+      const digits = canonical.endsWith('@s.whatsapp.net')
+        ? canonical.split('@')[0]?.replace(/\D/g, '') || ''
+        : '';
+      const displayName =
+        entry?.name ||
+        entry?.notify ||
+        entry?.verifiedName ||
+        (!msg.key?.fromMe && msg.pushName ? msg.pushName.trim() : '') ||
+        (digits ? `+${digits}` : '');
+
+      rawItems.push({
+        jid: canonical,
+        name: displayName,
+        phone: digits ? `+${digits}` : '',
+        hasChatted: true,
+      });
+    }
+
+    // 2) Saved / seen contacts in contact directory
+    for (const [jidKey, entry] of this.contactDirectory.entries()) {
+      if (isExcluded(jidKey)) continue;
+      const canonical = resolveCanonical(entry.phoneNumber || jidKey);
+      if (isExcluded(canonical)) continue;
+      const key = normalizeBroadcastKey(canonical);
+      if (!key) continue;
+      const digits = canonical.endsWith('@s.whatsapp.net')
+        ? canonical.split('@')[0]?.replace(/\D/g, '') || ''
+        : '';
+      const displayName =
+        entry.name || entry.notify || entry.verifiedName || (digits ? `+${digits}` : '');
+      rawItems.push({
+        jid: canonical,
+        name: displayName,
+        phone: digits ? `+${digits}` : '',
+        hasChatted: chattedKeys.has(key),
+      });
+    }
+
+    return dedupeDirectContacts(rawItems);
+  }
+
+  public getBroadcastGroups(): BroadcastAudienceGroup[] {
+    return this.groups
+      .filter((g) => Boolean(g?.jid && g.jid.endsWith('@g.us')))
+      .map((g) => ({
+        jid: g.jid,
+        subject: g.subject || g.jid,
+        participantCount: g.participantCount || 0,
+        isAdmin: Boolean(g.isAdmin),
+        announce: Boolean(g.announce),
+      }))
+      .sort((a, b) => a.subject.localeCompare(b.subject));
+  }
+
+  /**
+   * T-10s pre-send lock: strictly REDUCES the user's saved selection.
+   * Never adds contacts or groups that were not saved before the lock.
+   */
+  public async prepareBroadcastRecipients(
+    direct: BroadcastRecipientItem[],
+    groups: BroadcastRecipientItem[]
+  ): Promise<{
+    valid: BroadcastRecipientItem[];
+    skipped: BroadcastSkippedItem[];
+  }> {
+    const valid: BroadcastRecipientItem[] = [];
+    const skipped: BroadcastSkippedItem[] = [];
+    const seen = new Set<string>();
+
+    const sock = this.sock;
+    const ownerDmNorm = normalizeOwnerDmJid(sock?.user?.id || this.connectedUser?.jid);
+    const ownerLidNorm = normalizeOwnerDmJid(
+      (sock?.user as { lid?: string } | undefined)?.lid
+    );
+    const ownKeys = new Set<string>();
+    if (ownerDmNorm) ownKeys.add(normalizeBroadcastKey(ownerDmNorm));
+    if (ownerLidNorm) ownKeys.add(normalizeBroadcastKey(ownerLidNorm));
+
+    // Safely load user's own WhatsApp blocklist so blocked numbers are skipped cleanly
+    const blockedKeys = new Set<string>();
+    if (sock && this.isSocketLive()) {
+      try {
+        const list = await sock.fetchBlocklist();
+        if (Array.isArray(list)) {
+          for (const raw of list) {
+            const norm = normalizeOwnerDmJid(raw);
+            if (norm) {
+              blockedKeys.add(normalizeBroadcastKey(norm));
+              const mapped = this.lidToPn.get(norm);
+              if (mapped) blockedKeys.add(normalizeBroadcastKey(mapped));
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[broadcast] fetchBlocklist skipped:', err instanceof Error ? err.message : String(err));
+      }
+    }
+
+    for (const item of direct) {
+      const rawNorm = normalizeOwnerDmJid(item.jid);
+      const canonical =
+        rawNorm && rawNorm.endsWith('@lid')
+          ? this.lidToPn.get(rawNorm) || rawNorm
+          : rawNorm || item.jid;
+      const key = normalizeBroadcastKey(canonical);
+      if (!key) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'direct', reason: 'Invalid contact' });
+        continue;
+      }
+      if (ownKeys.has(key)) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'direct', reason: 'Own number' });
+        continue;
+      }
+      if (blockedKeys.has(key) || (rawNorm && blockedKeys.has(normalizeBroadcastKey(rawNorm)))) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'direct', reason: 'Blocked contact' });
+        continue;
+      }
+      if (seen.has(key)) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'direct', reason: 'Duplicate contact' });
+        continue;
+      }
+      seen.add(key);
+      valid.push({ ...item, jid: canonical, kind: 'direct' });
+    }
+
+    // Refresh groups snapshot if live so left groups or newly restricted groups are filtered out
+    const groupsMap = new Map<string, WhatsAppGroupSummary>();
+    if (sock && this.isSocketLive() && groups.length > 0) {
+      try {
+        await this.refreshGroups();
+      } catch {
+        // Fall back to cached group summaries if socket stayed live
+      }
+      if (!this.isSocketLive()) {
+        // Return current valid direct recipients; broadcastService checks isSocketLive() and pauses cleanly
+        return { valid, skipped };
+      }
+    }
+    for (const g of this.groups) {
+      if (g?.jid) groupsMap.set(normalizeBroadcastKey(g.jid), g);
+    }
+
+    for (const item of groups) {
+      const key = normalizeBroadcastKey(item.jid);
+      if (!key || !key.endsWith('@g.us')) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'group', reason: 'Invalid group' });
+        continue;
+      }
+      if (seen.has(key)) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'group', reason: 'Duplicate group' });
+        continue;
+      }
+      const liveGroup = groupsMap.get(key);
+      if (!liveGroup) {
+        skipped.push({ jid: item.jid, name: item.name || item.jid, kind: 'group', reason: 'No longer in group' });
+        continue;
+      }
+      if (liveGroup.announce && !liveGroup.isAdmin) {
+        skipped.push({ jid: item.jid, name: liveGroup.subject || item.name, kind: 'group', reason: 'Admins only' });
+        continue;
+      }
+      seen.add(key);
+      valid.push({ ...item, jid: liveGroup.jid, name: liveGroup.subject || item.name, kind: 'group' });
+    }
+
+    return { valid, skipped };
+  }
+
+  public async sendBroadcastText(jid: string, text: string): Promise<void> {
+    const cleanText = text.trim();
+    if (!cleanText) throw new Error('Message cannot be empty.');
+    const sock = this.sock;
+    if (!sock || !this.isSocketLive() || this.status !== 'connected') {
+      throw new Error('WhatsApp is disconnected.');
+    }
+    const sent = await sock.sendMessage(jid, { text: cleanText });
     const sentId = sent?.key?.id;
     if (sentId) {
       this.sendSentIds.add(sentId);

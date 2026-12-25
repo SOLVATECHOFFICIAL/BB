@@ -92,6 +92,7 @@ export const PHANTOM_NAV_ITEMS: NavItemConfig[] = [
 export const BOT_HUB_TABS = new Set<AppTabId>([
   'automation',
   'autoreply',
+  'broadcast',
   'security',
   'vault',
 ]);
