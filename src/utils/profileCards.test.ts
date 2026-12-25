@@ -217,7 +217,7 @@ test('formatProfileCard renders Personal, Business, and AI Assessment cleanly wi
   assert.match(bizCard, /Mutual Groups: \*5\*/);
   assert.match(bizCard, /Warnings: \*1\/3\*/);
   assert.match(bizCard, /Muted \(4m 30s left\)/);
-  assert.match(bizCard, /AI ASSESSMENT/);
+  assert.match(bizCard, /PROFILE INSIGHT/);
   assert.match(bizCard, /\*Male\* ✅/);
   assert.match(bizCard, /\*60%\* M · \*40%\* F/);
   assert.ok(bizCard.indexOf('*Male* ✅') < bizCard.indexOf('▸ *IDENTITY*'));
@@ -337,8 +337,8 @@ test('formatActivityBreakdownLine and buildLocalGroupReport produce accurate gro
   assert.match(academicReport.reportSummary, /520-member/);
 
   const localText = formatGroupReportLines(academicReport).join('\n');
-  assert.match(localText, /GROUP REPORT \(Estimate\)/);
-  assert.match(localText, /🇳🇬 Nigeria 80%/);
+  assert.match(localText, /GROUP REPORT/);
+  assert.match(localText, /🇳🇬 \*Nigeria\* 80%/);
 });
 
 test('formatGroupInfoCard compacts cleanly and stays <= 1000 chars with AI Group Report', () => {
@@ -411,14 +411,14 @@ test('formatGroupInfoCard compacts cleanly and stays <= 1000 chars with AI Group
     report: aiReport,
   });
 
-  assert.match(card, /▸ \*AI GROUP REPORT\*/);
+  assert.match(card, /▸ \*GROUP REPORT\*/);
   assert.match(card, /Academic & Study/);
   assert.match(card, /Mainly female/);
   assert.match(card, /32%\* M · \*68%\* F/);
-  assert.match(card, /\*High\* conf/);
-  assert.match(card, /🇳🇬 Nigeria 75%/);
+  assert.match(card, /\(High · 28 named\)/);
+  assert.match(card, /🇳🇬 \*Nigeria\* 75%/);
   assert.match(card, /48% text · 32% stickers · 20% media/);
-  assert.match(card, /Topics: Exam, Handouts, Anatomy/);
+  assert.match(card, /\*Topics:\* Exam, Handouts, Anatomy/);
   assert.match(card, /\.groupreport/);
   assert.match(card, /PHANTOM STATUS/);
   assert.ok(card.length <= 1000, `Expected card <= 1000 chars, got ${card.length}`);
@@ -441,14 +441,14 @@ test('formatGroupInfoCard compacts cleanly and stays <= 1000 chars with AI Group
     antiEdit: true,
     linkSharePercent: 4,
   });
-  assert.match(fullText, /Full Group Report · AI Deep Report/);
-  assert.match(fullText, /Matches name\/theme ✅/);
-  assert.match(fullText, /Confidence: \*High\*/);
-  assert.match(fullText, /Peak Hours: \*Evenings \(UTC\)\*/);
-  assert.match(fullText, /Bio Rules: No links · No ads\/promo · Respect required/);
+  assert.match(fullText, /Full Group Report/);
+  assert.match(fullText, /Matches name & theme ✅/);
+  assert.match(fullText, /\*Confidence:\* High/);
+  assert.match(fullText, /\*Peak Hours:\* \*Evenings \(UTC\)\*/);
+  assert.match(fullText, /\*Rules:\* No links · No ads\/promo · Respect required/);
   assert.match(fullText, /1:41 \(Well moderated\)/);
   assert.match(fullText, /Linked to a WhatsApp Community/);
-  assert.match(fullText, /Checked: Photo · Name · Bio · 28 Names · Countries · 95 Chats/);
+  assert.match(fullText, /_Signals: Photo · Name · Bio · 28 Names · Countries · 95 Chats_/);
 });
 
 test('deep group report analyzers handle rules, freshness, ratios, peak hours, keywords, and profile-only mode', () => {
@@ -558,8 +558,8 @@ test('deep group report analyzers handle rules, freshness, ratios, peak hours, k
   assert.equal(profileOnlyReport.category, 'Faith & Fellowship');
   assert.ok(profileOnlyReport.extractedRules.includes('Females only'));
   const compactProfileLines = formatGroupReportLines(profileOnlyReport).join('\n');
-  assert.match(compactProfileLines, /GROUP REPORT \(Estimate\)\* · Profile/);
-  assert.match(compactProfileLines, /Rules:.*Females only/);
+  assert.match(compactProfileLines, /GROUP REPORT\* · Profile/);
+  assert.match(compactProfileLines, /\*Rules:\*.*Females only/);
 
   assert.deepEqual(parseExtendedCommand('.groupinfo'), { kind: 'groupinfo' });
   assert.deepEqual(parseExtendedCommand('.groupinfo full'), { kind: 'groupinfo', full: true });
@@ -594,7 +594,7 @@ test('honest profile location clues, timezone, persona, activity, and full profi
   assert.equal(groupLoc.source, 'mutual_groups');
 
   const countryOnly = extractProfileLocationClues({ country: ng });
-  assert.equal(countryOnly.label, 'Nigeria (country only)');
+  assert.equal(countryOnly.label, 'Nigeria');
   assert.equal(countryOnly.confidence, 'Low');
   assert.equal(countryOnly.source, 'country_only');
 
@@ -682,23 +682,23 @@ test('honest profile location clues, timezone, persona, activity, and full profi
   assert.ok(compactCard.length <= 1000, `Expected profile card <= 1000 chars, got ${compactCard.length}`);
 
   const fullProfile = formatFullProfileReportMessage(profileInput);
-  assert.match(fullProfile, /Full Profile Report · AI Deep Report/);
-  assert.match(fullProfile, /LIKELY LOCATION \(HONEST ESTIMATE\)/);
-  assert.match(fullProfile, /never exposes IP address, live GPS, cell tower signal/);
-  assert.match(fullProfile, /Ibadan Tech Hub \(\*Admin\*\)/);
+  assert.match(fullProfile, /Full Profile Report/);
+  assert.match(fullProfile, /▸ \*LOCATION\*/);
+  assert.doesNotMatch(fullProfile, /never exposes IP address/i);
+  assert.match(fullProfile, /Ibadan Tech Hub _\(Admin\)_/);
   assert.match(fullProfile, /Sticker lover/);
-  assert.match(fullProfile, /Location Pins Shared: \*1\*/);
+  assert.match(fullProfile, /\*Map Pins:\* \*1\*/);
   assert.match(fullProfile, /Complete public Business profile/);
 });
 
-test('resolveCarrierFromPhone detects original prefixes with honest porting note', () => {
+test('resolveCarrierFromPhone detects SIM network cleanly', () => {
   assert.deepEqual(resolveCarrierFromPhone('+2348031234567'), {
     name: 'MTN Nigeria',
-    note: 'Original prefix · porting possible',
+    note: 'SIM network',
   });
   assert.deepEqual(resolveCarrierFromPhone('08031234567'), {
     name: 'MTN Nigeria',
-    note: 'Original prefix · porting possible',
+    note: 'SIM network',
   });
   assert.equal(resolveCarrierFromPhone('+2347025123456')?.name, 'MTN Nigeria');
   assert.equal(resolveCarrierFromPhone('+2348021234567')?.name, 'Airtel Nigeria');
@@ -782,14 +782,15 @@ test('expanded Nigerian states, shared map pins, carrier display, and verdict ri
   const identityIdx = card.indexOf('▸ *IDENTITY*');
   assert.ok(verdictIdx > 0 && identityIdx > 0, 'verdict and identity headers must be present');
   assert.ok(verdictIdx < identityIdx, 'Male/Female verdict must appear right under the username BEFORE IDENTITY');
-  assert.match(card, /Carrier: \*MTN Nigeria\* _\(prefix · porting possible\)_/);
+  assert.match(card, /\*Network:\* \*MTN Nigeria\*/);
   assert.match(card, /\.profilereport/);
   assert.ok(card.length <= 1000, `Expected profile card <= 1000 chars, got ${card.length}`);
 
   const full = formatFullProfileReportMessage(cardInput);
   const fullVerdictIdx = full.indexOf('*Female* ✅');
-  const fullIdentityIdx = full.indexOf('▸ *IDENTITY & RELATIONSHIP*');
+  const fullIdentityIdx = full.indexOf('▸ *IDENTITY*');
   assert.ok(fullVerdictIdx > 0 && fullVerdictIdx < fullIdentityIdx, 'full report verdict must appear right under banner');
-  assert.match(full, /Carrier Prefix: \*MTN Nigeria\* _\(Original prefix · porting possible\)_/);
+  assert.match(full, /\*Network:\* \*MTN Nigeria\*/);
+  assert.doesNotMatch(full, /porting possible/i);
 });
 

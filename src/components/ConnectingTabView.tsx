@@ -425,7 +425,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
             />
           </div>
           <p className="text-[11.5px] text-zinc-500">
-            Connects up to {concurrency} users at a time with gentle staggered starts — even if this page is closed or your phone is off. Progress is saved in MongoDB.
+            Connects up to {concurrency} users at a time with staggered starts — even if this page is closed or your phone is off. Progress is saved automatically.
           </p>
         </div>
 

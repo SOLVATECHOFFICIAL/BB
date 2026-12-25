@@ -748,7 +748,7 @@ export function PhantomAiFloat({
                   className="w-2 h-2 rounded-full bg-emerald-400 motion-safe:animate-pulse shrink-0"
                 />
                 <p className="text-xs font-bold text-white leading-snug">
-                  Oops, confused? Chat the AI!
+                  Need help? Chat with Support
                 </p>
               </div>
               <p className="text-[11px] text-zinc-300 mt-1 leading-snug">
@@ -763,7 +763,7 @@ export function PhantomAiFloat({
                 className="mt-2.5 w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-[11px] font-semibold transition-colors cursor-pointer"
               >
                 <Headset className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Chat AI Now</span>
+                <span>Open Support</span>
               </button>
             </div>
           )}
@@ -773,7 +773,7 @@ export function PhantomAiFloat({
             <button
               type="button"
               onClick={() => setOpen(true)}
-              aria-label="Confused? Chat the AI"
+              aria-label="Need help? Open Support"
               style={{
                 top: `${pos.y + 10}px`,
                 ...(isOnLeftHalf
@@ -793,7 +793,7 @@ export function PhantomAiFloat({
                   aria-hidden="true"
                 />
               )}
-              <span className="truncate">Confused? Chat AI</span>
+              <span className="truncate">Need help?</span>
               {!isOnLeftHalf && (
                 <ArrowRight
                   className="w-3.5 h-3.5 text-[#A78BFA] motion-safe:animate-pulse shrink-0"
@@ -806,7 +806,7 @@ export function PhantomAiFloat({
           <button
             type="button"
             data-testid="phantom-ai-fab"
-            aria-label="Open PHANTOM Customer Support AI"
+            aria-label="Open PHANTOM Support"
             title="Drag to move · Tap for PHANTOM Support"
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -1118,7 +1118,7 @@ export function PhantomAiFloat({
                   </button>
                 </div>
                 <p className="mt-1.5 text-[10px] text-zinc-500 text-center">
-                  Saved only in your Chrome browser · zero Firestore/Mongo chat storage
+                  Conversations are stored privately on this device.
                 </p>
               </form>
             </div>

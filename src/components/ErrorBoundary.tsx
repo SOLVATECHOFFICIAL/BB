@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { sanitizeUserErrorMessage } from '../utils/errorPopup';
 
 interface Props {
   children: ReactNode;
@@ -19,7 +20,9 @@ export class ErrorBoundary extends Component<Props, State> {
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      message: error.message || 'An unexpected error occurred.',
+      message:
+        sanitizeUserErrorMessage(error.message || '') ||
+        'A temporary display error occurred. Refresh the page to continue.',
     };
   }
 
@@ -36,7 +39,7 @@ export class ErrorBoundary extends Component<Props, State> {
               <AlertTriangle className="w-5 h-5 text-rose-400" aria-hidden="true" />
             </div>
             <div className="space-y-1">
-              <h1 className="text-lg font-semibold text-white">Something went wrong</h1>
+              <h1 className="text-lg font-semibold text-white">Unable to load this view</h1>
               <p className="text-xs text-zinc-400 leading-relaxed break-words">
                 {this.state.message}
               </p>
@@ -47,7 +50,7 @@ export class ErrorBoundary extends Component<Props, State> {
               className="min-h-[42px] inline-flex items-center justify-center gap-2 px-5 py-2 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors"
             >
               <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-              Reload PHANTOM
+              Refresh page
             </button>
           </div>
         </div>

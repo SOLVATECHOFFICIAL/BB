@@ -311,7 +311,7 @@ export function DashboardView({
           <p className="text-xs text-zinc-400">
             {state.lastBotUpdateAt
               ? `Last updated at ${formatShortTime(state.lastBotUpdateAt)} · applies without reconnecting.`
-              : 'Reload live bot code without dropping your active WhatsApp link.'}
+              : 'Apply the latest bot updates without disconnecting WhatsApp.'}
           </p>
           {updateNotice && (
             <p

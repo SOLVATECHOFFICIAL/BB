@@ -429,8 +429,8 @@ export function buildBotMenuText(params: {
     '┃ `.hidetag` / `.hide` _[msg]_ — _Silent mention all_',
     '┃ `.admins` — _Mention group admins_',
     '┃ `.link` — _Fetch group invite link_',
-    '┃ `.groupinfo` / `.groupreport` — _Live card + AI report_',
-    '┃ `.profile` / `.profilereport` — _Live card + AI report_',
+    '┃ `.groupinfo` / `.groupreport` — _Live card + full report_',
+    '┃ `.profile` / `.profilereport` — _Live card + full report_',
     '┃ `.add` _<phone>_ — _Add member by phone number_',
     '┃ `.anti` — _Active protection status_',
   ];

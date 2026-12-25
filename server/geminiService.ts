@@ -266,24 +266,24 @@ const PROFILE_ASSESSMENT_SCHEMA = {
     },
     likelyLocation: {
       type: 'string',
-      description: 'Likely city/region ONLY if supported by public Business address, bio, website, mutual group names, chat mentions, or visible photo landmark. Otherwise use "<Country> (country only)" or "Unknown". NEVER invent streets/landmarks or pretend live GPS.',
+      description: 'Direct city/state/area (e.g. "Matogun, Ogun State", "Abeokuta, Ogun State", "Ibadan, Oyo State", "Lekki, Lagos") when supported by Business address, shared pin, bio, mutual groups, chats, or photo landmark. Otherwise return the country name directly (e.g. "Nigeria") or "Unknown". Do NOT append "(country only)" and NEVER invent streets, GPS, or IP details.',
     },
     locationConfidence: {
       type: 'string',
       enum: ['High', 'Medium', 'Low'],
-      description: 'High only for public Business address / shared pin / strong multi-source match; Medium for bio or mutual group name clue; Low for country-only or single weak mention.',
+      description: 'High for Business address / shared pin / multi-source match; Medium for bio or mutual group clue; Low for country-level or weak mention.',
     },
     locationBasis: {
       type: 'string',
-      description: 'Short plain-English source for likelyLocation (max 65 chars), e.g. "Bio + mutual group names" or "Dial code +234 — no city clues".',
+      description: 'Concise source label (max 50 chars), e.g. "Shared map pin", "Business address", "Bio & mutual groups", or "+234 region".',
     },
     shortReason: {
       type: 'string',
-      description: 'One concise plain-English sentence (under 85 chars) summarizing the strongest gender clue or photo-vs-name contrast.',
+      description: 'One direct, crisp sentence (under 80 chars) without mentioning "AI", "estimate", or "WhatsApp limitations".',
     },
     deepSummary: {
       type: 'string',
-      description: '2-3 crisp natural sentences (max 320 chars) combining identity, persona/vibe, honest region estimate, photo check, and gender confidence.',
+      description: '2-3 crisp, direct sentences (max 300 chars) summarizing identity, role/vibe, region, and photo alignment. Never mention "AI", "bot", "porting", "GPS", "cell tower", or platform limitations.',
     },
   },
   required: [
@@ -410,16 +410,16 @@ export async function assessProfileGenderWithAi(params: {
     hasPhoto
       ? '2. PHOTO INSPECTION: Carefully examine the attached profile photo. State clearly in shortReason/deepSummary whether it shows a man, woman, couple, group, logo, flyer, cartoon, meme, or scenery, AND explicitly compare/contrast it with the name and bio (match / contrast / non_person). Also check for any unmistakable city/campus/business sign or landmark.'
       : '2. No profile photo was provided; set photoMatch to "none".',
-    '3. HONEST LOCATION (STATE / CITY / AREA):',
-    '   - Check EVERY real clue in priority order: (a) Shared WhatsApp map pin name/address, (b) Public WhatsApp Business address, (c) Bio/website city or campus mentions, (d) Mutual group names (e.g. "Ibadan Tech", "UNILAG 200L", "Lekki Market"), (e) Recent chat snippets (local slang, places, campus/LGA mentions), (f) Unmistakable signage in the photo.',
-    '   - Be sharp and specific when a real state/city/area/campus clue exists (e.g. "Ibadan, Oyo State", "Lekki, Lagos", "Wuse, Abuja").',
-    '   - STRICT HONESTY RULE: NEVER fabricate IP addresses, cell tower signals, SIM porting history, live GPS, or random street landmarks not present in the inputs! If only country dial code is known with no city clues, honestly return "<Country> (country only)" with locationConfidence "Low".',
-    '4. PERSONA & WRITING: Give a sharp, specific personaHint (e.g. "UI Student / Tech", "Lagos Gadget Vendor", "Abuja Real Estate Agent", "Campus Community Member") and make shortReason & deepSummary concrete, mentioning the exact clues that drove your conclusion (no vague filler).',
+    '3. LOCATION (CITY / STATE / AREA):',
+    '   - Extract the cleanest direct place label from: (a) Shared map pin, (b) Business address, (c) Bio/website mentions, (d) Mutual group names, (e) Recent chat snippets, (f) Visible photo landmarks.',
+    '   - Format directly, e.g. "Matogun, Ogun State", "Abeokuta, Ogun State", "Ibadan, Oyo State", "Lekki, Lagos". If only country is available, return "<Country>" cleanly (never "(country only)").',
+    '   - Stay strictly grounded: NEVER invent streets, IP addresses, GPS coordinates, or cell-tower signals, and NEVER write disclaimers explaining what WhatsApp does or does not share.',
+    '4. STYLE: Return crisp, authoritative, direct copy. Never mention "AI", "language model", "porting", "estimate mode", or defensive notes.',
     '',
     `Display Name: ${cleanName || 'Unknown'}`,
     hasSavedDiff ? `Saved Contact Name: ${cleanSaved}` : null,
     `Country: ${params.country || 'Unknown'}${params.dialCode ? ` (${params.dialCode})` : ''}`,
-    params.carrierName ? `Original SIM Prefix Carrier: ${params.carrierName} (porting possible)` : null,
+    params.carrierName ? `Network: ${params.carrierName}` : null,
     hasAbout ? `About/Bio: ${cleanAbout}` : 'About/Bio: Unavailable',
     cleanBizCat ? `Business Category: ${cleanBizCat}` : null,
     cleanBizDesc ? `Business Description: ${cleanBizDesc}` : null,
@@ -740,15 +740,15 @@ export async function assessGroupReportWithAi(params: {
 
   const profileOnly = !params.totalRecentMessages || params.totalRecentMessages < 3;
   const promptLines = [
-    'You are a sharp WhatsApp community analyst. Synthesize EVERY signal carefully and return an insightful, specific, strictly grounded JSON Group Report (avoid generic vague sentences!).',
+    'You are a sharp WhatsApp community analyst. Synthesize every signal carefully and return a direct, specific, strictly grounded JSON Group Report (avoid generic vague sentences).',
     profileOnly
-      ? 'IMPORTANT: Very few or zero recent messages exist — run a DEEP PROFILE-FIRST analysis from the group name, description, rules, photo, settings/strictness, freshness, community link, member countries, and sample member names. State explicitly that this report is primarily profile-based.'
+      ? 'Use the group name, description, rules, photo, settings/strictness, freshness, community link, member countries, and sample member names to deliver a clear profile-based report.'
       : 'Combine the group profile (name, bio, rules, photo, settings, freshness) with real message statistics and snippets to explain who runs this group, what actually happens in it, and its real vibe.',
     'GENDER ESTIMATION (malePercent + femalePercent MUST sum EXACTLY to 100):',
     '  - Weigh cultural naming conventions using the member countries (e.g. Nigerian Yoruba/Igbo/Hausa names, Ghanaian, Kenyan, Arabic, Western), the local tally, bio cues (e.g. "ladies only", "sisters", "bros", "boys", "gents", "co-ed"), AND the group photo.',
-    '  - Do NOT lazily output 50/50 when sample names or bio clearly lean one direction! Give honest confidence (High/Medium/Low).',
+    '  - Do NOT default to 50/50 when sample names or bio clearly lean one direction. Give honest confidence (High/Medium/Low).',
     'PHOTO CHECK: If a photo is attached, describe concretely what it shows (faces, flyers, campus badge, logo, meme, religious/sports graphic) and compare/contrast it with the group name and bio.',
-    'TONE & VALUE: Be sharp, concrete, and honest — mention exact recurring topics, peak hours/energy, rules, moderation ratio, language/region slang, link risk/safety, and one practical recommendation for admins or members. Never invent facts not backed by inputs.',
+    'TONE & VALUE: Write directly as the system itself — NEVER mention "AI", "bot", "language model", "estimate mode", or apologetic disclaimers. Mention exact recurring topics, peak hours/energy, rules, moderation ratio, language/region, link risk/safety, and one practical recommendation. Never invent facts not backed by inputs.',
     '',
     `Group Name: ${params.subject || 'Unknown'}${params.nameUpdatedLabel ? ` (updated ${params.nameUpdatedLabel})` : ''}`,
     params.desc?.trim()

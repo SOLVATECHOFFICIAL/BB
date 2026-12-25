@@ -2109,7 +2109,7 @@ export default function App() {
       setWhatsappActionError(
         isTimeout
           ? 'Reconnect timed out while checking your saved backup. Your session is still safe — PHANTOM will keep retrying automatically.'
-          : 'Server is currently down. Your session is saved — it will reconnect automatically once it wakes up.'
+          : 'Service is temporarily unavailable. Your session is saved and will reconnect automatically once service resumes.'
       );
     } finally {
       setWhatsappBusy(false);
@@ -3670,8 +3670,8 @@ export default function App() {
                 <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
                 <span>
                   {browserVaultRecord || whatsappState.hasSavedSession || whatsappState.hasEverConnected
-                    ? 'Server is down — your session and settings are saved. Your bot will reconnect automatically when the server wakes up.'
-                    : 'Server is down — waiting to reconnect automatically.'}
+                    ? 'Service is temporarily unavailable — your session and settings are saved and will reconnect automatically once service resumes.'
+                    : 'Service is temporarily unavailable — waiting to reconnect automatically.'}
                 </span>
               </div>
               {isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active' ? (

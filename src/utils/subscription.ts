@@ -431,9 +431,9 @@ export function autoGeneratePlanDetails(
     days <= 7
       ? ['All bot commands', 'Anti-protections & Vault']
       : days <= 29
-      ? ['All bot commands', 'Anti-protections & Cloud backup']
+      ? ['All bot commands', 'Anti-protections & Session backup']
       : days <= 179
-      ? ['All bot commands', 'Status Scheduler & Cloud backup']
+      ? ['All bot commands', 'Status Scheduler & Session backup']
       : ['All bot commands', 'Priority reconnect & full upgrades'];
   return { name, currency: 'NGN', durationLabel, description, features };
 }

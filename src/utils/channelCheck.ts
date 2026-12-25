@@ -186,12 +186,12 @@ export function parseOpenGraphChannelHtml(
       name: null,
       phone: null,
       available: false,
-      note: 'WhatsApp does not share a Channel creator phone number or WhatsApp name publicly.',
+      note: 'Owner contact details are kept private.',
     },
     admins: {
       count: null,
       available: false,
-      note: 'WhatsApp keeps Channel admin lists and phone numbers private. Connect WhatsApp to check if your own account is an owner or admin.',
+      note: 'Admin details are private. Connect WhatsApp to verify your own role.',
     },
     fetchedAt: new Date().toISOString(),
   };

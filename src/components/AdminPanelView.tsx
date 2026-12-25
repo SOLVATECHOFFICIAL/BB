@@ -2122,7 +2122,7 @@ export const AdminPanelView = memo(function AdminPanelView({
             </div>
 
             <div className="rounded-xl bg-[#0D0D14] border border-zinc-800/80 p-3 space-y-1">
-              <p className="text-zinc-400 font-medium">Cloud Storage</p>
+              <p className="text-zinc-400 font-medium">Session Backup</p>
               <p className="font-mono text-zinc-100">
                 Status:{' '}
                 <span className={metrics.storage.configured ? 'text-emerald-400' : 'text-rose-400'}>
@@ -2181,7 +2181,7 @@ export const AdminPanelView = memo(function AdminPanelView({
               </h2>
             </div>
             <p className="text-[11px] text-zinc-400">
-              Live test to confirm MongoDB is reachable, existing user sessions are safe, and new pairing codes will save for auto-reconnect.
+              Live check to confirm the database is reachable, existing user sessions are preserved, and new pairing codes save for automatic reconnect.
             </p>
           </div>
 
@@ -2267,7 +2267,7 @@ export const AdminPanelView = memo(function AdminPanelView({
                     sessionDocsCount: null,
                     errorCode: 'NETWORK_ERROR',
                     errorMessage: err instanceof Error ? err.message : 'Network error',
-                    diagnosis: 'Could not reach your backend server to test MongoDB.',
+                    diagnosis: 'Could not reach the backend server to test the database connection.',
                     checkedAt: new Date().toISOString(),
                   });
                 } finally {

@@ -50,10 +50,10 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
     setError(null);
     try {
       const res = await authFetch('/api/admin/mongo-recycle-bin/preview', { cache: 'no-store' });
-      if (!res.ok) throw new Error('Could not scan MongoDB Recycle Bin.');
+      if (!res.ok) throw new Error('Could not scan database storage.');
       setPreview((await res.json()) as RecycleBinPreview);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not scan MongoDB Recycle Bin.');
+      setError(err instanceof Error ? err.message : 'Could not scan database storage.');
     } finally {
       setLoading(false);
     }
@@ -70,11 +70,11 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
     try {
       const res = await authFetch('/api/admin/mongo-recycle-bin/clean', { method: 'POST' });
       const body = (await res.json().catch(() => ({}))) as RecycleBinResult & { error?: string };
-      if (!res.ok) throw new Error(body.error || 'Could not clear MongoDB junk.');
+      if (!res.ok) throw new Error(body.error || 'Could not clear expired records.');
       setResult(body);
       await loadPreview();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not clear MongoDB junk.');
+      setError(err instanceof Error ? err.message : 'Could not clear expired records.');
     } finally {
       setCleaning(false);
     }
@@ -96,7 +96,7 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
           <div className="flex items-center gap-2">
             <Trash2 className="w-4 h-4 text-emerald-400" aria-hidden="true" />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
-              MongoDB Storage &amp; Recycle Bin
+              Storage &amp; Cleanup
             </h2>
           </div>
           <p className="text-[11px] text-zinc-400">
@@ -128,15 +128,15 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
             {cleaning
               ? 'Clearing...'
               : preview && preview.totalCleanableCount > 0
-                ? `Clear Junk (${preview.totalCleanableCount})`
-                : 'Clear Junk'}
+                ? `Clear Expired (${preview.totalCleanableCount})`
+                : 'Clear Expired'}
           </button>
         </div>
       </div>
 
       {!loading && preview && !preview.mongoConfigured && (
         <p className="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
-          MongoDB is not connected yet (<code className="font-mono">MONGODB_URI</code> unset). Once connected, live 512 MB usage and junk counts will appear here.
+          Database storage is not connected yet (<code className="font-mono">MONGODB_URI</code> unset). Once connected, live capacity and cleanup counts will appear here.
         </p>
       )}
 
@@ -144,7 +144,7 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span className="text-zinc-400">
-              {preview.dbName || 'MongoDB'} used vs 512 MB Atlas M0 limit
+              {preview.dbName || 'Database'} storage used ({formatBytes(limitBytes)} capacity)
             </span>
             <span className="font-mono text-zinc-100 tabular-nums">
               {formatBytes(usedBytes)} / {formatBytes(limitBytes)} ({usedPct}%)

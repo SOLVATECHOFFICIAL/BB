@@ -466,7 +466,7 @@ export class MultiCustomerSessionManager {
         error: {
           status: 503,
           code: 'STORAGE_NOT_CONFIGURED',
-          message: 'Cloud backup storage (B2/R2) is not configured on the server. Restore cannot run until storage credentials are set.',
+          message: 'Session backup storage is currently unavailable. Please contact support to restore your saved session.',
         },
       };
     }
@@ -1262,8 +1262,8 @@ export class MultiCustomerSessionManager {
             : this.sessionBackups.getProviderKind() === 'mock';
         const code = !providerConfigured ? 'STORAGE_NOT_CONFIGURED' : 'MISSING_ENCRYPTION_KEY';
         const message = !providerConfigured
-          ? 'Cloud backup storage (B2/R2) is not configured on the server. Restore cannot run until storage credentials are set.'
-          : 'SESSION_ENCRYPTION_KEY is missing on the server. Restore cannot decrypt your saved session until it is set.';
+          ? 'Session backup storage is currently unavailable. Please contact support to restore your saved session.'
+          : 'Session restore is temporarily unavailable due to a server configuration issue. Please contact support.';
         console.error('[session-manager] cloud restore skipped — configuration missing:', {
           uid: safeUid,
           code,

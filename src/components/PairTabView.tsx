@@ -273,12 +273,12 @@ export function PairTabView({
                 <WifiOff className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="text-xs sm:text-sm font-semibold text-amber-200">
-                    Server Down — Your Things Are Saved
+                    Service Temporarily Unavailable
                   </p>
                   <p className="text-[11px] text-amber-100/80 mt-1 leading-relaxed">
                     {hasValidReconnectableSession
-                      ? 'Pairing is locked while the server is restarting. Your session keys and settings are safely saved and will reconnect automatically the moment the server wakes up — or tap Reconnect anytime.'
-                      : 'Pairing requires the server to be online. Waiting for the server to wake up automatically — tap Reconnect anytime to check again.'}
+                      ? 'Pairing is paused while the service restarts. Your session and settings are safely preserved and will reconnect automatically once service resumes — or select Reconnect anytime.'
+                      : 'Pairing requires an active service connection. Waiting for service to resume automatically — select Reconnect anytime to check again.'}
                   </p>
                   {localVaultSavedAt && (
                     <p className="text-[10px] font-mono text-amber-200/75 mt-1.5">
@@ -461,7 +461,7 @@ export function PairTabView({
             {isStorageTimeoutError && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3.5 space-y-2.5">
                 <p className="text-[11px] text-amber-100 leading-relaxed">
-                  Cloud storage timed out while reaching your saved backup. You can retry reconnecting above, or generate a new pairing code right now to link fresh without waiting.
+                  Backup sync timed out while restoring your saved session. You can retry reconnecting above, or generate a new pairing code to link fresh.
                 </p>
                 <button
                   type="button"

@@ -8214,8 +8214,7 @@ export class BaileysManager {
     let ownerName: string | null = null;
     let ownerPhone: string | null = null;
     let ownerAvailable = false;
-    let ownerNote =
-      'WhatsApp does not share a Channel creator phone number or WhatsApp name from a channel link.';
+    let ownerNote = 'Owner details are kept private.';
 
     if (typeof meta.owner === 'string' && meta.owner.trim()) {
       const contact = this.lookupContactForSender(meta.owner);
@@ -8230,8 +8229,8 @@ export class BaileysManager {
         ownerPhone = resolvedPhone;
         ownerAvailable = true;
         ownerNote = resolvedPhone
-          ? 'Returned by WhatsApp for this channel.'
-          : 'Name resolved from your WhatsApp contacts; phone number is privacy-protected by WhatsApp.';
+          ? 'Verified channel owner.'
+          : 'Name resolved from your contacts.';
       }
     } else if (viewerRole === 'OWNER') {
       const myId = sock.user?.id || '';
@@ -8243,10 +8242,10 @@ export class BaileysManager {
 
     const adminsNote =
       adminCount !== null
-        ? `WhatsApp reports ${adminCount} admin${adminCount === 1 ? '' : 's'} (individual admin phone numbers and names are kept private by WhatsApp).`
+        ? `${adminCount} admin${adminCount === 1 ? '' : 's'} listed.`
         : viewerRole === 'ADMIN'
-        ? 'Your connected WhatsApp account is an admin on this channel. Other admins’ names and phone numbers are kept private by WhatsApp.'
-        : 'WhatsApp keeps Channel admin lists, names, and phone numbers private.';
+        ? 'Your connected account is an admin on this channel.'
+        : 'Admin list is private.';
 
     return {
       source: 'whatsapp_session',
@@ -15753,7 +15752,7 @@ export class BaileysManager {
           ? '\n_Videos longer than 90s are auto-trimmed._'
           : '';
     const extraNote = hasExtraArgs
-      ? '\n_Note: Time is not set from WhatsApp — set it on the website._'
+      ? '\n_Select the exact date and time on the dashboard._'
       : '';
     await editWithNote(
       `✅ *Scheduled* (#${item.id})\n• Type: *${mediaType}*${
@@ -18694,7 +18693,7 @@ export class BaileysManager {
               await editReply(
                 `⚡ *Auto-React* is now *${stateWord}* in this group.${
                   cmd.enabled && this.autoReactConfig.enabled === false
-                    ? '\n_Note: Global Group Auto-React is currently OFF — turn it ON with *.autoreact global on*._'
+                    ? '\n_Global Auto-React is OFF — enable it with *.autoreact global on*._'
                     : ''
                 }`
               );

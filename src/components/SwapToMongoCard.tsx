@@ -98,7 +98,7 @@ export const SwapToMongoCard: React.FC<SwapToMongoCardProps> = ({ authFetch }) =
         state?: SwapStatePayload;
       };
       if (!res.ok) {
-        setError(body.error || 'Could not start swap to MongoDB.');
+        setError(body.error || 'Could not start database migration.');
         if (body.state) setState(body.state);
         return;
       }
@@ -109,7 +109,7 @@ export const SwapToMongoCard: React.FC<SwapToMongoCardProps> = ({ authFetch }) =
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start swap to MongoDB.');
+      setError(err instanceof Error ? err.message : 'Could not start database migration.');
     } finally {
       setStarting(false);
     }
@@ -125,10 +125,10 @@ export const SwapToMongoCard: React.FC<SwapToMongoCardProps> = ({ authFetch }) =
         <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
         <div className="min-w-0 flex-1">
           <p className="text-[14px] font-semibold text-emerald-100">
-            Swap Complete — Now Running on MongoDB
+            Migration Complete — Primary Database Active
           </p>
           <p className="text-[12px] text-emerald-200/80 mt-0.5">
-            Packed and verified {state.totalDocsVerified.toLocaleString()} records. This one-time button will disappear next time you open Settings.
+            Migrated and verified {state.totalDocsVerified.toLocaleString()} records. This one-time card will hide the next time you open Settings.
           </p>
         </div>
       </section>
@@ -157,10 +157,10 @@ export const SwapToMongoCard: React.FC<SwapToMongoCardProps> = ({ authFetch }) =
           </div>
           <div className="min-w-0">
             <h3 className="text-[15px] font-semibold text-zinc-100">
-              Swap to MongoDB
+              Database Migration
             </h3>
             <p className="text-[12.5px] text-zinc-400 mt-0.5 leading-snug">
-              One-time lifetime move: packs licences, keys, plans, notifications, push tokens, orders, and session metadata from Firebase into MongoDB. Runs safely in the background even if you close the app. Your old Firebase data stays untouched as a backup.
+              One-time migration: copies licences, keys, plans, notifications, push tokens, orders, and session metadata to the primary database in the background. Existing Firebase records remain untouched as a fallback.
             </p>
           </div>
         </div>

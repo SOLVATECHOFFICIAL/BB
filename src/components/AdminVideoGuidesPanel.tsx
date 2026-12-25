@@ -168,7 +168,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
       setVerifyResults({});
       setFeedback({
         tone: 'ok',
-        text: 'Official YouTube channel settings saved to MongoDB and synced live to all users.',
+        text: 'Official YouTube channel settings saved and synced live to all users.',
       });
     } catch (err) {
       setFeedback({
@@ -311,7 +311,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
           ? `Saved "${guide.shortTitle}" (warning: video belongs to ${data.verification.authorName || 'another channel'}).`
           : data.verification?.isShort && urlChanged
           ? `Saved "${guide.shortTitle}" — auto-detected as 9:16 Short and synced live.`
-          : `Saved "${guide.shortTitle}" to MongoDB and synced live to all connected users.`,
+          : `Saved "${guide.shortTitle}" and synced live to all connected users.`,
       });
     } catch (err) {
       setFeedback({
@@ -367,7 +367,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-[0.12em] text-[#A78BFA]">
             <PlaySquare className="w-4 h-4" />
-            Video Guides Manager (MongoDB Real-Time)
+            Video Guides Manager (Real-Time)
           </div>
           <p className="text-sm font-semibold text-white">
             {enabledCount} of {guides.length || 15} switched ON · {linkedCount} with YouTube links

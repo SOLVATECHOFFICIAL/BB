@@ -17,8 +17,16 @@ test('normalizePopupError trims whitespace, extracts Error messages, and ignores
     message: 'Network error',
   });
   assert.deepEqual(normalizePopupError(new Error('Permission denied')), {
-    title: 'Something Went Wrong',
+    title: 'Action Could Not Be Completed',
     message: 'Permission denied',
+  });
+  assert.deepEqual(normalizePopupError(new TypeError("Cannot read properties of undefined (reading 'id')")), {
+    title: 'Action Could Not Be Completed',
+    message: 'A temporary issue prevented this action from completing. Please refresh the page and try again.',
+  });
+  assert.deepEqual(normalizePopupError('Failed to fetch'), {
+    title: 'Action Could Not Be Completed',
+    message: 'Unable to reach the server right now. Check your connection and try again.',
   });
 });
 

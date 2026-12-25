@@ -63,7 +63,7 @@ export function classifyDisconnectReason(
       category: 'backup_unavailable',
       shouldReconnect: true,
       canRestoreBackup: true,
-      technicalReason: 'Cloud backup unavailable during restore',
+      technicalReason: 'Session backup unavailable during restore',
       userMessage: 'Saved backup is temporarily unavailable. Retrying recovery shortly.',
     };
   }

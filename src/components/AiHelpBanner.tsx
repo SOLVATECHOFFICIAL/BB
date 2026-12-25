@@ -34,7 +34,7 @@ export function AiHelpBanner() {
   return (
     <div
       role="region"
-      aria-label="PHANTOM Support AI tip"
+      aria-label="PHANTOM Support tip"
       className="mb-4 rounded-xl bg-gradient-to-r from-[#1A162B] via-[#151424] to-[#13131F] border border-[#8B5CF6]/35 px-3.5 py-2.5 flex items-center gap-3 shadow-[0_8px_28px_rgba(124,58,237,0.14)]"
     >
       <div className="relative w-9 h-9 rounded-full bg-gradient-to-br from-[#9F7AEA] via-[#7C3AED] to-[#4C1D95] border border-white/20 flex items-center justify-center shrink-0">
@@ -49,11 +49,11 @@ export function AiHelpBanner() {
         <div className="flex items-center gap-1.5">
           <Sparkles className="w-3.5 h-3.5 text-[#C4B5FD] shrink-0" aria-hidden="true" />
           <p className="text-xs sm:text-[13px] font-semibold text-white truncate">
-            Confused about any command, switch, or linking?
+            Need help with a command, setting, or linking?
           </p>
         </div>
         <p className="text-[11px] sm:text-xs text-zinc-300 mt-0.5 leading-snug">
-          Chat the AI anytime — it explains commands, turns switches ON/OFF, or gets your pairing code automatically.
+          Open Support anytime to review commands, manage settings, or request a pairing code.
         </p>
       </div>
 
@@ -63,13 +63,13 @@ export function AiHelpBanner() {
           onClick={openAiChat}
           className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#7C3AED] hover:bg-[#6D28D9] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
         >
-          <span>Chat AI</span>
+          <span>Get Help</span>
           <ArrowRight className="w-3.5 h-3.5 motion-safe:animate-pulse" aria-hidden="true" />
         </button>
         <button
           type="button"
           onClick={handleDismiss}
-          aria-label="Dismiss AI help tip"
+          aria-label="Dismiss support tip"
           className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/5 transition-colors cursor-pointer"
         >
           <X className="w-4 h-4" aria-hidden="true" />
