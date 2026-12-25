@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -368,7 +368,7 @@ function writeCachedAdminSnapshot(uid: string, snap: CachedAdminSnapshot): void 
   }
 }
 
-export function AdminPanelView({
+export const AdminPanelView = memo(function AdminPanelView({
   authFetch,
   currentUid,
   initialSection = 'users',
@@ -3981,4 +3981,4 @@ export function AdminPanelView({
       )}
     </div>
   );
-}
+});

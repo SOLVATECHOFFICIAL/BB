@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
@@ -20,7 +21,8 @@ interface LiveSubscriptionBannerProps {
   status: SubscriptionStatus;
   accountSuspended: boolean;
   suspensionReason?: string | null;
-  serverNowMs: number;
+  serverNowMs?: number;
+  serverOffsetMs?: number;
   isAdmin: boolean;
   freeAccess?: FreeAccessPublicStatus | null;
   onOpenSubscription: () => void;
@@ -37,17 +39,36 @@ export function LiveSubscriptionBanner({
   accountSuspended,
   suspensionReason,
   serverNowMs,
+  serverOffsetMs = 0,
   isAdmin,
   freeAccess,
   onOpenSubscription,
 }: LiveSubscriptionBannerProps) {
-  if (isAdmin) return null;
-
   const effectiveStatus: SubscriptionStatus = accountSuspended
     ? 'suspended'
     : subscription?.status ?? status ?? 'none';
 
   const isLifetime = Boolean(subscription?.isLifetime);
+  const needsLiveTick =
+    !isAdmin &&
+    !isLifetime &&
+    (effectiveStatus === 'trial_active' || effectiveStatus === 'active');
+
+  const [liveNowMs, setLiveNowMs] = useState(() => serverNowMs ?? Date.now() + serverOffsetMs);
+
+  useEffect(() => {
+    if (!needsLiveTick) return;
+    setLiveNowMs(Date.now() + serverOffsetMs);
+    const id = window.setInterval(() => {
+      setLiveNowMs(Date.now() + serverOffsetMs);
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [needsLiveTick, serverOffsetMs]);
+
+  if (isAdmin) return null;
+
+  const nowMs = needsLiveTick ? liveNowMs : serverNowMs ?? Date.now() + serverOffsetMs;
+
   const expiryIso =
     effectiveStatus === 'trial_active'
       ? subscription?.trialExpiresAt || subscription?.expiresAt || null
@@ -56,7 +77,7 @@ export function LiveSubscriptionBanner({
       : null;
 
   const expiryMs = expiryIso ? Date.parse(expiryIso) : null;
-  const remainingMs = expiryMs !== null && Number.isFinite(expiryMs) ? expiryMs - serverNowMs : null;
+  const remainingMs = expiryMs !== null && Number.isFinite(expiryMs) ? expiryMs - nowMs : null;
   const isActuallyExpiredByClock =
     (effectiveStatus === 'active' || effectiveStatus === 'trial_active') &&
     !isLifetime &&
@@ -116,8 +137,8 @@ export function LiveSubscriptionBanner({
       hasPausedPlan && !isLifetime && expiryIso
         ? `PAUSED · ${
             displayStatus === 'trial_active'
-              ? formatCountdownMMSS(expiryIso, serverNowMs)
-              : formatRemainingTime(expiryIso, serverNowMs).replace(' remaining', '')
+              ? formatCountdownMMSS(expiryIso, nowMs)
+              : formatRemainingTime(expiryIso, nowMs).replace(' remaining', '')
           }`
         : 'FREE';
     rightText = 'Details';
@@ -140,7 +161,7 @@ export function LiveSubscriptionBanner({
     icon = <Clock className="w-4.5 h-4.5 text-white shrink-0 drop-shadow license-blink-soft" aria-hidden="true" />;
     title = subscription?.planName || 'Active Licence';
     subtitle = 'Expiring soon — tap to renew';
-    countdownText = formatRemainingTime(expiryIso, serverNowMs).replace(' remaining', '');
+    countdownText = formatRemainingTime(expiryIso, nowMs).replace(' remaining', '');
     rightText = 'Renew';
   } else if (displayStatus === 'active') {
     containerClass =
@@ -151,7 +172,7 @@ export function LiveSubscriptionBanner({
     icon = <Sparkles className="w-4.5 h-4.5 text-white shrink-0 drop-shadow" aria-hidden="true" />;
     title = subscription?.planName || 'Active Licence';
     subtitle = 'Bot licence active';
-    countdownText = formatRemainingTime(expiryIso, serverNowMs).replace(' remaining', '');
+    countdownText = formatRemainingTime(expiryIso, nowMs).replace(' remaining', '');
     rightText = 'Manage';
   } else if (displayStatus === 'trial_active') {
     containerClass =
@@ -162,7 +183,7 @@ export function LiveSubscriptionBanner({
     icon = <Clock className="w-4.5 h-4.5 text-white shrink-0 drop-shadow" aria-hidden="true" />;
     title = 'Free Trial Active';
     subtitle = 'Tap to upgrade anytime';
-    countdownText = formatCountdownMMSS(expiryIso, serverNowMs);
+    countdownText = formatCountdownMMSS(expiryIso, nowMs);
     rightText = 'Upgrade';
   } else if (displayStatus === 'pending_payment') {
     containerClass =

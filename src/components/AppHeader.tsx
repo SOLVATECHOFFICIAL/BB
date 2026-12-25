@@ -38,6 +38,7 @@ interface AppHeaderProps {
   subscription?: CustomerSubscription | null;
   subscriptionStatus?: SubscriptionStatus;
   serverNowMs?: number;
+  serverOffsetMs?: number;
   onSignOut: () => void;
   onNavigateTab: (tab: AppTabId) => void;
   onOpenProfileMenu?: () => void;
@@ -55,12 +56,23 @@ export function AppHeader({
   subscription = null,
   subscriptionStatus,
   serverNowMs,
+  serverOffsetMs = 0,
   onSignOut,
   onNavigateTab,
   onOpenProfileMenu,
 }: AppHeaderProps) {
   const [profileOpen, setProfileOpen] = useState(false);
+  const [menuNowMs, setMenuNowMs] = useState(() => serverNowMs ?? Date.now() + serverOffsetMs);
   const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!profileOpen) return;
+    setMenuNowMs(Date.now() + serverOffsetMs);
+    const id = window.setInterval(() => {
+      setMenuNowMs(Date.now() + serverOffsetMs);
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [profileOpen, serverOffsetMs]);
 
   useEffect(() => {
     if (!profileOpen) return;
@@ -114,7 +126,7 @@ export function AppHeader({
   const accountStatus = customerProfile?.accountStatus || 'active';
   const effectiveStatus: SubscriptionStatus =
     subscription?.status ?? subscriptionStatus ?? 'none';
-  const nowMs = serverNowMs ?? Date.now();
+  const nowMs = profileOpen ? menuNowMs : serverNowMs ?? Date.now() + serverOffsetMs;
   const initials = getUserInitials(customerName);
 
   const statusDotClass =

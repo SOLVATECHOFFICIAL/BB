@@ -53,14 +53,20 @@ export function FreeAccessSchedulePanel({
   const [formError, setFormError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
   const switchIsOn = Boolean(freeAccess?.active);
   const schedules = freeAccess?.schedules || [];
   const hasCloseLive = schedules.some((s) => s.kind === 'close_live');
+  const needsLiveTick = formOpen || switchIsOn || schedules.length > 0;
+
+  useEffect(() => {
+    if (!needsLiveTick) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [needsLiveTick]);
 
   const evaluation = useMemo(
     () =>

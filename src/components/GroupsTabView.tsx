@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowUpDown,
   AtSign,
@@ -188,7 +189,7 @@ function RoleBadge({ group }: { group: WhatsAppGroupSummary }) {
   );
 }
 
-export function GroupsTabView({
+export const GroupsTabView = memo(function GroupsTabView({
   connected,
   connectedAdminJid,
   config,
@@ -271,6 +272,7 @@ export function GroupsTabView({
   };
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [liveDetails, setLiveDetails] = useState<WhatsAppGroupSummary | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
   const GROUPS_PAGE_SIZE = 20;
   const [visibleCount, setVisibleCount] = useState(GROUPS_PAGE_SIZE);
 
@@ -278,18 +280,21 @@ export function GroupsTabView({
     setVisibleCount(GROUPS_PAGE_SIZE);
   }, [searchQuery, groupFilter, groupSort]);
 
-  const policy = groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
-
   useEffect(() => {
     if (!selectedJid) {
       setLiveDetails(null);
+      setDetailsError(null);
       return;
     }
     let cancelled = false;
     setDetailsLoading(true);
+    setDetailsError(null);
     void onFetchGroupDetails(selectedJid, false)
       .then((res) => {
         if (!cancelled && res) setLiveDetails(res);
+      })
+      .catch(() => {
+        if (!cancelled) setDetailsError('Could not load fresh group details. Showing cached info.');
       })
       .finally(() => {
         if (!cancelled) setDetailsLoading(false);
@@ -299,38 +304,48 @@ export function GroupsTabView({
     };
   }, [selectedJid, onFetchGroupDetails]);
 
-  const isGroupActive = (jid: string) => {
-    const sec = groupSecurityConfig.groups[jid];
-    const grp = groups.find((g) => g.jid === jid);
-    return (
-      Boolean(config.groups[jid]?.enabled) ||
-      Boolean(antiDeleteConfig.groups[jid]) ||
-      Boolean(antiEditConfig.groups[jid]) ||
-      isGroupGreetingFullyEnabled({
-        masterEnabled: groupGreetingsConfig.masterEnabled,
-        isAdmin: Boolean(grp?.isAdmin),
-        settings: groupGreetingsConfig.groups[jid],
-      }) ||
-      Boolean(sec?.antiLinkEnabled) ||
-      Boolean(sec?.antiSpamEnabled) ||
-      Boolean(sec?.antiBotEnabled) ||
-      Boolean(sec?.antiStatusEnabled)
-    );
-  };
+  const groupsByJid = useMemo(() => {
+    const map = new Map<string, WhatsAppGroupSummary>();
+    for (const g of groups) map.set(g.jid, g);
+    return map;
+  }, [groups]);
+
+  const isGroupActive = useCallback(
+    (jid: string) => {
+      const sec = groupSecurityConfig.groups[jid];
+      const grp = groupsByJid.get(jid);
+      return (
+        Boolean(config.groups[jid]?.enabled) ||
+        Boolean(antiDeleteConfig.groups[jid]) ||
+        Boolean(antiEditConfig.groups[jid]) ||
+        isGroupGreetingFullyEnabled({
+          masterEnabled: groupGreetingsConfig.masterEnabled,
+          isAdmin: Boolean(grp?.isAdmin),
+          settings: groupGreetingsConfig.groups[jid],
+        }) ||
+        Boolean(sec?.antiLinkEnabled) ||
+        Boolean(sec?.antiSpamEnabled) ||
+        Boolean(sec?.antiBotEnabled) ||
+        Boolean(sec?.antiStatusEnabled)
+      );
+    },
+    [
+      groupsByJid,
+      config.groups,
+      antiDeleteConfig.groups,
+      antiEditConfig.groups,
+      groupGreetingsConfig.masterEnabled,
+      groupGreetingsConfig.groups,
+      groupSecurityConfig.groups,
+    ]
+  );
 
   const stats = useMemo(() => {
     const adminCount = groups.filter((g) => g.isAdmin).length;
     const memberCount = groups.length - adminCount;
     const activeCount = groups.filter((g) => isGroupActive(g.jid)).length;
     return { adminCount, memberCount, activeCount };
-  }, [
-    groups,
-    config.groups,
-    antiDeleteConfig.groups,
-    antiEditConfig.groups,
-    groupGreetingsConfig.groups,
-    groupSecurityConfig.groups,
-  ]);
+  }, [groups, isGroupActive]);
 
   const sortedFilteredGroups = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -372,17 +387,7 @@ export function GroupsTabView({
       if (actDiff !== 0) return actDiff;
       return a.subject.localeCompare(b.subject);
     });
-  }, [
-    groups,
-    groupFilter,
-    groupSort,
-    searchQuery,
-    config.groups,
-    antiDeleteConfig.groups,
-    antiEditConfig.groups,
-    groupGreetingsConfig.groups,
-    groupSecurityConfig.groups,
-  ]);
+  }, [groups, groupFilter, groupSort, searchQuery, isGroupActive]);
 
   // Dedicated Group Details Page (NO dropdown expanding inside list!)
   if (selectedJid) {
@@ -424,13 +429,20 @@ export function GroupsTabView({
         greetingLogs={greetingLogs}
         groupSecurityConfig={groupSecurityConfig}
         mutedMembers={groupMutedMembers?.[group.jid] ?? []}
-        actionError={actionError}
+        actionError={detailsError || actionError}
         onBack={() => setSelectedJid(null)}
         onRefreshDetails={async () => {
           setDetailsLoading(true);
+          setDetailsError(null);
           try {
             const fresh = await onFetchGroupDetails(group.jid, true);
-            if (fresh) setLiveDetails(fresh);
+            if (fresh) {
+              setLiveDetails(fresh);
+            } else {
+              setDetailsError('Could not fetch live details right now. Showing last cached info.');
+            }
+          } catch {
+            setDetailsError('Network error while refreshing group details.');
           } finally {
             setDetailsLoading(false);
           }
@@ -548,8 +560,18 @@ export function GroupsTabView({
         </div>
       </section>
 
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 flex items-start gap-2 text-xs text-rose-200"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" aria-hidden="true" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
       <p className="text-[11px] text-zinc-500 px-0.5">
-        Universal &amp; bulk switches (Auto-React pool, Bulk Anti-Delete, Bulk Anti-Edit) now live in the <span className="text-zinc-300 font-medium">Controls</span> tab. Tap any group below for its individual controls.
+        Universal &amp; bulk switches (Auto-React pool, Bulk Anti-Delete, Bulk Anti-Edit) live in the <span className="text-zinc-300 font-medium">Bot</span> tab. Tap any group below for its individual controls.
       </p>
 
       {/* Large Scrollable Group Cards */}
@@ -690,13 +712,13 @@ export function GroupsTabView({
                     {indicators.map((item) => (
                       <span
                         key={item.label}
-                        title={item.paused ? 'Universal switch is OFF in Controls — saved as ON' : undefined}
-                        className={`inline-flex items-center justify-between gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-mono leading-tight ${
+                        title={item.paused ? 'Universal switch is OFF in Bot — saved as ON' : undefined}
+                        className={`inline-flex items-center justify-between gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono leading-tight ${
                           item.paused
-                            ? 'bg-zinc-800/70 border-zinc-600/40 text-zinc-400 opacity-70'
+                            ? 'bg-zinc-800/75 text-zinc-400 opacity-75'
                             : item.on
-                            ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-                            : 'bg-rose-500/10 border-rose-500/25 text-rose-300/90'
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-white/[0.04] text-zinc-500'
                         }`}
                       >
                         <span className="truncate">{item.label}</span>
@@ -726,7 +748,7 @@ export function GroupsTabView({
       )}
     </div>
   );
-}
+});
 
 interface GroupDetailsPageProps {
   group: WhatsAppGroupSummary;
@@ -800,6 +822,8 @@ function GroupDetailsPage({
   const allowedDomains = Array.isArray(sec.allowedDomains) ? sec.allowedDomains : [];
 
   const [domainsInput, setDomainsInput] = useState(allowedDomains.join(', '));
+  const [savingDomains, setSavingDomains] = useState(false);
+  const [domainsFeedback, setDomainsFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [warnLimitDraft, setWarnLimitDraft] = useState(
     Math.max(2, Math.min(20, sec.warnLimit ?? 3))
   );
@@ -807,6 +831,7 @@ function GroupDetailsPage({
   const [warnLimitSaved, setWarnLimitSaved] = useState(false);
   const warnSyncTimerRef = useRef<number | null>(null);
   const [unmutingKey, setUnmutingKey] = useState<string | null>(null);
+  const [inlineError, setInlineError] = useState<string | null>(null);
   const [welcomeDraft, setWelcomeDraft] = useState(greetingSettings.welcomeTemplate);
   const [goodbyeDraft, setGoodbyeDraft] = useState(greetingSettings.goodbyeTemplate);
   const [welcomeOnDraft, setWelcomeOnDraft] = useState(
@@ -815,21 +840,54 @@ function GroupDetailsPage({
   const [goodbyeOnDraft, setGoodbyeOnDraft] = useState(
     Boolean(greetingSettings.enabled && greetingSettings.goodbyeEnabled)
   );
-  const [batchDraft, setBatchDraft] = useState(greetingSettings.batchWindowSeconds);
+  const [batchDraftText, setBatchDraftText] = useState(String(greetingSettings.batchWindowSeconds ?? 10));
   const [savingGreeting, setSavingGreeting] = useState(false);
   const [testingGreeting, setTestingGreeting] = useState<GreetingAction | null>(null);
   const [greetingTestStatus, setGreetingTestStatus] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+  const domainsDirtyRef = useRef(false);
+  const greetingsDirtyRef = useRef(false);
+  const lastGroupJidRef = useRef(group.jid);
   const latestGroupGreetingLog = useMemo(
     () => greetingLogs.find((entry) => entry.groupJid === group.jid) ?? null,
     [greetingLogs, group.jid]
   );
 
+  // Reset all drafts when switching to a different group
   useEffect(() => {
+    if (lastGroupJidRef.current !== group.jid) {
+      lastGroupJidRef.current = group.jid;
+      domainsDirtyRef.current = false;
+      greetingsDirtyRef.current = false;
+      setInlineError(null);
+      setDomainsFeedback(null);
+      setGreetingTestStatus(null);
+      setDomainsInput((Array.isArray(sec.allowedDomains) ? sec.allowedDomains : []).join(', '));
+      setWarnLimitDraft(Math.max(2, Math.min(20, sec.warnLimit ?? 3)));
+      setWelcomeDraft(greetingSettings.welcomeTemplate);
+      setGoodbyeDraft(greetingSettings.goodbyeTemplate);
+      setWelcomeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.welcomeEnabled));
+      setGoodbyeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.goodbyeEnabled));
+      setBatchDraftText(String(greetingSettings.batchWindowSeconds ?? 10));
+    }
+  }, [
+    group.jid,
+    sec.allowedDomains,
+    sec.warnLimit,
+    greetingSettings.enabled,
+    greetingSettings.welcomeTemplate,
+    greetingSettings.goodbyeTemplate,
+    greetingSettings.welcomeEnabled,
+    greetingSettings.goodbyeEnabled,
+    greetingSettings.batchWindowSeconds,
+  ]);
+
+  useEffect(() => {
+    if (domainsDirtyRef.current) return;
     setDomainsInput((Array.isArray(sec.allowedDomains) ? sec.allowedDomains : []).join(', '));
-  }, [sec.allowedDomains]);
+  }, [group.jid, sec.allowedDomains]);
 
   useEffect(() => {
     setWarnLimitDraft(Math.max(2, Math.min(20, sec.warnLimit ?? 3)));
@@ -844,12 +902,14 @@ function GroupDetailsPage({
   }, []);
 
   useEffect(() => {
+    if (greetingsDirtyRef.current) return;
     setWelcomeDraft(greetingSettings.welcomeTemplate);
     setGoodbyeDraft(greetingSettings.goodbyeTemplate);
     setWelcomeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.welcomeEnabled));
     setGoodbyeOnDraft(Boolean(greetingSettings.enabled && greetingSettings.goodbyeEnabled));
-    setBatchDraft(greetingSettings.batchWindowSeconds);
+    setBatchDraftText(String(greetingSettings.batchWindowSeconds ?? 10));
   }, [
+    group.jid,
     greetingSettings.enabled,
     greetingSettings.welcomeTemplate,
     greetingSettings.goodbyeTemplate,
@@ -893,6 +953,16 @@ function GroupDetailsPage({
           Refresh Live
         </button>
       </div>
+
+      {(inlineError || actionError) && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/10 border border-rose-500/30 px-3.5 py-2.5 flex items-start gap-2 text-xs text-rose-200"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" aria-hidden="true" />
+          <span>{inlineError || actionError}</span>
+        </div>
+      )}
 
       {/* Hero Group Information Card */}
       <section className="rounded-2xl bg-[#12121A] border border-white/[0.08] transition-colors p-5 space-y-4">
@@ -1014,7 +1084,7 @@ function GroupDetailsPage({
                   ? autoReactConfig.enabled
                     ? 'Active in this group. Choose which messages get a random emoji from your pool.'
                     : 'Turn ON to enable Auto-React for this group, then choose All or Reply/@.'
-                  : 'Universal Group Auto-React is OFF in Controls — your saved setting is locked until you turn it back ON.'}
+                  : 'Universal Group Auto-React is OFF in Bot — your saved setting is locked until you turn it back ON.'}
               </p>
             </div>
             <ToggleSwitch
@@ -1083,7 +1153,7 @@ function GroupDetailsPage({
 
           {!groupGreetingsConfig.masterEnabled && (
             <p className="text-[11px] text-amber-300">
-              Universal Group Greetings is OFF in Controls — your saved settings remain visible below, greyed out and locked until you turn it back ON.
+              Universal Group Greetings is OFF in Bot — your saved settings remain visible below, greyed out and locked until you turn it back ON.
             </p>
           )}
           {claimedByOther && claim && (
@@ -1108,12 +1178,24 @@ function GroupDetailsPage({
                     label="Welcome message"
                     testId="toggle-welcome"
                     onChange={(next) => {
+                      const prev = welcomeOnDraft;
                       setWelcomeOnDraft(next);
+                      setInlineError(null);
                       void onUpdateGreeting({
                         enabled: next || goodbyeOnDraft,
                         welcomeEnabled: next,
                         goodbyeEnabled: goodbyeOnDraft,
-                      });
+                      })
+                        .then((ok) => {
+                          if (!ok) {
+                            setWelcomeOnDraft(prev);
+                            setInlineError('Could not update Welcome message. Please try again.');
+                          }
+                        })
+                        .catch(() => {
+                          setWelcomeOnDraft(prev);
+                          setInlineError('Network error while updating Welcome message.');
+                        });
                     }}
                   />
                 </div>
@@ -1126,12 +1208,24 @@ function GroupDetailsPage({
                     label="Goodbye message"
                     testId="toggle-goodbye"
                     onChange={(next) => {
+                      const prev = goodbyeOnDraft;
                       setGoodbyeOnDraft(next);
+                      setInlineError(null);
                       void onUpdateGreeting({
                         enabled: welcomeOnDraft || next,
                         welcomeEnabled: welcomeOnDraft,
                         goodbyeEnabled: next,
-                      });
+                      })
+                        .then((ok) => {
+                          if (!ok) {
+                            setGoodbyeOnDraft(prev);
+                            setInlineError('Could not update Goodbye message. Please try again.');
+                          }
+                        })
+                        .catch(() => {
+                          setGoodbyeOnDraft(prev);
+                          setInlineError('Network error while updating Goodbye message.');
+                        });
                     }}
                   />
                 </div>
@@ -1141,9 +1235,17 @@ function GroupDetailsPage({
                     type="number"
                     min={5}
                     max={600}
-                    value={batchDraft}
-                    onChange={(e) => setBatchDraft(Number(e.target.value) || 10)}
-                    className="w-14 px-2 py-1 rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-200 tabular-nums"
+                    value={batchDraftText}
+                    onChange={(e) => {
+                      greetingsDirtyRef.current = true;
+                      setBatchDraftText(e.target.value);
+                    }}
+                    onBlur={() => {
+                      const n = Math.floor(Number(batchDraftText));
+                      const clamped = Number.isFinite(n) && n > 0 ? Math.max(5, Math.min(600, n)) : 10;
+                      setBatchDraftText(String(clamped));
+                    }}
+                    className="w-16 px-2 py-1 rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-200 tabular-nums"
                   />
                   <span>s</span>
                 </label>
@@ -1156,7 +1258,10 @@ function GroupDetailsPage({
                   <input
                     type="text"
                     value={welcomeDraft}
-                    onChange={(e) => setWelcomeDraft(e.target.value)}
+                    onChange={(e) => {
+                      greetingsDirtyRef.current = true;
+                      setWelcomeDraft(e.target.value);
+                    }}
                     className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 focus:outline-none focus:border-[#8B5CF6]"
                   />
                 </label>
@@ -1167,7 +1272,10 @@ function GroupDetailsPage({
                   <input
                     type="text"
                     value={goodbyeDraft}
-                    onChange={(e) => setGoodbyeDraft(e.target.value)}
+                    onChange={(e) => {
+                      greetingsDirtyRef.current = true;
+                      setGoodbyeDraft(e.target.value);
+                    }}
                     className="w-full min-h-[38px] px-3 py-1.5 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 focus:outline-none focus:border-[#8B5CF6]"
                   />
                 </label>
@@ -1225,16 +1333,32 @@ function GroupDetailsPage({
                   type="button"
                   disabled={savingGreeting || !groupGreetingsConfig.masterEnabled}
                   onClick={async () => {
+                    const parsedBatch = Math.floor(Number(batchDraftText));
+                    const clampedBatch =
+                      Number.isFinite(parsedBatch) && parsedBatch > 0
+                        ? Math.max(5, Math.min(600, parsedBatch))
+                        : 10;
+                    setBatchDraftText(String(clampedBatch));
                     setSavingGreeting(true);
+                    setGreetingTestStatus(null);
+                    setInlineError(null);
                     try {
-                      await onUpdateGreeting({
+                      const ok = await onUpdateGreeting({
                         enabled: welcomeOnDraft || goodbyeOnDraft,
                         welcomeEnabled: welcomeOnDraft,
                         goodbyeEnabled: goodbyeOnDraft,
-                        batchWindowSeconds: batchDraft,
+                        batchWindowSeconds: clampedBatch,
                         welcomeTemplate: welcomeDraft,
                         goodbyeTemplate: goodbyeDraft,
                       });
+                      if (ok) {
+                        greetingsDirtyRef.current = false;
+                        setGreetingTestStatus({ ok: true, message: 'Greeting templates saved.' });
+                      } else {
+                        setGreetingTestStatus({ ok: false, message: 'Could not save templates.' });
+                      }
+                    } catch {
+                      setGreetingTestStatus({ ok: false, message: 'Network error saving templates.' });
                     } finally {
                       setSavingGreeting(false);
                     }
@@ -1362,25 +1486,48 @@ function GroupDetailsPage({
               type="text"
               disabled={!group.isAdmin}
               value={domainsInput}
-              onChange={(e) => setDomainsInput(e.target.value)}
+              onChange={(e) => {
+                domainsDirtyRef.current = true;
+                setDomainsFeedback(null);
+                setDomainsInput(e.target.value);
+              }}
               placeholder="e.g. youtube.com, github.com"
               className="flex-1 min-w-0 min-h-[36px] px-3 py-1.5 text-xs rounded-lg bg-[#12121A] border border-white/[0.08] text-zinc-100 placeholder:text-zinc-600 disabled:opacity-50"
             />
             <button
               type="button"
-              disabled={!group.isAdmin}
-              onClick={() => {
+              disabled={!group.isAdmin || savingDomains}
+              onClick={async () => {
                 const parsed = domainsInput
                   .split(',')
                   .map((s) => s.trim())
                   .filter(Boolean);
-                void onUpdateSecurity({ allowedDomains: parsed });
+                setSavingDomains(true);
+                setDomainsFeedback(null);
+                try {
+                  const ok = await onUpdateSecurity({ allowedDomains: parsed });
+                  if (ok) {
+                    domainsDirtyRef.current = false;
+                    setDomainsFeedback({ ok: true, message: 'Allowed domains saved.' });
+                  } else {
+                    setDomainsFeedback({ ok: false, message: 'Could not save allowed domains.' });
+                  }
+                } catch {
+                  setDomainsFeedback({ ok: false, message: 'Network error saving domains.' });
+                } finally {
+                  setSavingDomains(false);
+                }
               }}
               className="min-h-[36px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#181824] hover:bg-[#222233] text-[#A78BFA] border border-white/[0.12] disabled:opacity-40"
             >
-              Save
+              {savingDomains ? 'Saving...' : 'Save'}
             </button>
           </div>
+          {domainsFeedback && (
+            <p className={`text-[11px] font-mono ${domainsFeedback.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+              {domainsFeedback.message}
+            </p>
+          )}
         </div>
 
         {/* Silent Recovery Features (Separate from moderation shields) */}

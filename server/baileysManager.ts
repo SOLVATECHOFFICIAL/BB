@@ -6929,9 +6929,23 @@ export class BaileysManager {
       },
     };
     await this.persistAutoReactConfig();
-    void saveSharedGroupPatch(chatJid, {
+    void saveSharedGroupPatchDetailed(chatJid, {
       autoReact: { enabled: nextEnabled, mode: nextMode },
-    });
+    })
+      .then((res) => {
+        if (!res.persisted) {
+          console.warn('[PHANTOM][groups] auto-react shared cloud sync failed:', {
+            chatJid,
+            error: res.error || 'unknown',
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn('[PHANTOM][groups] auto-react shared cloud sync threw:', {
+          chatJid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     this.emitState();
     return this.getSnapshot();
   }
@@ -11666,7 +11680,21 @@ export class BaileysManager {
       groups: nextGroups,
     };
     await this.persistGroupGreetingsConfig();
-    void saveSharedGroupPatch(groupJid, { greetings: updated });
+    void saveSharedGroupPatchDetailed(groupJid, { greetings: updated })
+      .then((res) => {
+        if (!res.persisted) {
+          console.warn('[PHANTOM][groups] greeting shared cloud sync failed:', {
+            groupJid,
+            error: res.error || 'unknown',
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn('[PHANTOM][groups] greeting shared cloud sync threw:', {
+          groupJid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     this.emitState();
     return this.getSnapshot();
   }
@@ -13470,7 +13498,21 @@ export class BaileysManager {
       groups,
     };
     await this.persistGroupSecurityConfig();
-    void saveSharedGroupPatch(jid, { security: next });
+    void saveSharedGroupPatchDetailed(jid, { security: next })
+      .then((res) => {
+        if (!res.persisted) {
+          console.warn('[PHANTOM][groups] security shared cloud sync failed:', {
+            groupJid: jid,
+            error: res.error || 'unknown',
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn('[PHANTOM][groups] security shared cloud sync threw:', {
+          groupJid: jid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     this.emitState();
 
     // If the group's max warning limit was lowered, notify & remove any already over-limit members after 5s.
@@ -13493,7 +13535,12 @@ export class BaileysManager {
       void this.unmuteGroupMembers(jid, undefined, {
         reason: 'mute_disabled',
         actorJid,
-      }).catch(() => undefined);
+      }).catch((err) => {
+        console.warn('[PHANTOM][mute] auto-unmute on muteEnabled=false failed:', {
+          groupJid: jid,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
 
     return this.getSnapshot();
@@ -17871,7 +17918,12 @@ export class BaileysManager {
       if (reply.text) {
         await sock
           .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
-          .catch(() => undefined);
+          .catch((err) => {
+            console.warn('[PHANTOM][mute] failed to send unmute notice to group:', {
+              groupJid,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         await this.recordMuteAuditInformed(groupJid, reply.informedTargets, ownerJid, reason);
       }
     } else {
@@ -18321,7 +18373,12 @@ export class BaileysManager {
           if (reply.text) {
             await sock
               .sendMessage(groupJid, { text: reply.text, mentions: reply.mentions })
-              .catch(() => undefined);
+              .catch((err) => {
+                console.warn('[PHANTOM][mute] failed to send expiry unmute notice to group:', {
+                  groupJid,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
             await this.recordMuteAuditInformed(groupJid, reply.informedTargets, 'system', 'time_expired');
           }
         } catch (err) {

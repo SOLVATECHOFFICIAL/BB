@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   BellOff,
@@ -283,7 +283,7 @@ const MODE_LABELS: Record<AutoReplyMatchMode, string> = {
   similar: 'similar',
 };
 
-export function AutomationTabView({
+export const AutomationTabView = memo(function AutomationTabView({
   section = 'automation',
   activeSubTab,
   onSubTabChange,
@@ -463,7 +463,10 @@ export function AutomationTabView({
       (s) => s.status === 'pending' || s.status === 'awaiting_time'
     );
     if (!hasActive) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      setNowMs(Date.now());
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [scheduledStatuses]);
 
@@ -3503,7 +3506,7 @@ export function AutomationTabView({
       )}
     </div>
   );
-}
+});
 
 const QUICK_SCHEDULE_PRESETS: { label: string; offsetMs: number }[] = [
   { label: '+30s', offsetMs: 30_000 },

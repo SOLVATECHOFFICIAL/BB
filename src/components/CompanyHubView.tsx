@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bookmark,
@@ -113,7 +113,7 @@ function classifyRowAccess(u: CompanyUserRow, freeAccessActive = false) {
   return { isActive, isExpired };
 }
 
-export function CompanyHubView({
+export const CompanyHubView = memo(function CompanyHubView({
   authFetch,
   onNavigatePair,
   onHubStatsChange,
@@ -1962,4 +1962,4 @@ export function CompanyHubView({
       )}
     </section>
   );
-}
+});

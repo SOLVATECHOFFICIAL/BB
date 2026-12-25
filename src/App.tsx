@@ -456,6 +456,10 @@ export default function App() {
     [performNavigateTab]
   );
 
+  const handleGoToPair = useCallback(() => {
+    handleNavigateTab('pair');
+  }, [handleNavigateTab]);
+
   const [whatsappState, setWhatsappState] =
     useState<WhatsAppStateSnapshot>(INITIAL_WHATSAPP_STATE);
   const [serverOnline, setServerOnline] = useState<boolean>(true);
@@ -1078,11 +1082,12 @@ export default function App() {
     };
   }, []);
 
-  // Tick a 1-second server-authoritative clock for trial and active licences (never pauses on disconnect)
+  // Schedule a single exact expiry timeout instead of re-rendering the entire App tree every 1 second
   const trialSyncedExpiryRef = useRef<number | null>(null);
   useEffect(() => {
     if (
       !isVerifiedSession ||
+      subscription?.isLifetime ||
       (subscriptionStatus !== 'trial_active' && subscriptionStatus !== 'active')
     ) {
       return;
@@ -1092,15 +1097,12 @@ export default function App() {
         ? subscription?.trialExpiresAt || subscription?.expiresAt || null
         : subscription?.expiresAt || null;
     const expiryMs = expiryIso ? Date.parse(expiryIso) : null;
-    const id = window.setInterval(() => {
+    if (expiryMs === null || !Number.isFinite(expiryMs)) return;
+
+    const triggerExpiry = () => {
       const now = Date.now() + serverOffsetMs;
       setServerTickNow(now);
-      if (
-        expiryMs !== null &&
-        !subscription?.isLifetime &&
-        now >= expiryMs &&
-        trialSyncedExpiryRef.current !== expiryMs
-      ) {
+      if (trialSyncedExpiryRef.current !== expiryMs) {
         trialSyncedExpiryRef.current = expiryMs;
         const nextExpiredStatus =
           subscriptionStatus === 'trial_active' ? 'trial_expired' : 'expired';
@@ -1108,8 +1110,23 @@ export default function App() {
         setSubscription((prev) => (prev ? { ...prev, status: nextExpiredStatus } : prev));
         void fetchSubscriptionSummary();
       }
-    }, 1_000);
-    return () => window.clearInterval(id);
+    };
+
+    const delayMs = expiryMs - (Date.now() + serverOffsetMs);
+    if (delayMs <= 0) {
+      triggerExpiry();
+      return;
+    }
+    // JS setTimeout caps at 2^31-1 ms (~24.8 days); chain safely for longer plans
+    const MAX_TIMEOUT_MS = 2_147_483_647;
+    if (delayMs > MAX_TIMEOUT_MS) {
+      const id = window.setTimeout(() => {
+        setServerTickNow(Date.now() + serverOffsetMs);
+      }, MAX_TIMEOUT_MS);
+      return () => window.clearTimeout(id);
+    }
+    const id = window.setTimeout(triggerExpiry, delayMs + 50);
+    return () => window.clearTimeout(id);
   }, [
     isVerifiedSession,
     subscriptionStatus,
@@ -1117,6 +1134,7 @@ export default function App() {
     subscription?.trialExpiresAt,
     subscription?.expiresAt,
     serverOffsetMs,
+    serverTickNow,
     fetchSubscriptionSummary,
   ]);
 
@@ -3373,6 +3391,7 @@ export default function App() {
             subscription={subscription}
             subscriptionStatus={subscriptionStatus}
             serverNowMs={serverTickNow}
+            serverOffsetMs={serverOffsetMs}
             onSignOut={() => void signOutUser()}
             onNavigateTab={handleNavigateTab}
             onOpenProfileMenu={() => void fetchSubscriptionSummary()}
@@ -3383,6 +3402,7 @@ export default function App() {
             accountSuspended={effectivelySuspended}
             suspensionReason={suspensionReason}
             serverNowMs={serverTickNow}
+            serverOffsetMs={serverOffsetMs}
             isAdmin={isAdmin}
             freeAccess={freeAccess}
             onOpenSubscription={() => handleNavigateTab('subscription')}
@@ -3854,7 +3874,7 @@ export default function App() {
               onUpdateModerationPolicy={handleUpdateModerationPolicy}
               onClearGroupWarnings={handleClearGroupWarnings}
               onUnmuteGroupMembers={handleUnmuteGroupMembers}
-              onGoToPair={() => handleNavigateTab('pair')}
+              onGoToPair={handleGoToPair}
               selectedJid={groupsSelectedJid}
               onSelectJid={handleSelectGroupJid}
             />

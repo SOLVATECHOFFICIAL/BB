@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Building2,
@@ -110,7 +110,7 @@ function formatOrderStatusLabel(status: PaymentOrder['status']): string {
   }
 }
 
-export function SubscriptionTabView({
+export const SubscriptionTabView = memo(function SubscriptionTabView({
   authFetch,
   cacheKey = 'default',
   isAdmin = false,
@@ -1537,4 +1537,4 @@ export function SubscriptionTabView({
       </section>
     </div>
   );
-}
+});
