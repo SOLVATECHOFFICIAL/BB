@@ -67,12 +67,21 @@ test('buildAdminWhatsAppSupportUrl builds encoded WhatsApp support URL without l
 });
 
 test('sanitizeNavigateTab maps friendly aliases to real AppTabId values', () => {
+  assert.equal(sanitizeNavigateTab('home'), 'pair');
+  assert.equal(sanitizeNavigateTab('bot'), 'automation');
   assert.equal(sanitizeNavigateTab('controls'), 'automation');
+  assert.equal(sanitizeNavigateTab('account'), 'settings');
   assert.equal(sanitizeNavigateTab('alerts'), 'notifications');
+  assert.equal(sanitizeNavigateTab('sounds'), 'notifications');
   assert.equal(sanitizeNavigateTab('reply'), 'autoreply');
   assert.equal(sanitizeNavigateTab('plans'), 'subscription');
   assert.equal(sanitizeNavigateTab('licence'), 'subscription');
+  assert.equal(sanitizeNavigateTab('guides'), 'guides');
+  assert.equal(sanitizeNavigateTab('tutorials'), 'guides');
+  assert.equal(sanitizeNavigateTab('videos'), 'guides');
   assert.equal(sanitizeNavigateTab('channels'), 'channel_check');
+  assert.equal(sanitizeNavigateTab('admin_hub'), 'admin');
+  assert.equal(sanitizeNavigateTab('recovery'), 'company');
   assert.equal(sanitizeNavigateTab('groups'), 'groups');
   assert.equal(sanitizeNavigateTab('invalid_tab'), null);
 });

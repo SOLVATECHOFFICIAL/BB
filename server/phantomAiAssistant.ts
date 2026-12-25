@@ -10,7 +10,17 @@ import {
   getCustomerPermanentPhone,
   isUserAdmin,
 } from './firebaseAdmin.ts';
-import { listNotificationsForUser } from './notificationService.ts';
+import {
+  dismissNotification,
+  getNotificationPreferences,
+  listNotificationsForUser,
+  markAllNotificationsRead,
+  markNotificationRead,
+  saveNotificationPreferences,
+} from './notificationService.ts';
+import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { getFreeAccessPublicStatus, getFreeAccessState } from './freeAccessService.ts';
+import { getPublicVideoGuides } from './videoGuidesService.ts';
 import {
   type CustomerSessionHooks,
   createPaymentOrder,
@@ -25,6 +35,7 @@ import {
   getPlans,
   redeemLicenseCode,
 } from './subscriptionService.ts';
+import { resolveEffectiveSeasonConfig } from '../src/config/update.ts';
 import { type AppTabId, type WhatsAppStateSnapshot } from '../src/types/whatsapp.ts';
 import { buildBotMenuText } from '../src/utils/antiDelete.ts';
 import {
@@ -37,6 +48,16 @@ import {
   type AutoReplyMatchMode,
   type AutoReplyScope,
 } from '../src/utils/autoReply.ts';
+import { parseChannelInviteCode } from '../src/utils/channelCheck.ts';
+import { resolveSubscriptionPauseInfo } from '../src/utils/freeAccess.ts';
+import {
+  formatDurationBreakdown,
+  formatRemainingTime,
+} from '../src/utils/subscription.ts';
+import {
+  buildYouTubeSubscribeUrl,
+  buildYouTubeWatchUrl,
+} from '../src/utils/videoGuides.ts';
 import {
   MAX_AI_MESSAGE_LENGTH,
   type PhantomAiActionResult,
@@ -56,35 +77,54 @@ import {
 const MAX_TOOL_ROUNDS = 6;
 
 const TAB_LABELS: Record<AppTabId, string> = {
-  dashboard: 'Dashboard',
-  pair: 'Pair & Connect',
+  dashboard: 'Home',
+  pair: 'Home (Pair & Connect)',
   groups: 'Groups',
-  notifications: 'Notifications',
-  settings: 'Settings',
-  automation: 'Controls',
-  autoreply: 'Auto-Reply',
-  security: 'Security',
-  vault: 'View-Once Vault',
+  notifications: 'Notifications & Sounds',
+  settings: 'Account',
+  automation: 'Bot (Status & Auto)',
+  autoreply: 'Bot → Auto-Reply',
+  security: 'Bot → Security',
+  vault: 'Bot → Vault',
   channel_check: 'Channel Check',
-  subscription: 'Subscription & Licence',
-  guides: 'Video Guides',
-  admin: 'Admin Panel',
-  company: 'Company',
+  subscription: 'My Plan & Payments',
+  guides: 'Guides',
+  admin: 'Admin Hub',
+  company: 'Admin Hub → Recovery Hub',
 };
 
 const MIN_USER_TURNS_FOR_ADMIN_ESCALATION = 3;
+
+interface RecentActivationSummary {
+  type: 'trial' | 'payment' | 'license';
+  planName: string;
+  durationLabel: string;
+  createdAt: string | null;
+  newExpiresAt: string | null;
+  isAdminGrant: boolean;
+}
 
 interface CachedAccountMeta {
   suspended?: boolean;
   suspensionReason?: string | null;
   subscriptionStatus?: string | null;
+  planName?: string | null;
+  isLifetime?: boolean;
+  trialUsed?: boolean;
+  trialEligible?: boolean;
   expiresAt?: string | null;
+  remainingLabel?: string | null;
+  pausedByFreeAccess?: boolean;
+  pendingOrdersCount?: number;
+  recentActivations?: RecentActivationSummary[];
   isAdmin?: boolean;
   cachedAt: number;
 }
 
-const ACCOUNT_META_CACHE_TTL_MS = 24 * 60 * 60_000;
-const ACCOUNT_META_LOOKUP_TIMEOUT_MS = 1200;
+/** Short 15s cache so admin-added time, renewals, suspensions, and Free Access pauses reflect almost instantly. */
+const ACCOUNT_META_CACHE_TTL_MS = 15_000;
+const ACCOUNT_META_LOOKUP_TIMEOUT_MS = 2000;
+const LIVE_PULSE_TIMEOUT_MS = 1500;
 const ACCOUNT_META_MAX_ENTRIES = 500;
 const accountMetaCache = new Map<string, CachedAccountMeta>();
 
@@ -92,15 +132,205 @@ function invalidateAccountMetaCache(uid: string): void {
   accountMetaCache.delete(uid);
 }
 
+interface LiveSitePulse {
+  checkedAtIso: string;
+  season: {
+    enabled: boolean;
+    name: string;
+    badgeText: string;
+    bannerTitle: string;
+    bannerSubtitle: string;
+    discountPercent: number;
+    isChristmasDay: boolean;
+    phase: string;
+  } | null;
+  freeAccess: {
+    active: boolean;
+    title: string | null;
+    message: string | null;
+    dayLabel: string | null;
+    plannedDurationLabel: string | null;
+    startedAt: string | null;
+    scheduledOffAt: string | null;
+    upcomingSchedules: Array<{
+      title: string;
+      startAt: string | null;
+      endAt: string | null;
+    }>;
+  } | null;
+  guides: {
+    totalPublished: number;
+    items: Array<{
+      id: string;
+      title: string;
+      category: string;
+      isShort: boolean;
+      watchUrl: string | null;
+    }>;
+    channelName: string;
+    channelUrl: string;
+    subscribeUrl: string | null;
+  } | null;
+}
+
+async function loadLiveSitePulse(): Promise<LiveSitePulse> {
+  const nowMs = Date.now();
+  const checkedAtIso = new Date(nowMs).toISOString();
+  try {
+    const fetchAll = Promise.all([
+      getSeasonUpdateState().catch(() => null),
+      getFreeAccessPublicStatus(nowMs).catch(() => null),
+      getFreeAccessState().catch(() => null),
+      getPublicVideoGuides().catch(() => null),
+    ]);
+    const raced = await Promise.race([
+      fetchAll,
+      new Promise<null>((resolve) => {
+        const timer = setTimeout(() => resolve(null), LIVE_PULSE_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    if (!raced) {
+      return { checkedAtIso, season: null, freeAccess: null, guides: null };
+    }
+    const [seasonRaw, freePub, freeState, guidesSnap] = raced;
+
+    let season: LiveSitePulse['season'] = null;
+    if (seasonRaw) {
+      const eff = resolveEffectiveSeasonConfig(seasonRaw.activeUpdate, nowMs);
+      season = {
+        enabled: Boolean(seasonRaw.enabled),
+        name: eff.name,
+        badgeText: eff.badgeText,
+        bannerTitle: eff.bannerTitle,
+        bannerSubtitle: eff.bannerSubtitle,
+        discountPercent: seasonRaw.enabled ? eff.discountPercent : 0,
+        isChristmasDay:
+          eff.style === 'christmas' && eff.discountPercent >= 25,
+        phase: eff.style === 'christmas' ? eff.badgeText : eff.shortLabel,
+      };
+    }
+
+    let freeAccess: LiveSitePulse['freeAccess'] = null;
+    if (freePub) {
+      const upcomingSchedules = (freeState?.schedules ?? [])
+        .filter((s) => {
+          if (s.kind === 'close_live') return false;
+          if (s.onFiredAt || s.manuallyStoppedAt || !s.startAt) return false;
+          const startMs = Date.parse(s.startAt);
+          return Number.isFinite(startMs) && startMs > nowMs;
+        })
+        .sort((a, b) => Date.parse(a.startAt || '') - Date.parse(b.startAt || ''))
+        .slice(0, 3)
+        .map((s) => ({
+          title: s.title,
+          startAt: s.startAt,
+          endAt: s.endAt,
+        }));
+      freeAccess = {
+        active: Boolean(freePub.active),
+        title: freePub.title,
+        message: freePub.message,
+        dayLabel: freePub.dayLabel,
+        plannedDurationLabel: freePub.plannedDurationLabel,
+        startedAt: freePub.startedAt,
+        scheduledOffAt: freePub.scheduledOffAt ?? null,
+        upcomingSchedules,
+      };
+    }
+
+    let guides: LiveSitePulse['guides'] = null;
+    if (guidesSnap) {
+      const enabledItems = (guidesSnap.guides ?? []).filter((g) => g.enabled);
+      const channelUrl = guidesSnap.channelSettings?.channelUrl || '';
+      guides = {
+        totalPublished: enabledItems.length,
+        items: enabledItems.slice(0, 15).map((g) => ({
+          id: g.id,
+          title: g.title,
+          category: g.category,
+          isShort: Boolean(g.isShort),
+          watchUrl: buildYouTubeWatchUrl(g.youtubeId, Boolean(g.isShort)),
+        })),
+        channelName: guidesSnap.channelSettings?.channelName || 'PSYCHO TECH',
+        channelUrl,
+        subscribeUrl: buildYouTubeSubscribeUrl(channelUrl),
+      };
+    }
+
+    return { checkedAtIso, season, freeAccess, guides };
+  } catch {
+    return { checkedAtIso, season: null, freeAccess: null, guides: null };
+  }
+}
+
+function formatLiveSitePulseForPrompt(pulse: LiveSitePulse): string {
+  const lines: string[] = [`Live server time: ${pulse.checkedAtIso}`];
+  if (pulse.season) {
+    if (pulse.season.enabled) {
+      lines.push(
+        `FESTIVE SEASON: LIVE (${pulse.season.name}) — ${pulse.season.discountPercent}% OFF all paid plans automatically! Badge: "${pulse.season.badgeText}". Headline: "${pulse.season.bannerTitle}". Note: "${pulse.season.bannerSubtitle}".`
+      );
+    } else {
+      lines.push(
+        `FESTIVE SEASON: Currently OFF (normal PHANTOM theme, standard base plan prices).`
+      );
+    }
+  } else {
+    lines.push('FESTIVE SEASON: status temporarily unavailable — call getLivePromosAndGuides if asked.');
+  }
+
+  if (pulse.freeAccess) {
+    if (pulse.freeAccess.active) {
+      lines.push(
+        `GLOBAL FREE ACCESS: LIVE RIGHT NOW for every non-suspended user! Event: "${pulse.freeAccess.title || 'Free Access'}" — "${pulse.freeAccess.message || ''}"${pulse.freeAccess.plannedDurationLabel ? ` (${pulse.freeAccess.plannedDurationLabel})` : ''}${pulse.freeAccess.scheduledOffAt ? `, scheduled OFF at ${pulse.freeAccess.scheduledOffAt}` : ''}. Active paid & trial licences are PAUSED to the exact second while Free Access is ON and resume when it turns OFF.`
+      );
+    } else {
+      lines.push('GLOBAL FREE ACCESS: Currently OFF.');
+    }
+    if (pulse.freeAccess.upcomingSchedules.length > 0) {
+      const schedList = pulse.freeAccess.upcomingSchedules
+        .map(
+          (s) =>
+            `"${s.title}" (${s.startAt || 'TBA'}${s.endAt ? ` → ${s.endAt}` : ' until further notice'})`
+        )
+        .join('; ');
+      lines.push(`Upcoming scheduled Free Access events: ${schedList}.`);
+    }
+  }
+
+  if (pulse.guides) {
+    if (pulse.guides.totalPublished === 0) {
+      lines.push(
+        `VIDEO GUIDES (Guides tab /guides): 0 videos are switched ON right now — the tab stays visible and says "No videos or guides right now".`
+      );
+    } else {
+      const list = pulse.guides.items
+        .map((g) => `"${g.title}"${g.isShort ? ' [Short]' : ''}${g.watchUrl ? ` (${g.watchUrl})` : ''}`)
+        .join(' | ');
+      lines.push(
+        `VIDEO GUIDES (Guides tab /guides): ${pulse.guides.totalPublished} video(s) currently ON: ${list}.`
+      );
+    }
+    if (pulse.guides.subscribeUrl) {
+      lines.push(
+        `Official YouTube Channel: ${pulse.guides.channelName} — Subscribe link: ${pulse.guides.subscribeUrl}`
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 const PHANTOM_KNOWLEDGE_BASE = `
 You are **PHANTOM Support AI** inside PHANTOM by PSYCHO.
 
 HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
 - Talk like a real, helpful human chatting fast on WhatsApp.
-- Default to **1–3 short sentences (under ~50 words)**. Get straight to the point!
-- NO essays, NO walls of text, NO filler intros ("Certainly!", "Great question!", "I'd be happy to help!"), NO big bullet lists unless the user explicitly asks for full steps or a full list.
+- Default to **1–3 short sentences (under ~55 words)**. Get straight to the point!
+- NO essays, NO walls of text, NO filler intros ("Certainly!", "Great question!"), NO big bullet lists unless the user explicitly asks for full steps or a full list.
 - Call needed tools directly without announcing "Let me check...".
-- If directing the user anywhere (renewing, pairing, auto-reply, groups, controls, vault, security, channels), ALWAYS call \`addNavigationLink\` so the clickable button appears right underneath.
+- Always stay **100% up to date** with the **LIVE SITE PULSE** and **LIVE ACCOUNT CONTEXT** injected below! NEVER say "I don't know if there is a festive season / promo / free access / video guide / admin grant" — read it directly from the live context or call \`getLivePromosAndGuides\` / \`getSubscriptionAndPayments\`.
+- If directing the user anywhere, ALWAYS call \`addNavigationLink\` so the clickable button appears right underneath.
 
 PRIVACY, ZERO-DB & ADMIN DM PROTECTION:
 - Chats live only in the user's Chrome browser (localStorage) — never Firestore or MongoDB.
@@ -108,26 +338,41 @@ PRIVACY, ZERO-DB & ADMIN DM PROTECTION:
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention "Chat Real Admin on WhatsApp" on the first 1–2 messages unless the account is **actually suspended**. Try solving the user's issue yourself first with clear guidance and clickable buttons. Only call \`offerAdminSupport\` if the account is **suspended** OR after at least 3 tries when you genuinely still cannot fix it.
 - Never reveal API keys, internals, or other users' data.
 
-ACCURACY & CONFIRMATIONS:
+CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
+- **5 always-visible tabs (desktop sidebar & mobile bottom bar):**
+  1. **Home** (\`/p\`, tab \`pair\`) — Link & reconnect WhatsApp (8-char pairing code or QR).
+  2. **Bot** (\`/u\`, tab \`automation\`) — ONE unified hub with inner bar: **Status & Auto** (\`automation\`), **Auto-Reply** (\`autoreply\`, \`/a\`), **Security** (\`security\`, \`/sec\`), **Vault** (\`vault\`, \`/v\`), and **Logs**.
+  3. **Groups** (\`/g\`, tab \`groups\`) — Per-group settings (Welcome/Goodbye, Auto-React, Anti-Link/Spam/Bot/Status, Warnings, Muted Members).
+  4. **Guides** (\`/guides\`, tab \`guides\`) — **Always visible** tutorial hub showing every switched-ON video to watch & rewatch in the branded PHANTOM frame (with YouTube Subscribe button). When 0 videos are ON, it cleanly says **"No videos or guides right now"**.
+  5. **Account** (\`/set\`, tab \`settings\`) — **My Plan & Payments** (\`subscription\`, \`/s\`), **Alerts & Sounds** (\`notifications\`, \`/n\`), **Channel Check** (\`channel_check\`, \`/c\`), **Install PHANTOM**, and **Sign Out** (plus **Admin Hub** shortcut for admins).
+- **Top Header Bell Icon** — Always visible beside the profile avatar with unread count; opens **Notifications & Sounds** (\`/n\`), where **Sounds & Alerts** and **Notification Preferences** are collapsible sections.
+- **Admin Hub** (\`/adm\`, admins only) — ONE unified console with 4 grouped sections:
+  - **Customers**: Users, Live Queue, Recovery Hub (\`/co\`)
+  - **Money**: Orders, Licences, Plans & Bank
+  - **Content & Promo**: Video Guides (branded player, YouTube verification & 3-layer Shorts auto-detection), Broadcast, Promo & Season (Seasonal toggle + Global Free Access wizard & schedule)
+  - **System**: Health & Storage (Swap to Mongo, Recycle Bin, Metrics, Storage Check, Safe Cleanup), Audit Log
+
+ACCURACY, LICENCE & CONFIRMATIONS:
+- You can read the user's **exact plan, remaining time, whether it is paused by Global Free Access, recent activations, and whether an Admin added days or granted Lifetime** directly from LIVE ACCOUNT CONTEXT or \`getSubscriptionAndPayments\`.
+- You can do **everything the user can do** directly in chat: turn features ON/OFF, turn Auto-Reply/Status/View-Once/Anti-Delete/Anti-Edit/Greetings/Security/Offline Backup ON or OFF, process/stop/clear pending statuses, exempt hidden statuses, unmute group members, check a public WhatsApp channel link, list/delete Vault items, manage notifications & notification alert toggles, get a pairing code, reconnect WhatsApp, OR disconnect/log out their own WhatsApp bot!
 - Never bypass Group Admin requirements, suspensions, or expired licences.
 - Always confirm BEFORE calling:
   - \`createPaymentOrder\`: confirm plan name, duration, price → then \`confirmed: true\`.
   - \`submitPaymentTransferDetails\`: confirm order/plan, sender name, sender bank, optional reference → then \`confirmed: true\`.
   - \`redeemLicenseCode\`: confirm exact code → then \`confirmed: true\`.
-  - \`deleteAutoReplyRule\`, \`clearGroupWarnings\`, bulk group edits, deleting scheduled status: confirm first unless unambiguous.
+  - \`disconnectWhatsApp\`: confirm disconnecting (and whether to log out / reset session) → then \`confirmed: true\`.
+  - \`deleteVaultItem\`, \`deleteAutoReplyRule\`, \`clearGroupWarnings\`, clearing pending statuses, bulk group edits, deleting scheduled status: confirm first unless unambiguous.
 - For named groups/channels: call \`searchGroups\` or \`getChannels\` first. If multiple match, ask which one. If none, say so briefly.
 - Always attach \`addNavigationLink\` for pages or a specific group (\`groupJid\` + \`groupName\`).
 - If account is suspended/expired/trial_expired or \`auth_revoked\`, say why in 1 short sentence and attach the button right away.
 
 QUICK FACTS:
-- Pairing: when a user asks to link WhatsApp or "give me my pairing code", call \`requestPairingCode\` automatically (it uses their permanent registered phone number — never ask them to change it).
-- View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once in Controls.
+- Pairing: when a user asks to link WhatsApp or "give me my pairing code", call \`requestPairingCode\` automatically (uses their permanent registered phone number).
+- View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once inside **Bot → Status & Auto**.
 - Group open/close: \`.open\` / \`.unlock\` opens a group to all members; \`.close\` / \`.lock\` closes it to admins only (dotless \`open\` is View-Once only).
 - Commands: \`.menu\`, \`.open\`, \`.close\`, \`.tagall\`, \`.ai\`, \`.read\` (image OCR), \`.sticker\`, \`.warn\`, \`.resetwarn\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
-- Payments: show plans (\`getPaymentPlansAndBankDetails\`), confirm → create 5-min order (\`createPaymentOrder\`) → give bank details & button → confirm sender details → \`submitPaymentTransferDetails\`.
-- Short Links (NEVER output old \`/?tab=...\` URLs — always use these short paths when writing a link or drafting a WhatsApp message; every link automatically loads its own preview image, title & description on WhatsApp):
-  - Home / Sign In: \`/\` · Dashboard: \`/d\` · Pair Bot: \`/p\` · Groups & TagAll: \`/g\` · Controls & Status: \`/u\` · Auto-Reply: \`/a\` · Shared HUD: \`/h/CODE\` · Security: \`/sec\` · View-Once Vault: \`/v\` · Channels: \`/c\` · Plans & Licence: \`/s\` · Settings: \`/set\` · Updates: \`/n\` · Admin: \`/adm\` · Company Hub: \`/co\`.
+- Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
 - Never dump JSON or internal tool names.
 `;
 
@@ -136,16 +381,18 @@ You are **PHANTOM Support AI**, the fast onboarding & login helper for PHANTOM b
 
 HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
 - Talk like a real human chatting fast on WhatsApp.
-- Default to **1–3 short sentences (under ~45 words)**. NO essays, NO filler intros, NO big lists unless asked.
+- Default to **1–3 short sentences (under ~50 words)**. NO essays, NO filler intros, NO big lists unless asked.
 
 CONTEXT:
-- User is NOT logged in (or email unverified). You have a live, password-free snapshot of their screen/form below.
+- User is NOT logged in (or email unverified). You have a live, password-free snapshot of their screen/form AND a **LIVE SITE PULSE** (live festive season, discounts, Global Free Access, and published Video Guides) below.
+- Use LIVE SITE PULSE directly to answer questions about Christmas / festive promos, discounts, Free Access, or available tutorial videos! Call \`getLivePromosAndGuides\` if you need fresh details.
 - NEVER ask for or repeat passwords.
 - Tell them clearly in 1–2 short lines: which stage they're on, what's filled right, and the exact next fix.
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Chats stay only in Chrome localStorage.
+- New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
-- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Pair Bot), \`/g\` (Groups), \`/u\` (Controls), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/sec\` (Security), \`/v\` (Vault), \`/c\` (Channels), \`/s\` (Plans & Licence), \`/set\` (Settings), \`/n\` (Updates).
+- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds).
 `;
 
 export type PhantomAiStreamEvent =
@@ -158,18 +405,24 @@ function friendlyToolStatus(name: string): string {
   switch (name) {
     case 'getAccountOverview':
       return 'Checking account...';
+    case 'getLivePromosAndGuides':
+      return 'Checking promos & guides...';
     case 'getCommandDirectory':
       return 'Checking commands...';
     case 'searchGroups':
       return 'Looking up groups...';
     case 'getChannels':
       return 'Checking channels...';
+    case 'inspectChannelLink':
+      return 'Checking channel link...';
     case 'getAutoReplyRules':
       return 'Checking Auto-Reply...';
     case 'getPaymentPlansAndBankDetails':
       return 'Checking plans...';
     case 'getMyPaymentOrders':
       return 'Checking orders...';
+    case 'getSubscriptionAndPayments':
+      return 'Checking licence & history...';
     case 'createPaymentOrder':
       return 'Creating order...';
     case 'submitPaymentTransferDetails':
@@ -177,13 +430,24 @@ function friendlyToolStatus(name: string): string {
     case 'redeemLicenseCode':
       return 'Redeeming code...';
     case 'getNotifications':
-      return 'Checking notifications...';
+    case 'manageNotifications':
+      return 'Updating notifications...';
     case 'reconnectWhatsApp':
       return 'Reconnecting WhatsApp...';
+    case 'disconnectWhatsApp':
+      return 'Disconnecting WhatsApp...';
     case 'requestPairingCode':
       return 'Getting pairing code...';
+    case 'refreshGroups':
+    case 'refreshChannels':
     case 'refreshGroupsOrChannels':
       return 'Refreshing list...';
+    case 'managePendingStatuses':
+    case 'setHiddenStatusExemption':
+      return 'Updating statuses...';
+    case 'listVaultMedia':
+    case 'deleteVaultItem':
+      return 'Updating Vault...';
     case 'setAutoReplyEnabled':
     case 'setAutoReplyConfig':
     case 'upsertAutoReplyRule':
@@ -192,6 +456,7 @@ function friendlyToolStatus(name: string): string {
     case 'setGroupSetting':
     case 'setBulkGroupSetting':
     case 'clearGroupWarnings':
+    case 'unmuteGroupMembers':
       return 'Updating group...';
     case 'addNavigationLink':
     case 'addGuestActionButton':
@@ -471,30 +736,43 @@ function ensureSupportActionLinks(params: {
   if (
     !hasTab('pair') &&
     (isAuthRevoked ||
-      /\b(re-?pair|reconnect|pairing code|qr code|link whatsapp|pair tab|connect whatsapp)\b/i.test(
+      /\b(re-?pair|reconnect|pairing code|qr code|link whatsapp|pair tab|home tab|connect whatsapp)\b/i.test(
         reply
       ))
   ) {
     pushUniqueLink(links, {
-      label: 'Open Pair & Connect',
+      label: 'Open Home (Pair Bot)',
       description: 'Pair or reconnect your WhatsApp session',
       tab: 'pair',
       badge: isAuthRevoked ? 'Action' : null,
     });
   }
 
+  if (
+    links.length < 4 &&
+    !hasTab('guides') &&
+    /\b(video guide|guides tab|tutorial|watch guide|rewatch)\b/i.test(combined)
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Guides',
+      description: 'Watch or rewatch step-by-step video tutorials',
+      tab: 'guides',
+      badge: 'Guides',
+    });
+  }
+
   if (links.length < 4 && !hasTab('autoreply') && /\bauto[- ]?reply\b/i.test(reply)) {
     pushUniqueLink(links, {
       label: 'Open Auto-Reply',
-      description: 'Manage global switch & keyword replies',
+      description: 'Bot → Auto-Reply rules & live replies',
       tab: 'autoreply',
     });
   }
 
   if (links.length < 4 && !hasTab('vault') && /\b(view[- ]?once vault|vault tab|open the vault)\b/i.test(reply)) {
     pushUniqueLink(links, {
-      label: 'Open View-Once Vault',
-      description: 'View saved photos, videos & audio',
+      label: 'Open Vault',
+      description: 'Bot → Saved View-Once media',
       tab: 'vault',
     });
   }
@@ -502,12 +780,12 @@ function ensureSupportActionLinks(params: {
   if (
     links.length < 4 &&
     !hasTab('automation') &&
-    /\b(controls tab|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status)\b/i.test(
+    /\b(controls tab|bot tab|status & auto|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status)\b/i.test(
       reply
     )
   ) {
     pushUniqueLink(links, {
-      label: 'Open Controls',
+      label: 'Open Bot (Status & Auto)',
       description: 'Toggle View-Once, Status & automation tools',
       tab: 'automation',
     });
@@ -534,7 +812,7 @@ function ensureSupportActionLinks(params: {
   ) {
     pushUniqueLink(links, {
       label: 'Open Security',
-      description: 'Anti-Delete, Anti-Edit & warnings',
+      description: 'Bot → Anti-Delete, Anti-Edit & warnings',
       tab: 'security',
     });
   }
@@ -547,10 +825,10 @@ function ensureSupportActionLinks(params: {
     });
   }
 
-  if (links.length < 4 && !hasTab('notifications') && /\bnotifications?\b/i.test(reply)) {
+  if (links.length < 4 && !hasTab('notifications') && /\b(notifications?|bell icon|alerts & sounds)\b/i.test(reply)) {
     pushUniqueLink(links, {
-      label: 'Open Notifications',
-      description: 'View payment & account alerts',
+      label: 'Open Notifications & Sounds',
+      description: 'Manage alerts, preferences & sounds',
       tab: 'notifications',
     });
   }
@@ -643,6 +921,13 @@ interface FunctionToolDef {
 const GUEST_AI_TOOLS: FunctionToolDef[] = [
   {
     type: 'function',
+    name: 'getLivePromosAndGuides',
+    description:
+      'Fetch live Festive Season update/discount, Global Free Access status & upcoming schedules, and currently published Video Guides + official YouTube channel/subscribe link.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
     name: 'addGuestActionButton',
     description:
       'Add a branded clickable button right inside chat to switch auth screens or trigger verification actions.',
@@ -683,9 +968,16 @@ const GUEST_AI_TOOLS: FunctionToolDef[] = [
 const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
   {
     type: 'function',
+    name: 'getLivePromosAndGuides',
+    description:
+      'Fetch live Festive Season update/discount, Global Free Access status & upcoming schedules, and currently published Video Guides + official YouTube channel/subscribe link.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function',
     name: 'getAccountOverview',
     description:
-      'Fetch live WhatsApp connection status, disconnect reason, failure category, saved sessions, counts, and current toggle states.',
+      'Fetch live WhatsApp connection status, disconnect reason, failure category, saved sessions, counts, licence/remaining time, and current toggle states.',
     parameters: { type: 'object', properties: {} },
   },
   {
@@ -1098,6 +1390,124 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
   },
   {
     type: 'function',
+    name: 'manageNotifications',
+    description:
+      'Read notifications, mark one or all as read, dismiss one, or read/update the user’s 7 push notification alert preferences.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'mark_read', 'mark_all_read', 'dismiss', 'get_preferences', 'update_preferences'],
+        },
+        notificationId: { type: 'string' },
+        preferences: {
+          type: 'object',
+          properties: {
+            disconnects: { type: 'boolean' },
+            reconnects: { type: 'boolean' },
+            licenceExpiry: { type: 'boolean' },
+            payments: { type: 'boolean' },
+            groupEvents: { type: 'boolean' },
+            announcements: { type: 'boolean' },
+            securityAlerts: { type: 'boolean' },
+          },
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'managePendingStatuses',
+    description:
+      'List pending statuses, start processing them (optionally autoLike), stop processing, or clear them (confirm before clearing).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'process', 'stop', 'clear'] },
+        autoLike: { type: 'boolean' },
+        confirmed: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'setHiddenStatusExemption',
+    description: 'Exempt or unexempt a contact JID from hidden status filtering.',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetJid: { type: 'string' },
+        exempted: { type: 'boolean' },
+      },
+      required: ['targetJid', 'exempted'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'unmuteGroupMembers',
+    description: 'Unmute all muted members or specific member JIDs/keys in a group (Group Admin required).',
+    parameters: {
+      type: 'object',
+      properties: {
+        groupJid: { type: 'string' },
+        memberKeys: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['groupJid'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'inspectChannelLink',
+    description: 'Inspect a public WhatsApp channel link (https://whatsapp.com/channel/...) and return name, followers, and admin/role details.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'listVaultMedia',
+    description: 'List recent saved View-Once Vault media items (id, type, sender, timestamp).',
+    parameters: {
+      type: 'object',
+      properties: { limit: { type: 'number' } },
+    },
+  },
+  {
+    type: 'function',
+    name: 'deleteVaultItem',
+    description: 'Delete a saved View-Once media item from the Vault by mediaId. ALWAYS confirm with the user first (confirmed=true).',
+    parameters: {
+      type: 'object',
+      properties: {
+        mediaId: { type: 'string' },
+        confirmed: { type: 'boolean' },
+      },
+      required: ['mediaId', 'confirmed'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'disconnectWhatsApp',
+    description:
+      'Disconnect or log out the user’s own WhatsApp bot session. ALWAYS confirm with the user first (confirmed=true). Set resetAuth=true only if they explicitly want to unlink/log out and start fresh with a new pairing code.',
+    parameters: {
+      type: 'object',
+      properties: {
+        resetAuth: { type: 'boolean' },
+        confirmed: { type: 'boolean' },
+      },
+      required: ['confirmed'],
+    },
+  },
+  {
+    type: 'function',
     name: 'reconnectWhatsApp',
     description: 'Reconnect the user’s saved WhatsApp session.',
     parameters: { type: 'object', properties: {} },
@@ -1126,8 +1536,8 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
     parameters: {
       type: 'object',
       properties: {
-        label: { type: 'string', description: 'Short button title, e.g. "Open Subscription & Licence" or "Open Silver Tech Group".' },
-        description: { type: 'string', description: 'Short subtitle, e.g. "Pay, renew, or redeem a licence key".' },
+        label: { type: 'string', description: 'Short button title, e.g. "Open Guides" or "Open Silver Tech Group".' },
+        description: { type: 'string', description: 'Short subtitle, e.g. "Watch step-by-step video tutorials".' },
         tab: {
           type: 'string',
           enum: [
@@ -1142,7 +1552,9 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
             'vault',
             'channel_check',
             'subscription',
+            'guides',
             'admin',
+            'company',
           ],
         },
         groupJid: {
@@ -1150,7 +1562,7 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
           description: 'Optional exact @g.us JID to open that specific group directly inside Groups tab.',
         },
         groupName: { type: 'string', description: 'Optional group name when groupJid is provided.' },
-        badge: { type: 'string', description: 'Optional short label like "Licence", "Group", "Quick Open".' },
+        badge: { type: 'string', description: 'Optional short label like "Licence", "Guides", "Group".' },
       },
       required: ['label'],
     },
@@ -1177,7 +1589,9 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
             'vault',
             'channel_check',
             'subscription',
+            'guides',
             'admin',
+            'company',
           ],
         },
         groupJid: {
@@ -1255,19 +1669,25 @@ function summarizeAuthContext(ctx: PhantomAiAuthStageContext | null): string {
 function summarizeSnapshotForPrompt(
   snap: WhatsAppStateSnapshot | null,
   currentTab?: AppTabId,
-  accountMeta?: {
-    suspended?: boolean;
-    suspensionReason?: string | null;
-    subscriptionStatus?: string | null;
-    expiresAt?: string | null;
-    isAdmin?: boolean;
-  }
+  accountMeta?: CachedAccountMeta
 ): string {
-  const lines: string[] = [`Current open tab: ${currentTab || 'unknown'}`];
+  const lines: string[] = [
+    `Current open tab: ${currentTab ? `${currentTab} (${TAB_LABELS[currentTab] || currentTab})` : 'unknown'}`,
+  ];
   if (accountMeta) {
     lines.push(
-      `Account access: isAdmin=${Boolean(accountMeta.isAdmin)}, suspended=${Boolean(accountMeta.suspended)}${accountMeta.suspensionReason ? ` ("${accountMeta.suspensionReason}")` : ''}, subscriptionStatus=${accountMeta.subscriptionStatus || 'unknown'}${accountMeta.expiresAt ? `, expiresAt=${accountMeta.expiresAt}` : ''}`
+      `Account access: isAdmin=${Boolean(accountMeta.isAdmin)}, suspended=${Boolean(accountMeta.suspended)}${accountMeta.suspensionReason ? ` ("${accountMeta.suspensionReason}")` : ''}, plan="${accountMeta.planName || (accountMeta.isAdmin ? 'Admin Unlimited' : 'No active plan')}", status=${accountMeta.subscriptionStatus || 'unknown'}${accountMeta.isLifetime ? ', lifetime=YES (Never expires)' : ''}${accountMeta.remainingLabel ? `, timeRemaining="${accountMeta.remainingLabel}"` : ''}${accountMeta.pausedByFreeAccess ? ' [PAUSED BY GLOBAL FREE ACCESS]' : ''}${accountMeta.expiresAt ? `, expiresAt=${accountMeta.expiresAt}` : ''}${typeof accountMeta.pendingOrdersCount === 'number' && accountMeta.pendingOrdersCount > 0 ? `, pendingOrders=${accountMeta.pendingOrdersCount}` : ''}`
     );
+    if (accountMeta.recentActivations && accountMeta.recentActivations.length > 0) {
+      const actSummary = accountMeta.recentActivations
+        .slice(0, 4)
+        .map(
+          (a) =>
+            `${a.isAdminGrant ? '[ADMIN GRANT] ' : ''}${a.planName} (${a.durationLabel}${a.createdAt ? `, ${a.createdAt.slice(0, 10)}` : ''})`
+        )
+        .join(' | ');
+      lines.push(`Recent licence/time history: ${actSummary}`);
+    }
   }
   if (!snap) {
     lines.push('Live WhatsApp worker snapshot: not currently loaded yet.');
@@ -1280,10 +1700,102 @@ function summarizeSnapshotForPrompt(
 
   lines.push(
     `WhatsApp connection: status=${snap.status}, socketLive=${snap.socketLive}, hasSavedSession=${snap.hasSavedSession}, failureCategory=${snap.failureCategory || 'none'}${snap.disconnectReason ? `, disconnectReason="${snap.disconnectReason}"` : ''}`,
-    `Synced counts: ${snap.groups.length} groups (${snap.groups.filter((g) => g.isAdmin).length} admin), ${snap.channels.length} channels, ${snap.vaultCount} View-Once vault items, ${snap.scheduledStatuses.length} scheduled statuses`,
-    `Universal switches: Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
+    `Synced counts: ${snap.groups.length} groups (${snap.groups.filter((g) => g.isAdmin).length} admin), ${snap.channels.length} channels, ${snap.vaultCount} View-Once vault items, ${snap.pendingStatuses.length} pending statuses, ${snap.scheduledStatuses.length} scheduled statuses`,
+    `Universal switches: Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Offline Backup=${snap.offlineBackup?.enabled ? 'ON' : 'OFF'}, Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
   );
   return lines.join('\n');
+}
+
+function buildAccountMetaFromDashboard(params: {
+  susp: { suspended: boolean; reason?: string | null };
+  dash: Awaited<ReturnType<typeof getCustomerSubscriptionDashboard>> | null;
+  pendingOrdersCount?: number;
+  freeState: Awaited<ReturnType<typeof getFreeAccessState>> | null;
+  nowMs?: number;
+}): CachedAccountMeta {
+  const nowMs = params.nowMs ?? Date.now();
+  const sub = params.dash?.subscription;
+  const isAdmin = Boolean(params.dash?.isAdmin);
+  const suspended = params.susp.suspended || Boolean(params.dash?.accountSuspended);
+  const suspensionReason = params.susp.reason || params.dash?.suspensionReason || null;
+  const isLifetime = Boolean(isAdmin || sub?.isLifetime);
+  const rawExpiresIso =
+    sub?.status === 'trial_active'
+      ? sub.trialExpiresAt || sub.expiresAt
+      : sub?.expiresAt || null;
+
+  let pausedByFreeAccess = false;
+  let remainingLabel: string | null = null;
+  if (isAdmin) {
+    remainingLabel = 'Admin Unlimited (Never expires)';
+  } else if (sub?.isLifetime && sub.status === 'active') {
+    remainingLabel = 'Lifetime / Unlimited (Never expires)';
+  } else if (sub && (sub.status === 'active' || sub.status === 'trial_active')) {
+    const pauseInfo = resolveSubscriptionPauseInfo({
+      status: sub.status,
+      isLifetime: sub.isLifetime,
+      expiresAt: sub.expiresAt,
+      trialExpiresAt: sub.trialExpiresAt,
+      trialStartedAt: sub.trialStartedAt,
+      activatedAt: sub.activatedAt,
+      updatedAt: sub.updatedAt,
+      freeAccessClockAnchorMs: sub.freeAccessClockAnchorMs,
+      freeState: params.freeState,
+      nowMs,
+    });
+    pausedByFreeAccess = pauseInfo.isPausedNow;
+    if (pauseInfo.effectiveExpiresAtIso) {
+      remainingLabel = formatRemainingTime(pauseInfo.effectiveExpiresAtIso, nowMs);
+      if (pauseInfo.isPausedNow) {
+        remainingLabel = `PAUSED during Free Access (${remainingLabel.replace(' remaining', '')} saved)`;
+      }
+    }
+  } else if (sub?.status === 'expired' || sub?.status === 'trial_expired') {
+    remainingLabel = sub.status === 'trial_expired' ? 'Free trial expired' : 'Expired';
+  } else if (sub?.status === 'suspended' || suspended) {
+    remainingLabel = 'Suspended';
+  }
+
+  const recentActivations: RecentActivationSummary[] = (params.dash?.activationHistory ?? [])
+    .slice(0, 6)
+    .map((entry) => {
+      const days = entry.durationMs > 0 ? entry.durationMs / 86_400_000 : 0;
+      const isAdminGrant =
+        /admin/i.test(entry.planName || '') ||
+        /^admin:/i.test(entry.sourceRef || '') ||
+        /unlimited/i.test(entry.planName || '');
+      const durationLabel =
+        entry.durationMs <= 0
+          ? 'Unlimited / Lifetime'
+          : days >= 1
+          ? formatDurationBreakdown(days)
+          : `${Math.max(1, Math.round(entry.durationMs / 60_000))} min`;
+      return {
+        type: entry.type,
+        planName: entry.planName,
+        durationLabel,
+        createdAt: entry.createdAt,
+        newExpiresAt: entry.newExpiresAt || null,
+        isAdminGrant,
+      };
+    });
+
+  return {
+    suspended,
+    suspensionReason,
+    subscriptionStatus: sub?.status || null,
+    planName: isAdmin ? 'Admin Unlimited' : sub?.planName || null,
+    isLifetime,
+    trialUsed: Boolean(sub?.trialUsed),
+    trialEligible: Boolean(sub?.trialEligible),
+    expiresAt: rawExpiresIso,
+    remainingLabel,
+    pausedByFreeAccess,
+    pendingOrdersCount: params.pendingOrdersCount ?? 0,
+    recentActivations,
+    isAdmin,
+    cachedAt: nowMs,
+  };
 }
 
 function formatHistoryAsContext(history: PhantomAiHistoryTurn[], latestMessage: string): string {
@@ -1331,7 +1843,8 @@ export async function runPhantomGuestAssistant(params: {
   let showAdminChatButton = false;
   let adminContextText: string | undefined;
 
-  const systemInstruction = `${GUEST_KNOWLEDGE_BASE}\n\nLIVE ONBOARDING / AUTH STAGE SNAPSHOT:\n${summarizeAuthContext(safeAuth)}`;
+  const livePulse = await loadLiveSitePulse();
+  const systemInstruction = `${GUEST_KNOWLEDGE_BASE}\n\nLIVE SITE PULSE (FESTIVE SEASON, FREE ACCESS & VIDEO GUIDES):\n${formatLiveSitePulseForPrompt(livePulse)}\n\nLIVE ONBOARDING / AUTH STAGE SNAPSHOT:\n${summarizeAuthContext(safeAuth)}`;
   const promptText = formatHistoryAsContext(safeHistory, userMessage);
 
   type InteractionStepInput = Record<string, unknown>;
@@ -1396,7 +1909,10 @@ export async function runPhantomGuestAssistant(params: {
           ? (call.arguments as Record<string, unknown>)
           : {};
       let result: Record<string, unknown> = { ok: false, error: 'Unknown tool' };
-      if (call.name === 'addGuestActionButton') {
+      if (call.name === 'getLivePromosAndGuides') {
+        const freshPulse = await loadLiveSitePulse();
+        result = { ok: true, ...freshPulse };
+      } else if (call.name === 'addGuestActionButton') {
         const authAction = sanitizeAuthAction(args.authAction);
         const label = typeof args.label === 'string' ? redactAdminPhone(args.label).trim().slice(0, 72) : '';
         if (authAction && label) {
@@ -1489,27 +2005,18 @@ export async function runPhantomSupportAssistant(params: {
     initialSnapshot = null;
   }
 
-  let accountMeta: {
-    suspended?: boolean;
-    suspensionReason?: string | null;
-    subscriptionStatus?: string | null;
-    expiresAt?: string | null;
-    isAdmin?: boolean;
-  } = {};
+  const livePulsePromise = loadLiveSitePulse();
+  let accountMeta: CachedAccountMeta = { cachedAt: Date.now() };
   const cachedMeta = accountMetaCache.get(params.user.uid);
   if (cachedMeta && Date.now() - cachedMeta.cachedAt < ACCOUNT_META_CACHE_TTL_MS) {
-    accountMeta = {
-      suspended: cachedMeta.suspended,
-      suspensionReason: cachedMeta.suspensionReason,
-      subscriptionStatus: cachedMeta.subscriptionStatus,
-      expiresAt: cachedMeta.expiresAt,
-      isAdmin: cachedMeta.isAdmin,
-    };
+    accountMeta = cachedMeta;
   } else {
     try {
       const lookupPromise = Promise.all([
         isAccountSuspended(params.user.uid).catch(() => ({ suspended: false, reason: null })),
         getCustomerSubscriptionDashboard(params.user, params.sessionHooks).catch(() => null),
+        getCustomerPaymentOrders(params.user).catch(() => ({ orders: [], activeOrder: null })),
+        getFreeAccessState().catch(() => null),
       ]);
       const raced = await Promise.race([
         lookupPromise,
@@ -1519,24 +2026,27 @@ export async function runPhantomSupportAssistant(params: {
         }),
       ]);
       if (raced) {
-        const [susp, dash] = raced;
-        accountMeta = {
-          suspended: susp.suspended || Boolean(dash?.accountSuspended),
-          suspensionReason: susp.reason || dash?.suspensionReason || null,
-          subscriptionStatus: dash?.subscription?.status || null,
-          expiresAt: dash?.subscription?.expiresAt || dash?.subscription?.trialExpiresAt || null,
-          isAdmin: Boolean(dash?.isAdmin),
-        };
+        const [susp, dash, ordersRes, freeState] = raced;
+        const pendingOrdersCount = (ordersRes?.orders ?? []).filter(
+          (o) => o.status === 'pending' || o.status === 'awaiting_transfer'
+        ).length;
+        accountMeta = buildAccountMetaFromDashboard({
+          susp,
+          dash,
+          pendingOrdersCount,
+          freeState,
+        });
         if (accountMetaCache.size >= ACCOUNT_META_MAX_ENTRIES) {
           const oldestKey = accountMetaCache.keys().next().value;
           if (oldestKey) accountMetaCache.delete(oldestKey);
         }
-        accountMetaCache.set(params.user.uid, { ...accountMeta, cachedAt: Date.now() });
+        accountMetaCache.set(params.user.uid, accountMeta);
       }
     } catch {
-      accountMeta = {};
+      accountMeta = { cachedAt: Date.now() };
     }
   }
+  const livePulse = await livePulsePromise;
 
   const ensureBaileys = async (options?: { skipCloudRestore?: boolean }): Promise<BaileysManager> => {
     if (!params.user.emailVerified) {
@@ -1604,6 +2114,35 @@ export async function runPhantomSupportAssistant(params: {
   ): Promise<Record<string, unknown>> => {
     try {
       switch (name) {
+        case 'getLivePromosAndGuides': {
+          const freshPulse = await loadLiveSitePulse();
+          if (freshPulse.guides && freshPulse.guides.totalPublished > 0) {
+            pushUniqueLink(links, {
+              label: 'Open Guides',
+              description: `${freshPulse.guides.totalPublished} video tutorial${freshPulse.guides.totalPublished === 1 ? '' : 's'} ready to watch`,
+              tab: 'guides',
+              badge: 'Guides',
+            });
+          } else {
+            pushUniqueLink(links, {
+              label: 'Open Guides',
+              description: 'Check video tutorials hub',
+              tab: 'guides',
+            });
+          }
+          if (freshPulse.season?.enabled || freshPulse.freeAccess?.active) {
+            pushUniqueLink(links, {
+              label: 'Open My Plan & Payments',
+              description: freshPulse.freeAccess?.active
+                ? 'Free Access is LIVE right now'
+                : `${freshPulse.season?.discountPercent ?? 0}% festive discount active`,
+              tab: 'subscription',
+              badge: freshPulse.freeAccess?.active ? 'Free' : `${freshPulse.season?.discountPercent}% Off`,
+            });
+          }
+          return { ok: true, ...freshPulse };
+        }
+
         case 'getAccountOverview': {
           const b = await ensureBaileys();
           const snap = b.getSnapshot();
@@ -1628,7 +2167,12 @@ export async function runPhantomSupportAssistant(params: {
             accountSuspended: susp.suspended,
             suspensionReason: susp.reason || null,
             subscriptionStatus: accountMeta.subscriptionStatus || null,
+            planName: accountMeta.planName || null,
+            isLifetime: Boolean(accountMeta.isLifetime),
+            remainingLabel: accountMeta.remainingLabel || null,
+            pausedByFreeAccess: Boolean(accountMeta.pausedByFreeAccess),
             expiresAt: accountMeta.expiresAt || null,
+            recentActivations: accountMeta.recentActivations ?? [],
             switches: {
               autoReplyEnabled: snap.autoReplyConfig.enabled,
               autoReplyRuleCount: snap.autoReplyConfig.rules.length,
@@ -1788,11 +2332,24 @@ export async function runPhantomSupportAssistant(params: {
         }
 
         case 'getSubscriptionAndPayments': {
-          const [dashboard, ordersRes, plansRes] = await Promise.all([
+          const [dashboard, ordersRes, plansRes, freeState, susp] = await Promise.all([
             getCustomerSubscriptionDashboard(params.user, params.sessionHooks),
             getCustomerPaymentOrders(params.user).catch(() => ({ orders: [], activeOrder: null })),
             getPlans(false).catch(() => ({ plans: [] })),
+            getFreeAccessState().catch(() => null),
+            isAccountSuspended(params.user.uid).catch(() => ({ suspended: false, reason: null })),
           ]);
+          const pendingOrdersCount = (ordersRes.orders ?? []).filter(
+            (o) => o.status === 'pending' || o.status === 'awaiting_transfer'
+          ).length;
+          accountMeta = buildAccountMetaFromDashboard({
+            susp,
+            dash: dashboard,
+            pendingOrdersCount,
+            freeState,
+          });
+          accountMetaCache.set(params.user.uid, accountMeta);
+
           const subStatus = dashboard.subscription?.status;
           if (
             dashboard.accountSuspended ||
@@ -1800,7 +2357,7 @@ export async function runPhantomSupportAssistant(params: {
             subStatus === 'trial_expired'
           ) {
             pushUniqueLink(links, {
-              label: 'Open Subscription & Licence',
+              label: 'Open My Plan & Payments',
               description: 'Renew your plan or redeem a licence key',
               tab: 'subscription',
               badge: dashboard.accountSuspended ? 'Suspended' : 'Renew',
@@ -1812,6 +2369,11 @@ export async function runPhantomSupportAssistant(params: {
             accountSuspended: dashboard.accountSuspended,
             suspensionReason: dashboard.suspensionReason || null,
             subscription: dashboard.subscription,
+            remainingLabel: accountMeta.remainingLabel,
+            pausedByFreeAccess: accountMeta.pausedByFreeAccess,
+            freeAccessActive: Boolean(freeState?.active),
+            recentActivations: accountMeta.recentActivations,
+            activationHistory: (dashboard.activationHistory ?? []).slice(0, 10),
             plans: plansRes.plans.slice(0, 10),
             activeOrder: ordersRes.activeOrder ?? null,
             recentPaymentOrders: (ordersRes.orders ?? []).slice(0, 6),
@@ -2499,6 +3061,248 @@ export async function runPhantomSupportAssistant(params: {
           };
         }
 
+        case 'manageNotifications': {
+          const adminFlag = await isUserAdmin(params.user.uid, params.user);
+          const action = String(rawArgs.action || 'list');
+          if (action === 'list') {
+            const data = await listNotificationsForUser({
+              uid: params.user.uid,
+              isAdmin: adminFlag,
+              limitCount: 15,
+            });
+            return {
+              ok: true,
+              unreadCount: data.unreadCount ?? 0,
+              notifications: (data.notifications ?? []).slice(0, 12).map((n) => ({
+                id: n.id,
+                title: n.title,
+                message: n.message,
+                type: n.type,
+                read: n.read,
+                createdAt: n.createdAt,
+              })),
+            };
+          }
+          if (action === 'mark_all_read') {
+            const count = await markAllNotificationsRead({
+              uid: params.user.uid,
+              isAdmin: adminFlag,
+            });
+            const summary = `Marked ${count} notifications as read`;
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, count, summary };
+          }
+          if (action === 'mark_read') {
+            const id = typeof rawArgs.notificationId === 'string' ? rawArgs.notificationId.trim() : '';
+            if (!id) return { ok: false, error: 'notificationId is required.' };
+            await markNotificationRead({
+              uid: params.user.uid,
+              notificationId: id,
+              isAdmin: adminFlag,
+            });
+            const summary = 'Marked notification as read';
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, summary };
+          }
+          if (action === 'dismiss') {
+            const id = typeof rawArgs.notificationId === 'string' ? rawArgs.notificationId.trim() : '';
+            if (!id) return { ok: false, error: 'notificationId is required.' };
+            await dismissNotification({
+              uid: params.user.uid,
+              notificationId: id,
+              isAdmin: adminFlag,
+            });
+            const summary = 'Dismissed notification';
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, summary };
+          }
+          if (action === 'get_preferences') {
+            const prefs = await getNotificationPreferences(params.user.uid);
+            return { ok: true, preferences: prefs };
+          }
+          if (action === 'update_preferences') {
+            const rawPrefs =
+              rawArgs.preferences && typeof rawArgs.preferences === 'object'
+                ? (rawArgs.preferences as Record<string, unknown>)
+                : {};
+            const current = await getNotificationPreferences(params.user.uid);
+            const saved = await saveNotificationPreferences(params.user.uid, {
+              ...current,
+              ...rawPrefs,
+            });
+            const summary = 'Updated notification alert preferences';
+            executedActions.push({ tool: name, summary, ok: true });
+            pushUniqueLink(links, {
+              label: 'Open Notifications & Sounds',
+              description: 'Review alert toggles & custom sounds',
+              tab: 'notifications',
+            });
+            return { ok: true, preferences: saved, summary };
+          }
+          return { ok: false, error: `Unknown notification action: ${action}` };
+        }
+
+        case 'managePendingStatuses': {
+          const b = await ensureBaileys();
+          const action = String(rawArgs.action || 'list');
+          if (action === 'list') {
+            const snap = b.getSnapshot();
+            return {
+              ok: true,
+              count: snap.pendingStatuses.length,
+              processing: snap.pendingStatusProcessing,
+              items: snap.pendingStatuses.slice(0, 15),
+            };
+          }
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          if (action === 'process') {
+            await b.processPendingStatuses({ autoLike: Boolean(rawArgs.autoLike) });
+            stateChanged = true;
+            const summary = `Started processing pending statuses${rawArgs.autoLike ? ' (with Auto-Like)' : ''}`;
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, summary };
+          }
+          if (action === 'stop') {
+            b.stopPendingStatusProcessing();
+            stateChanged = true;
+            const summary = 'Stopped pending status processing';
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, summary };
+          }
+          if (action === 'clear') {
+            if (rawArgs.confirmed !== true) {
+              return { ok: false, requiresConfirmation: true, error: 'Confirm before clearing all pending statuses.' };
+            }
+            b.clearPendingStatuses();
+            stateChanged = true;
+            const summary = 'Cleared pending statuses queue';
+            executedActions.push({ tool: name, summary, ok: true });
+            return { ok: true, summary };
+          }
+          return { ok: false, error: `Unknown pending status action: ${action}` };
+        }
+
+        case 'setHiddenStatusExemption': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          const targetJid = typeof rawArgs.targetJid === 'string' ? rawArgs.targetJid.trim() : '';
+          if (!targetJid) return { ok: false, error: 'targetJid is required.' };
+          const exempted = Boolean(rawArgs.exempted);
+          const b = await ensureBaileys();
+          await b.setHiddenStatusExemption(targetJid, exempted);
+          stateChanged = true;
+          const summary = exempted
+            ? 'Exempted contact from hidden status filter'
+            : 'Removed hidden status exemption';
+          executedActions.push({ tool: name, summary, ok: true });
+          return { ok: true, summary };
+        }
+
+        case 'unmuteGroupMembers': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          const groupJid = typeof rawArgs.groupJid === 'string' ? rawArgs.groupJid.trim() : '';
+          if (!groupJid.endsWith('@g.us')) return { ok: false, error: 'Valid @g.us group JID required.' };
+          const b = await ensureBaileys();
+          const snap = b.getSnapshot();
+          const grp = snap.groups.find((g) => g.jid === groupJid);
+          if (grp && !grp.isAdmin) {
+            return { ok: false, error: 'Only group admins can unmute members in this group.' };
+          }
+          const keys = Array.isArray(rawArgs.memberKeys)
+            ? rawArgs.memberKeys.map(String).filter(Boolean)
+            : undefined;
+          await b.unmuteGroupMembers(groupJid, keys);
+          stateChanged = true;
+          const gName = findGroupName(snap, groupJid);
+          const summary = keys?.length
+            ? `Unmuted ${keys.length} member(s) in ${gName}`
+            : `Unmuted all members in ${gName}`;
+          executedActions.push({ tool: name, summary, ok: true });
+          return { ok: true, summary };
+        }
+
+        case 'inspectChannelLink': {
+          const rawUrl = typeof rawArgs.url === 'string' ? rawArgs.url.trim() : '';
+          const inviteCode = parseChannelInviteCode(rawUrl);
+          if (!inviteCode) {
+            return { ok: false, error: 'Provide a valid WhatsApp Channel link (https://whatsapp.com/channel/...).' };
+          }
+          const b = await ensureBaileys();
+          const info = await b.inspectChannelByInvite(inviteCode);
+          pushUniqueLink(links, {
+            label: 'Open Channel Check',
+            description: 'Inspect channel details in full view',
+            tab: 'channel_check',
+          });
+          return { ok: true, channel: info };
+        }
+
+        case 'listVaultMedia': {
+          const b = await ensureBaileys();
+          const snap = b.getSnapshot();
+          const limit = Math.min(20, Math.max(1, Number(rawArgs.limit) || 10));
+          pushUniqueLink(links, {
+            label: 'Open Vault',
+            description: 'View or download saved View-Once media',
+            tab: 'vault',
+          });
+          return {
+            ok: true,
+            total: snap.vaultCount,
+            items: snap.decryptedMedia.slice(0, limit).map((m) => ({
+              id: m.id,
+              kind: m.mediaType,
+              sender: m.chatLabel || m.senderJid,
+              capturedAt: m.timestamp,
+              caption: m.caption || null,
+            })),
+          };
+        }
+
+        case 'deleteVaultItem': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          const mediaId = typeof rawArgs.mediaId === 'string' ? rawArgs.mediaId.trim() : '';
+          if (!mediaId) return { ok: false, error: 'mediaId is required.' };
+          if (rawArgs.confirmed !== true) {
+            return { ok: false, requiresConfirmation: true, error: 'Confirm with the user before deleting a Vault item.' };
+          }
+          const b = await ensureBaileys();
+          await b.deleteMediaItem(mediaId);
+          stateChanged = true;
+          const summary = 'Deleted View-Once media item from Vault';
+          executedActions.push({ tool: name, summary, ok: true });
+          return { ok: true, summary };
+        }
+
+        case 'disconnectWhatsApp': {
+          const blocked = await ensureWritable(name);
+          if (blocked) return { ok: false, error: blocked };
+          if (rawArgs.confirmed !== true) {
+            return {
+              ok: false,
+              requiresConfirmation: true,
+              error: 'Confirm first if the user wants to disconnect (or log out & clear session) their WhatsApp bot.',
+            };
+          }
+          const resetAuth = Boolean(rawArgs.resetAuth);
+          const b = await ensureBaileys();
+          const updated = await b.disconnect(resetAuth);
+          stateChanged = true;
+          const summary = resetAuth
+            ? 'Logged out and cleared WhatsApp session'
+            : 'Disconnected WhatsApp bot (session kept for quick reconnect)';
+          executedActions.push({ tool: name, summary, ok: true });
+          pushUniqueLink(links, {
+            label: 'Open Home (Pair Bot)',
+            description: 'Reconnect or pair again anytime',
+            tab: 'pair',
+          });
+          return { ok: true, status: updated.status, resetAuth, summary };
+        }
+
         case 'reconnectWhatsApp': {
           const blocked = await ensureWritable(name);
           if (blocked) return { ok: false, error: blocked };
@@ -2577,8 +3381,8 @@ export async function runPhantomSupportAssistant(params: {
             return { ok: false, error: 'Provide a clear label and valid tab or groupJid.' };
           }
           const adminFlag = await isUserAdmin(params.user.uid, params.user);
-          if (tab === 'admin' && !adminFlag) {
-            return { ok: false, error: 'Admin panel is restricted to administrators.' };
+          if ((tab === 'admin' || tab === 'company') && !adminFlag) {
+            return { ok: false, error: 'Admin Hub is restricted to administrators.' };
           }
           pushUniqueLink(links, {
             label,
@@ -2596,8 +3400,8 @@ export async function runPhantomSupportAssistant(params: {
           const nextTab = sanitizeNavigateTab(rawArgs.tab);
           if (!nextTab) return { ok: false, error: 'Invalid tab requested.' };
           const adminFlag = await isUserAdmin(params.user.uid, params.user);
-          if (nextTab === 'admin' && !adminFlag) {
-            return { ok: false, error: 'Admin panel is restricted to administrators.' };
+          if ((nextTab === 'admin' || nextTab === 'company') && !adminFlag) {
+            return { ok: false, error: 'Admin Hub is restricted to administrators.' };
           }
           navigateTab = nextTab;
           if (
@@ -2659,7 +3463,7 @@ export async function runPhantomSupportAssistant(params: {
   const emailVerifyNote = params.user.emailVerified
     ? ''
     : '\n\nEMAIL VERIFICATION STATUS: UNVERIFIED.\nThe user is inside the dashboard preview before verifying their email. You are in read-only guidance mode: do NOT attempt to pair, edit bot settings, start payments, or grant trials. Briefly answer their question and remind them to tap the verification link in their inbox/Spam folder and hit "I\'ve Verified — Check Now" in the top banner to unlock everything (including their 30-minute free trial).';
-  const systemInstruction = `${PHANTOM_KNOWLEDGE_BASE}\n\nLIVE ACCOUNT CONTEXT:\n${summarizeSnapshotForPrompt(initialSnapshot, params.currentTab, accountMeta)}${emailVerifyNote}`;
+  const systemInstruction = `${PHANTOM_KNOWLEDGE_BASE}\n\nLIVE SITE PULSE (FESTIVE SEASON, FREE ACCESS & VIDEO GUIDES):\n${formatLiveSitePulseForPrompt(livePulse)}\n\nLIVE ACCOUNT CONTEXT:\n${summarizeSnapshotForPrompt(initialSnapshot, params.currentTab, accountMeta)}${emailVerifyNote}`;
   const promptText = formatHistoryAsContext(safeHistory, userMessage);
 
   type InteractionStepInput = Record<string, unknown>;

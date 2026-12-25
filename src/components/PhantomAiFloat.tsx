@@ -112,7 +112,7 @@ function createWelcomeMessage(mode: 'guest' | 'authenticated'): PhantomAiChatMes
       timestamp: new Date().toISOString(),
       text:
         "Hi! I'm **PHANTOM Customer Support**.\n\n" +
-        'I can see which sign-in or registration step you are on, point out any missing or wrong field, help you verify your email, or link you straight to the real admin on **WhatsApp** if you ever need direct help.',
+        'I can see your sign-in or signup step, spot missing fields, tell you about **live festive promos, free access, or video guides**, and connect you to the real admin if needed.',
     };
   }
   return {
@@ -121,9 +121,8 @@ function createWelcomeMessage(mode: 'guest' | 'authenticated'): PhantomAiChatMes
     timestamp: new Date().toISOString(),
     text:
       "Hey! I'm **PHANTOM Customer Support**.\n\n" +
-      'Ask me anything about your bot, commands (`.open`, `.close`, View-Once `open`), groups, or licence payments. I can also **turn features ON/OFF** or **generate your WhatsApp pairing code** automatically.\n\n' +
-      'If I ever reach a limit or cannot solve something, tap **Chat Real Admin on WhatsApp** to message the admin directly.\n\n' +
-      'Your chat stays saved right here in **Chrome** only — never stored on our database.',
+      'I stay live with your **licence & remaining time** (including admin-added days), **festive promos & Free Access**, **Video Guides**, and your **bot settings** — and I can turn features or your bot **ON/OFF** and generate your pairing code directly.\n\n' +
+      'Chats stay saved right here in **Chrome** only — never stored on our database.',
   };
 }
 

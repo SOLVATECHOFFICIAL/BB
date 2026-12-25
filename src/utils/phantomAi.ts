@@ -274,7 +274,9 @@ const VALID_NAV_TABS = new Set<AppTabId>([
   'vault',
   'channel_check',
   'subscription',
+  'guides',
   'admin',
+  'company',
 ]);
 
 const VALID_AUTH_ACTIONS = new Set<PhantomAiAuthAction>([
@@ -288,15 +290,49 @@ const VALID_AUTH_ACTIONS = new Set<PhantomAiAuthAction>([
 export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.trim().toLowerCase() as AppTabId;
-  if (cleaned === ('controls' as AppTabId)) return 'automation';
-  if (cleaned === ('alerts' as AppTabId)) return 'notifications';
+  if (cleaned === ('home' as AppTabId) || cleaned === ('connect' as AppTabId)) return 'pair';
+  if (cleaned === ('bot' as AppTabId) || cleaned === ('controls' as AppTabId)) return 'automation';
+  if (
+    cleaned === ('account' as AppTabId) ||
+    cleaned === ('profile' as AppTabId)
+  ) {
+    return 'settings';
+  }
+  if (
+    cleaned === ('alerts' as AppTabId) ||
+    cleaned === ('sounds' as AppTabId) ||
+    cleaned === ('bell' as AppTabId)
+  ) {
+    return 'notifications';
+  }
   if (cleaned === ('auto_reply' as AppTabId) || cleaned === ('reply' as AppTabId)) {
     return 'autoreply';
   }
-  if (cleaned === ('plans' as AppTabId) || cleaned === ('license' as AppTabId) || cleaned === ('licence' as AppTabId)) {
+  if (
+    cleaned === ('plans' as AppTabId) ||
+    cleaned === ('license' as AppTabId) ||
+    cleaned === ('licence' as AppTabId) ||
+    cleaned === ('billing' as AppTabId)
+  ) {
     return 'subscription';
   }
+  if (
+    cleaned === ('video_guides' as AppTabId) ||
+    cleaned === ('guide' as AppTabId) ||
+    cleaned === ('videos' as AppTabId) ||
+    cleaned === ('video' as AppTabId) ||
+    cleaned === ('tutorials' as AppTabId) ||
+    cleaned === ('tutorial' as AppTabId)
+  ) {
+    return 'guides';
+  }
   if (cleaned === ('channels' as AppTabId)) return 'channel_check';
+  if (cleaned === ('admin_hub' as AppTabId) || cleaned === ('admin_panel' as AppTabId)) {
+    return 'admin';
+  }
+  if (cleaned === ('recovery' as AppTabId) || cleaned === ('recovery_hub' as AppTabId)) {
+    return 'company';
+  }
   return VALID_NAV_TABS.has(cleaned) ? cleaned : null;
 }
 
@@ -413,20 +449,22 @@ export function formatActionLabel(action: PhantomAiActionResult): string {
 }
 
 export const PHANTOM_AI_QUICK_PROMPTS: readonly string[] = [
+  'Check my bot, licence & time left',
+  'Any festive promo or free access?',
+  'Show video guides',
   'Get my pairing code',
-  'Check my bot status & license',
-  'Help me pay for a license',
-  'Turn on my auto-reply',
+  'Turn on Auto-Reply',
   'List my groups & channels',
-  'Explain View-Once & commands',
+  'Help me pay for a license',
   'Chat real admin on WhatsApp',
 ];
 
 export const PHANTOM_AI_GUEST_QUICK_PROMPTS: readonly string[] = [
+  'Any festive promo or free access?',
   'Which stage am I on?',
   'Check what I filled wrong',
   'How do I register an account?',
   'Why didn’t I get my email link?',
-  'How do I sign in?',
+  'Show video guides',
   'Contact real admin',
 ];
