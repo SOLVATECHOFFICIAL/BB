@@ -351,13 +351,14 @@ CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
   2. **Bot** (\`/u\`, tab \`automation\`) — ONE unified hub with inner bar: **Status & Auto** (\`automation\`), **Auto-Reply** (\`autoreply\`, \`/a\`), **Broadcast** (\`broadcast\`, \`/broadcast\` or \`/b\`), **Users** (\`users\`, \`/users\`), **Security** (\`security\`, \`/sec\`), **Vault** (\`vault\`, \`/v\`), and **Logs**.
   3. **Groups** (\`/g\`, tab \`groups\`) — Per-group settings (Welcome/Goodbye, Auto-React, Anti-Link/Spam/Bot/Status, Warnings, Muted Members).
   4. **Guides** (\`/guides\`, tab \`guides\`) — **Always visible** tutorial hub showing every switched-ON video to watch & rewatch in the branded PHANTOM frame (with YouTube Subscribe button). When 0 videos are ON, it cleanly says **"No videos or guides right now"**.
-  5. **Account** (\`/set\`, tab \`settings\`) — **My Plan & Payments** (\`subscription\`, \`/s\`), **Alerts & Sounds** (\`notifications\`, \`/n\`), **Channel Check** (\`channel_check\`, \`/c\`), **Install PHANTOM**, and **Sign Out** (plus **Admin Hub** shortcut for admins).
+  5. **Account** (\`/set\`, tab \`settings\`) — **My Plan & Payments** (\`subscription\`, \`/s\`), **Affiliate Program** (\`affiliate\`, \`/aff\`), **Alerts & Sounds** (\`notifications\`, \`/n\`), **Channel Check** (\`channel_check\`, \`/c\`), **Install PHANTOM**, and **Sign Out** (plus **Admin Hub** shortcut for admins).
 - **Top Header Bell Icon** — Always visible beside the profile avatar with unread count; opens **Notifications & Sounds** (\`/n\`), where **Sounds & Alerts** and **Notification Preferences** are collapsible sections.
 - **Admin Hub** (\`/adm\`, admins only) — ONE unified console with 4 grouped sections:
-  - **Customers**: Users, Live Queue, Recovery Hub (\`/co\`)
-  - **Money**: Orders, Licences, Plans & Bank
+  - **Customers**: Users, Live Queue (\`LIVE 1s\` uncached real-time sync so redeemed/granted/free-access users enter instantly and expired/revoked/deleted users drop immediately), Recovery Hub (\`/co\`)
+  - **Money**: Orders, Licences, Plans & Bank, **Affiliates** (overview, ledger conservation audit, approve/reject pending applications, **accept rejected affiliates back** — approved affiliates cannot be rejected again — withdrawal-only suspension, payouts, manual review commissions, \`programOpen\` toggle, affiliate admin roles)
   - **Content & Promo**: Video Guides (branded player, YouTube verification & 3-layer Shorts auto-detection), Broadcast, Promo & Season (Seasonal toggle + Global Free Access wizard & schedule)
   - **System**: Health & Storage (Swap to Mongo, Recycle Bin, Metrics, Storage Check, Safe Cleanup), Audit Log
+- **Instant Admin Actions & Sync Fixes** — Admin actions (Remove All Licences, Revoke Licence, Grant Time/Lifetime, Suspend/Reinstate, Delete User, Phone Edit, Approve/Reject Orders & Payments) apply and bounce back immediately without hanging. Verified admin read/list permissions are updated in \`firestore.rules\`, and the Affiliate API email verification check (\`email_verified\`) is fixed.
 
 LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
 - **Fake Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** and toggled on WhatsApp with \`.typing on|off|status\` (alias \`.faketyping\`). Uses randomized **10–15s** typing pulses locked in the backend (no slider) with a single **30ms midpoint break**, keeps chats unread, and sends matching Auto-Reply messages cleanly at that midpoint break.
@@ -369,6 +370,12 @@ LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
 - **Broadcast** (**Bot → Broadcast**, \`/broadcast\` or \`/b\`) — Step 1 shows **Users** and **Selected** only (\`+ Saved\` and \`Sync Chats\` buttons were removed because contacts are pulled automatically from your permanent **Users** directory and live chats). Supports **separate shuffled message variations** for 1-on-1 chats vs groups so everyone does not get the exact same text, plus scheduling with smart batching and a 5-min rest buffer between broadcasts.
 - **Live Photo Cards (\`.groupinfo\`, \`.groupreport\`, \`.profile\` & \`.profilereport\`)** — Always send a fresh, uncached live photo card with clean sectioned details and built-in duplicate/spam protection. If no photo is visible, groups get a distinct group avatar while users get a male, female, or neutral avatar. **\`.groupinfo\`** / **\`.groupreport\`** (\`.groupinfo full\`) delivers the live card + full Group Report (purpose, bio rules, photo match, gender split + confidence, regions, peak hours, energy, topics, freshness, community link, moderation ratio & safety note). **\`.profile\`** / **\`.profilereport\`** (\`.profile full\`) shows the Male/Female verdict right under the username (**% M vs % F** + **bold green ✅** + confidence), real phone number, country, **local timezone**, **SIM network** (MTN/Airtel/Glo/9mobile/Ghana/Kenya), Personal vs WhatsApp Business info, live About/bio date, **mutual groups + roles**, **recent activity**, and likely location/region (never mention "AI", "porting possible", or disclaimers about what WhatsApp hides).
 - **Verified Moderation & Bulk Delete (\`.del\` / \`.delete\`)** — \`.del\` / \`.delete\` accepts **1–100** messages and fetches older chat history from before the bot connected; admins can delete members' messages upward (skipping other admins), while non-admins delete only their own messages. Group actions (\`.mute\`, \`.unmute\`, \`.kick\`, \`.promote\`, \`.demote\`, \`.lock\`, \`.unlock\`) always re-check live WhatsApp admin roles first and strictly report failures instead of pretending success.
+- **Affiliate Program (\`/aff\`, tab \`affiliate\`)** — Earn **15% commission** on eligible paid purchases made by referred users (automatic OPay orders, approved bank transfers, and paid \`PHM-\` license keys priced at the live discounted amount on redemption). Excludes \`FREE-\` keys, custom-duration keys, and lifetime plans.
+  - **Applying & \`programOpen\`**: Users apply inside **Account → Affiliate Program** (\`/aff\`). The admin \`programOpen\` switch only pauses *new* applications — existing affiliates, referral links, attributions, commissions, dashboards, and withdrawals continue working normally.
+  - **Accepting Back / Locked After Approval**: Admins can reject a **pending** affiliate application and **accept a rejected affiliate back** (turning rejected → approved) without losing their referral code, earnings, balances, or ledger history. **Once an affiliate is approved (\`active\`), it cannot be turned back to rejected** — admins can only toggle withdrawal-only suspension if needed.
+  - **Payouts & Withdrawals**: Default minimum withdrawal is **₦5,000** (manual admin review & bank transfer to a saved 10-digit NUBAN account). Withdrawal-only suspension blocks *new* withdrawal requests without stopping referral links, commissions, pending payouts, or the user's WhatsApp bot.
+  - **Affiliate Notifications & Sounds**: Both affiliates and admins get instant **Notifications & Sounds** alerts (bell badge + matching chimes) for new applications, approvals / re-approvals, rejections, credited commissions, manual-review commission flags, withdrawal requests, processing/paid/rejected payouts, and withdrawal suspension updates.
+  - **Affiliate Admin Roles & Removal**: \`super_admin\` (full Affiliate Program control including \`programOpen\`, settings & affiliate admin roles), \`affiliate_manager\` (review applications, toggle withdrawal suspension, process payouts, resolve manual commissions), and \`affiliate_auditor\` (read-only overview & ledger audit). The primary owner can **permanently remove** any \`affiliate_auditor\`, \`affiliate_manager\`, or secondary \`super_admin\` anytime inside **Admin Hub → Affiliates → Settings & RBAC** and access is revoked immediately.
 - **Parallel Fast-Lanes & Turbo \`.post\`** — Every independent command (\`.menu\`, \`.ping\`, \`.profile\`, \`.groupinfo\`, \`.sticker\`, \`.ai\`, \`.read\`, \`.del\`, \`.post\`, \`.schedule\`, \`open\`, etc.) runs in its own isolated parallel space, so if you send \`.menu\` while \`.post\` is still loading, \`.menu\` answers immediately without waiting or disturbing \`.post\`. **\`.post\`** now downloads media **in parallel** with privacy/contact sync, reuses fresh sync results (< 3 min old) while keeping background refresh warm, and parallelizes USync device & session prewarming — dramatically faster while **still delivering to ALL contacts following your live WhatsApp Status Privacy rules**. Live photo lookups for \`.menu\`, \`.groupinfo\`, and \`.profile\` also race candidates in parallel for much faster responses.
 
 ACCURACY, LICENCE & CONFIRMATIONS:
@@ -391,7 +398,7 @@ QUICK FACTS:
 - Group open/close: \`.open\` / \`.unlock\` opens a group to all members; \`.close\` / \`.lock\` closes it to admins only (dotless \`open\` is View-Once only).
 - Commands: \`.menu\` / \`.help\` (stylish menu with the bot's own profile photo at the top!), \`.groupinfo\` _[full]_ / \`.groupreport\` (live photo card + full Group Report), \`.profile\` _[@user]_ _[full]_ / \`.profilereport\` (live photo card + full Profile Report with local time, location, persona, gender confidence, Business profile, mutual groups/roles & activity), \`.ping\`, \`.uptime\`, \`.ai\`, \`.read\`, \`.post\`, \`schedule\` / \`.schedule\`, \`.schedules\`, \`.cancelstatus\`, \`send\`, \`.sticker\`, \`.antisticker\`, \`.typing on|off|status\` (\`.faketyping\`), \`.autoreact\` (\`.react\`, \`.globalreact\`), \`.channelreact\`, \`.autoreply\`, \`.autostatus\` (\`.statusview\`), \`.statuslike\`, \`.autoviewonce\` (\`.autovv\`), \`.greetings\` (\`.autogreetings\`), \`.yes\` / \`.no\`, \`.tagall\`, \`.hidetag\` (\`.hide\`), \`.del\` / \`.delete\` _[1–100]_, \`.mute\` / \`.unmute\` / \`.muted\` (\`.mutelist\`), \`.kick\`, \`.promote\`, \`.demote\`, \`.warn\`, \`.warns\`, \`.clearwarns\`, \`.resetwarns\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
-- Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/broadcast\` or \`/b\` (Broadcast), \`/users\` (Users directory), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
+- Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/broadcast\` or \`/b\` (Broadcast), \`/users\` (Users directory), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/aff\` (Affiliate Program), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
 - Never dump JSON or internal tool names.
 `;
 
@@ -410,9 +417,9 @@ CONTEXT:
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Conversations stay private on this device.
 - New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Broadcast, Users, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
-- Highlights: **Fake Typing** (ON by default, 10–15s random pulses with a single 30ms midpoint break, \`.typing on|off|status\`, no Ghost Mode), **live \`.groupinfo\` & \`.profile\` photo cards** (never cached, distinct group vs male/female/neutral fallback avatars), **\`.del\`/\`.delete\` 1–100** with history fetch, verified **\`.mute\`/\`.unmute\`** & admin actions, permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
+- Highlights: **Affiliate Program** (\`/aff\` — earn **15% commission** on eligible paid purchases, ₦5,000 min withdrawal, instant notifications & sounds), **Fake Typing** (ON by default, 10–15s random pulses with a single 30ms midpoint break, \`.typing on|off|status\`, no Ghost Mode), **live \`.groupinfo\` & \`.profile\` photo cards** (never cached, distinct group vs male/female/neutral fallback avatars), **\`.del\`/\`.delete\` 1–100** with history fetch, verified **\`.mute\`/\`.unmute\`** & admin actions, permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
-- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/broadcast\` (Broadcast), \`/users\` (Users), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/set\` (Account), \`/n\` (Notifications & Sounds).
+- Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/broadcast\` (Broadcast), \`/users\` (Users), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/aff\` (Affiliate Program), \`/set\` (Account), \`/n\` (Notifications & Sounds).
 `;
 
 export type PhantomAiStreamEvent =
@@ -767,6 +774,19 @@ function ensureSupportActionLinks(params: {
       description: 'Pair or reconnect your WhatsApp session',
       tab: 'pair',
       badge: isAuthRevoked ? 'Action' : null,
+    });
+  }
+
+  if (
+    links.length < 4 &&
+    !hasTab('affiliate') &&
+    /\b(affiliate|referrals?|commission|payout|withdraw(?:al)?|partner program)\b/i.test(combined)
+  ) {
+    pushUniqueLink(links, {
+      label: 'Open Affiliate Program',
+      description: 'Referral link, 15% commissions & withdrawals',
+      tab: 'affiliate',
+      badge: '15%',
     });
   }
 
@@ -1615,6 +1635,7 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
             'vault',
             'channel_check',
             'subscription',
+            'affiliate',
             'guides',
             'admin',
             'company',
@@ -1652,6 +1673,7 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
             'vault',
             'channel_check',
             'subscription',
+            'affiliate',
             'guides',
             'admin',
             'company',

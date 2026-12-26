@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Settings2,
   ShieldCheck,
+  Trash2,
   UserCheck,
   Wallet,
   X,
@@ -28,6 +29,7 @@ import {
   parseMajorToMinor,
   rejectAdminAffiliate,
   rejectAdminWithdrawal,
+  removeAdminAffiliateAdmin,
   resolveAdminManualCommission,
   setAdminAffiliateSuspension,
   updateAdminAffiliateSettings,
@@ -109,6 +111,7 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
   const [savingSettings, setSavingSettings] = useState(false);
 
   const [admins, setAdmins] = useState<AffiliateAdminUser[]>([]);
+  const [primarySuperAdminEmail, setPrimarySuperAdminEmail] = useState<string>('');
   const [adminsError, setAdminsError] = useState<string | null>(null);
   const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
   const [togglingProgram, setTogglingProgram] = useState(false);
@@ -116,6 +119,8 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
   const [newAdminRole, setNewAdminRole] = useState<AffiliateAdminRole>('affiliate_manager');
   const [newAdminActive, setNewAdminActive] = useState(true);
   const [savingAdmin, setSavingAdmin] = useState(false);
+  const [confirmRemoveAdminId, setConfirmRemoveAdminId] = useState<string | null>(null);
+  const [removingAdminId, setRemovingAdminId] = useState<string | null>(null);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -209,6 +214,9 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     try {
       const res = await fetchAdminAffiliateAdmins(getIdToken);
       setAdmins(res.items);
+      if (res.primarySuperAdminEmail) {
+        setPrimarySuperAdminEmail(res.primarySuperAdminEmail.trim().toLowerCase());
+      }
       setIsSuperAdmin(true);
     } catch (err) {
       setIsSuperAdmin(false);
@@ -279,13 +287,27 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     }
   };
 
-  const handleApproveAffiliate = async (uid: string) => {
+  const handleApproveAffiliate = async (uid: string, wasRejected = false) => {
     setBusyKey(`approve:${uid}`);
     setNotice(null);
     try {
-      await approveAdminAffiliate(getIdToken, uid);
-      setNotice({ tone: 'ok', text: 'Affiliate approved and referral code issued.' });
-      await Promise.all([loadOverview(), loadAffiliates(affFilter)]);
+      const res = await approveAdminAffiliate(getIdToken, uid);
+      setAffiliates((prev) =>
+        prev
+          .map((item) =>
+            item._id === uid
+              ? { ...item, status: 'active' as const, referralCode: res.profile.referralCode }
+              : item
+          )
+          .filter((item) => !affFilter || item.status === affFilter)
+      );
+      setNotice({
+        tone: 'ok',
+        text: wasRejected
+          ? 'Affiliate accepted back and reactivated.'
+          : 'Affiliate approved and referral code issued.',
+      });
+      void Promise.all([loadOverview(), loadAffiliates(affFilter)]);
     } catch (err) {
       setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Approve failed.' });
     } finally {
@@ -302,10 +324,15 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     setNotice(null);
     try {
       await rejectAdminAffiliate(getIdToken, uid, rejectReason.trim());
+      setAffiliates((prev) =>
+        prev
+          .map((item) => (item._id === uid ? { ...item, status: 'rejected' as const } : item))
+          .filter((item) => !affFilter || item.status === affFilter)
+      );
       setRejectReason('');
       setActionTargetUid(null);
       setNotice({ tone: 'ok', text: 'Affiliate application rejected.' });
-      await Promise.all([loadOverview(), loadAffiliates(affFilter)]);
+      void Promise.all([loadOverview(), loadAffiliates(affFilter)]);
     } catch (err) {
       setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Reject failed.' });
     } finally {
@@ -497,6 +524,27 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
       setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
     } finally {
       setSavingAdmin(false);
+    }
+  };
+
+  const handleRemoveAdmin = async (admin: AffiliateAdminUser) => {
+    setRemovingAdminId(admin._id);
+    setNotice(null);
+    try {
+      await removeAdminAffiliateAdmin(getIdToken, admin._id);
+      setConfirmRemoveAdminId(null);
+      setNotice({
+        tone: 'ok',
+        text: `Removed ${admin.email} (${admin.role}) from affiliate administrators immediately.`,
+      });
+      await loadAdmins();
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Could not remove administrator.',
+      });
+    } finally {
+      setRemovingAdminId(null);
     }
   };
 
@@ -777,7 +825,7 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                           <button
                             type="button"
                             disabled={busyKey === `approve:${aff._id}`}
-                            onClick={() => void handleApproveAffiliate(aff._id)}
+                            onClick={() => void handleApproveAffiliate(aff._id, false)}
                             className="min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white disabled:opacity-50"
                           >
                             Approve
@@ -790,6 +838,16 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                             Reject
                           </button>
                         </>
+                      )}
+                      {aff.status === 'rejected' && (
+                        <button
+                          type="button"
+                          disabled={busyKey === `approve:${aff._id}`}
+                          onClick={() => void handleApproveAffiliate(aff._id, true)}
+                          className="min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white disabled:opacity-50"
+                        >
+                          Accept Back
+                        </button>
                       )}
                       {aff.status === 'active' && (
                         <button
@@ -1280,25 +1338,81 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                 {adminsError}
               </div>
             ) : (
-              <div className="space-y-2 max-h-52 overflow-y-auto pr-1 text-xs">
-                {admins.map((adm) => (
-                  <div
-                    key={adm._id}
-                    className="rounded-xl bg-[#0D0D14] border border-zinc-800 p-3 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-medium text-white truncate">{adm.email}</p>
-                      <p className="text-zinc-500 font-mono text-[11px]">{adm.role}</p>
-                    </div>
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                        adm.active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-zinc-800 text-zinc-400'
-                      }`}
+              <div className="space-y-2 max-h-60 overflow-y-auto pr-1 text-xs">
+                {admins.map((adm) => {
+                  const isPrimaryOwner =
+                    primarySuperAdminEmail !== '' &&
+                    adm.email.trim().toLowerCase() === primarySuperAdminEmail;
+                  const roleLabel =
+                    adm.role === 'super_admin'
+                      ? 'Super Admin'
+                      : adm.role === 'affiliate_manager'
+                        ? 'Manager'
+                        : 'Read-Only (Auditor)';
+                  const isConfirming = confirmRemoveAdminId === adm._id;
+                  const isRemoving = removingAdminId === adm._id;
+                  return (
+                    <div
+                      key={adm._id}
+                      className="rounded-xl bg-[#0D0D14] border border-zinc-800 p-3 flex flex-wrap items-center justify-between gap-2"
                     >
-                      {adm.active ? 'Active' : 'Inactive'}
-                    </span>
-                  </div>
-                ))}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="font-medium text-white truncate">{adm.email}</p>
+                          {isPrimaryOwner && (
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-violet-500/20 text-violet-300 border border-violet-500/30 shrink-0">
+                              Owner
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-zinc-500 text-[11px]">
+                          {roleLabel} <span className="font-mono text-zinc-600">({adm.role})</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            adm.active ? 'bg-emerald-500/15 text-emerald-300' : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {adm.active ? 'Active' : 'Inactive'}
+                        </span>
+                        {!isPrimaryOwner && (
+                          isConfirming ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isRemoving}
+                                onClick={() => void handleRemoveAdmin(adm)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-[11px] font-semibold text-white"
+                              >
+                                {isRemoving ? 'Removing...' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isRemoving}
+                                onClick={() => setConfirmRemoveAdminId(null)}
+                                className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveAdminId(adm._id)}
+                              title={`Remove ${adm.email}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-[11px] font-medium text-rose-300"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                              Remove
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
 

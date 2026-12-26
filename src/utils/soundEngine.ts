@@ -194,7 +194,10 @@ export function resolveSoundForNotificationType(
     t.includes('payment_submitted') ||
     t.includes('payment_order_new') ||
     t.includes('new_payment') ||
-    t.includes('admin_payment')
+    t.includes('admin_payment') ||
+    t === 'affiliate_application' ||
+    t === 'affiliate_withdrawal_requested' ||
+    t === 'affiliate_commission_review'
   ) {
     return 'admin_payment';
   }
@@ -214,7 +217,9 @@ export function resolveSoundForNotificationType(
     t.includes('reinstated') ||
     t.includes('verified') ||
     t.includes('success') ||
-    t.includes('free_access_on')
+    t.includes('free_access_on') ||
+    t === 'affiliate_withdrawal_paid' ||
+    t === 'affiliate_commission_credited'
   ) {
     return 'success';
   }

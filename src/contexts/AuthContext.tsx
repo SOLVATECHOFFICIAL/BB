@@ -255,6 +255,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
       const profilePath = `users/${user.uid}`;
       try {
+        const tokenResult = user.emailVerified ? await user.getIdTokenResult() : null;
+        if (!user.emailVerified || tokenResult?.claims.email_verified !== true) {
+          const fallbackProfile: CustomerProfile = {
+            uid: user.uid,
+            fullName: user.displayName || user.email?.split('@')[0] || 'PHANTOM Customer',
+            email: user.email || '',
+            phoneNumber: '',
+            phoneNumberNormalized: '',
+            role: 'customer',
+            accountStatus: 'active',
+          };
+          setProfile(fallbackProfile);
+          writeLocalCache(profileCacheKey, {
+            profile: fallbackProfile,
+            userVersion: remoteUserVersion || 1,
+          });
+          setProfileLoading(false);
+          return;
+        }
         const snap = await getDoc(doc(db, 'users', user.uid));
         if (cancelled) return;
         if (snap.exists()) {

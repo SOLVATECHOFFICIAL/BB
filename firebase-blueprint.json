@@ -34,11 +34,15 @@
     },
     "AdminRecord": {
       "title": "AdminRecord",
-      "description": "Server/Console-managed marker document granting administrator role.",
+      "description": "Server/Console-managed marker document granting administrator role. Removal takes effect immediately across firestore.rules via live exists() lookup.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "grantedAt": { "type": "string", "format": "date-time" }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 254 },
+        "role": { "type": "string", "enum": ["super_admin", "admin"] },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid"]
     },

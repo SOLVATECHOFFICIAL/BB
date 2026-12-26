@@ -134,6 +134,7 @@ export async function requestWithdrawal(
     const nextAvailable = statsDoc.availableBalanceMinor - amountMinor;
     const nextReserved = statsDoc.reservedBalanceMinor + amountMinor;
 
+    // Omit payoutReference when unset so legacy sparse unique indexes never collide on explicit null.
     const withdrawal: WithdrawalDoc = {
       _id: generateId('wdr', 10),
       affiliateUid: params.affiliateUid,
@@ -141,7 +142,6 @@ export async function requestWithdrawal(
       currency: DEFAULT_CURRENCY,
       payoutBankSnapshot: { ...profile.payoutBank },
       status: 'pending',
-      payoutReference: null,
       adminNote: null,
       requestedAt: now,
       reviewedBy: null,

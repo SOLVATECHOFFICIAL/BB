@@ -76,6 +76,9 @@ test('sanitizeNavigateTab maps friendly aliases to real AppTabId values', () => 
   assert.equal(sanitizeNavigateTab('reply'), 'autoreply');
   assert.equal(sanitizeNavigateTab('plans'), 'subscription');
   assert.equal(sanitizeNavigateTab('licence'), 'subscription');
+  assert.equal(sanitizeNavigateTab('affiliate'), 'affiliate');
+  assert.equal(sanitizeNavigateTab('referrals'), 'affiliate');
+  assert.equal(sanitizeNavigateTab('commissions'), 'affiliate');
   assert.equal(sanitizeNavigateTab('guides'), 'guides');
   assert.equal(sanitizeNavigateTab('tutorials'), 'guides');
   assert.equal(sanitizeNavigateTab('videos'), 'guides');

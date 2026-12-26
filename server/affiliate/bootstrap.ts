@@ -47,7 +47,33 @@ export async function ensureAffiliateCollectionsAndIndexes(db: Db): Promise<void
 
     const indexes = AFFILIATE_COLLECTION_INDEXES[name];
     if (indexes && indexes.length > 0) {
-      await db.collection(name).createIndexes(indexes);
+      const col = db.collection(name);
+      try {
+        const currentIndexes = await col.indexes();
+        const byName = new Map(currentIndexes.map((idx) => [idx.name, idx]));
+        for (const desired of indexes) {
+          if (!desired.name) continue;
+          const existingIdx = byName.get(desired.name);
+          if (!existingIdx) continue;
+          const wantsPartial = Boolean(desired.partialFilterExpression);
+          const hasPartial = Boolean(existingIdx.partialFilterExpression);
+          const sparseMismatch = Boolean(desired.sparse) !== Boolean(existingIdx.sparse);
+          if (wantsPartial && (!hasPartial || sparseMismatch)) {
+            await col.dropIndex(desired.name).catch((dropErr) => {
+              console.warn(
+                `[affiliate-bootstrap] dropIndex skipped for ${name}.${desired.name}:`,
+                dropErr instanceof Error ? dropErr.message : String(dropErr)
+              );
+            });
+          }
+        }
+      } catch (idxListErr) {
+        console.warn(
+          `[affiliate-bootstrap] index inspection skipped for ${name}:`,
+          idxListErr instanceof Error ? idxListErr.message : String(idxListErr)
+        );
+      }
+      await col.createIndexes(indexes);
     }
   }
 }

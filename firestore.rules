@@ -115,7 +115,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // --- Server/Console-Only Administrator Anchor ---
+    // --- Server/Console-Only Administrator Anchor (no self-read or client writes; deleting admins/{uid} revokes isAdmin() instantly) ---
     match /admins/{adminUid} {
       allow read, write: if false;
     }

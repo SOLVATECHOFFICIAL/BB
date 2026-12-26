@@ -32,6 +32,15 @@ test('resolveSoundForNotificationType maps real PHANTOM events accurately', () =
   assert.equal(resolveSoundForNotificationType('payment_rejected'), 'error');
   assert.equal(resolveSoundForNotificationType('payment_submitted'), 'admin_payment');
   assert.equal(resolveSoundForNotificationType('admin_broadcast'), 'notification');
+  assert.equal(resolveSoundForNotificationType('affiliate_application'), 'admin_payment');
+  assert.equal(resolveSoundForNotificationType('affiliate_withdrawal_requested'), 'admin_payment');
+  assert.equal(resolveSoundForNotificationType('affiliate_approved'), 'success');
+  assert.equal(resolveSoundForNotificationType('affiliate_commission_credited'), 'success');
+  assert.equal(resolveSoundForNotificationType('affiliate_withdrawal_paid'), 'success');
+  assert.equal(resolveSoundForNotificationType('affiliate_rejected'), 'error');
+  assert.equal(resolveSoundForNotificationType('affiliate_withdrawal_suspended'), 'license_expired');
+  assert.equal(resolveSoundForNotificationType('affiliate_withdrawal_reinstated'), 'success');
+  assert.equal(resolveSoundForNotificationType('affiliate_withdrawal_processing'), 'notification');
   assert.equal(resolveSoundForNotificationType('unknown_type', 'important'), 'notification');
   assert.equal(resolveSoundForNotificationType('', 'important'), 'license_expired');
 });

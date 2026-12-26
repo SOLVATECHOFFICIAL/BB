@@ -678,6 +678,7 @@ export async function createGlobalNotification(params: {
     'security',
     'vault',
     'subscription',
+    'affiliate',
   ];
   const safeLinkTab =
     params.linkTab && validTabs.includes(params.linkTab) ? params.linkTab : null;

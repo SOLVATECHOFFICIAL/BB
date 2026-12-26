@@ -399,7 +399,7 @@ export function resolveReferralSubmissionDecision(params: {
 async function affiliateFetchJson<T>(
   path: string,
   options: {
-    method?: 'GET' | 'POST' | 'PATCH' | 'PUT';
+    method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
     body?: Record<string, unknown>;
     getIdToken?: GetIdTokenFn;
     timeoutMs?: number;
@@ -695,7 +695,7 @@ export function updateAdminAffiliateSettings(
 }
 
 export function fetchAdminAffiliateAdmins(getIdToken: GetIdTokenFn) {
-  return affiliateFetchJson<{ items: AffiliateAdminUser[] }>(
+  return affiliateFetchJson<{ items: AffiliateAdminUser[]; primarySuperAdminEmail?: string }>(
     '/api/admin/affiliates/admins',
     { getIdToken }
   );
@@ -708,5 +708,12 @@ export function upsertAdminAffiliateAdmin(
   return affiliateFetchJson<{ admin: AffiliateAdminUser }>(
     '/api/admin/affiliates/admins',
     { method: 'PUT', getIdToken, body: input }
+  );
+}
+
+export function removeAdminAffiliateAdmin(getIdToken: GetIdTokenFn, id: string) {
+  return affiliateFetchJson<{ removed: AffiliateAdminUser }>(
+    `/api/admin/affiliates/admins/${encodeURIComponent(id)}`,
+    { method: 'DELETE', getIdToken }
   );
 }

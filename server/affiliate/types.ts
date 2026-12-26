@@ -32,7 +32,7 @@ export interface AffiliateProfileDoc {
   _id: string; // Firebase UID
   email: string;
   displayName: string;
-  referralCode: string | null;
+  referralCode?: string | null;
   status: AffiliateProfileStatus;
   withdrawalSuspended: boolean;
   suspensionReason: string | null;
@@ -147,7 +147,7 @@ export interface WithdrawalDoc {
   currency: string;
   payoutBankSnapshot: PayoutBankDetails;
   status: WithdrawalStatus;
-  payoutReference: string | null;
+  payoutReference?: string | null;
   adminNote: string | null;
   requestedAt: Date;
   reviewedBy: string | null;

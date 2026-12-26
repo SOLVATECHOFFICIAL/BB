@@ -227,7 +227,7 @@ export async function approveAffiliateApplication(
         if (existing.status === 'active') {
           return existing;
         }
-        if (existing.status !== 'pending') {
+        if (existing.status !== 'pending' && existing.status !== 'rejected') {
           throw new AffiliateHttpError(
             409,
             'INVALID_STATUS_TRANSITION',
@@ -237,7 +237,7 @@ export async function approveAffiliateApplication(
 
         const referralCode = existing.referralCode || candidateCode;
         await profiles.updateOne(
-          { _id: cleanUid, status: 'pending' },
+          { _id: cleanUid, status: { $in: ['pending', 'rejected'] } },
           {
             $set: {
               status: 'active',
@@ -272,7 +272,7 @@ export async function approveAffiliateApplication(
           {
             actorUid: admin.uid,
             actorRole: admin.role,
-            action: 'affiliate_approved',
+            action: existing.status === 'rejected' ? 'affiliate_reapproved' : 'affiliate_approved',
             targetType: 'affiliate_profile',
             targetId: cleanUid,
             before: { status: existing.status },
@@ -319,6 +319,16 @@ export async function rejectAffiliateApplication(
     const existing = await profiles.findOne({ _id: cleanUid }, { session });
     if (!existing) {
       throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+    }
+    if (existing.status === 'rejected') {
+      return existing;
+    }
+    if (existing.status === 'active') {
+      throw new AffiliateHttpError(
+        409,
+        'INVALID_STATUS_TRANSITION',
+        'Approved affiliates cannot be rejected. Use withdrawal suspension instead if needed.'
+      );
     }
     if (existing.status !== 'pending') {
       throw new AffiliateHttpError(
@@ -719,8 +729,24 @@ export async function upsertAffiliateAdmin(
   const existing = await col.findOne({ email });
   const now = new Date();
   const explicitUid = sanitizeMongoSafeString(input.uid, 128);
+  const normalizedPrimary = superAdminEmail.trim().toLowerCase();
+  const actorEmail = actor.email.trim().toLowerCase();
+  const isPrimaryOwner = actorEmail === normalizedPrimary;
 
   if (existing) {
+    if (
+      existing.role === 'super_admin' &&
+      !isPrimaryOwner &&
+      existing._id !== actor.uid &&
+      existing.email.trim().toLowerCase() !== actorEmail &&
+      (!active || role !== 'super_admin')
+    ) {
+      throw new AffiliateHttpError(
+        403,
+        'FORBIDDEN_SUPER_ADMIN_UPDATE',
+        'Only the primary owner can demote or deactivate another super admin.'
+      );
+    }
     await col.updateOne({ _id: existing._id }, { $set: { role, active } });
     await appendAuditLog(db, {
       actorUid: actor.uid,
@@ -752,4 +778,59 @@ export async function upsertAffiliateAdmin(
     after: { email, role, active },
   });
   return doc;
+}
+
+export async function removeAffiliateAdmin(
+  db: Db,
+  actor: AffiliateAdminContext,
+  superAdminEmail: string,
+  targetId: unknown
+): Promise<AffiliateAdminDoc> {
+  const cleanId = sanitizeMongoSafeString(targetId, 200);
+  if (!cleanId) {
+    throw new AffiliateHttpError(400, 'INVALID_ADMIN_ID', 'Invalid affiliate admin ID.');
+  }
+  const col = db.collection<AffiliateAdminDoc>(AFFILIATE_COLLECTIONS.affiliateAdmins);
+  const existing = await col.findOne({ _id: cleanId });
+  if (!existing) {
+    throw new AffiliateHttpError(404, 'ADMIN_NOT_FOUND', 'Affiliate admin record not found.');
+  }
+
+  const normalizedPrimary = superAdminEmail.trim().toLowerCase();
+  const targetEmail = existing.email.trim().toLowerCase();
+  const actorEmail = actor.email.trim().toLowerCase();
+  const isPrimaryOwner = actorEmail === normalizedPrimary;
+
+  if (targetEmail === normalizedPrimary) {
+    throw new AffiliateHttpError(
+      403,
+      'CANNOT_REMOVE_SUPER_ADMIN',
+      'Primary super admin account cannot be removed.'
+    );
+  }
+
+  if (
+    existing.role === 'super_admin' &&
+    !isPrimaryOwner &&
+    existing._id !== actor.uid &&
+    targetEmail !== actorEmail
+  ) {
+    throw new AffiliateHttpError(
+      403,
+      'FORBIDDEN_SUPER_ADMIN_REMOVAL',
+      'Only the primary owner can remove another super admin.'
+    );
+  }
+
+  await col.deleteOne({ _id: existing._id });
+  await appendAuditLog(db, {
+    actorUid: actor.uid,
+    actorRole: actor.role,
+    action: 'affiliate_admin_removed',
+    targetType: 'affiliate_admin',
+    targetId: existing._id,
+    before: { email: existing.email, role: existing.role, active: existing.active },
+    after: { removed: true },
+  });
+  return existing;
 }

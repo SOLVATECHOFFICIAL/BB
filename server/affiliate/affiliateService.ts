@@ -1,7 +1,7 @@
 import type { Db } from 'mongodb';
 import { appendAuditLog } from './auditService.ts';
 import { COMMISSION_RATE_BPS, DEFAULT_MIN_WITHDRAWAL_MINOR } from './config.ts';
-import { sanitizeMongoSafeString } from './crypto.ts';
+import { isMongoDuplicateKeyError, sanitizeMongoSafeString } from './crypto.ts';
 import { AFFILIATE_COLLECTIONS } from './schema.ts';
 import {
   AffiliateHttpError,
@@ -38,7 +38,7 @@ export async function getAffiliateMe(db: Db, user: VerifiedAffiliateUser) {
   ]);
 
   return {
-    profile,
+    profile: profile ? { ...profile, referralCode: profile.referralCode ?? null } : null,
     stats: stats ?? {
       _id: user.uid,
       totalEarnedMinor: 0,
@@ -98,11 +98,11 @@ export async function applyForAffiliateProgram(
   }
 
   const now = new Date();
+  // Omit referralCode when unset so legacy sparse unique indexes never collide on explicit null.
   const doc: AffiliateProfileDoc = {
     _id: user.uid,
     email: user.email,
     displayName,
-    referralCode: null,
     status: 'pending',
     withdrawalSuspended: false,
     suspensionReason: null,
@@ -114,8 +114,27 @@ export async function applyForAffiliateProgram(
     updatedAt: now,
   };
 
-  await col.insertOne(doc);
-  return doc;
+  try {
+    await col.insertOne(doc);
+  } catch (err) {
+    if (isMongoDuplicateKeyError(err)) {
+      const raced = await col.findOne({ _id: user.uid });
+      if (raced) {
+        throw new AffiliateHttpError(
+          409,
+          'APPLICATION_EXISTS',
+          `You already have an affiliate profile (${raced.status}).`
+        );
+      }
+      throw new AffiliateHttpError(
+        409,
+        'DUPLICATE_APPLICATION_CONFLICT',
+        'Could not submit application due to a duplicate record conflict. Please try again.'
+      );
+    }
+    throw err;
+  }
+  return { ...doc, referralCode: null };
 }
 
 export async function updatePayoutBank(
@@ -324,5 +343,9 @@ export async function listAffiliateWithdrawals(
     .limit(limit)
     .toArray();
 
-  return { items, limit, skip };
+  return {
+    items: items.map((w) => ({ ...w, payoutReference: w.payoutReference ?? null })),
+    limit,
+    skip,
+  };
 }

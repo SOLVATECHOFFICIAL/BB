@@ -1,4 +1,5 @@
 import type { InProcessAffiliateHandler } from '../affiliateEventClient.ts';
+import { createNotification } from '../notificationService.ts';
 import { appendAuditLog } from './auditService.ts';
 import {
   finalizeReferralAttribution,
@@ -130,6 +131,36 @@ export function createInProcessAffiliateHandler(
       }
       try {
         const result = await processPurchaseEvent(mongo, event as PurchaseEventPayload);
+        if (result.outcome === 'commission_created' && result.commissionId) {
+          void mongo.db
+            .collection<CommissionDoc>(AFFILIATE_COLLECTIONS.commissions)
+            .findOne({ _id: result.commissionId })
+            .then((com) => {
+              if (!com) return;
+              const amountNgn = (com.commissionAmountMinor / 100).toLocaleString('en-NG', {
+                maximumFractionDigits: 2,
+              });
+              void createNotification({
+                recipientUid: com.affiliateUid,
+                recipientRole: 'customer',
+                type: 'affiliate_commission_credited',
+                title: 'New Affiliate Commission!',
+                message: `You earned ₦${amountNgn} from a ${com.planName} purchase.`,
+                severity: 'important',
+                linkTab: 'affiliate',
+              }).catch(() => undefined);
+            })
+            .catch(() => undefined);
+        } else if (result.outcome === 'needs_manual_review' && result.commissionId) {
+          void createNotification({
+            recipientRole: 'admin',
+            type: 'affiliate_commission_review',
+            title: 'Commission Needs Manual Review',
+            message: 'An affiliate commission event was flagged for manual review in Admin Hub.',
+            severity: 'important',
+            linkTab: 'admin',
+          }).catch(() => undefined);
+        }
         return { ok: result.ok, ackEventId: result.ackEventId, error: null };
       } catch (err) {
         return {

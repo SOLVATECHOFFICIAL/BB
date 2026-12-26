@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   CheckCheck,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Loader2,
@@ -11,6 +12,9 @@ import {
   Share,
   Smartphone,
   Trash2,
+  Users,
+  Wallet,
+  XCircle,
 } from 'lucide-react';
 import type { AppTabId } from '../types/whatsapp';
 import type { CustomerNotification } from '../utils/subscription';
@@ -98,6 +102,20 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
 
   const isGlobal = Boolean(n.isGlobal || n.recipientRole === 'all');
   const isImportant = n.severity === 'important';
+  const isAffiliate = n.type.startsWith('affiliate_');
+  const isAffiliateGood =
+    n.type === 'affiliate_approved' ||
+    n.type === 'affiliate_withdrawal_paid' ||
+    n.type === 'affiliate_commission_credited' ||
+    n.type === 'affiliate_withdrawal_reinstated';
+  const isAffiliateBad =
+    n.type === 'affiliate_rejected' ||
+    n.type === 'affiliate_withdrawal_rejected' ||
+    n.type === 'affiliate_withdrawal_suspended';
+  const isAffiliateMoney =
+    n.type === 'affiliate_withdrawal_requested' ||
+    n.type === 'affiliate_withdrawal_processing' ||
+    n.type === 'affiliate_commission_review';
   const opacity = dismissing ? 0 : Math.max(0.25, 1 - Math.abs(dragX) / 240);
 
   return (
@@ -138,6 +156,12 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
             className={`mt-0.5 w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
               isGlobal
                 ? 'bg-[#8B5CF6]/20 text-[#A78BFA]'
+                : isAffiliateGood
+                ? 'bg-emerald-500/15 text-emerald-300'
+                : isAffiliateBad
+                ? 'bg-rose-500/15 text-rose-300'
+                : isAffiliate
+                ? 'bg-[#8B5CF6]/15 text-[#C4B5FD]'
                 : isImportant
                 ? 'bg-amber-500/15 text-amber-300'
                 : 'bg-zinc-800 text-zinc-400'
@@ -145,6 +169,14 @@ const SwipeableNotificationRow: React.FC<SwipeableNotificationRowProps> = ({
           >
             {isGlobal ? (
               <Megaphone className="w-4 h-4" />
+            ) : isAffiliateGood ? (
+              <CheckCircle2 className="w-4 h-4" />
+            ) : isAffiliateBad ? (
+              <XCircle className="w-4 h-4" />
+            ) : isAffiliateMoney ? (
+              <Wallet className="w-4 h-4" />
+            ) : isAffiliate ? (
+              <Users className="w-4 h-4" />
             ) : (
               <Bell className="w-4 h-4" />
             )}

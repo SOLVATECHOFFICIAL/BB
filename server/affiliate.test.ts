@@ -14,6 +14,8 @@ import {
 } from './affiliate/index.ts';
 import {
   approveAffiliateApplication,
+  rejectAffiliateApplication,
+  removeAffiliateAdmin,
   setAffiliateWithdrawalSuspension,
   updateAffiliateSettings,
   upsertAffiliateAdmin,
@@ -55,7 +57,7 @@ import {
   reserveReferralWithAffiliate,
   sha256Hex,
 } from './affiliateEventClient.ts';
-import { AffiliateHttpError } from './affiliate/types.ts';
+import { AffiliateHttpError, type AffiliateProfileDoc } from './affiliate/types.ts';
 
 type Doc = { _id: string; [key: string]: any };
 
@@ -133,9 +135,14 @@ function createInMemoryMongoContext(dbName = 'phantom_sessions'): {
     if (other((d) => d._id === doc._id)) {
       throw Object.assign(new Error('E11000 duplicate key _id'), { code: 11000 });
     }
-    if (name === AFFILIATE_COLLECTIONS.affiliateProfiles && doc.referralCode) {
-      if (other((d) => d.referralCode === doc.referralCode)) {
+    if (name === AFFILIATE_COLLECTIONS.affiliateProfiles && 'referralCode' in doc) {
+      if (other((d) => 'referralCode' in d && d.referralCode === doc.referralCode)) {
         throw Object.assign(new Error('E11000 duplicate key referralCode'), { code: 11000 });
+      }
+    }
+    if (name === AFFILIATE_COLLECTIONS.withdrawals && 'payoutReference' in doc) {
+      if (other((d) => 'payoutReference' in d && d.payoutReference === doc.payoutReference)) {
+        throw Object.assign(new Error('E11000 duplicate key payoutReference'), { code: 11000 });
       }
     }
     if (name === AFFILIATE_COLLECTIONS.referralReservations && doc.tokenHash) {
@@ -1602,5 +1609,213 @@ test('Deep-scan fixes: /api/admin/affiliates/:uid/suspension validates boolean a
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('admins can reject a pending affiliate and accept a rejected affiliate back, but cannot reject an approved affiliate', async () => {
+  const { mongo } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const superAdmin = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_super_re', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(superAdmin);
+  await updateAffiliateSettings(mongo.db, superAdmin, { programOpen: true });
+
+  const user = {
+    uid: 'uid_aff_re',
+    email: 'reapply@example.com',
+    emailVerified: true,
+    name: 'Reapply User',
+  };
+  await applyForAffiliateProgram(mongo.db, user, { displayName: 'Reapply User' });
+
+  // Pending -> Rejected
+  const firstReject = await rejectAffiliateApplication(mongo, user.uid, superAdmin, 'Incomplete info');
+  assert.equal(firstReject.status, 'rejected');
+
+  // Rejected -> Active (accepted back)
+  const reapproved = await approveAffiliateApplication(mongo, user.uid, superAdmin);
+  assert.equal(reapproved.status, 'active');
+  assert.ok(reapproved.referralCode);
+  const originalCode = reapproved.referralCode;
+
+  // Active -> Rejected must be blocked
+  await assert.rejects(
+    () => rejectAffiliateApplication(mongo, user.uid, superAdmin, 'Cannot reject after approval'),
+    (err: unknown) => {
+      assert.ok(err instanceof AffiliateHttpError);
+      assert.equal(err.status, 409);
+      assert.equal(err.code, 'INVALID_STATUS_TRANSITION');
+      return true;
+    }
+  );
+
+  // Affiliate remains active with exact same referral code
+  const stored = await mongo.db
+    .collection<AffiliateProfileDoc>(AFFILIATE_COLLECTIONS.affiliateProfiles)
+    .findOne({ _id: user.uid });
+  assert.equal(stored?.status, 'active');
+  assert.equal(stored?.referralCode, originalCode);
+});
+
+test('multiple pending affiliate applications and pending withdrawals never collide on referralCode or payoutReference', async () => {
+  const { mongo, store } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const superAdmin = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_super_multi', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(superAdmin);
+  await updateAffiliateSettings(mongo.db, superAdmin, { programOpen: true });
+
+  const users = [
+    { uid: 'uid_ext_1', email: 'ext1@example.com', emailVerified: true, name: 'External One' },
+    { uid: 'uid_ext_2', email: 'ext2@example.com', emailVerified: true, name: 'External Two' },
+    { uid: 'uid_ext_3', email: 'ext3@example.com', emailVerified: true, name: 'External Three' },
+  ];
+
+  for (const u of users) {
+    const applied = await applyForAffiliateProgram(mongo.db, u, { displayName: u.name });
+    assert.equal(applied.status, 'pending');
+    assert.equal(applied.referralCode, null);
+  }
+
+  // Verify raw stored Mongo documents omit referralCode (safe even on legacy sparse unique indexes)
+  const storedProfiles = store.get(AFFILIATE_COLLECTIONS.affiliateProfiles) ?? [];
+  assert.equal(storedProfiles.length, 3);
+  for (const p of storedProfiles) {
+    assert.equal('referralCode' in p, false);
+  }
+
+  // Approve first affiliate, credit balance, and submit two pending withdrawals back-to-back
+  await approveAffiliateApplication(mongo, users[0].uid, superAdmin);
+  await updatePayoutBank(mongo.db, users[0], {
+    bankName: 'GTBank',
+    bankCode: '058',
+    accountNumber: '0123456789',
+    accountName: 'External One',
+  });
+  await mongo.db
+    .collection<{ _id: string; totalEarnedMinor: number; availableBalanceMinor: number }>(
+      AFFILIATE_COLLECTIONS.affiliateStats
+    )
+    .updateOne(
+      { _id: users[0].uid },
+      { $set: { totalEarnedMinor: 2_000_000, availableBalanceMinor: 2_000_000 } }
+    );
+
+  await requestWithdrawal(mongo, { affiliateUid: users[0].uid, amountMinor: 500_000 });
+  await requestWithdrawal(mongo, { affiliateUid: users[0].uid, amountMinor: 500_000 });
+  const storedWithdrawals = store.get(AFFILIATE_COLLECTIONS.withdrawals) ?? [];
+  assert.equal(storedWithdrawals.length, 2);
+  for (const w of storedWithdrawals) {
+    assert.equal('payoutReference' in w, false);
+  }
+});
+
+test('primary owner can remove affiliate_auditor, affiliate_manager, and secondary super_admin immediately; primary owner is protected', async () => {
+  const { mongo } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const owner = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_owner_rm', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(owner);
+
+  const auditorDoc = await upsertAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, {
+    email: 'auditor-rm@example.com',
+    uid: 'uid_aud_rm',
+    role: 'affiliate_auditor',
+    active: true,
+  });
+  const managerDoc = await upsertAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, {
+    email: 'manager-rm@example.com',
+    uid: 'uid_mgr_rm',
+    role: 'affiliate_manager',
+    active: true,
+  });
+  const superADoc = await upsertAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, {
+    email: 'super-a@example.com',
+    uid: 'uid_super_a',
+    role: 'super_admin',
+    active: true,
+  });
+  const superBDoc = await upsertAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, {
+    email: 'super-b@example.com',
+    uid: 'uid_super_b',
+    role: 'super_admin',
+    active: true,
+  });
+
+  const superACtx = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_super_a', email: 'super-a@example.com', emailVerified: true, name: 'Super A' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(superACtx);
+
+  // Secondary super_admin cannot remove primary owner or another peer super_admin
+  await assert.rejects(
+    () => removeAffiliateAdmin(mongo.db, superACtx, TEST_CONFIG.superAdminEmail, owner.uid),
+    (err: unknown) => err instanceof AffiliateHttpError && err.status === 403 && err.code === 'CANNOT_REMOVE_SUPER_ADMIN'
+  );
+  await assert.rejects(
+    () => removeAffiliateAdmin(mongo.db, superACtx, TEST_CONFIG.superAdminEmail, superBDoc._id),
+    (err: unknown) => err instanceof AffiliateHttpError && err.status === 403 && err.code === 'FORBIDDEN_SUPER_ADMIN_REMOVAL'
+  );
+  await assert.rejects(
+    () =>
+      upsertAffiliateAdmin(mongo.db, superACtx, TEST_CONFIG.superAdminEmail, {
+        email: 'super-b@example.com',
+        role: 'affiliate_auditor',
+        active: true,
+      }),
+    (err: unknown) => err instanceof AffiliateHttpError && err.status === 403 && err.code === 'FORBIDDEN_SUPER_ADMIN_UPDATE'
+  );
+
+  // Primary owner can remove read-only auditor, manager, and secondary super_admin
+  await removeAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, auditorDoc._id);
+  await removeAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, managerDoc._id);
+  await removeAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, superBDoc._id);
+
+  // Secondary super_admin can remove themselves
+  await removeAffiliateAdmin(mongo.db, superACtx, TEST_CONFIG.superAdminEmail, superADoc._id);
+
+  // Access is revoked immediately on next resolveAffiliateAdmin call
+  assert.equal(
+    await resolveAffiliateAdmin(
+      mongo.db,
+      { uid: 'uid_aud_rm', email: 'auditor-rm@example.com', emailVerified: true, name: 'Aud' },
+      TEST_CONFIG.superAdminEmail
+    ),
+    null
+  );
+  assert.equal(
+    await resolveAffiliateAdmin(
+      mongo.db,
+      { uid: 'uid_super_b', email: 'super-b@example.com', emailVerified: true, name: 'Super B' },
+      TEST_CONFIG.superAdminEmail
+    ),
+    null
+  );
+  assert.equal(
+    await resolveAffiliateAdmin(
+      mongo.db,
+      { uid: 'uid_super_a', email: 'super-a@example.com', emailVerified: true, name: 'Super A' },
+      TEST_CONFIG.superAdminEmail
+    ),
+    null
+  );
+
+  // Primary owner still cannot remove itself
+  await assert.rejects(
+    () => removeAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, owner.uid),
+    (err: unknown) => err instanceof AffiliateHttpError && err.status === 403 && err.code === 'CANNOT_REMOVE_SUPER_ADMIN'
+  );
+});
+
+
 
 

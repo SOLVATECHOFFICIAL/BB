@@ -1,4 +1,5 @@
 import { Router, type Express, type NextFunction, type Request, type Response } from 'express';
+import { createNotification } from '../notificationService.ts';
 import {
   approveAffiliateApplication,
   getAdminOverview,
@@ -8,6 +9,7 @@ import {
   listCommissionsForAdmin,
   listWithdrawalsForAdmin,
   rejectAffiliateApplication,
+  removeAffiliateAdmin,
   resolveManualReviewCommission,
   setAffiliateWithdrawalSuspension,
   updateAffiliateSettings,
@@ -32,6 +34,7 @@ import {
   type AffiliateTokenVerifier,
 } from './auth.ts';
 import type { AffiliateModuleConfig } from './config.ts';
+import { isMongoDuplicateKeyError } from './crypto.ts';
 import { runLedgerConservationAudit } from './ledgerService.ts';
 import type { AffiliateMongoContext } from './mongoContext.ts';
 import { createRateLimiter, getClientIp } from './rateLimit.ts';
@@ -66,8 +69,30 @@ function handleAffiliateError(
     res.status(err.status).json({ code: err.code, error: err.message });
     return;
   }
+  const errName = err instanceof Error ? err.name : '';
   const message = err instanceof Error ? err.message : 'Internal affiliate service error.';
-  console.error('[affiliate-routes] error:', message);
+  if (isMongoDuplicateKeyError(err)) {
+    console.error('[affiliate-routes] duplicate key conflict:', message);
+    res.status(409).json({
+      code: 'CONFLICT',
+      error: 'A conflicting affiliate record already exists. Please refresh and try again.',
+    });
+    return;
+  }
+  if (
+    errName.includes('MongoNetwork') ||
+    errName.includes('MongoServerSelection') ||
+    errName.includes('MongoNotConnected') ||
+    /topology is closed|connection timed out|pool is closed/i.test(message)
+  ) {
+    console.error('[affiliate-routes] database unavailable:', errName, message);
+    res.status(503).json({
+      code: 'AFFILIATE_UNAVAILABLE',
+      error: 'Affiliate service is temporarily unavailable. Please try again in a moment.',
+    });
+    return;
+  }
+  console.error('[affiliate-routes] error:', errName, message);
   res.status(500).json({ code: 'INTERNAL_ERROR', error: 'Unexpected affiliate service error.' });
 }
 
@@ -261,9 +286,27 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.post('/apply', requireUser, applyLimiter, async (req, res, next) => {
     try {
-      const profile = await applyForAffiliateProgram(getMongo()!.db, toAffiliateUser(req), {
+      const user = toAffiliateUser(req);
+      const profile = await applyForAffiliateProgram(getMongo()!.db, user, {
         displayName: req.body?.displayName,
       });
+      void createNotification({
+        recipientRole: 'admin',
+        type: 'affiliate_application',
+        title: 'New Affiliate Application',
+        message: `${profile.displayName} (${profile.email}) applied to join the Affiliate Program.`,
+        severity: 'important',
+        linkTab: 'admin',
+      }).catch(() => undefined);
+      void createNotification({
+        recipientUid: profile._id,
+        recipientRole: 'customer',
+        type: 'affiliate_application_submitted',
+        title: 'Affiliate Application Received',
+        message: 'Your application is pending admin review. We will notify you as soon as a decision is made.',
+        severity: 'info',
+        linkTab: 'affiliate',
+      }).catch(() => undefined);
       res.status(201).json({ profile });
     } catch (err) {
       next(err);
@@ -338,6 +381,17 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
         affiliateUid: req.authUser!.uid,
         amountMinor: req.body?.amountMinor,
       });
+      const amountNgn = (withdrawal.amountMinor / 100).toLocaleString('en-NG', {
+        maximumFractionDigits: 2,
+      });
+      void createNotification({
+        recipientRole: 'admin',
+        type: 'affiliate_withdrawal_requested',
+        title: 'New Affiliate Withdrawal Request',
+        message: `${withdrawal.payoutBankSnapshot.accountName} requested ₦${amountNgn} to ${withdrawal.payoutBankSnapshot.bankName}.`,
+        severity: 'important',
+        linkTab: 'admin',
+      }).catch(() => undefined);
       res.status(201).json({ withdrawal });
     } catch (err) {
       next(err);
@@ -395,6 +449,18 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           actorRole: req.affiliateAdmin!.role,
           note: typeof req.body?.note === 'string' ? req.body.note : null,
         });
+        const amountNgn = (withdrawal.amountMinor / 100).toLocaleString('en-NG', {
+          maximumFractionDigits: 2,
+        });
+        void createNotification({
+          recipientUid: withdrawal.affiliateUid,
+          recipientRole: 'customer',
+          type: 'affiliate_withdrawal_processing',
+          title: 'Withdrawal Processing',
+          message: `Your withdrawal of ₦${amountNgn} is now being processed by PHANTOM admin.`,
+          severity: 'info',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -416,6 +482,18 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           actorRole: req.affiliateAdmin!.role,
           note: typeof req.body?.note === 'string' ? req.body.note : null,
         });
+        const amountNgn = (withdrawal.amountMinor / 100).toLocaleString('en-NG', {
+          maximumFractionDigits: 2,
+        });
+        void createNotification({
+          recipientUid: withdrawal.affiliateUid,
+          recipientRole: 'customer',
+          type: 'affiliate_withdrawal_paid',
+          title: 'Affiliate Payout Sent!',
+          message: `Your withdrawal of ₦${amountNgn} has been paid. Ref: ${withdrawal.payoutReference || 'N/A'}.`,
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -430,12 +508,25 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     mutationLimiter,
     async (req, res, next) => {
       try {
+        const reason = String(req.body?.reason ?? '');
         const withdrawal = await rejectWithdrawal(getMongo()!, {
           withdrawalId: req.params.id,
-          reason: String(req.body?.reason ?? ''),
+          reason,
           actorUid: req.affiliateAdmin!.uid,
           actorRole: req.affiliateAdmin!.role,
         });
+        const amountNgn = (withdrawal.amountMinor / 100).toLocaleString('en-NG', {
+          maximumFractionDigits: 2,
+        });
+        void createNotification({
+          recipientUid: withdrawal.affiliateUid,
+          recipientRole: 'customer',
+          type: 'affiliate_withdrawal_rejected',
+          title: 'Withdrawal Rejected',
+          message: `Your ₦${amountNgn} withdrawal was rejected and reserved funds were returned to your available balance.${reason ? ` Reason: ${reason}` : ''}`,
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -472,6 +563,18 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
             note: req.body?.note,
           }
         );
+        const amountNgn = (commission.commissionAmountMinor / 100).toLocaleString('en-NG', {
+          maximumFractionDigits: 2,
+        });
+        void createNotification({
+          recipientUid: commission.affiliateUid,
+          recipientRole: 'customer',
+          type: 'affiliate_commission_credited',
+          title: 'Affiliate Commission Credited!',
+          message: `Manual review complete: ₦${amountNgn} has been credited to your affiliate balance (${commission.planName}).`,
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ commission });
       } catch (err) {
         next(err);
@@ -502,7 +605,10 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
   adminRouter.get('/admins', requireUser, requireSuperAdmin, async (_req, res, next) => {
     try {
       const items = await listAffiliateAdmins(getMongo()!.db);
-      res.json({ items });
+      res.json({
+        items,
+        primarySuperAdminEmail: config.superAdminEmail.trim().toLowerCase(),
+      });
     } catch (err) {
       next(err);
     }
@@ -527,6 +633,26 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           }
         );
         res.json({ admin });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  adminRouter.delete(
+    '/admins/:id',
+    requireUserFresh,
+    requireSuperAdmin,
+    mutationLimiter,
+    async (req, res, next) => {
+      try {
+        const removed = await removeAffiliateAdmin(
+          getMongo()!.db,
+          req.affiliateAdmin!,
+          config.superAdminEmail,
+          req.params.id
+        );
+        res.json({ removed });
       } catch (err) {
         next(err);
       }
@@ -567,6 +693,15 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           req.params.uid,
           req.affiliateAdmin!
         );
+        void createNotification({
+          recipientUid: profile._id,
+          recipientRole: 'customer',
+          type: 'affiliate_approved',
+          title: 'Affiliate Application Approved!',
+          message: `Welcome to the PHANTOM Affiliate Program! Your referral code is ${profile.referralCode || 'ready'}. Share it to earn 15% on eligible purchases.`,
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ profile });
       } catch (err) {
         next(err);
@@ -581,12 +716,24 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     mutationLimiter,
     async (req, res, next) => {
       try {
+        const cleanReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
         const profile = await rejectAffiliateApplication(
           getMongo()!,
           req.params.uid,
           req.affiliateAdmin!,
           req.body?.reason
         );
+        void createNotification({
+          recipientUid: profile._id,
+          recipientRole: 'customer',
+          type: 'affiliate_rejected',
+          title: 'Affiliate Application Update',
+          message: cleanReason
+            ? `Your affiliate application was not approved: ${cleanReason}`
+            : 'Your affiliate application was rejected by PHANTOM admin.',
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ profile });
       } catch (err) {
         next(err);
@@ -617,6 +764,21 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
             reason: req.body?.reason,
           }
         );
+        void createNotification({
+          recipientUid: profile._id,
+          recipientRole: 'customer',
+          type: req.body.suspended
+            ? 'affiliate_withdrawal_suspended'
+            : 'affiliate_withdrawal_reinstated',
+          title: req.body.suspended
+            ? 'Affiliate Withdrawals Suspended'
+            : 'Affiliate Withdrawals Reinstated',
+          message: req.body.suspended
+            ? `New withdrawal requests are temporarily paused.${profile.suspensionReason ? ` Reason: ${profile.suspensionReason}` : ''} Your referral link and commissions continue working.`
+            : 'Your affiliate withdrawal privileges have been reinstated.',
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
         res.json({ profile });
       } catch (err) {
         next(err);

@@ -276,6 +276,7 @@ const VALID_NAV_TABS = new Set<AppTabId>([
   'vault',
   'channel_check',
   'subscription',
+  'affiliate',
   'guides',
   'admin',
   'company',
@@ -328,6 +329,20 @@ export function sanitizeNavigateTab(raw: unknown): AppTabId | null {
     cleaned === ('billing' as AppTabId)
   ) {
     return 'subscription';
+  }
+  if (
+    cleaned === ('aff' as AppTabId) ||
+    cleaned === ('affiliates' as AppTabId) ||
+    cleaned === ('referral' as AppTabId) ||
+    cleaned === ('referrals' as AppTabId) ||
+    cleaned === ('partner' as AppTabId) ||
+    cleaned === ('partners' as AppTabId) ||
+    cleaned === ('commission' as AppTabId) ||
+    cleaned === ('commissions' as AppTabId) ||
+    cleaned === ('withdrawal' as AppTabId) ||
+    cleaned === ('withdrawals' as AppTabId)
+  ) {
+    return 'affiliate';
   }
   if (
     cleaned === ('video_guides' as AppTabId) ||

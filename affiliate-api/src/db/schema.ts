@@ -199,7 +199,12 @@ export const COLLECTION_VALIDATORS: Record<string, Record<string, unknown>> = {
 
 export const COLLECTION_INDEXES: Record<string, IndexDescription[]> = {
   [COLLECTIONS.affiliateProfiles]: [
-    { key: { referralCode: 1 }, name: 'uniq_referral_code', unique: true, sparse: true },
+    {
+      key: { referralCode: 1 },
+      name: 'uniq_referral_code',
+      unique: true,
+      partialFilterExpression: { referralCode: { $type: 'string' } },
+    },
     { key: { status: 1, appliedAt: -1 }, name: 'idx_status_appliedAt' },
   ],
   [COLLECTIONS.referralReservations]: [
@@ -222,8 +227,18 @@ export const COLLECTION_INDEXES: Record<string, IndexDescription[]> = {
   ],
   [COLLECTIONS.commissions]: [
     { key: { idempotencyKey: 1 }, name: 'uniq_idempotency_key', unique: true },
-    { key: { orderPaymentIdentifier: 1 }, name: 'uniq_order_payment_id', unique: true, sparse: true },
-    { key: { transactionReferenceHash: 1 }, name: 'uniq_tx_ref_hash', unique: true, sparse: true },
+    {
+      key: { orderPaymentIdentifier: 1 },
+      name: 'uniq_order_payment_id',
+      unique: true,
+      partialFilterExpression: { orderPaymentIdentifier: { $type: 'string' } },
+    },
+    {
+      key: { transactionReferenceHash: 1 },
+      name: 'uniq_tx_ref_hash',
+      unique: true,
+      partialFilterExpression: { transactionReferenceHash: { $type: 'string' } },
+    },
     { key: { affiliateUid: 1, createdAt: -1 }, name: 'idx_affiliate_createdAt' },
     { key: { customerUid: 1, createdAt: -1 }, name: 'idx_customer_createdAt' },
     { key: { status: 1, createdAt: -1 }, name: 'idx_status_createdAt' },
