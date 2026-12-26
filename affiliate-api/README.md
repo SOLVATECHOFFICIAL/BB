@@ -1,29 +1,39 @@
 # PHANTOM Affiliate API (Independent Railway Service)
 
-Standalone Node.js/TypeScript/Express backend for the PHANTOM Affiliate program. Completely decoupled from PHANTOM's WhatsApp/Baileys process, Firestore, and operational MongoDB.
+Standalone Node.js/TypeScript/Express backend for the PHANTOM Affiliate program. Completely decoupled from PHANTOM's WhatsApp/Baileys process and Firestore.
+
+## Database Architecture (Shared Existing Atlas Cluster, Separate Database)
+
+PHANTOM and the Affiliate API reuse the **same existing MongoDB Atlas cluster** with strict database-level separation:
+
+- **Existing PHANTOM database**: `phantom_sessions` (untouched — `session_objects`, `phantom_app_state`, `fs_*`).
+- **Affiliate database**: `phantom_affiliate` (isolated — holds all 12 Affiliate collections, validators, indexes, and transactions exclusively):
+  `affiliate_profiles`, `referral_reservations`, `attributions`, `processed_events`, `commissions`, `affiliate_stats`, `affiliate_ledger`, `withdrawals`, `affiliate_settings`, `affiliate_admins`, `audit_logs`, `sync_state`.
+
+No separate MongoDB cluster, project, or database user is required when the existing database user has `readWrite` + `dbAdmin` scoped to `phantom_affiliate` (or global equivalent such as `atlasAdmin` / `readWriteAnyDatabase` + `dbAdminAnyDatabase`). Note: `dbAdmin` on `phantom_affiliate` is required because startup runs `collMod` for strict `$jsonSchema` validators and index creation.
 
 ## Railway Setup
 
 1. Add a **new service** inside your existing Railway project pointing to the same repo with **Root Directory** set to `affiliate-api`.
 2. Railway automatically uses `affiliate-api/nixpacks.toml` and `affiliate-api/railway.json` (`/health`).
-3. Provision a **dedicated MongoDB Atlas cluster** (recommended **M10+** with Cloud Backups & PITR) — do **not** reuse PHANTOM's operational cluster.
-4. Set all environment variables from `.env.example`:
+3. Set `AFFILIATE_MONGODB_URI` to the **existing PHANTOM `MONGODB_URI`** and explicitly set `AFFILIATE_MONGODB_DB=phantom_affiliate`.
+4. Set all environment variables:
    - `NODE_ENV=production`
    - `PORT=4000` (or Railway-assigned)
-   - `AFFILIATE_MONGODB_URI` (dedicated cluster SRV URI)
+   - `AFFILIATE_MONGODB_URI` (reuse existing PHANTOM `MONGODB_URI` SRV URI)
    - `AFFILIATE_MONGODB_DB=phantom_affiliate`
-   - `FIREBASE_PROJECT_ID` (same Firebase project ID as PHANTOM — **no private key / service account**)
-   - `PHANTOM_BASE_URL` (PHANTOM production HTTPS origin)
-   - `ALLOWED_ORIGINS` (exact PHANTOM production origin, comma-separated, no `*`)
-   - `AFFILIATE_INTERNAL_SECRET` (32+ byte CSPRNG hex — PHANTOM → Affiliate HMAC)
-   - `PHANTOM_INTERNAL_SECRET` (32+ byte CSPRNG hex — Affiliate → PHANTOM HMAC)
-   - `REFERRAL_TOKEN_SECRET` (32+ byte CSPRNG hex)
-   - `HASH_SALT` (32+ byte CSPRNG hex)
+   - `FIREBASE_PROJECT_ID=phantom-platform-2026` (same Firebase project ID as PHANTOM; optional `FIREBASE_SERVICE_ACCOUNT_JSON` / `GOOGLE_APPLICATION_CREDENTIALS` only if immediate ID-token revocation checks on writes are required)
+   - `PHANTOM_BASE_URL` (exact PHANTOM HTTPS origin, no trailing slash)
+   - `ALLOWED_ORIGINS` (exact PHANTOM origin, comma-separated, no `*`, no trailing slash)
+   - `AFFILIATE_INTERNAL_SECRET` (32+ byte CSPRNG hex — must match PHANTOM's `AFFILIATE_INTERNAL_SECRET`)
+   - `PHANTOM_INTERNAL_SECRET` (32+ byte CSPRNG hex — must match PHANTOM's `PHANTOM_INTERNAL_SECRET`)
+   - `REFERRAL_TOKEN_SECRET` (32+ byte CSPRNG hex — unique to `affiliate-api`)
+   - `HASH_SALT` (32+ byte CSPRNG hex — **must match PHANTOM's `AFFILIATE_HASH_SALT`**)
    - `SUPER_ADMIN_EMAIL=solvatechofficial@gmail.com`
    - `RECONCILE_INTERVAL_MS=600000`
    - `RECONCILE_ENABLED=true`
 
-`programOpen` defaults to **`false`** on bootstrap so the public affiliate program stays closed until staging tests and Phase B/C integration pass.
+`programOpen` defaults to **`false`** on bootstrap so the public affiliate program stays closed until staging tests pass.
 
 ## Local Commands
 

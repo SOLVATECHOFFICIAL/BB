@@ -110,6 +110,8 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
 
   const [admins, setAdmins] = useState<AffiliateAdminUser[]>([]);
   const [adminsError, setAdminsError] = useState<string | null>(null);
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(false);
+  const [togglingProgram, setTogglingProgram] = useState(false);
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newAdminRole, setNewAdminRole] = useState<AffiliateAdminRole>('affiliate_manager');
   const [newAdminActive, setNewAdminActive] = useState(true);
@@ -207,7 +209,9 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     try {
       const res = await fetchAdminAffiliateAdmins(getIdToken);
       setAdmins(res.items);
+      setIsSuperAdmin(true);
     } catch (err) {
+      setIsSuperAdmin(false);
       setAdminsError(err instanceof Error ? err.message : 'Unable to load affiliate admins.');
     }
   }, [getIdToken]);
@@ -217,14 +221,25 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
   }, [loadOverview]);
 
   const overviewReady = overview !== null;
+  const knownRole = overview?.currentAdminRole;
+
+  useEffect(() => {
+    if (!overviewReady) return;
+    if (knownRole && knownRole !== 'super_admin') {
+      setIsSuperAdmin(false);
+      setAdminsError(null);
+      return;
+    }
+    void loadAdmins();
+  }, [overviewReady, knownRole, loadAdmins]);
 
   useEffect(() => {
     if (!overviewReady) return;
     if (subTab === 'affiliates') void loadAffiliates(affFilter);
     if (subTab === 'withdrawals') void loadWithdrawals(wdFilter);
     if (subTab === 'commissions') void loadCommissions(commFilter);
-    if (subTab === 'settings') void loadAdmins();
-  }, [overviewReady, subTab, affFilter, wdFilter, commFilter, loadAffiliates, loadWithdrawals, loadCommissions, loadAdmins]);
+    if (subTab === 'settings' && (!knownRole || knownRole === 'super_admin')) void loadAdmins();
+  }, [overviewReady, knownRole, subTab, affFilter, wdFilter, commFilter, loadAffiliates, loadWithdrawals, loadCommissions, loadAdmins]);
 
   const handleRunAudit = async () => {
     setAuditing(true);
@@ -439,6 +454,31 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     }
   };
 
+  const handleToggleProgramOpen = async () => {
+    if (!isSuperAdmin || !overview?.settings) return;
+    const nextOpen = !overview.settings.programOpen;
+    setTogglingProgram(true);
+    setNotice(null);
+    try {
+      await updateAdminAffiliateSettings(getIdToken, { programOpen: nextOpen });
+      setProgramOpen(nextOpen);
+      setNotice({
+        tone: 'ok',
+        text: nextOpen
+          ? 'Allow New Affiliate Applications turned ON — new users can now apply.'
+          : 'Allow New Affiliate Applications turned OFF — new applications are blocked. Existing affiliates, referral links, commissions, and withdrawals continue normally.',
+      });
+      await loadOverview();
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Could not update affiliate programme status.',
+      });
+    } finally {
+      setTogglingProgram(false);
+    }
+  };
+
   const handleUpsertAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAdminEmail.trim()) return;
@@ -479,7 +519,7 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
               {error.status === 403
                 ? 'Affiliate Admin Access Denied'
                 : error.unavailable
-                ? 'Affiliate API Unavailable'
+                ? 'Affiliate Service Unavailable'
                 : 'Could Not Load Affiliate Admin'}
             </h2>
             <p className="text-xs text-zinc-300 leading-relaxed">{error.message}</p>
@@ -569,10 +609,11 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
       {/* Overview */}
       {subTab === 'overview' && overview && (
         <section className="space-y-4">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3">
             {[
               { label: 'Active Affiliates', value: String(overview.affiliates.active), tone: 'text-emerald-300' },
               { label: 'Pending Applications', value: String(overview.affiliates.pending), tone: 'text-amber-300' },
+              { label: 'Suspended Withdrawals', value: String(overview.affiliates.withdrawalSuspended), tone: overview.affiliates.withdrawalSuspended > 0 ? 'text-rose-300' : 'text-zinc-300' },
               { label: 'Outstanding Liability', value: formatMinorAmount(overview.liability.outstandingMinor), tone: 'text-[#C4B5FD]' },
               { label: 'Manual Review Comm.', value: String(overview.manualReviewCommissions), tone: 'text-rose-300' },
               { label: 'Total Earned', value: formatMinorAmount(overview.liability.totalEarnedMinor), tone: 'text-white' },
@@ -589,9 +630,52 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
 
           <div className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-white">Allow New Affiliate Applications</h3>
+                <span
+                  data-testid="admin-aff-program-status"
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                    overview.settings?.programOpen
+                      ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-zinc-800 text-zinc-300 border border-zinc-700'
+                  }`}
+                >
+                  {overview.settings?.programOpen ? 'ON' : 'OFF'}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400">
+                {overview.settings?.programOpen
+                  ? 'New users can submit affiliate applications. All existing affiliate features continue normally.'
+                  : 'Only new affiliate applications are paused. Existing affiliates, referral links, attributions, commissions, dashboards, and withdrawals continue working normally.'}
+              </p>
+            </div>
+            {isSuperAdmin ? (
+              <button
+                type="button"
+                data-testid="admin-aff-program-toggle"
+                disabled={togglingProgram}
+                onClick={() => void handleToggleProgramOpen()}
+                className={`shrink-0 inline-flex items-center justify-center gap-2 min-h-[40px] px-4 rounded-xl text-xs font-semibold text-white disabled:opacity-60 transition-colors ${
+                  overview.settings?.programOpen
+                    ? 'bg-rose-600 hover:bg-rose-500'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
+              >
+                {togglingProgram && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                {overview.settings?.programOpen ? 'Pause New Applications' : 'Allow New Applications'}
+              </button>
+            ) : (
+              <span className="shrink-0 text-[11px] font-medium text-zinc-400">
+                Super admin only
+              </span>
+            )}
+          </div>
+
+          <div className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
               <h3 className="text-sm font-semibold text-white">Financial Ledger Conservation Audit</h3>
               <p className="text-xs text-zinc-400">
-                Verifies every affiliate&apos;s balance counters against the immutable ledger entries on the Affiliate API.
+                Verifies every affiliate&apos;s balance counters against the immutable ledger entries in PHANTOM&apos;s database.
               </p>
             </div>
             <button
@@ -772,14 +856,32 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
             <div className="rounded-2xl bg-[#151324] border border-[#8B5CF6]/45 p-5 space-y-4">
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-bold text-white">
-                    {detailLoading
-                      ? 'Loading affiliate detail...'
-                      : `${selectedDetail?.profile.displayName} (${selectedDetail?.profile.email})`}
-                  </h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-white">
+                      {detailLoading
+                        ? 'Loading affiliate detail...'
+                        : `${selectedDetail?.profile.displayName} (${selectedDetail?.profile.email})`}
+                    </h3>
+                    {selectedDetail?.profile.withdrawalSuspended && (
+                      <span
+                        data-testid="admin-aff-detail-suspended-badge"
+                        className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35"
+                      >
+                        Withdrawals Suspended
+                      </span>
+                    )}
+                  </div>
                   {selectedDetail && (
                     <p className="text-xs text-zinc-400 mt-0.5 font-mono">
                       UID: {selectedDetail.profile._id} · Code: {selectedDetail.profile.referralCode || '—'}
+                    </p>
+                  )}
+                  {selectedDetail?.profile.withdrawalSuspended && (
+                    <p className="text-xs text-rose-200 mt-1">
+                      {selectedDetail.profile.suspensionReason
+                        ? `Suspension reason: ${selectedDetail.profile.suspensionReason} · `
+                        : ''}
+                      New withdrawal requests are blocked; referrals, commissions, balances, and existing pending payouts continue normally.
                     </p>
                   )}
                 </div>
@@ -1109,13 +1211,18 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
           <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4">
             <h3 className="text-sm font-semibold text-white">Affiliate Program Settings</h3>
             <form onSubmit={(e) => void handleSaveSettings(e)} className="space-y-3 text-xs">
-              <label className="flex items-center justify-between gap-3 rounded-xl bg-[#0D0D14] border border-zinc-800 p-3 cursor-pointer">
-                <span className="text-zinc-200 font-medium">Program Open for Applications</span>
+              <label className="flex items-start justify-between gap-3 rounded-xl bg-[#0D0D14] border border-zinc-800 p-3 cursor-pointer">
+                <div className="space-y-0.5">
+                  <span className="block text-zinc-200 font-medium">Allow New Affiliate Applications</span>
+                  <span className="block text-[11px] text-zinc-400">
+                    Controls only whether new users can apply. Existing affiliates, links, commissions, and withdrawals are never disabled.
+                  </span>
+                </div>
                 <input
                   type="checkbox"
                   checked={programOpen}
                   onChange={(e) => setProgramOpen(e.target.checked)}
-                  className="w-4 h-4 accent-[#8B5CF6]"
+                  className="w-4 h-4 mt-0.5 shrink-0 accent-[#8B5CF6]"
                 />
               </label>
               <label className="flex items-center justify-between gap-3 rounded-xl bg-[#0D0D14] border border-zinc-800 p-3 cursor-pointer">
@@ -1164,7 +1271,7 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
             <div>
               <h3 className="text-sm font-semibold text-white">Affiliate Admin Permissions (RBAC)</h3>
               <p className="text-[11px] text-zinc-400 mt-0.5">
-                Enforced strictly by the Affiliate API backend (super_admin required to modify).
+                Enforced strictly by PHANTOM&apos;s backend (super_admin required to modify).
               </p>
             </div>
 

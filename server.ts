@@ -207,6 +207,19 @@ import {
   resolveConnectingQueueConcurrency,
 } from './server/connectingQueueService.ts';
 import {
+  AFFILIATE_COLLECTIONS,
+  createInProcessAffiliateHandler,
+  ensureAffiliateCollectionsAndIndexes,
+  getAffiliateMongoContext,
+  isAffiliateMongoContextFresh,
+  loadAffiliateConfig,
+  mountAffiliateRoutes,
+  seedAffiliateDefaults,
+  startAffiliateReconciler,
+  type AffiliateMongoContext,
+} from './server/affiliate/index.ts';
+import { registerInProcessAffiliateHandler } from './server/affiliateEventClient.ts';
+import {
   SessionStorageHttpError,
   getSessionBackupService,
   isSessionEffectivelyRevoked,
@@ -709,6 +722,9 @@ async function bootstrap() {
       encryptionConfigured,
       fcmVapidConfigured: pushConfig.vapidKeyConfigured,
       fcmConfigured: pushConfig.fcmConfigured,
+      affiliateModuleReady: Boolean(affiliateInitialized && affiliateMongoContext),
+      affiliateSecretsReady: affiliateConfig.secretsReady,
+      affiliateProgramDefaultClosed: true,
       missingEnvVars,
     });
   });
@@ -1482,6 +1498,43 @@ async function bootstrap() {
       const mapped = formatFriendlyAiError(err);
       res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
     }
+  });
+
+  // --- Affiliate Program (single shared `phantom_sessions` DB, RBAC enforced per role) ---
+  // MUST be mounted before `app.use('/api/admin', ...)` so `affiliate_manager` and
+  // `affiliate_auditor` can access affiliate routes without full PHANTOM admin privileges.
+  const affiliateConfig = loadAffiliateConfig();
+  let affiliateInitialized = false;
+  let affiliateMongoContext: AffiliateMongoContext | null = null;
+  let affiliateRefreshInFlight: Promise<AffiliateMongoContext | null> | null = null;
+  let stopAffiliateReconciler: (() => void) | null = null;
+
+  const getFreshAffiliateMongoSync = (): AffiliateMongoContext | null => {
+    if (!affiliateInitialized || !affiliateMongoContext) return null;
+    if (!isAffiliateMongoContextFresh()) return null;
+    return affiliateMongoContext;
+  };
+
+  const refreshAffiliateMongo = async (): Promise<AffiliateMongoContext | null> => {
+    if (!affiliateInitialized) return null;
+    if (affiliateMongoContext && isAffiliateMongoContextFresh()) return affiliateMongoContext;
+    if (affiliateRefreshInFlight) return affiliateRefreshInFlight;
+    affiliateRefreshInFlight = getAffiliateMongoContext()
+      .then((ctx) => {
+        affiliateMongoContext = ctx;
+        return ctx;
+      })
+      .catch(() => null)
+      .finally(() => {
+        affiliateRefreshInFlight = null;
+      });
+    return affiliateRefreshInFlight;
+  };
+
+  mountAffiliateRoutes(app, {
+    getMongo: getFreshAffiliateMongoSync,
+    refreshMongo: refreshAffiliateMongo,
+    config: affiliateConfig,
   });
 
   // --- Phase 3 & 5: Admin Verification, Plans, OPay Config, Suspension & Workers ---
@@ -5080,9 +5133,17 @@ async function bootstrap() {
     }
   });
 
-  // Internal HMAC-authenticated endpoints consumed exclusively by the standalone Affiliate API.
+  // Legacy HMAC-authenticated endpoints (disabled by default now that Affiliate runs in-process).
+  const legacyAffiliateSyncEnabled = process.env.ENABLE_LEGACY_AFFILIATE_SYNC === 'true';
   const affiliateInboundNonceCache = new PhantomNonceCache();
   const requireAffiliateInternalHmac: express.RequestHandler = (req, res, next) => {
+    if (!legacyAffiliateSyncEnabled) {
+      res.status(410).json({
+        error: 'Legacy affiliate-sync endpoints are disabled. Affiliate runs in-process.',
+        code: 'LEGACY_SYNC_DISABLED',
+      });
+      return;
+    }
     const cfg = getAffiliateClientConfig();
     const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? '';
     const check = verifyPhantomInboundHmac({
@@ -5932,6 +5993,54 @@ async function bootstrap() {
     reconnectTimer.unref();
   }
   const stopMongoCleanup = startMongoCleanupScheduler();
+
+  // Initialize Affiliate module inside PHANTOM's single shared MongoClient & `phantom_sessions` DB.
+  // Fails gracefully (affiliate routes return 503) without ever crashing PHANTOM.
+  if (isMongoAppStateConfigured()) {
+    if (!affiliateConfig.secretsReady) {
+      console.warn(
+        `[PHANTOM] Affiliate referral signing secrets missing in production (${affiliateConfig.missingSecrets.join(', ')}). Public referral verify/reserve endpoints will fail closed.`
+      );
+    }
+    void (async () => {
+      try {
+        const ctx = await getAffiliateMongoContext();
+        if (!ctx) {
+          console.warn('[PHANTOM] Affiliate init skipped: shared MongoClient is unavailable.');
+          return;
+        }
+        await ensureAffiliateCollectionsAndIndexes(ctx.db);
+        await seedAffiliateDefaults(ctx.db, affiliateConfig.superAdminEmail);
+        affiliateMongoContext = ctx;
+        affiliateInitialized = true;
+        registerInProcessAffiliateHandler(
+          createInProcessAffiliateHandler(() => getFreshAffiliateMongoSync() ?? affiliateMongoContext, affiliateConfig)
+        );
+        if (affiliateConfig.reconcileEnabled) {
+          const handle = startAffiliateReconciler(refreshAffiliateMongo, {
+            hashSalt: affiliateConfig.hashSalt,
+            getFirestoreDb: () => getAdminFirestore(),
+            intervalMs: affiliateConfig.reconcileIntervalMs,
+          });
+          stopAffiliateReconciler = handle.stop;
+        }
+        console.log(
+          `[PHANTOM] Affiliate module ready in shared db=${ctx.db.databaseName} (${Object.keys(AFFILIATE_COLLECTIONS).length} affiliate_* collections, reconciler=${affiliateConfig.reconcileEnabled ? 'on' : 'off'}).`
+        );
+      } catch (err) {
+        affiliateInitialized = false;
+        affiliateMongoContext = null;
+        registerInProcessAffiliateHandler(null);
+        console.warn(
+          '[PHANTOM] Affiliate module initialization failed (PHANTOM continues normally; affiliate routes return 503):',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    })();
+  } else {
+    console.warn('[PHANTOM] Affiliate module disabled: MONGODB_URI is not configured.');
+  }
+
   const freeAccessScheduleTimer = setInterval(() => {
     void runFreeAccessScheduleTick();
   }, 15_000);
@@ -5969,6 +6078,11 @@ async function bootstrap() {
     unsubLiveCountWs();
     connectingQueue.stop();
     stopMongoCleanup();
+    if (stopAffiliateReconciler) {
+      stopAffiliateReconciler();
+      stopAffiliateReconciler = null;
+    }
+    registerInProcessAffiliateHandler(null);
     if (startupReconnectTimer) clearTimeout(startupReconnectTimer);
     if (startupRetryTimer) clearTimeout(startupRetryTimer);
     if (startupFinalRetryTimer) clearTimeout(startupFinalRetryTimer);

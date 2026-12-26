@@ -9,17 +9,19 @@ import {
   type StoredDirectUser,
 } from '../src/utils/broadcast.ts';
 import {
-  mongoListCollectionDocs,
+  getMongoAppDb,
+  isMongoAppStateConfigured,
   mongoUpsertCollectionDoc,
+  type MongoMirroredDoc,
 } from './mongoAppStateStore.ts';
 
 const USER_CONTACTS_COLLECTION = 'phantom_user_contacts';
 const USERS_PER_CHUNK = 5_000;
-const FLUSH_DEBOUNCE_MS = 25_000;
+const FLUSH_DEBOUNCE_MS = 8_000;
 
 interface UserBucketState {
   hydrated: boolean;
-  hydrating: Promise<void> | null;
+  hydrating: Promise<boolean> | null;
   /** Permanent map of canonical key -> StoredDirectUser (NEVER deleted or evicted). */
   users: Map<string, StoredDirectUser>;
   /** Tracks which chunk index each key belongs to so updates stay in-place and never exceed 16 MB. */
@@ -27,6 +29,8 @@ interface UserBucketState {
   /** Total chunks currently allocated for this owner. */
   chunkCount: number;
   dirtyChunks: Set<number>;
+  /** Keys modified before hydration completed; merged and assigned real chunks after remote load. */
+  dirtyBeforeHydrate: Set<string>;
   flushTimer: NodeJS.Timeout | null;
   flushing: boolean;
   flushAgain: boolean;
@@ -51,7 +55,7 @@ function parseChunkIndex(docId: string, prefix: string): number {
  * - Never deletes or evicts any contact once recorded.
  * - Stores ONLY lightweight metadata ({ key, jid, name, username, phone, lastChatAt, firstSeenAt }).
  * - Automatically shards into chunk documents of 5,000 contacts (~600 KB/doc, safely under MongoDB's 16 MB limit).
- * - Batches writes in the background so busy days never hammer MongoDB.
+ * - Always hydrates remote chunks before writing so a redeploy/restart can NEVER overwrite existing saved chats.
  */
 class UserDirectoryStore {
   private buckets = new Map<string, UserBucketState>();
@@ -66,6 +70,7 @@ class UserDirectoryStore {
         keyToChunk: new Map(),
         chunkCount: 0,
         dirtyChunks: new Set(),
+        dirtyBeforeHydrate: new Set(),
         flushTimer: null,
         flushing: false,
         flushAgain: false,
@@ -75,19 +80,37 @@ class UserDirectoryStore {
     return bucket;
   }
 
-  public async ensureHydrated(ownerUid: string): Promise<void> {
-    if (!ownerUid) return;
+  public async ensureHydrated(ownerUid: string): Promise<boolean> {
+    if (!ownerUid) return false;
     const bucket = this.getOrCreateBucket(ownerUid);
-    if (bucket.hydrated) return;
+    if (bucket.hydrated) return true;
     if (bucket.hydrating) return bucket.hydrating;
 
-    const run = async () => {
+    const run = async (): Promise<boolean> => {
+      if (!isMongoAppStateConfigured()) {
+        return false;
+      }
       try {
+        const db = await getMongoAppDb();
+        if (!db) {
+          return false;
+        }
         const prefix = chunkIdPrefix(ownerUid);
-        const docs = await mongoListCollectionDocs(USER_CONTACTS_COLLECTION, prefix);
+        const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const docs = await db
+          .collection<MongoMirroredDoc>(USER_CONTACTS_COLLECTION)
+          .find({ _id: { $regex: `^${escaped}` } })
+          .limit(2000)
+          .toArray();
+
         let maxChunk = -1;
+        // Snapshot any contacts captured in memory before hydration finished so we merge, never lose them.
+        const preHydrateUsers = new Map(bucket.users);
+        const preHydrateDirty = new Set(bucket.dirtyBeforeHydrate);
+        const remoteKeyToChunk = new Map<string, number>();
+
         for (const doc of docs) {
-          const cIdx = parseChunkIndex(doc.id, prefix);
+          const cIdx = parseChunkIndex(doc._id, prefix);
           if (cIdx > maxChunk) maxChunk = cIdx;
           const entries = Array.isArray(doc.data?.users)
             ? (doc.data.users as StoredDirectUser[])
@@ -110,16 +133,46 @@ class UserDirectoryStore {
             });
             if (!merged) continue;
             bucket.users.set(merged.key, merged);
-            if (!bucket.keyToChunk.has(merged.key)) {
-              bucket.keyToChunk.set(merged.key, cIdx);
+            if (!remoteKeyToChunk.has(merged.key)) {
+              remoteKeyToChunk.set(merged.key, cIdx);
             }
           }
         }
-        bucket.chunkCount = Math.max(bucket.chunkCount, maxChunk + 1);
-      } catch {
-        // Keep whatever live contacts are already in memory
-      } finally {
+
+        // Apply remote chunk mapping as the authoritative baseline
+        bucket.keyToChunk.clear();
+        for (const [k, cIdx] of remoteKeyToChunk.entries()) {
+          bucket.keyToChunk.set(k, cIdx);
+        }
+        bucket.chunkCount = Math.max(maxChunk + 1, 0);
+        bucket.dirtyChunks.clear();
+        bucket.dirtyBeforeHydrate.clear();
+
+        // Re-merge any pre-hydration contacts into real chunks and mark ONLY those chunks dirty
+        for (const [key, localUser] of preHydrateUsers.entries()) {
+          const remoteUser = bucket.users.get(key);
+          const merged = mergePermanentDirectUser(remoteUser, {
+            jid: localUser.jid,
+            name: localUser.name,
+            username: localUser.username,
+            phone: localUser.phone,
+            lastChatAt: localUser.lastChatAt,
+            seenAt: localUser.firstSeenAt,
+          });
+          if (!merged) continue;
+          const chunkIdx = this.assignChunkForKey(bucket, merged.key);
+          if (preHydrateDirty.has(key) || !remoteUser || this.didUserChange(remoteUser, merged)) {
+            bucket.users.set(merged.key, merged);
+            bucket.dirtyChunks.add(chunkIdx);
+          }
+        }
+
         bucket.hydrated = true;
+        return true;
+      } catch {
+        // Keep hydrated = false so we never overwrite remote chunks on transient failures.
+        return false;
+      } finally {
         bucket.hydrating = null;
       }
     };
@@ -218,8 +271,12 @@ class UserDirectoryStore {
       if (!this.didUserChange(base, merged)) continue;
 
       bucket.users.set(merged.key, merged);
-      const chunkIdx = this.assignChunkForKey(bucket, merged.key);
-      bucket.dirtyChunks.add(chunkIdx);
+      if (bucket.hydrated) {
+        const chunkIdx = this.assignChunkForKey(bucket, merged.key);
+        bucket.dirtyChunks.add(chunkIdx);
+      } else {
+        bucket.dirtyBeforeHydrate.add(merged.key);
+      }
       changed += 1;
     }
 
@@ -269,8 +326,12 @@ class UserDirectoryStore {
       });
       if (!merged || !this.didUserChange(existing, merged)) continue;
       bucket.users.set(merged.key, merged);
-      const chunkIdx = this.assignChunkForKey(bucket, merged.key);
-      bucket.dirtyChunks.add(chunkIdx);
+      if (bucket.hydrated) {
+        const chunkIdx = this.assignChunkForKey(bucket, merged.key);
+        bucket.dirtyChunks.add(chunkIdx);
+      } else {
+        bucket.dirtyBeforeHydrate.add(merged.key);
+      }
       changed += 1;
     }
 
@@ -303,10 +364,20 @@ class UserDirectoryStore {
       bucket.flushAgain = true;
       return;
     }
-    if (bucket.dirtyChunks.size === 0) return;
+    if (bucket.dirtyChunks.size === 0 && bucket.dirtyBeforeHydrate.size === 0) return;
 
     bucket.flushing = true;
     try {
+      // CRITICAL: Never overwrite MongoDB chunks until remote state has been loaded and merged.
+      if (!bucket.hydrated) {
+        const ok = await this.ensureHydrated(ownerUid);
+        if (!ok) {
+          this.scheduleFlush(ownerUid);
+          return;
+        }
+      }
+      if (bucket.dirtyChunks.size === 0) return;
+
       do {
         bucket.flushAgain = false;
         const chunksToWrite = Array.from(bucket.dirtyChunks);

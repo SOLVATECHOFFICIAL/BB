@@ -56,6 +56,7 @@ export interface AffiliateMeResponse {
   profile: AffiliateProfile | null;
   stats: AffiliateStats;
   settings: AffiliatePublicSettings;
+  adminRole?: AffiliateAdminRole | null;
 }
 
 export interface AffiliateReferralItem {
@@ -192,6 +193,7 @@ export interface AdminOverviewResponse {
     updatedBy?: string;
     updatedAt?: string;
   } | null;
+  currentAdminRole?: AffiliateAdminRole;
 }
 
 export interface AdminAffiliateDetailResponse {
@@ -289,7 +291,8 @@ export function getAffiliateApiBaseUrl(): string {
 }
 
 export function isAffiliateApiBaseConfigured(): boolean {
-  return Boolean(getAffiliateApiBaseUrl());
+  // Affiliate runs inside the PHANTOM backend by default (same-origin).
+  return true;
 }
 
 export function normalizeReferralCodeInput(raw: string): string {
@@ -403,16 +406,6 @@ async function affiliateFetchJson<T>(
   } = {}
 ): Promise<T> {
   const baseUrl = getAffiliateApiBaseUrl();
-  if (!baseUrl) {
-    throw new AffiliateApiError({
-      status: 503,
-      code: 'AFFILIATE_API_UNCONFIGURED',
-      message:
-        'Affiliate service URL is not configured yet (set VITE_AFFILIATE_API_BASE_URL).',
-      isUnavailable: true,
-    });
-  }
-
   const method = options.method ?? 'GET';
   const url = `${baseUrl}${path}`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -501,7 +494,7 @@ export async function verifyPublicReferralCode(
 ): Promise<PublicReferralVerifyResult> {
   const clean = normalizeReferralCodeInput(referralCode);
   if (!clean) return { valid: false };
-  return affiliateFetchJson<PublicReferralVerifyResult>('/public/referrals/verify', {
+  return affiliateFetchJson<PublicReferralVerifyResult>('/api/public/referrals/verify', {
     method: 'POST',
     body: { referralCode: clean },
   });

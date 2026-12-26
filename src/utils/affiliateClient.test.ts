@@ -137,14 +137,30 @@ test('resolveReferralSubmissionDecision enforces explicit confirmation without b
   );
 });
 
-test('verifyPublicReferralCode fails gracefully as unavailable when API URL is not configured', async () => {
-  await assert.rejects(
-    () => verifyPublicReferralCode('PHM-TEST'),
-    (err: unknown) => {
-      assert.ok(err instanceof AffiliateApiError);
-      assert.equal(err.code, 'AFFILIATE_API_UNCONFIGURED');
-      assert.equal(err.isUnavailable, true);
-      return true;
-    }
-  );
+test('verifyPublicReferralCode uses same-origin /api/public/referrals/verify and handles 503 gracefully', async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      capturedUrl = String(input);
+      return new Response(
+        JSON.stringify({ code: 'AFFILIATE_UNAVAILABLE', error: 'Service unavailable.' }),
+        { status: 503, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => verifyPublicReferralCode('PHM-TEST'),
+      (err: unknown) => {
+        assert.ok(err instanceof AffiliateApiError);
+        assert.equal(err.code, 'AFFILIATE_UNAVAILABLE');
+        assert.equal(err.status, 503);
+        assert.equal(err.isUnavailable, true);
+        return true;
+      }
+    );
+    assert.equal(capturedUrl, '/api/public/referrals/verify');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

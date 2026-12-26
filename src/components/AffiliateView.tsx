@@ -16,9 +16,11 @@ import {
   ScrollText,
   Share2,
   ShieldAlert,
+  ShieldCheck,
   Users,
   Wallet,
 } from 'lucide-react';
+import { AdminAffiliatesPanel } from './AdminAffiliatesPanel';
 import {
   AffiliateApiError,
   applyAffiliate,
@@ -124,6 +126,7 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
   const [loadError, setLoadError] = useState<{ message: string; unavailable: boolean } | null>(null);
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [subTab, setSubTab] = useState<AffiliateSubTab>('overview');
+  const [showAdminConsole, setShowAdminConsole] = useState(false);
 
   // Application form
   const [applyDisplayName, setApplyDisplayName] = useState(userName?.trim() || '');
@@ -545,7 +548,22 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {me?.adminRole && (
+            <button
+              type="button"
+              data-testid="affiliate-admin-console-toggle"
+              onClick={() => setShowAdminConsole((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border text-xs font-medium transition-colors ${
+                showAdminConsole
+                  ? 'bg-[#7C3AED] border-[#8B5CF6] text-white'
+                  : 'bg-[#12121A] hover:bg-[#19142B] border-[#7C3AED]/45 text-[#C4B5FD] hover:text-white'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              {showAdminConsole ? 'My Affiliate View' : 'Affiliate Admin'}
+            </button>
+          )}
           {onNavigateNotifications && (
             <button
               type="button"
@@ -570,6 +588,11 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
           </button>
         </div>
       </div>
+
+      {showAdminConsole && me?.adminRole ? (
+        <AdminAffiliatesPanel getIdToken={getIdToken} />
+      ) : (
+        <>
 
       {notice && (
         <div
@@ -625,7 +648,7 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
             <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-4 flex items-start gap-2.5 text-xs text-amber-200 leading-relaxed">
               <Clock3 className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
               <span>
-                New affiliate applications are currently paused by the administrator. Please check back later.
+                New affiliate applications are currently closed. If you are already an approved affiliate, your referral link, commissions, dashboard, and withdrawals continue working normally.
               </span>
             </div>
           ) : (
@@ -1229,6 +1252,8 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
             </section>
           )}
         </div>
+      )}
+        </>
       )}
     </div>
   );

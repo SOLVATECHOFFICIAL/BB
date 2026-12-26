@@ -23,9 +23,10 @@ import {
   mongoUpsertCollectionDoc,
 } from './mongoAppStateStore.ts';
 import {
+  checkAffiliateAllowsCustomerDeletion,
   ensureCustomerAffiliateEventsAckedBeforeDelete,
   finalizeReferralWithAffiliate,
-  isAffiliateApiConfigured,
+  isAffiliateDispatchAvailable,
   releaseReferralWithAffiliate,
   reserveReferralWithAffiliate,
 } from './affiliateEventClient.ts';
@@ -602,11 +603,30 @@ export async function requireSuperAdminUser(
 export async function verifyIdTokenString(
   rawToken: string
 ): Promise<DecodedIdToken | null> {
+  return verifyIdTokenWithRevocation(rawToken, false);
+}
+
+/**
+ * Verifies a Firebase ID token reusing PHANTOM's existing Firebase Admin SDK instances.
+ * When `checkRevoked` is true, revocation checks run through `adminApp` (credentials
+ * already configured) so revoked write sessions are rejected immediately; falls back
+ * to `getVerifierApp()` when Admin credentials are not configured on the server.
+ */
+export async function verifyIdTokenWithRevocation(
+  rawToken: string,
+  checkRevoked: boolean
+): Promise<DecodedIdToken | null> {
   const token = rawToken.trim();
   if (!token) return null;
   try {
+    if (checkRevoked) {
+      initAdminResources();
+      if (adminApp && adminCredentialsSource !== 'none') {
+        return await getAuth(adminApp).verifyIdToken(token, true);
+      }
+    }
     const auth = getAuth(getVerifierApp());
-    return await auth.verifyIdToken(token);
+    return await auth.verifyIdToken(token, false);
   } catch {
     return null;
   }
@@ -953,7 +973,7 @@ export async function registerCustomerAccount(
       );
     }
 
-    if (referralConfirmationToken && isAffiliateApiConfigured()) {
+    if (referralConfirmationToken && isAffiliateDispatchAvailable()) {
       const reserved = await reserveReferralWithAffiliate({
         confirmationToken: referralConfirmationToken,
         email,
@@ -1496,6 +1516,16 @@ export async function deleteCustomerAccountByAdmin(params: {
   const ackCheck = await ensureCustomerAffiliateEventsAckedBeforeDelete(opDb, cleanUid);
   if (!ackCheck.ok) {
     throw new RegistrationHttpError(503, 'AFFILIATE_SYNC_PENDING', ackCheck.reason);
+  }
+
+  // Affiliate balance / payout guard: never orphan unpaid affiliate balances or pending withdrawals.
+  const affiliateDeleteCheck = await checkAffiliateAllowsCustomerDeletion(cleanUid);
+  if (!affiliateDeleteCheck.ok) {
+    throw new RegistrationHttpError(
+      409,
+      'AFFILIATE_BALANCE_OR_PAYOUT_PENDING',
+      affiliateDeleteCheck.reason
+    );
   }
 
   let deletedRecords = 0;

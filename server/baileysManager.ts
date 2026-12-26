@@ -1910,16 +1910,38 @@ export class BaileysManager {
     try {
       do {
         this.contactsPersistDirty = false;
+        const contacts = Array.from(this.contactDirectory.entries());
+        const lidToPn = Array.from(this.lidToPn.entries());
+        const knownDirectChats = Array.from(this.knownDirectChats.entries());
         await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
         await fs.writeFile(
           this.paths.CONTACTS_CACHE_PATH,
-          JSON.stringify({
-            contacts: Array.from(this.contactDirectory.entries()),
-            lidToPn: Array.from(this.lidToPn.entries()),
-            knownDirectChats: Array.from(this.knownDirectChats.entries()),
-          }),
+          JSON.stringify({ contacts, lidToPn, knownDirectChats }),
           'utf8'
         );
+        if (isMongoAppStateConfigured() && this.ownerUid) {
+          // Keep the MongoDB document safely below Mongo's 16 MB BSON limit while
+          // prioritizing all knownDirectChats (most recent first) and lidToPn mappings.
+          const MAX_MONGO_KNOWN_CHATS = 15_000;
+          const MAX_MONGO_LID_MAPPINGS = 20_000;
+          const MAX_MONGO_CONTACTS = 15_000;
+          const sortedKnownChats =
+            knownDirectChats.length > MAX_MONGO_KNOWN_CHATS
+              ? [...knownDirectChats]
+                  .sort((a, b) => (b[1]?.lastChatAt || 0) - (a[1]?.lastChatAt || 0))
+                  .slice(0, MAX_MONGO_KNOWN_CHATS)
+              : knownDirectChats;
+          const cappedLidToPn =
+            lidToPn.length > MAX_MONGO_LID_MAPPINGS ? lidToPn.slice(-MAX_MONGO_LID_MAPPINGS) : lidToPn;
+          const cappedContacts =
+            contacts.length > MAX_MONGO_CONTACTS ? contacts.slice(-MAX_MONGO_CONTACTS) : contacts;
+          await mongoUpsertAppStateDoc(`contacts_cache:${this.ownerUid}`, 'contacts_cache', {
+            contacts: cappedContacts,
+            lidToPn: cappedLidToPn,
+            knownDirectChats: sortedKnownChats,
+            updatedAt: new Date().toISOString(),
+          }).catch(() => undefined);
+        }
       } while (this.contactsPersistDirty);
     } catch {
       // Ignore disk write issues
@@ -10598,48 +10620,73 @@ export class BaileysManager {
       // Ignore corrupt license config
     }
 
-    try {
-      if (await fileExists(this.paths.CONTACTS_CACHE_PATH)) {
-        const rawContacts = await fs.readFile(this.paths.CONTACTS_CACHE_PATH, 'utf8');
-        const parsedContacts = JSON.parse(rawContacts) as {
-          contacts?: Array<[string, ContactDirectoryEntry]>;
-          lidToPn?: Array<[string, string]>;
-          knownDirectChats?: Array<
-            [string, { lastChatAt?: number; nameHint?: string; pushName?: string }]
-          >;
-        };
-        if (Array.isArray(parsedContacts?.contacts)) {
-          for (const [jid, entry] of parsedContacts.contacts) {
-            if (typeof jid === 'string' && entry && typeof entry === 'object') {
-              this.contactDirectory.set(jid, entry);
-            }
-          }
-        }
-        if (Array.isArray(parsedContacts?.lidToPn)) {
-          for (const [lid, pn] of parsedContacts.lidToPn) {
-            if (typeof lid === 'string' && typeof pn === 'string') {
-              this.lidToPn.set(lid, pn);
-            }
-          }
-        }
-        if (Array.isArray(parsedContacts?.knownDirectChats)) {
-          for (const [jid, meta] of parsedContacts.knownDirectChats) {
-            if (typeof jid === 'string' && meta && typeof meta === 'object') {
-              this.knownDirectChats.set(jid, {
-                lastChatAt: Number(meta.lastChatAt || 0) || 0,
-                ...(typeof meta.nameHint === 'string' && meta.nameHint.trim()
-                  ? { nameHint: meta.nameHint.trim() }
-                  : {}),
-                ...(typeof meta.pushName === 'string' && meta.pushName.trim()
-                  ? { pushName: meta.pushName.trim() }
-                  : {}),
-              });
-            }
+    const mergeParsedContacts = (parsedContacts: {
+      contacts?: Array<[string, ContactDirectoryEntry]>;
+      lidToPn?: Array<[string, string]>;
+      knownDirectChats?: Array<
+        [string, { lastChatAt?: number; nameHint?: string; pushName?: string }]
+      >;
+    } | null | undefined) => {
+      if (!parsedContacts || typeof parsedContacts !== 'object') return;
+      if (Array.isArray(parsedContacts.contacts)) {
+        for (const [jid, entry] of parsedContacts.contacts) {
+          if (typeof jid === 'string' && entry && typeof entry === 'object') {
+            const existing = this.contactDirectory.get(jid);
+            this.contactDirectory.set(jid, existing ? { ...entry, ...existing } : entry);
           }
         }
       }
+      if (Array.isArray(parsedContacts.lidToPn)) {
+        for (const [lid, pn] of parsedContacts.lidToPn) {
+          if (typeof lid === 'string' && typeof pn === 'string' && !this.lidToPn.has(lid)) {
+            this.lidToPn.set(lid, pn);
+          }
+        }
+      }
+      if (Array.isArray(parsedContacts.knownDirectChats)) {
+        for (const [jid, meta] of parsedContacts.knownDirectChats) {
+          if (typeof jid === 'string' && meta && typeof meta === 'object') {
+            const existing = this.knownDirectChats.get(jid);
+            const nameHint =
+              existing?.nameHint ||
+              (typeof meta.nameHint === 'string' && meta.nameHint.trim()
+                ? meta.nameHint.trim()
+                : undefined);
+            const pushName =
+              existing?.pushName ||
+              (typeof meta.pushName === 'string' && meta.pushName.trim()
+                ? meta.pushName.trim()
+                : undefined);
+            this.knownDirectChats.set(jid, {
+              lastChatAt: Math.max(existing?.lastChatAt || 0, Number(meta.lastChatAt || 0) || 0),
+              ...(nameHint ? { nameHint } : {}),
+              ...(pushName ? { pushName } : {}),
+            });
+          }
+        }
+      }
+    };
+
+    try {
+      if (await fileExists(this.paths.CONTACTS_CACHE_PATH)) {
+        const rawContacts = await fs.readFile(this.paths.CONTACTS_CACHE_PATH, 'utf8');
+        mergeParsedContacts(JSON.parse(rawContacts));
+      }
     } catch {
       // Ignore corrupt contacts cache
+    }
+
+    // Hydrate contacts & knownDirectChats from MongoDB so redeploys never lose broadcast users
+    if (isMongoAppStateConfigured() && this.ownerUid) {
+      try {
+        const remoteContacts = await mongoGetAppStateDoc(`contacts_cache:${this.ownerUid}`);
+        if (remoteContacts) {
+          mergeParsedContacts(remoteContacts as Parameters<typeof mergeParsedContacts>[0]);
+        }
+      } catch {
+        // Non-fatal if Mongo is temporarily unavailable during cold boot
+      }
+      void userDirectoryStore.ensureHydrated(this.ownerUid).catch(() => undefined);
     }
   }
 
@@ -21031,12 +21078,21 @@ export class BaileysManager {
     const nextTs = Number(opts?.timestampMs || 0) || 0;
     const nameHint = opts?.nameHint?.trim() || existing?.nameHint;
     const pushName = opts?.pushName?.trim() || existing?.pushName;
+    const nextLastChatAt = Math.max(existing?.lastChatAt || 0, nextTs);
+    const changed =
+      !existing ||
+      existing.lastChatAt !== nextLastChatAt ||
+      (nameHint || '') !== (existing.nameHint || '') ||
+      (pushName || '') !== (existing.pushName || '');
     // Never evict or delete any 1-on-1 chat record.
     this.knownDirectChats.set(key, {
-      lastChatAt: Math.max(existing?.lastChatAt || 0, nextTs),
+      lastChatAt: nextLastChatAt,
       ...(nameHint ? { nameHint } : {}),
       ...(pushName ? { pushName } : {}),
     });
+    if (changed) {
+      this.schedulePersistContacts();
+    }
   }
 
   private getCachedBroadcastAvatar(jid: string): string | null | undefined {

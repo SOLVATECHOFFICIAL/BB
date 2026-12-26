@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
-import type { Collection, Db, Filter } from 'mongodb';
-import { getMongoAppDb, type MongoMirroredDoc } from './mongoAppStateStore.ts';
+import type { ClientSession, Collection, Db, Filter } from 'mongodb';
+import { getMongoAppDb, getSharedMongoClient, type MongoMirroredDoc } from './mongoAppStateStore.ts';
 
 /**
  * Operational collections moved permanently from Firestore to MongoDB once the
@@ -434,38 +434,46 @@ export class MongoCompatDocRef {
 
   public async set(
     data: Record<string, unknown>,
-    options?: { merge?: boolean; mergeFields?: string[] }
+    options?: { merge?: boolean; mergeFields?: string[] },
+    session?: ClientSession
   ): Promise<{ writeTime: Timestamp }> {
     const col = await getRequiredCollection(this.resolveDb, this.mongoCollectionName);
+    const opts = session ? { session } : {};
     if (options?.merge) {
-      const existing = await col.findOne({ _id: this.id });
+      const existing = await col.findOne({ _id: this.id }, opts);
       const base = existing?.data ? structuredClone(existing.data) : {};
       const merged = deepMergeObjects(base, data);
       await col.replaceOne(
         { _id: this.id },
         { data: merged, syncedAt: new Date().toISOString() },
-        { upsert: true }
+        { upsert: true, ...opts }
       );
     } else {
       const normalized = normalizeValueForMongo(data) as Record<string, unknown>;
       await col.replaceOne(
         { _id: this.id },
         { data: normalized || {}, syncedAt: new Date().toISOString() },
-        { upsert: true }
+        { upsert: true, ...opts }
       );
     }
     return { writeTime: Timestamp.now() };
   }
 
-  public async create(data: Record<string, unknown>): Promise<{ writeTime: Timestamp }> {
+  public async create(
+    data: Record<string, unknown>,
+    session?: ClientSession
+  ): Promise<{ writeTime: Timestamp }> {
     const col = await getRequiredCollection(this.resolveDb, this.mongoCollectionName);
     const normalized = normalizeValueForMongo(data) as Record<string, unknown>;
     try {
-      await col.insertOne({
-        _id: this.id,
-        data: normalized || {},
-        syncedAt: new Date().toISOString(),
-      });
+      await col.insertOne(
+        {
+          _id: this.id,
+          data: normalized || {},
+          syncedAt: new Date().toISOString(),
+        },
+        session ? { session } : undefined
+      );
     } catch (err) {
       const code =
         typeof err === 'object' && err !== null && 'code' in err
@@ -479,9 +487,13 @@ export class MongoCompatDocRef {
     return { writeTime: Timestamp.now() };
   }
 
-  public async update(data: Record<string, unknown>): Promise<{ writeTime: Timestamp }> {
+  public async update(
+    data: Record<string, unknown>,
+    session?: ClientSession
+  ): Promise<{ writeTime: Timestamp }> {
     const col = await getRequiredCollection(this.resolveDb, this.mongoCollectionName);
-    const existing = await col.findOne({ _id: this.id });
+    const opts = session ? { session } : {};
+    const existing = await col.findOne({ _id: this.id }, opts);
     if (!existing) {
       throw makeFirestoreError(5, `No document to update: ${this.path}`);
     }
@@ -489,14 +501,14 @@ export class MongoCompatDocRef {
     await col.replaceOne(
       { _id: this.id },
       { data: merged, syncedAt: new Date().toISOString() },
-      { upsert: false }
+      { upsert: false, ...opts }
     );
     return { writeTime: Timestamp.now() };
   }
 
-  public async delete(): Promise<{ writeTime: Timestamp }> {
+  public async delete(session?: ClientSession): Promise<{ writeTime: Timestamp }> {
     const col = await getRequiredCollection(this.resolveDb, this.mongoCollectionName);
-    await col.deleteOne({ _id: this.id });
+    await col.deleteOne({ _id: this.id }, session ? { session } : undefined);
     return { writeTime: Timestamp.now() };
   }
 }
@@ -706,15 +718,15 @@ function isMongoCompatQuery(value: unknown): value is MongoCompatQuery {
   );
 }
 
-async function applyMongoWriteOp(op: PendingWriteOp): Promise<void> {
+async function applyMongoWriteOp(op: PendingWriteOp, session?: ClientSession): Promise<void> {
   if (op.kind === 'set') {
-    await op.ref.set(op.data, op.options);
+    await op.ref.set(op.data, op.options, session);
   } else if (op.kind === 'create') {
-    await op.ref.create(op.data);
+    await op.ref.create(op.data, session);
   } else if (op.kind === 'update') {
-    await op.ref.update(op.data);
+    await op.ref.update(op.data, session);
   } else {
-    await op.ref.delete();
+    await op.ref.delete(session);
   }
 }
 
@@ -881,12 +893,35 @@ export function createMongoRoutedFirestore(
         },
       };
 
-      // Serialize read-modify-write transactions so concurrent license redemptions,
-      // payment approvals, and reference locks cannot observe stale pre-write state.
+      // Serialize read-modify-write transactions and commit staged MongoDB writes
+      // atomically inside a native MongoDB transaction when using the shared client.
       return withOrderedKeyLocks(['__mongo_compat_tx__'], async () => {
         const result = await fn(txApi);
-        for (const op of stagedMongoOps) {
-          await applyMongoWriteOp(op);
+        if (stagedMongoOps.length > 0) {
+          const sharedClient = resolveDb === getMongoAppDb ? await getSharedMongoClient() : null;
+          if (sharedClient && typeof sharedClient.startSession === 'function') {
+            const session = sharedClient.startSession();
+            try {
+              await session.withTransaction(
+                async () => {
+                  for (const op of stagedMongoOps) {
+                    await applyMongoWriteOp(op, session);
+                  }
+                },
+                {
+                  readConcern: { level: 'snapshot' },
+                  writeConcern: { w: 'majority' },
+                  readPreference: 'primary',
+                }
+              );
+            } finally {
+              await session.endSession();
+            }
+          } else {
+            for (const op of stagedMongoOps) {
+              await applyMongoWriteOp(op);
+            }
+          }
         }
         if (stagedRawOps.length > 0 && rawDb) {
           const realBatch = rawDb.batch();

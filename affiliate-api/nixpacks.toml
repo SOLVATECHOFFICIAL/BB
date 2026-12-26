@@ -5,7 +5,7 @@
 nixPkgs = ["nodejs_22"]
 
 [phases.install]
-cmds = ["sh -c 'if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi'"]
+cmds = ["sh -c 'if [ -f package-lock.json ]; then npm ci --include=dev; else npm install --include=dev --no-audit --no-fund; fi'"]
 
 [phases.build]
 cmds = ["npm run build"]

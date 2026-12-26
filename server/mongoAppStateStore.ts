@@ -23,6 +23,7 @@ export interface MongoAppStateDoc {
     | 'user_mirror'
     | 'email_verified_cache'
     | 'greetings_state'
+    | 'contacts_cache'
     | 'video_guides';
   data: Record<string, unknown>;
   updatedAt: string;
@@ -42,9 +43,14 @@ const MONGO_STATE_FAILURES_BEFORE_COOLDOWN = 2;
 
 let sharedClientPromise: Promise<MongoClient> | null = null;
 let sharedClientUri = '';
+let sharedClientGeneration = 0;
 let injectedAdapter: MongoAppStateAdapter | null = null;
 let consecutiveNetworkFailures = 0;
 let networkCooldownUntilMs = 0;
+
+export function getSharedMongoClientGeneration(): number {
+  return sharedClientGeneration;
+}
 
 export function isMongoAppStateConfigured(): boolean {
   if (injectedAdapter) return true;
@@ -83,6 +89,7 @@ function resetSharedClient(stalePromise?: Promise<MongoClient> | null): void {
   if (!target) return;
   if (!stalePromise || sharedClientPromise === stalePromise) {
     sharedClientPromise = null;
+    sharedClientGeneration += 1;
   }
   void target
     .then((client) => client.close(true).catch(() => undefined))
@@ -472,6 +479,7 @@ export async function deleteUserMongoState(uid: string): Promise<void> {
   try {
     await Promise.all([
       adapter.deleteOne({ _id: botConfigDocId(uid) }).catch(() => undefined),
+      adapter.deleteOne({ _id: `contacts_cache:${uid}` }).catch(() => undefined),
       adapter.unsetAccessCacheUid(uid).catch(() => undefined),
     ]);
   } catch {
@@ -581,22 +589,37 @@ export async function mongoDeleteAppStateDocsByIds(ids: string[]): Promise<numbe
   }
 }
 
+export function getMongoAppDbName(): string {
+  return getMongoDbName();
+}
+
 /**
- * Exposes the shared MongoDB database handle for dedicated mirrored collections
- * (e.g. one-time Firebase → Mongo swap and manual Recycle Bin cleaner).
+ * Exposes the shared MongoClient pool (same pool as `getMongoAppDb()`, never creates
+ * a second client) so in-process modules can run native multi-document ACID transactions.
+ * Callers must NEVER invoke `client.close()` on this shared instance.
  */
-export async function getMongoAppDb(): Promise<Db | null> {
+export async function getSharedMongoClient(): Promise<MongoClient | null> {
   if (injectedAdapter || !isMongoAppStateConfigured()) return null;
   if (Date.now() < networkCooldownUntilMs) return null;
   try {
     const { promise } = await getMongoCollection();
     const connected = await promise;
     handleMongoStateSuccess();
-    return connected.db(getMongoDbName());
+    return connected;
   } catch (err) {
     handleMongoStateError(err);
     return null;
   }
+}
+
+/**
+ * Exposes the shared MongoDB database handle for dedicated mirrored collections
+ * (e.g. one-time Firebase → Mongo swap and manual Recycle Bin cleaner).
+ */
+export async function getMongoAppDb(): Promise<Db | null> {
+  const connected = await getSharedMongoClient();
+  if (!connected) return null;
+  return connected.db(getMongoDbName());
 }
 
 export async function mongoGetDbStorageStats(): Promise<{

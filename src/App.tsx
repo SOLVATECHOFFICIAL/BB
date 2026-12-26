@@ -3796,10 +3796,14 @@ export default function App() {
             )}
 
           <fieldset
-            disabled={effectivelySuspended && activeTab !== 'admin'}
-            aria-disabled={effectivelySuspended && activeTab !== 'admin' ? true : undefined}
+            disabled={effectivelySuspended && activeTab !== 'admin' && activeTab !== 'affiliate'}
+            aria-disabled={
+              effectivelySuspended && activeTab !== 'admin' && activeTab !== 'affiliate'
+                ? true
+                : undefined
+            }
             className={`min-w-0 w-full border-0 p-0 m-0 ${
-              effectivelySuspended && activeTab !== 'admin'
+              effectivelySuspended && activeTab !== 'admin' && activeTab !== 'affiliate'
                 ? 'pointer-events-none opacity-45 grayscale-[45%] select-none'
                 : ''
             }`}

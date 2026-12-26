@@ -302,8 +302,12 @@ export function AuthScreen() {
         const message = err instanceof Error ? err.message : 'Unable to create account.';
         if (decision.referralConfirmationToken && /referral|reservation/i.test(message)) {
           setReferralSubmitError(
-            `${message} You can retry verifying your referral code or continue registering without a referral.`
+            `${message} Your referral code has been refreshed so you can retry or continue without a referral.`
           );
+          const codeToRefresh = referralCode.trim();
+          if (codeToRefresh) {
+            void runReferralVerification(codeToRefresh);
+          }
         } else {
           setError(message);
         }
@@ -321,6 +325,7 @@ export function AuthScreen() {
       referralConfirmed,
       referralState,
       register,
+      runReferralVerification,
       selectedCountry.dialCode,
     ]
   );

@@ -62,12 +62,77 @@ export function getAffiliateClientConfig(): AffiliateClientConfig {
   const baseUrl = String(process.env.AFFILIATE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
   const outboundSecret = String(process.env.AFFILIATE_INTERNAL_SECRET ?? '').trim();
   const inboundSecret = String(process.env.PHANTOM_INTERNAL_SECRET ?? '').trim();
-  const hashSalt = String(process.env.AFFILIATE_HASH_SALT ?? '').trim();
+  const hashSalt = String(process.env.AFFILIATE_HASH_SALT ?? process.env.HASH_SALT ?? '').trim();
   return { baseUrl, outboundSecret, inboundSecret, hashSalt };
+}
+
+export interface InProcessAffiliateHandler {
+  reserveReferral(params: {
+    confirmationToken: string;
+    email: string;
+    phone: string;
+  }): Promise<{ ok: true; reservationId: string } | { ok: false; status: number; error: string }>;
+  finalizeReferral(params: {
+    reservationId: string;
+    customerUid: string;
+    email: string;
+    phone: string;
+    finalizedVia: 'inline' | 'client_retry';
+  }): Promise<boolean>;
+  releaseReferral(params: { reservationId: string; reason: string }): Promise<void>;
+  processPurchase(
+    event: AffiliatePurchaseEventPayload
+  ): Promise<{ ok: boolean; ackEventId?: string; error?: string | null }>;
+  checkCanDeleteCustomer?(
+    uid: string
+  ): Promise<{ ok: true } | { ok: false; reason: string }>;
+  notifyPaidLicenseRevoked?(params: {
+    customerUid: string;
+    revokedCodeHashes: string[];
+    actorUid: string;
+    note?: string | null;
+  }): Promise<void>;
+}
+
+let inProcessAffiliateHandler: InProcessAffiliateHandler | null = null;
+
+export function registerInProcessAffiliateHandler(
+  handler: InProcessAffiliateHandler | null
+): void {
+  inProcessAffiliateHandler = handler;
+}
+
+export function hasInProcessAffiliateHandler(): boolean {
+  return inProcessAffiliateHandler !== null;
+}
+
+export async function checkAffiliateAllowsCustomerDeletion(
+  uid: string
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!inProcessAffiliateHandler?.checkCanDeleteCustomer) {
+    return { ok: true };
+  }
+  return inProcessAffiliateHandler.checkCanDeleteCustomer(uid);
+}
+
+export async function notifyAffiliatePaidLicensesRevoked(params: {
+  customerUid: string;
+  revokedCodeHashes: string[];
+  actorUid: string;
+  note?: string | null;
+}): Promise<void> {
+  if (!inProcessAffiliateHandler?.notifyPaidLicenseRevoked || params.revokedCodeHashes.length === 0) {
+    return;
+  }
+  await inProcessAffiliateHandler.notifyPaidLicenseRevoked(params);
 }
 
 export function isAffiliateApiConfigured(cfg = getAffiliateClientConfig()): boolean {
   return Boolean(cfg.baseUrl && cfg.outboundSecret.length >= 16);
+}
+
+export function isAffiliateDispatchAvailable(cfg = getAffiliateClientConfig()): boolean {
+  return inProcessAffiliateHandler !== null || isAffiliateApiConfigured(cfg);
 }
 
 export function sha256Hex(raw: string): string {
@@ -266,15 +331,17 @@ export function verifyPhantomInboundHmac(params: {
 
 export function isEligibleOrderForAffiliate(data: Record<string, unknown>): boolean {
   const planId = String(data.planId ?? '').trim();
-  const durationDays = Number(data.planDurationDays ?? 0);
-  if (planId === LIFETIME_PLAN_ID || data.isLifetime === true || durationDays === 0) return false;
+  const isExplicitZeroDuration =
+    data.planDurationDays === 0 || (typeof data.planDurationDays === 'string' && data.planDurationDays.trim() === '0');
+  if (planId === LIFETIME_PLAN_ID || data.isLifetime === true || isExplicitZeroDuration) return false;
   return toMinorUnits(data.expectedAmount) !== null;
 }
 
 export function isEligiblePaymentSubmissionForAffiliate(data: Record<string, unknown>): boolean {
   const planId = String(data.planId ?? '').trim();
-  const durationDays = Number(data.planDurationDays ?? 0);
-  if (planId === LIFETIME_PLAN_ID || data.isLifetime === true || durationDays === 0) return false;
+  const isExplicitZeroDuration =
+    data.planDurationDays === 0 || (typeof data.planDurationDays === 'string' && data.planDurationDays.trim() === '0');
+  if (planId === LIFETIME_PLAN_ID || data.isLifetime === true || isExplicitZeroDuration) return false;
   return toMinorUnits(data.expectedAmount) !== null;
 }
 
@@ -406,7 +473,7 @@ export function buildPurchaseEventFromLicenseCode(
     saleType: 'paid',
     isLifetime: false,
     isCustomDuration: false,
-    licenseCodePrefix: 'PHM',
+    licenseCodePrefix: String(data.licenseCodePrefix ?? '').trim().toUpperCase(),
     // Manual PAID keys never carry a bank/provider transaction reference.
     transactionReferenceHash: null,
     redemptionPricing: snapshot,
@@ -507,6 +574,13 @@ export async function reserveReferralWithAffiliate(params: {
   config?: AffiliateClientConfig;
   fetchImpl?: typeof fetch;
 }): Promise<{ ok: true; reservationId: string } | { ok: false; status: number; error: string }> {
+  if (inProcessAffiliateHandler && !optionsProvided(params)) {
+    return inProcessAffiliateHandler.reserveReferral({
+      confirmationToken: params.confirmationToken,
+      email: params.email,
+      phone: params.phone,
+    });
+  }
   const res = await signedAffiliatePost<{ reservationId?: string }>(
     '/internal/attributions/reserve',
     {
@@ -526,6 +600,10 @@ export async function reserveReferralWithAffiliate(params: {
   return { ok: true, reservationId: res.data.reservationId };
 }
 
+function optionsProvided(opts?: { config?: AffiliateClientConfig; fetchImpl?: typeof fetch }): boolean {
+  return Boolean(opts?.config || opts?.fetchImpl);
+}
+
 export async function finalizeReferralWithAffiliate(params: {
   reservationId: string;
   customerUid: string;
@@ -535,6 +613,15 @@ export async function finalizeReferralWithAffiliate(params: {
   config?: AffiliateClientConfig;
   fetchImpl?: typeof fetch;
 }): Promise<boolean> {
+  if (inProcessAffiliateHandler && !optionsProvided(params)) {
+    return inProcessAffiliateHandler.finalizeReferral({
+      reservationId: params.reservationId,
+      customerUid: params.customerUid,
+      email: params.email,
+      phone: params.phone,
+      finalizedVia: params.finalizedVia ?? 'inline',
+    });
+  }
   const res = await signedAffiliatePost(
     '/internal/attributions/finalize',
     {
@@ -555,6 +642,15 @@ export async function releaseReferralWithAffiliate(params: {
   config?: AffiliateClientConfig;
   fetchImpl?: typeof fetch;
 }): Promise<void> {
+  if (inProcessAffiliateHandler && !optionsProvided(params)) {
+    await inProcessAffiliateHandler
+      .releaseReferral({
+        reservationId: params.reservationId,
+        reason: params.reason,
+      })
+      .catch(() => undefined);
+    return;
+  }
   await signedAffiliatePost(
     '/internal/attributions/release',
     {
@@ -574,20 +670,36 @@ export async function emitPurchaseEventAndAck(
     maxRetries?: number;
   }
 ): Promise<{ acked: boolean; error: string | null }> {
-  const res = await signedAffiliatePost<{ ok?: boolean; ackEventId?: string }>(
-    '/internal/events/purchase',
-    event,
-    {
-      config: options?.config,
-      fetchImpl: options?.fetchImpl,
-      maxRetries: options?.maxRetries ?? DEFAULT_MAX_RETRIES,
-      timeoutMs: DEFAULT_TIMEOUT_MS,
-    }
-  );
+  let committed = false;
+  let error: string | null = null;
 
-  // Never mark synchronized unless Affiliate API explicitly confirms durable HTTP 200 ACK.
-  if (!res.ok || res.data?.ok !== true) {
-    return { acked: false, error: res.error || 'Affiliate API did not acknowledge event.' };
+  if (inProcessAffiliateHandler && !optionsProvided(options)) {
+    try {
+      const direct = await inProcessAffiliateHandler.processPurchase(event);
+      committed = Boolean(direct.ok);
+      error = committed ? null : direct.error || 'Affiliate module did not acknowledge event.';
+    } catch (err) {
+      committed = false;
+      error = err instanceof Error ? err.message : 'Affiliate processing failed.';
+    }
+  } else {
+    const res = await signedAffiliatePost<{ ok?: boolean; ackEventId?: string }>(
+      '/internal/events/purchase',
+      event,
+      {
+        config: options?.config,
+        fetchImpl: options?.fetchImpl,
+        maxRetries: options?.maxRetries ?? DEFAULT_MAX_RETRIES,
+        timeoutMs: DEFAULT_TIMEOUT_MS,
+      }
+    );
+    committed = Boolean(res.ok && res.data?.ok === true);
+    error = committed ? null : res.error || 'Affiliate API did not acknowledge event.';
+  }
+
+  // Never mark synchronized unless Affiliate explicitly confirms durable commit ACK.
+  if (!committed) {
+    return { acked: false, error: error || 'Affiliate module did not acknowledge event.' };
   }
 
   const colName =
@@ -627,27 +739,38 @@ export async function collectPendingAffiliatePurchaseEvents(
   limit = 100
 ): Promise<AffiliatePurchaseEventPayload[]> {
   const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+  const perChannel = Math.max(1, Math.ceil(safeLimit / 3));
   const [ordersSnap, paymentsSnap, licensesSnap] = await Promise.all([
-    db.collection('paymentOrders').where('affiliateSyncStatus', '==', 'pending').limit(safeLimit).get(),
-    db.collection('paymentSubmissions').where('affiliateSyncStatus', '==', 'pending').limit(safeLimit).get(),
-    db.collection('licenseCodes').where('affiliateSyncStatus', '==', 'pending').limit(safeLimit).get(),
+    db.collection('paymentOrders').where('affiliateSyncStatus', '==', 'pending').limit(perChannel).get(),
+    db.collection('paymentSubmissions').where('affiliateSyncStatus', '==', 'pending').limit(perChannel).get(),
+    db.collection('licenseCodes').where('affiliateSyncStatus', '==', 'pending').limit(perChannel).get(),
   ]);
 
-  const events: AffiliatePurchaseEventPayload[] = [];
+  const orderEvents: AffiliatePurchaseEventPayload[] = [];
   for (const doc of ordersSnap.docs) {
     const ev = buildPurchaseEventFromOrder(doc.id, doc.data() as Record<string, unknown>);
-    if (ev) events.push(ev);
+    if (ev) orderEvents.push(ev);
   }
+  const paymentEvents: AffiliatePurchaseEventPayload[] = [];
   for (const doc of paymentsSnap.docs) {
     const ev = buildPurchaseEventFromPaymentSubmission(doc.id, doc.data() as Record<string, unknown>);
-    if (ev) events.push(ev);
+    if (ev) paymentEvents.push(ev);
   }
+  const licenseEvents: AffiliatePurchaseEventPayload[] = [];
   for (const doc of licensesSnap.docs) {
     const ev = buildPurchaseEventFromLicenseCode(doc.id, doc.data() as Record<string, unknown>);
-    if (ev) events.push(ev);
+    if (ev) licenseEvents.push(ev);
   }
 
-  return events.slice(0, safeLimit);
+  // Round-robin interleave so a backlog in one channel never starves the other two.
+  const events: AffiliatePurchaseEventPayload[] = [];
+  const maxLen = Math.max(orderEvents.length, paymentEvents.length, licenseEvents.length);
+  for (let i = 0; i < maxLen && events.length < safeLimit; i += 1) {
+    if (i < orderEvents.length && events.length < safeLimit) events.push(orderEvents[i]);
+    if (i < paymentEvents.length && events.length < safeLimit) events.push(paymentEvents[i]);
+    if (i < licenseEvents.length && events.length < safeLimit) events.push(licenseEvents[i]);
+  }
+  return events;
 }
 
 export async function acknowledgeSyncedAffiliateEvents(
@@ -740,11 +863,12 @@ export async function ensureCustomerAffiliateEventsAckedBeforeDelete(
   }
 
   const cfg = options?.config ?? getAffiliateClientConfig();
-  if (!isAffiliateApiConfigured(cfg)) {
+  const useInProcess = inProcessAffiliateHandler !== null && !optionsProvided(options);
+  if (!useInProcess && !isAffiliateApiConfigured(cfg)) {
     return {
       ok: false,
       pendingCount: pendingEvents.length,
-      reason: `Cannot permanently delete customer yet: ${pendingEvents.length} qualifying purchase event(s) are pending affiliate sync and the Affiliate API is not configured.`,
+      reason: `Cannot permanently delete customer yet: ${pendingEvents.length} qualifying purchase event(s) are pending affiliate sync and Affiliate processing is unavailable.`,
     };
   }
 

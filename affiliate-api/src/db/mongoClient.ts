@@ -18,8 +18,9 @@ export async function connectAffiliateMongo(uri: string, dbName: string): Promis
     throw new Error('AFFILIATE_MONGODB_URI is not configured.');
   }
   const client = new MongoClient(uri, {
-    maxPoolSize: 20,
-    minPoolSize: 2,
+    maxPoolSize: 10,
+    minPoolSize: 0,
+    maxIdleTimeMS: 45_000,
     retryWrites: true,
     w: 'majority',
     serverSelectionTimeoutMS: 10_000,

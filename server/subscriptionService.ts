@@ -31,6 +31,7 @@ import {
   emitPurchaseEventNonBlocking,
   isCommissionablePaidLicenseCode,
   isEligiblePaymentSubmissionForAffiliate,
+  notifyAffiliatePaidLicensesRevoked,
   toMinorUnits,
 } from './affiliateEventClient.ts';
 import { getFreeAccessState, getFreeAccessStateSync } from './freeAccessService.ts';
@@ -2539,6 +2540,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
 
   // Also revoke any licenseCodes redeemed by this user
   let revokedCodes = 0;
+  const revokedPaidCodeHashes: string[] = [];
   try {
     const codesSnap = await db
       .collection('licenseCodes')
@@ -2556,6 +2558,9 @@ export async function revokeAllLicensesForUserByAdmin(params: {
             revokedAt: FieldValue.serverTimestamp(),
           });
           revokedCodes += 1;
+          if (String(data.saleType ?? '').trim().toLowerCase() === 'paid') {
+            revokedPaidCodeHashes.push(docSnap.id);
+          }
         }
       }
       if (revokedCodes > 0) {
@@ -2564,6 +2569,15 @@ export async function revokeAllLicensesForUserByAdmin(params: {
     }
   } catch {
     // Non-fatal if code index query fails; subscription doc is already reset to zero
+  }
+
+  if (revokedPaidCodeHashes.length > 0) {
+    void notifyAffiliatePaidLicensesRevoked({
+      customerUid: cleanUid,
+      revokedCodeHashes: revokedPaidCodeHashes,
+      actorUid: params.adminUser.uid,
+      note: params.note ?? null,
+    }).catch(() => undefined);
   }
 
   await appendAuditLog(db, {
