@@ -128,6 +128,9 @@ export function isStrictOwnerCommandTrigger(params: {
   fromMe?: boolean | null;
   msgId?: string | null;
   botGeneratedIds?: ReadonlySet<string>[];
+  participant?: string | null;
+  participantCandidates?: ReadonlyArray<string | null | undefined>;
+  ownerJids?: Iterable<string> | null;
 }): boolean {
   if (params.fromMe !== true) return false;
   const id = (params.msgId ?? '').trim();
@@ -136,6 +139,46 @@ export function isStrictOwnerCommandTrigger(params: {
       if (set.has(id)) return false;
     }
   }
+
+  // Defense-in-depth for group messages: if a sender participant JID is present
+  // and matches the same JID namespace (@s.whatsapp.net or @lid) as our known owner
+  // identities, verify it actually belongs to the connected account.
+  if (params.ownerJids) {
+    const rawCandidates = [
+      ...(params.participant ? [params.participant] : []),
+      ...(params.participantCandidates ?? []),
+    ]
+      .map((j) => normalizeOwnerDmJid(j ?? undefined))
+      .filter((j): j is string => Boolean(j));
+
+    if (rawCandidates.length > 0) {
+      const ownerSet = new Set<string>();
+      let ownerHasPn = false;
+      let ownerHasLid = false;
+      for (const rawOwner of params.ownerJids) {
+        const normOwner = normalizeOwnerDmJid(rawOwner);
+        if (!normOwner) continue;
+        ownerSet.add(normOwner);
+        if (normOwner.endsWith('@s.whatsapp.net')) ownerHasPn = true;
+        if (normOwner.endsWith('@lid')) ownerHasLid = true;
+      }
+
+      if (ownerSet.size > 0) {
+        if (rawCandidates.some((c) => ownerSet.has(c))) {
+          return true;
+        }
+        const comparableCandidateExists = rawCandidates.some(
+          (c) =>
+            (c.endsWith('@s.whatsapp.net') && ownerHasPn) ||
+            (c.endsWith('@lid') && ownerHasLid)
+        );
+        if (comparableCandidateExists) {
+          return false;
+        }
+      }
+    }
+  }
+
   return true;
 }
 

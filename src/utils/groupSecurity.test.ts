@@ -25,9 +25,11 @@ import {
 import {
   claimOfflineDmReviewDecision,
   claimOfflineReviewDecision,
+  clearSharedGroupWarnings,
   finishOfflineDmReviewDecision,
   finishOfflineReviewDecision,
   getConnectedPhantomAdminJidsForGroup,
+  incrementSharedGroupWarning,
   isOfflineEventAlreadyHandled,
   recordOfflineDmEvent,
   recordOfflineGroupViolation,
@@ -594,6 +596,79 @@ test('DM offline review builds tag-free prompt, saves to MongoDB, deletes pendin
       timestampMs: Date.now() - 10_000,
       payload: { autoReplyText: 'Hello!' },
     }), null);
+  } finally {
+    setMongoAppStateAdapterForTests(null);
+  }
+});
+
+test('Anti-Bot catches invisible Unicode prefixed bot commands like zero-width .menu', () => {
+  assert.equal(getRogueBotReason({ messageId: 'ZW1', text: '\u200B.menu' }), 'bot_command');
+  assert.equal(getRogueBotReason({ messageId: 'ZW2', text: '\uFEFF\u200E!ping' }), 'bot_command');
+  assert.equal(
+    getRogueBotReason({ messageId: 'ZW3', text: 'ok', quotedText: '\u200B.help' }),
+    'quoted_bot_command'
+  );
+  assert.equal(
+    getRogueBotReason({ messageId: 'ZW4', text: '\u200BPowered by Alpha Bot' }),
+    'bot_behavior'
+  );
+});
+
+test('incrementSharedGroupWarning serializes 20 concurrent burst warnings without losing counts', async () => {
+  const store = new Map<string, MongoAppStateDoc>();
+  setMongoAppStateAdapterForTests({
+    findOne: async ({ _id }) => {
+      await new Promise((r) => setTimeout(r, 2));
+      return store.get(_id) ?? null;
+    },
+    findManyByIds: async (ids) => ids.map((id) => store.get(id)).filter((d): d is MongoAppStateDoc => Boolean(d)),
+    upsert: async (doc) => {
+      await new Promise((r) => setTimeout(r, 2));
+      store.set(doc._id, doc);
+    },
+    deleteOne: async ({ _id }) => {
+      store.delete(_id);
+    },
+    unsetAccessCacheUid: async () => undefined,
+  });
+
+  try {
+    const groupJid = `120363999999${Date.now()}@g.us`;
+    const memberJid = '2348011122233@s.whatsapp.net';
+
+    const results = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        incrementSharedGroupWarning({
+          groupJid,
+          memberJid,
+          defaultLimit: 20,
+          historyEntry: {
+            id: `wh-burst-${i}`,
+            timestamp: new Date().toISOString(),
+            groupJid,
+            groupName: 'Burst Test Group',
+            memberJid,
+            source: 'antibot',
+            reason: 'Bot command message removed',
+            actorJid: 'system',
+            actorLabel: 'ANTIBOT',
+            totalWarnings: 0,
+            maxWarnings: 20,
+            outcome: 'warned',
+          },
+        })
+      )
+    );
+
+    const counts = results.map((r) => r.count).sort((a, b) => a - b);
+    assert.deepEqual(
+      counts,
+      Array.from({ length: 20 }, (_, i) => i + 1)
+    );
+    assert.equal(results[results.length - 1]?.warnings[memberJid], 20);
+
+    const afterClear = await clearSharedGroupWarnings(groupJid, [memberJid]);
+    assert.equal(afterClear[memberJid], undefined);
   } finally {
     setMongoAppStateAdapterForTests(null);
   }

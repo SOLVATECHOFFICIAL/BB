@@ -1375,6 +1375,8 @@ export class BaileysManager {
   private groupDetailsCache = new Map<string, { data: WhatsAppGroupSummary; fetchedAtMs: number }>();
   private groupActivityMap = new Map<string, { score: number; lastAt: string }>();
   private moderatedEventIds = new Set<string>();
+  private memberModerationQueues = new Map<string, Promise<void>>();
+  private recentlyRemovedInBurst = new Map<string, number>();
   private autoReplyConfig: AutoReplyConfig = { ...DEFAULT_AUTO_REPLY_CONFIG, rules: [] };
   private autoReplyLogs: AutoReplyLogEntry[] = [];
   private autoReplyCooldowns = new Map<string, number>();
@@ -8527,8 +8529,15 @@ export class BaileysManager {
     this.emitState();
   }
 
-  private isOwnerCommand(msg: WAMessage | undefined | null): boolean {
+  private isOwnerCommand(msg: WAMessage | undefined | null, sock?: WASocket): boolean {
     if (!msg?.key) return false;
+    const isGroup = Boolean(msg.key.remoteJid?.endsWith('@g.us'));
+    const activeSock = sock ?? this.sock;
+    const keyExtra = msg.key as WAMessageKey & {
+      participantAlt?: string;
+      participantPn?: string;
+      senderPn?: string;
+    };
     return isStrictOwnerCommandTrigger({
       fromMe: msg.key.fromMe,
       msgId: msg.key.id,
@@ -8541,6 +8550,17 @@ export class BaileysManager {
         this.stickerSentIds,
         this.autoReplySentIds,
       ],
+      ...(isGroup && activeSock
+        ? {
+            participant: keyExtra.participant,
+            participantCandidates: [
+              keyExtra.participantAlt,
+              keyExtra.participantPn,
+              keyExtra.senderPn,
+            ],
+            ownerJids: this.collectOwnerIdentityJids(activeSock),
+          }
+        : {}),
     });
   }
 
@@ -9215,7 +9235,7 @@ export class BaileysManager {
     const ownerLidJid = normalizeOwnerDmJid(
       (sock.user as { lid?: string } | undefined)?.lid
     );
-    const fromOwner = this.isOwnerCommand(msg);
+    const fromOwner = this.isOwnerCommand(msg, sock);
     const isGroup = chatJid.endsWith('@g.us');
     if (!fromOwner) return;
 
@@ -12695,7 +12715,7 @@ export class BaileysManager {
         if (lastOfflineMs > 0 && tsSec > 0 && tsSec * 1000 < lastOfflineMs - 5000) {
           continue;
         }
-        if (!this.isOwnerCommand(msg)) continue;
+        if (!this.isOwnerCommand(msg, sock)) continue;
         const text = extractMessageText(msg.message);
         if (!isBotCommandText(text)) continue;
 
@@ -15541,14 +15561,70 @@ export class BaileysManager {
       return { ok: false, error: 'Missing message reference.' };
     }
     this.trackBotDeletedId(key.id);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) {
+        if (this.disposed || this.sock !== sock || !this.isSocketLive()) break;
+        await new Promise((resolve) => setTimeout(resolve, 180));
+      }
+      try {
+        await sock.sendMessage(key.remoteJid, { delete: key });
+        return { ok: true };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    return {
+      ok: false,
+      error: lastErr instanceof Error ? lastErr.message : 'Delete failed (missing permission).',
+    };
+  }
+
+  private async deleteGroupMessageWithFallback(
+    sock: WASocket,
+    key: WAMessageKey | undefined,
+    candidateJids: string[] = []
+  ): Promise<{ ok: boolean; error?: string }> {
+    let delRes = await this.safeDeleteMessage(sock, key);
+    if (delRes.ok || !key?.remoteJid || !key?.id || key.fromMe) {
+      return delRes;
+    }
+    const altParticipants = this.expandJidsWithLidMap([
+      key.participant,
+      ...candidateJids,
+    ]).filter(
+      (j) =>
+        j !== key.participant &&
+        (j.endsWith('@s.whatsapp.net') || j.endsWith('@lid'))
+    );
+    for (const alt of altParticipants) {
+      delRes = await this.safeDeleteMessage(sock, { ...key, participant: alt });
+      if (delRes.ok) return delRes;
+    }
+    return delRes;
+  }
+
+  private async runSerializedModeration(
+    key: string,
+    task: () => Promise<void>
+  ): Promise<void> {
+    const prev = this.memberModerationQueues.get(key);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() => gate);
+    this.memberModerationQueues.set(key, chained);
+    if (prev) {
+      await prev.catch(() => undefined);
+    }
     try {
-      await sock.sendMessage(key.remoteJid, { delete: key });
-      return { ok: true };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Delete failed (missing permission).',
-      };
+      await task();
+    } finally {
+      release();
+      if (this.memberModerationQueues.get(key) === chained) {
+        this.memberModerationQueues.delete(key);
+      }
     }
   }
 
@@ -17351,7 +17427,19 @@ export class BaileysManager {
       return;
     }
 
-    const senderJid = msg.key?.participant || '';
+    const senderCandidates = this.collectMsgSenderCandidateJids(msg);
+    const keyExtra = msg.key as WAMessageKey & {
+      participantAlt?: string;
+      participantPn?: string;
+      senderPn?: string;
+    };
+    const senderJid =
+      keyExtra.participant ||
+      keyExtra.participantPn ||
+      keyExtra.senderPn ||
+      keyExtra.participantAlt ||
+      senderCandidates[0] ||
+      '';
     if (!senderJid) return;
     const ownerDm = normalizeOwnerDmJid(sock.user?.id);
     const ownerLid = normalizeOwnerDmJid((sock.user as { lid?: string } | undefined)?.lid);
@@ -17366,12 +17454,20 @@ export class BaileysManager {
       return;
     }
 
-    // Single fresh live role lookup — bot must be admin AND sender must NOT be admin
-    const roles = await resolveLiveGroupRoles({
+    // Single fresh live role lookup (force-refresh once on transient miss/unadmin) — bot must be admin AND sender must NOT be admin
+    const botJids = Array.from(this.collectOwnerIdentityJids(sock));
+    let roles = await resolveLiveGroupRoles({
       fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid),
-      senderJids: this.collectMsgSenderCandidateJids(msg),
-      botJids: Array.from(this.collectOwnerIdentityJids(sock)),
+      senderJids: senderCandidates,
+      botJids,
     });
+    if (!roles.metadataOk || !roles.botIsAdmin) {
+      roles = await resolveLiveGroupRoles({
+        fetchMetadata: () => this.getCachedGroupMetadata(sock, groupJid, { forceRefresh: true }),
+        senderJids: senderCandidates,
+        botJids,
+      });
+    }
     if (!roles.metadataOk) return;
     if (!roles.botIsAdmin) return;
     if (roles.senderIsAdmin) return;
@@ -17380,299 +17476,338 @@ export class BaileysManager {
     const policy =
       this.groupSecurityConfig.policy ?? DEFAULT_UNIFIED_MODERATION_POLICY;
     const normalizedSender = normalizeOwnerDmJid(senderJid) || senderJid;
+    const modLockKey = `${groupJid}::${normalizedSender}`;
 
-    let violation: 'antilink' | 'antispam' | 'antibot' | 'antistatus' | null = null;
-    let shouldWarn = true;
-    let shouldRemoveForContinuedSpam = false;
-    let reason = '';
-    let spamKeysToDelete: WAMessage['key'][] = [];
+    const runLiveModeration = async (): Promise<void> => {
+      if (msgId && this.moderatedEventIds.has(msgId)) return;
 
-    if (settings.antiStatusEnabled && hasGroupStatusMention(msg.message)) {
-      violation = 'antistatus';
-      reason = 'Group status mention removed';
-    }
-    if (!violation && settings.antiLinkEnabled) {
-      const badLink = detectDisallowedLink(text, settings.allowedDomains);
-      if (badLink) {
-        violation = 'antilink';
-        // Privacy rule: never copy the deleted URL into logs or notifications
-        reason = 'Prohibited link removed';
+      // Prune expired burst-removal markers
+      const pruneNowMs = Date.now();
+      for (const [k, ts] of this.recentlyRemovedInBurst.entries()) {
+        if (pruneNowMs - ts > 30_000) this.recentlyRemovedInBurst.delete(k);
       }
-    }
-    if (!violation && settings.antiBotEnabled) {
-      const quotedCtx = extractQuotedContext(msg.message);
-      const quotedText = extractMessageText(quotedCtx.quotedMessage);
-      const botReason = getRogueBotReason({
-        messageId: msg.key?.id,
-        isFromMe: Boolean(msg.key?.fromMe),
-        text,
-        quotedText,
-      });
-      if (botReason) {
-        violation = 'antibot';
-        reason =
-          botReason === 'bot_command'
-            ? 'Bot command message removed'
-            : botReason === 'quoted_bot_command'
-            ? 'Reply quoting a bot command removed'
-            : botReason === 'bot_behavior'
-            ? 'Bot-like automated message removed'
-            : 'Automated bot message removed';
+
+      let violation: 'antilink' | 'antispam' | 'antibot' | 'antistatus' | null = null;
+      let shouldWarn = true;
+      let shouldRemoveForContinuedSpam = false;
+      let reason = '';
+      let spamKeysToDelete: WAMessage['key'][] = [];
+
+      if (settings.antiStatusEnabled && hasGroupStatusMention(msg.message)) {
+        violation = 'antistatus';
+        reason = 'Group status mention removed';
       }
-    }
-
-    const eventTsMs =
-      msgTsMs !== null ? Math.min(msgTsMs, nowWallMs + 2_000) : nowWallMs;
-
-    // Collect offline violations cleanly WITHOUT auto-deleting or auto-kicking — ask connected admins first!
-    if (isOfflineMode) {
-      await hydrateOfflineGroupReviewFromMongo(groupJid);
-      if (!violation && settings.antiSpamEnabled) {
-        const evalOfflineSpam = this.offlineSpamTracker.recordAndEvaluate({
-          groupJid,
-          memberJid: normalizedSender,
-          messageId: msgId || `${eventTsMs}`,
-          messageKey: msg.key,
-          text,
-          nowMs: eventTsMs,
-          policy,
-        });
-        if (evalOfflineSpam.isSpam) {
-          violation = 'antispam';
-          reason =
-            evalOfflineSpam.reason === 'repeat'
-              ? 'Repeated spam messages while offline'
-              : 'Rapid message burst while offline';
-          for (const tracked of evalOfflineSpam.messagesToDelete) {
-            recordOfflineGroupViolation(groupJid, {
-              id: tracked.id,
-              messageKey: tracked.key,
-              senderJid: normalizedSender,
-              rawSenderJid: senderJid,
-              kind: 'antispam',
-              timestampMs: tracked.timestampMs,
-              reason,
-            });
-          }
-          this.scheduleOfflineReviewPrompt(sock, groupJid);
-          return;
+      if (!violation && settings.antiLinkEnabled) {
+        const badLink = detectDisallowedLink(text, settings.allowedDomains);
+        if (badLink) {
+          violation = 'antilink';
+          // Privacy rule: never copy the deleted URL into logs or notifications
+          reason = 'Prohibited link removed';
         }
       }
-      if (violation) {
-        recordOfflineGroupViolation(groupJid, {
-          id: msgId || `${eventTsMs}_${normalizedSender}`,
-          messageKey: msg.key,
-          senderJid: normalizedSender,
-          rawSenderJid: senderJid,
-          kind: violation,
-          timestampMs: eventTsMs,
-          reason,
-        });
-        this.scheduleOfflineReviewPrompt(sock, groupJid);
-      }
-      return;
-    }
-
-    // Grace period after reconnect so WhatsApp offline burst flushes route to offline review instead of auto-kicking!
-    const inReconnectSettleWindow =
-      this.sessionListeningSinceMs > 0 &&
-      nowWallMs - this.sessionListeningSinceMs < 20_000;
-    if (!violation && settings.antiSpamEnabled) {
-      if (inReconnectSettleWindow) {
-        const evalSettleSpam = this.offlineSpamTracker.recordAndEvaluate({
-          groupJid,
-          memberJid: normalizedSender,
-          messageId: msgId || `${eventTsMs}`,
-          messageKey: msg.key,
+      if (!violation && settings.antiBotEnabled) {
+        const quotedCtx = extractQuotedContext(msg.message);
+        const quotedText = extractMessageText(quotedCtx.quotedMessage);
+        const botReason = getRogueBotReason({
+          messageId: msg.key?.id,
+          isFromMe: Boolean(msg.key?.fromMe),
           text,
-          nowMs: eventTsMs,
-          policy,
+          quotedText,
         });
-        if (evalSettleSpam.isSpam) {
+        if (botReason) {
+          violation = 'antibot';
           reason =
-            evalSettleSpam.reason === 'repeat'
-              ? 'Repeated spam messages during reconnect'
-              : 'Rapid message burst during reconnect';
-          for (const tracked of evalSettleSpam.messagesToDelete) {
-            recordOfflineGroupViolation(groupJid, {
-              id: tracked.id,
-              messageKey: tracked.key,
-              senderJid: normalizedSender,
-              rawSenderJid: senderJid,
-              kind: 'antispam',
-              timestampMs: tracked.timestampMs,
-              reason,
-            });
+            botReason === 'bot_command'
+              ? 'Bot command message removed'
+              : botReason === 'quoted_bot_command'
+              ? 'Reply quoting a bot command removed'
+              : botReason === 'bot_behavior'
+              ? 'Bot-like automated message removed'
+              : 'Automated bot message removed';
+        }
+      }
+
+      const eventTsMs =
+        msgTsMs !== null ? Math.min(msgTsMs, nowWallMs + 2_000) : nowWallMs;
+
+      // Collect offline violations cleanly WITHOUT auto-deleting or auto-kicking — ask connected admins first!
+      if (isOfflineMode) {
+        await hydrateOfflineGroupReviewFromMongo(groupJid);
+        if (!violation && settings.antiSpamEnabled) {
+          const evalOfflineSpam = this.offlineSpamTracker.recordAndEvaluate({
+            groupJid,
+            memberJid: normalizedSender,
+            messageId: msgId || `${eventTsMs}`,
+            messageKey: msg.key,
+            text,
+            nowMs: eventTsMs,
+            policy,
+          });
+          if (evalOfflineSpam.isSpam) {
+            violation = 'antispam';
+            reason =
+              evalOfflineSpam.reason === 'repeat'
+                ? 'Repeated spam messages while offline'
+                : 'Rapid message burst while offline';
+            for (const tracked of evalOfflineSpam.messagesToDelete) {
+              recordOfflineGroupViolation(groupJid, {
+                id: tracked.id,
+                messageKey: tracked.key,
+                senderJid: normalizedSender,
+                rawSenderJid: senderJid,
+                kind: 'antispam',
+                timestampMs: tracked.timestampMs,
+                reason,
+              });
+            }
+            this.scheduleOfflineReviewPrompt(sock, groupJid);
+            return;
           }
+        }
+        if (violation) {
+          recordOfflineGroupViolation(groupJid, {
+            id: msgId || `${eventTsMs}_${normalizedSender}`,
+            messageKey: msg.key,
+            senderJid: normalizedSender,
+            rawSenderJid: senderJid,
+            kind: violation,
+            timestampMs: eventTsMs,
+            reason,
+          });
           this.scheduleOfflineReviewPrompt(sock, groupJid);
         }
         return;
       }
-      const preKey = msgId ? `${groupJid}::${msgId}` : '';
-      const preEval = preKey ? this.preEvaluatedSpam.get(preKey) : undefined;
-      if (preEval && preKey) {
-        this.preEvaluatedSpam.delete(preKey);
+
+      // Grace period after reconnect so WhatsApp offline burst flushes route to offline review instead of auto-kicking!
+      const inReconnectSettleWindow =
+        this.sessionListeningSinceMs > 0 &&
+        nowWallMs - this.sessionListeningSinceMs < 20_000;
+      if (!violation && settings.antiSpamEnabled) {
+        if (inReconnectSettleWindow) {
+          const evalSettleSpam = this.offlineSpamTracker.recordAndEvaluate({
+            groupJid,
+            memberJid: normalizedSender,
+            messageId: msgId || `${eventTsMs}`,
+            messageKey: msg.key,
+            text,
+            nowMs: eventTsMs,
+            policy,
+          });
+          if (evalSettleSpam.isSpam) {
+            reason =
+              evalSettleSpam.reason === 'repeat'
+                ? 'Repeated spam messages during reconnect'
+                : 'Rapid message burst during reconnect';
+            for (const tracked of evalSettleSpam.messagesToDelete) {
+              recordOfflineGroupViolation(groupJid, {
+                id: tracked.id,
+                messageKey: tracked.key,
+                senderJid: normalizedSender,
+                rawSenderJid: senderJid,
+                kind: 'antispam',
+                timestampMs: tracked.timestampMs,
+                reason,
+              });
+            }
+            this.scheduleOfflineReviewPrompt(sock, groupJid);
+          }
+          return;
+        }
+        const preKey = msgId ? `${groupJid}::${msgId}` : '';
+        const preEval = preKey ? this.preEvaluatedSpam.get(preKey) : undefined;
+        if (preEval && preKey) {
+          this.preEvaluatedSpam.delete(preKey);
+        }
+        const evalSpam =
+          preEval ??
+          this.spamIncidentTracker.recordAndEvaluate({
+            groupJid,
+            memberJid: normalizedSender,
+            messageId: msgId || `${eventTsMs}`,
+            messageKey: msg.key,
+            text,
+            nowMs: eventTsMs,
+            policy,
+          });
+        if (evalSpam.isSpam) {
+          violation = 'antispam';
+          shouldWarn = evalSpam.shouldWarn;
+          shouldRemoveForContinuedSpam = evalSpam.shouldRemoveImmediately;
+          reason =
+            evalSpam.reason === 'repeat'
+              ? 'Repeated spam messages removed'
+              : evalSpam.reason === 'burst'
+              ? 'Rapid message burst removed'
+              : 'Continued spamming while messages were being deleted';
+          spamKeysToDelete = evalSpam.messagesToDelete.map((m) => m.key as WAMessage['key']);
+        }
       }
-      const evalSpam =
-        preEval ??
+
+      if (!violation) return;
+
+      // Keep Anti-Spam tracker aware when a member floods bot-command/link messages too
+      if (violation !== 'antispam' && settings.antiSpamEnabled) {
         this.spamIncidentTracker.recordAndEvaluate({
           groupJid,
           memberJid: normalizedSender,
-          messageId: msgId || `${eventTsMs}`,
+          messageId: msgId || `${eventTsMs}_${crypto.randomBytes(2).toString('hex')}`,
           messageKey: msg.key,
           text,
           nowMs: eventTsMs,
           policy,
         });
-      if (evalSpam.isSpam) {
-        violation = 'antispam';
-        shouldWarn = evalSpam.shouldWarn;
-        shouldRemoveForContinuedSpam = evalSpam.shouldRemoveImmediately;
-        reason =
-          evalSpam.reason === 'repeat'
-            ? 'Repeated spam messages removed'
-            : evalSpam.reason === 'burst'
-            ? 'Rapid message burst removed'
-            : 'Continued spamming while messages were being deleted';
-        spamKeysToDelete = evalSpam.messagesToDelete.map((m) => m.key as WAMessage['key']);
       }
-    }
 
-    if (!violation) return;
+      // Randomly elect ONLY ONE PHANTOM admin in this group to delete, warn, or remove
+      const eventKey =
+        msgId ||
+        `${normalizedSender}:${violation}:${eventTsMs}:${crypto.randomBytes(3).toString('hex')}`;
+      const elected = await claimRandomGroupAction({
+        groupJid,
+        kind: 'moderate',
+        eventKey,
+        ownerUid: this.ownerUid,
+      });
+      if (!elected) return;
 
-    // Randomly elect ONLY ONE PHANTOM admin in this group to delete, warn, or remove
-    const elected = await claimRandomGroupAction({
-      groupJid,
-      kind: 'moderate',
-      eventKey: msgId || `${normalizedSender}:${violation}:${Math.floor(Date.now() / 3000)}`,
-      ownerUid: this.ownerUid,
-    });
-    if (!elected) return;
-
-    if (msgId) {
-      this.moderatedEventIds.add(msgId);
-      if (this.moderatedEventIds.size > 1500) {
-        const oldest = this.moderatedEventIds.values().next().value;
-        if (oldest) this.moderatedEventIds.delete(oldest);
-      }
-    }
-
-    // Delete offending message (and associated spam messages when Anti-Spam triggers)
-    let deleteFailed = false;
-    if (violation === 'antispam' && spamKeysToDelete.length > 0) {
-      this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, true);
-      try {
-        for (const k of spamKeysToDelete) {
-          const delRes = await this.safeDeleteMessage(sock, k);
-          if (!delRes.ok) deleteFailed = true;
+      if (msgId) {
+        this.moderatedEventIds.add(msgId);
+        if (this.moderatedEventIds.size > 1500) {
+          const oldest = this.moderatedEventIds.values().next().value;
+          if (oldest) this.moderatedEventIds.delete(oldest);
         }
-      } finally {
-        this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, false);
       }
-    } else {
-      const delRes = await this.safeDeleteMessage(sock, msg.key);
-      if (!delRes.ok) deleteFailed = true;
-    }
-    if (deleteFailed) {
+
+      // Delete offending message (and associated spam messages when Anti-Spam triggers)
+      // using retry + LID/PN participant fallback so the last message in a burst is never missed.
+      let deleteFailed = false;
+      if (violation === 'antispam' && spamKeysToDelete.length > 0) {
+        this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, true);
+        try {
+          for (const k of spamKeysToDelete) {
+            const delRes = await this.deleteGroupMessageWithFallback(sock, k, senderCandidates);
+            if (!delRes.ok) deleteFailed = true;
+          }
+        } finally {
+          this.spamIncidentTracker.setCleanupInProgress(groupJid, normalizedSender, false);
+        }
+      } else {
+        const delRes = await this.deleteGroupMessageWithFallback(sock, msg.key, senderCandidates);
+        if (!delRes.ok) deleteFailed = true;
+      }
+      if (deleteFailed) {
+        this.pushGroupSecurityLog({
+          groupJid,
+          groupName,
+          actorJid: senderJid,
+          action: violation,
+          detail: `${reason} · message deletion failed (insufficient WhatsApp admin permission)`,
+        });
+      }
+
+      // If this sender was JUST removed earlier in the same rapid burst, finish deleting their
+      // remaining queued messages cleanly without resurrecting a phantom 1/limit warning.
+      const removedAtMs = this.recentlyRemovedInBurst.get(modLockKey);
+      if (removedAtMs && Date.now() - removedAtMs <= 30_000) {
+        return;
+      }
+
+      const tag = `@${senderJid.split('@')[0]}`;
+
+      // Way #3 removal: if the member keeps spamming while the bot is deleting their spam, remove immediately
+      if (!shouldWarn) {
+        if (!shouldRemoveForContinuedSpam) {
+          return;
+        }
+        const existingWarns =
+          this.groupSecurityConfig.warnings[groupJid]?.[normalizedSender] || 0;
+        const remRes = await this.verifiedGroupParticipantsUpdate(
+          sock,
+          groupJid,
+          [senderJid],
+          'remove'
+        );
+        let removeOutcome: WarningHistoryEntry['outcome'] = 'limit_reached_no_perm';
+        if (remRes.succeeded.length > 0) {
+          removeOutcome = 'removed';
+          this.recentlyRemovedInBurst.set(modLockKey, Date.now());
+          await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
+        }
+        await sock.sendMessage(groupJid, {
+          text: buildModerationNotice({
+            source: 'antispam',
+            memberTag: tag,
+            count: existingWarns,
+            maxWarnings: settings.warnLimit,
+            outcome: removeOutcome,
+            removedForContinuedSpam: removeOutcome === 'removed',
+          }),
+          mentions: [senderJid],
+        });
+        this.pushGroupSecurityLog({
+          groupJid,
+          groupName,
+          actorJid: senderJid,
+          action: 'antispam',
+          detail: `${reason} · ${
+            removeOutcome === 'removed' ? 'removed immediately' : 'removal failed (no perm)'
+          }`,
+        });
+        return;
+      }
+
+      const { count, limit } = await this.incrementMemberWarning(groupJid, senderJid, {
+        source: violation,
+        reason,
+        actorJid: ownerDm || 'system',
+        actorLabel: violation.toUpperCase(),
+      });
+
+      // Way #1 & #2 removal: shared warning count reached the group's max warning limit
+      let outcome: WarningHistoryEntry['outcome'] = 'warned';
+      if (count >= limit) {
+        const remRes = await this.verifiedGroupParticipantsUpdate(
+          sock,
+          groupJid,
+          [senderJid],
+          'remove'
+        );
+        if (remRes.succeeded.length > 0) {
+          outcome = 'removed';
+          this.recentlyRemovedInBurst.set(modLockKey, Date.now());
+          await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
+        } else {
+          outcome = 'limit_reached_no_perm';
+        }
+      }
+
+      // CRITICAL PRIVACY RULE (Part 9): never reproduce deleted content in notifications
+      await sock.sendMessage(groupJid, {
+        text: buildModerationNotice({
+          source: violation,
+          memberTag: tag,
+          count,
+          maxWarnings: limit,
+          outcome,
+        }),
+        mentions: [senderJid],
+      });
+
       this.pushGroupSecurityLog({
         groupJid,
         groupName,
         actorJid: senderJid,
         action: violation,
-        detail: `${reason} · message deletion failed (insufficient WhatsApp admin permission)`,
-      });
-    }
-
-    const tag = `@${senderJid.split('@')[0]}`;
-
-    // Way #3 removal: if the member keeps spamming while the bot is deleting their spam, remove immediately
-    if (!shouldWarn) {
-      if (!shouldRemoveForContinuedSpam) {
-        return;
-      }
-      const existingWarns =
-        this.groupSecurityConfig.warnings[groupJid]?.[normalizedSender] || 0;
-      const remRes = await this.verifiedGroupParticipantsUpdate(
-        sock,
-        groupJid,
-        [senderJid],
-        'remove'
-      );
-      let removeOutcome: WarningHistoryEntry['outcome'] = 'limit_reached_no_perm';
-      if (remRes.succeeded.length > 0) {
-        removeOutcome = 'removed';
-        await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
-      }
-      await sock.sendMessage(groupJid, {
-        text: buildModerationNotice({
-          source: 'antispam',
-          memberTag: tag,
-          count: existingWarns,
-          maxWarnings: settings.warnLimit,
-          outcome: removeOutcome,
-          removedForContinuedSpam: removeOutcome === 'removed',
-        }),
-        mentions: [senderJid],
-      });
-      this.pushGroupSecurityLog({
-        groupJid,
-        groupName,
-        actorJid: senderJid,
-        action: 'antispam',
         detail: `${reason} · ${
-          removeOutcome === 'removed' ? 'removed immediately' : 'removal failed (no perm)'
+          outcome === 'removed'
+            ? `removed (${count}/${limit})`
+            : `warned (${count}/${limit})`
         }`,
       });
-      return;
-    }
+    };
 
-    const { count, limit } = await this.incrementMemberWarning(groupJid, senderJid, {
-      source: violation,
-      reason,
-      actorJid: ownerDm || 'system',
-      actorLabel: violation.toUpperCase(),
-    });
-
-    // Way #1 & #2 removal: shared warning count reached the group's max warning limit
-    let outcome: WarningHistoryEntry['outcome'] = 'warned';
-    if (count >= limit) {
-      const remRes = await this.verifiedGroupParticipantsUpdate(
-        sock,
-        groupJid,
-        [senderJid],
-        'remove'
-      );
-      if (remRes.succeeded.length > 0) {
-        outcome = 'removed';
-        await this.clearGroupWarnings(groupJid, senderJid, { skipUnmuteReAdd: true });
-      } else {
-        outcome = 'limit_reached_no_perm';
-      }
-    }
-
-    // CRITICAL PRIVACY RULE (Part 9): never reproduce deleted content in notifications
-    await sock.sendMessage(groupJid, {
-      text: buildModerationNotice({
-        source: violation,
-        memberTag: tag,
-        count,
-        maxWarnings: limit,
-        outcome,
-      }),
-      mentions: [senderJid],
-    });
-
-    this.pushGroupSecurityLog({
-      groupJid,
-      groupName,
-      actorJid: senderJid,
-      action: violation,
-      detail: `${reason} · ${
-        outcome === 'removed'
-          ? `removed (${count}/${limit})`
-          : `warned (${count}/${limit})`
-      }`,
-    });
+    await this.runSerializedModeration(modLockKey, runLiveModeration);
   }
 
   private async handleExtendedCommand(

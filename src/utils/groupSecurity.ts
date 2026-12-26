@@ -531,16 +531,22 @@ const BOT_BOX_MENU_RE = /[╭╰┏┗╔╚┌└][─━═]{2,}/;
 const BOT_BEHAVIOR_SIGNATURE_RE =
   /\b(?:powered by\s+[a-z0-9_-]*\s*bot|command not found|unknown command|usage:\s*[.!][a-z]+|bot\s+(?:uptime|latency|ping|version)\s*[:=-]|response time:\s*\d+\s*ms|pong!?\s*\d+\s*ms|multi-device\s+bot|whatsapp\s+bot\s+menu)\b/i;
 
+const INVISIBLE_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function normalizeTextForBotCheck(text: string): string {
+  return text.replace(INVISIBLE_UNICODE_RE, '').trim();
+}
+
 export function isBotCommandText(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
-  const trimmed = text.trim();
+  const trimmed = normalizeTextForBotCheck(text);
   if (!trimmed) return false;
   return BOT_PREFIX_COMMAND_RE.test(trimmed);
 }
 
 export function isBotLikeMessageText(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
-  const trimmed = text.trim();
+  const trimmed = normalizeTextForBotCheck(text);
   if (!trimmed) return false;
   if (BOT_BOX_MENU_RE.test(trimmed)) return true;
   if (BOT_BEHAVIOR_SIGNATURE_RE.test(trimmed)) return true;

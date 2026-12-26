@@ -772,9 +772,35 @@ export async function appendSharedGroupMuteAudit(
   return nextHistory;
 }
 
+const groupWarningLocks = new Map<string, Promise<unknown>>();
+
+async function withGroupWarningLock<T>(groupJid: string, task: () => Promise<T>): Promise<T> {
+  const key = groupJid || '__default__';
+  const prev = groupWarningLocks.get(key);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(() => gate);
+  groupWarningLocks.set(key, chained);
+
+  if (prev) {
+    await prev.catch(() => undefined);
+  }
+  try {
+    return await task();
+  } finally {
+    release();
+    if (groupWarningLocks.get(key) === chained) {
+      groupWarningLocks.delete(key);
+    }
+  }
+}
+
 /**
- * Atomically increments a member's shared warning count in Firestore so
- * warnings persist across disconnects, license expiry, re-pairs, and ALL group admins.
+ * Atomically increments a member's shared warning count (serialized per group) so
+ * warnings persist across disconnects, license expiry, re-pairs, and ALL group admins
+ * without losing counts during rapid spam bursts.
  */
 export async function incrementSharedGroupWarning(params: {
   groupJid: string;
@@ -784,6 +810,7 @@ export async function incrementSharedGroupWarning(params: {
 }): Promise<{ count: number; limit: number; warnings: Record<string, number>; warningHistory: WarningHistoryEntry[] }> {
   const { groupJid, memberJid, historyEntry, defaultLimit } = params;
 
+  return withGroupWarningLock(groupJid, async () => {
   // MongoDB-first warning increment (zero Firebase reads/writes, capped history)
   if (isMongoAppStateConfigured()) {
     const current = await getSharedGroupState(groupJid);
@@ -890,12 +917,14 @@ export async function incrementSharedGroupWarning(params: {
     });
     return { count, limit, warnings, warningHistory };
   }
+  });
 }
 
 export async function clearSharedGroupWarnings(
   groupJid: string,
   memberKeys?: string[]
 ): Promise<Record<string, number>> {
+  return withGroupWarningLock(groupJid, async () => {
   const current = await getSharedGroupState(groupJid);
   const nextWarnings = { ...current.warnings };
   if (memberKeys && memberKeys.length > 0) {
@@ -938,6 +967,7 @@ export async function clearSharedGroupWarnings(
     // Non-fatal fallback retained in memory
   }
   return updated.warnings;
+  });
 }
 
 export async function appendSharedWarningHistory(

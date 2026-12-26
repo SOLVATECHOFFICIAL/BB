@@ -97,6 +97,54 @@ test('isStrictOwnerCommandTrigger allows ONLY fromMe messages and ignores bot-ge
     isStrictOwnerCommandTrigger({ fromMe: true, msgId: 'BOT_MSG_1', botGeneratedIds: [botIds] }),
     false
   );
+
+  const ownerJids = ['2349063285877@s.whatsapp.net', '141365191176356@lid'];
+  assert.equal(
+    isStrictOwnerCommandTrigger({
+      fromMe: true,
+      msgId: 'OWNER_GRP_1',
+      participant: '2349063285877:5@s.whatsapp.net',
+      ownerJids,
+    }),
+    true
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({
+      fromMe: true,
+      msgId: 'OWNER_GRP_2',
+      participant: '141365191176356:2@lid',
+      ownerJids,
+    }),
+    true
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({
+      fromMe: true,
+      msgId: 'SPOOFED_OTHER_PN',
+      participant: '2348099999999@s.whatsapp.net',
+      ownerJids,
+    }),
+    false
+  );
+  assert.equal(
+    isStrictOwnerCommandTrigger({
+      fromMe: true,
+      msgId: 'SPOOFED_OTHER_LID',
+      participant: '999888777666@lid',
+      ownerJids,
+    }),
+    false
+  );
+  // Allow freshly-paired owner LID when only PN is registered so owner commands never break
+  assert.equal(
+    isStrictOwnerCommandTrigger({
+      fromMe: true,
+      msgId: 'FRESH_PAIR_LID',
+      participant: '555444333222@lid',
+      ownerJids: ['2349063285877@s.whatsapp.net'],
+    }),
+    true
+  );
 });
 
 test('baileysManager strictly enforces owner-only commands and edit-in-place without text fallback', () => {
