@@ -22,6 +22,13 @@ import {
   mongoDeleteCollectionDoc,
   mongoUpsertCollectionDoc,
 } from './mongoAppStateStore.ts';
+import {
+  ensureCustomerAffiliateEventsAckedBeforeDelete,
+  finalizeReferralWithAffiliate,
+  isAffiliateApiConfigured,
+  releaseReferralWithAffiliate,
+  reserveReferralWithAffiliate,
+} from './affiliateEventClient.ts';
 
 function sanitizeProjectId(raw?: string | null): string {
   const cleaned = String(raw ?? '')
@@ -892,12 +899,17 @@ export function classifyRegistrationError(
 }
 
 export async function registerCustomerAccount(
-  input: RegistrationInput
+  input: RegistrationInput & { referralConfirmationToken?: string }
 ): Promise<RegisteredCustomerProfile> {
   const validated = validateRegistrationInput(input);
   if (!validated.valid) {
     throw new RegistrationHttpError(400, 'INVALID_INPUT', validated.error);
   }
+  const referralConfirmationToken =
+    typeof input.referralConfirmationToken === 'string' &&
+    input.referralConfirmationToken.trim().length > 0
+      ? input.referralConfirmationToken.trim()
+      : null;
 
   initAdminResources();
   if (!adminApp || !adminDb) {
@@ -916,6 +928,8 @@ export async function registerCustomerAccount(
 
   const adminAuth = getAuth(adminApp);
   let createdUid: string | null = null;
+  let referralReservationId: string | null = null;
+  let registrationCommitted = false;
   let stage: RegistrationStage = 'firestore_phone_check';
 
   try {
@@ -937,6 +951,22 @@ export async function registerCustomerAccount(
         'NAME_ALREADY_IN_USE',
         'This name is already taken. Please choose a different name.'
       );
+    }
+
+    if (referralConfirmationToken && isAffiliateApiConfigured()) {
+      const reserved = await reserveReferralWithAffiliate({
+        confirmationToken: referralConfirmationToken,
+        email,
+        phone: phoneNumberNormalized,
+      });
+      if (!reserved.ok) {
+        throw new RegistrationHttpError(
+          reserved.status >= 400 && reserved.status < 500 ? reserved.status : 503,
+          'REFERRAL_RESERVATION_FAILED',
+          reserved.error || 'Could not confirm referral code. Please retry or clear the referral code.'
+        );
+      }
+      referralReservationId = reserved.reservationId;
     }
 
     stage = 'auth_create_user';
@@ -997,6 +1027,25 @@ export async function registerCustomerAccount(
         updatedAt: now,
       });
     });
+    registrationCommitted = true;
+
+    if (referralReservationId) {
+      // Never delete or roll back a committed customer account if finalize fails — reconciler recovers it.
+      try {
+        await finalizeReferralWithAffiliate({
+          reservationId: referralReservationId,
+          customerUid: createdUid,
+          email,
+          phone: phoneNumberNormalized,
+          finalizedVia: 'inline',
+        });
+      } catch (finalizeErr) {
+        console.warn(
+          `[auth/register] referral finalize deferred for reservation=${referralReservationId}:`,
+          finalizeErr instanceof Error ? finalizeErr.message : 'unknown'
+        );
+      }
+    }
 
     if (mongoCutoverIsActive?.()) {
       const nowIso = new Date().toISOString();
@@ -1023,8 +1072,15 @@ export async function registerCustomerAccount(
       accountStatus: 'pending_verification',
     };
   } catch (err) {
+    // Release referral reservation only when registration failed before Firestore commit
+    if (referralReservationId && !registrationCommitted) {
+      await releaseReferralWithAffiliate({
+        reservationId: referralReservationId,
+        reason: err instanceof Error ? err.message.slice(0, 180) : 'registration_failed',
+      }).catch(() => undefined);
+    }
     // Roll back orphaned Firebase Auth user if the Firestore transaction failed
-    if (createdUid) {
+    if (createdUid && !registrationCommitted) {
       await adminAuth.deleteUser(createdUid).catch(() => {});
     }
 
@@ -1434,6 +1490,14 @@ export async function deleteCustomerAccountByAdmin(params: {
       ? userData.phoneNumberNormalized.trim()
       : null;
 
+  const opDb = getAdminFirestore() || adminDb;
+
+  // ACK-gated pre-deletion guard: never purge qualifying purchase events before Affiliate API acknowledges them.
+  const ackCheck = await ensureCustomerAffiliateEventsAckedBeforeDelete(opDb, cleanUid);
+  if (!ackCheck.ok) {
+    throw new RegistrationHttpError(503, 'AFFILIATE_SYNC_PENDING', ackCheck.reason);
+  }
+
   let deletedRecords = 0;
 
   // Release phone & name registry entries so they can be reused cleanly
@@ -1450,8 +1514,6 @@ export async function deleteCustomerAccountByAdmin(params: {
   }
   deletedRecords += await batchDeleteQuery(adminDb, 'phoneRegistry', 'uid', cleanUid).catch(() => 0);
   deletedRecords += await batchDeleteQuery(adminDb, 'nameRegistry', 'uid', cleanUid).catch(() => 0);
-
-  const opDb = getAdminFirestore() || adminDb;
 
   // Delete every licence code associated with this customer (routes to MongoDB post-swap)
   const deletedLicenses = await batchDeleteQuery(opDb, 'licenseCodes', 'redeemedBy', cleanUid).catch(() => 0);

@@ -58,6 +58,11 @@ export interface PaymentOrder {
   planName: string;
   planDurationDays: number;
   expectedAmount: number;
+  originalAmount?: number | null;
+  discountPercent?: number;
+  promoLabel?: string | null;
+  paymentIdentifier?: string | null;
+  affiliateSyncStatus?: 'none' | 'pending' | 'synced';
   currency: string;
   status: PaymentOrderStatus;
   windowStartedAt: string;
@@ -144,6 +149,9 @@ export interface PaymentSubmission {
   planName: string;
   planDurationDays: number;
   expectedAmount: number | null;
+  originalAmount?: number | null;
+  discountPercent?: number;
+  affiliateSyncStatus?: 'none' | 'pending' | 'synced';
   currency: string;
   senderAccountName: string;
   senderBank: string;
@@ -190,6 +198,10 @@ export interface LicenseCodeRecord {
   planName: string;
   durationDays: number;
   isLifetime?: boolean;
+  saleType?: 'paid' | 'free';
+  isCustomDuration?: boolean;
+  licenseCodePrefix?: 'PHM' | 'FREE';
+  affiliateSyncStatus?: 'none' | 'pending' | 'synced';
   status: LicenseCodeStatus;
   createdBy: string | null;
   createdAt: string | null;
@@ -204,7 +216,8 @@ export const FREE_TRIAL_DURATION_MS = 30 * 60 * 1000; // One-time 30-minute free
 export const PAYMENT_WINDOW_DURATION_MS = 5 * 60 * 1000; // 5-minute OPay transfer window
 export const PLAN_ID_REGEX = /^[a-zA-Z0-9_-]{2,64}$/;
 export const TX_REF_REGEX = /^[A-Z0-9][A-Z0-9\-_/]{3,79}$/;
-export const LICENSE_CODE_REGEX = /^PHM-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+export const ORDER_PAYMENT_IDENTIFIER_REGEX = /^[A-Z0-9]{10}$/;
+export const LICENSE_CODE_REGEX = /^(?:PHM|FREE)-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 
 /**
  * Baseline plan templates copied directly from the existing project's DEFAULT_LICENSE_CONFIG.
@@ -518,7 +531,7 @@ export function normalizeLicenseCode(rawCode: string): string {
 export function validateLicenseCodeFormat(rawCode: string): string | null {
   const normalized = normalizeLicenseCode(rawCode);
   if (!LICENSE_CODE_REGEX.test(normalized)) {
-    return 'Licence code must match format PHM-XXXX-XXXX-XXXX.';
+    return 'Licence code must match format PHM-XXXX-XXXX-XXXX or FREE-XXXX-XXXX-XXXX.';
   }
   return null;
 }
@@ -526,8 +539,9 @@ export function validateLicenseCodeFormat(rawCode: string): string | null {
 export function maskLicenseCode(rawCode: string): string {
   const normalized = normalizeLicenseCode(rawCode);
   const parts = normalized.split('-');
+  const prefix = parts[0] === 'FREE' ? 'FREE' : 'PHM';
   const last = parts[parts.length - 1] || '****';
-  return `PHM-****-****-${last.slice(-4)}`;
+  return `${prefix}-****-****-${last.slice(-4)}`;
 }
 
 /**

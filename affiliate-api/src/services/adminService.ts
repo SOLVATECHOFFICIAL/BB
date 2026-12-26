@@ -1,0 +1,679 @@
+import type { Db } from 'mongodb';
+import {
+  COMMISSION_RATE_BPS,
+  DEFAULT_CURRENCY,
+  DEFAULT_MIN_WITHDRAWAL_MINOR,
+} from '../config.ts';
+import {
+  assertPositiveSafeInteger,
+  generateReferralCode,
+  isMongoDuplicateKeyError,
+  sanitizeMongoSafeString,
+} from '../crypto.ts';
+import { buildBootstrapAdminId } from '../db/bootstrap.ts';
+import type { MongoContext } from '../db/mongoClient.ts';
+import { COLLECTIONS } from '../db/schema.ts';
+import type { AffiliateAdminContext } from '../middleware/auth.ts';
+import {
+  AffiliateHttpError,
+  type AffiliateAdminDoc,
+  type AffiliateAdminRole,
+  type AffiliateLedgerDoc,
+  type AffiliateProfileDoc,
+  type AffiliateProfileStatus,
+  type AffiliateSettingsDoc,
+  type AffiliateStatsDoc,
+  type CommissionDoc,
+  type SyncStateDoc,
+  type WithdrawalDoc,
+  type WithdrawalStatus,
+} from '../types.ts';
+import { appendAuditLog } from './auditService.ts';
+import { calculateCommissionMinor } from './commissionService.ts';
+import { appendLedgerEntry } from './ledgerService.ts';
+
+export async function getAdminOverview(db: Db) {
+  const [profiles, stats, withdrawals, manualReviewCount, syncState, settings] =
+    await Promise.all([
+      db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles).find({}).toArray(),
+      db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats).find({}).toArray(),
+      db.collection<WithdrawalDoc>(COLLECTIONS.withdrawals).find({}).toArray(),
+      db
+        .collection<CommissionDoc>(COLLECTIONS.commissions)
+        .find({ status: 'needs_manual_review' })
+        .toArray(),
+      db.collection<SyncStateDoc>(COLLECTIONS.syncState).findOne({ _id: 'phantom_sync' }),
+      db.collection<AffiliateSettingsDoc>(COLLECTIONS.affiliateSettings).findOne({ _id: 'global' }),
+    ]);
+
+  let totalEarnedMinor = 0;
+  let totalAvailableMinor = 0;
+  let totalReservedMinor = 0;
+  let totalWithdrawnMinor = 0;
+  for (const s of stats) {
+    totalEarnedMinor += s.totalEarnedMinor;
+    totalAvailableMinor += s.availableBalanceMinor;
+    totalReservedMinor += s.reservedBalanceMinor;
+    totalWithdrawnMinor += s.totalWithdrawnMinor;
+  }
+
+  return {
+    affiliates: {
+      total: profiles.length,
+      active: profiles.filter((p) => p.status === 'active').length,
+      pending: profiles.filter((p) => p.status === 'pending').length,
+      rejected: profiles.filter((p) => p.status === 'rejected').length,
+      withdrawalSuspended: profiles.filter((p) => p.withdrawalSuspended).length,
+    },
+    liability: {
+      totalEarnedMinor,
+      totalAvailableMinor,
+      totalReservedMinor,
+      totalWithdrawnMinor,
+      outstandingMinor: totalAvailableMinor + totalReservedMinor,
+    },
+    withdrawals: {
+      pending: withdrawals.filter((w) => w.status === 'pending').length,
+      processing: withdrawals.filter((w) => w.status === 'processing').length,
+      paid: withdrawals.filter((w) => w.status === 'paid').length,
+      rejected: withdrawals.filter((w) => w.status === 'rejected').length,
+    },
+    manualReviewCommissions: manualReviewCount.length,
+    syncState,
+    settings,
+  };
+}
+
+export async function listAffiliatesForAdmin(
+  db: Db,
+  query: { status?: unknown; limit?: unknown; skip?: unknown }
+) {
+  const filter: Record<string, unknown> = {};
+  const status = String(query.status ?? '').trim();
+  if (status === 'pending' || status === 'active' || status === 'rejected') {
+    filter.status = status as AffiliateProfileStatus;
+  }
+  const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit ?? 50) || 50)));
+  const skip = Math.max(0, Math.floor(Number(query.skip ?? 0) || 0));
+
+  const [profiles, stats] = await Promise.all([
+    db
+      .collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles)
+      .find(filter)
+      .sort({ appliedAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .toArray(),
+    db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats).find({}).toArray(),
+  ]);
+  const statsMap = new Map(stats.map((s) => [s._id, s]));
+
+  return {
+    items: profiles.map((p) => ({
+      ...p,
+      stats: statsMap.get(p._id) ?? null,
+    })),
+    limit,
+    skip,
+  };
+}
+
+export async function getAffiliateDetailForAdmin(db: Db, affiliateUid: string) {
+  const cleanUid = sanitizeMongoSafeString(affiliateUid, 128);
+  const [profile, stats, commissions, ledger, withdrawals] = await Promise.all([
+    db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles).findOne({ _id: cleanUid }),
+    db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats).findOne({ _id: cleanUid }),
+    db
+      .collection<CommissionDoc>(COLLECTIONS.commissions)
+      .find({ affiliateUid: cleanUid })
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .toArray(),
+    db
+      .collection<AffiliateLedgerDoc>(COLLECTIONS.affiliateLedger)
+      .find({ affiliateUid: cleanUid })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .toArray(),
+    db
+      .collection<WithdrawalDoc>(COLLECTIONS.withdrawals)
+      .find({ affiliateUid: cleanUid })
+      .sort({ requestedAt: -1 })
+      .limit(50)
+      .toArray(),
+  ]);
+
+  if (!profile) {
+    throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+  }
+
+  return { profile, stats, commissions, ledger, withdrawals };
+}
+
+export async function approveAffiliateApplication(
+  mongo: MongoContext,
+  affiliateUid: string,
+  admin: AffiliateAdminContext
+): Promise<AffiliateProfileDoc> {
+  const cleanUid = sanitizeMongoSafeString(affiliateUid, 128);
+  const now = new Date();
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidateCode = generateReferralCode(8);
+    try {
+      return await mongo.runInTransaction(async (session) => {
+        const profiles = mongo.db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles);
+        const statsCol = mongo.db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats);
+        const existing = await profiles.findOne({ _id: cleanUid }, { session });
+        if (!existing) {
+          throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+        }
+        if (existing.status === 'active') {
+          return existing;
+        }
+        if (existing.status !== 'pending') {
+          throw new AffiliateHttpError(
+            409,
+            'INVALID_STATUS_TRANSITION',
+            `Cannot approve an affiliate in status "${existing.status}".`
+          );
+        }
+
+        const referralCode = existing.referralCode || candidateCode;
+        await profiles.updateOne(
+          { _id: cleanUid, status: 'pending' },
+          {
+            $set: {
+              status: 'active',
+              referralCode,
+              reviewedAt: now,
+              reviewedBy: admin.uid,
+              updatedAt: now,
+            },
+          },
+          { session }
+        );
+
+        const existingStats = await statsCol.findOne({ _id: cleanUid }, { session });
+        if (!existingStats) {
+          await statsCol.insertOne(
+            {
+              _id: cleanUid,
+              totalEarnedMinor: 0,
+              availableBalanceMinor: 0,
+              reservedBalanceMinor: 0,
+              totalWithdrawnMinor: 0,
+              referredCustomersCount: 0,
+              paidConversionsCount: 0,
+              updatedAt: now,
+            },
+            { session }
+          );
+        }
+
+        await appendAuditLog(
+          mongo.db,
+          {
+            actorUid: admin.uid,
+            actorRole: admin.role,
+            action: 'affiliate_approved',
+            targetType: 'affiliate_profile',
+            targetId: cleanUid,
+            before: { status: existing.status },
+            after: { status: 'active', referralCode },
+          },
+          session
+        );
+
+        return {
+          ...existing,
+          status: 'active',
+          referralCode,
+          reviewedAt: now,
+          reviewedBy: admin.uid,
+          updatedAt: now,
+        };
+      });
+    } catch (err) {
+      if (isMongoDuplicateKeyError(err) && attempt < 4) continue;
+      throw err;
+    }
+  }
+  throw new AffiliateHttpError(500, 'CODE_GENERATION_FAILED', 'Unable to allocate unique referral code.');
+}
+
+export async function rejectAffiliateApplication(
+  mongo: MongoContext,
+  affiliateUid: string,
+  admin: AffiliateAdminContext,
+  reason: unknown
+): Promise<AffiliateProfileDoc> {
+  const cleanUid = sanitizeMongoSafeString(affiliateUid, 128);
+  const cleanReason = sanitizeMongoSafeString(reason, 500);
+  const now = new Date();
+
+  return mongo.runInTransaction(async (session) => {
+    const profiles = mongo.db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles);
+    const existing = await profiles.findOne({ _id: cleanUid }, { session });
+    if (!existing) {
+      throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+    }
+    if (existing.status !== 'pending') {
+      throw new AffiliateHttpError(
+        409,
+        'INVALID_STATUS_TRANSITION',
+        `Cannot reject an affiliate in status "${existing.status}".`
+      );
+    }
+
+    await profiles.updateOne(
+      { _id: cleanUid, status: 'pending' },
+      {
+        $set: {
+          status: 'rejected',
+          reviewedAt: now,
+          reviewedBy: admin.uid,
+          updatedAt: now,
+        },
+      },
+      { session }
+    );
+
+    await appendAuditLog(
+      mongo.db,
+      {
+        actorUid: admin.uid,
+        actorRole: admin.role,
+        action: 'affiliate_rejected',
+        targetType: 'affiliate_profile',
+        targetId: cleanUid,
+        before: { status: existing.status },
+        after: { status: 'rejected' },
+        note: cleanReason || null,
+      },
+      session
+    );
+
+    return { ...existing, status: 'rejected', reviewedAt: now, reviewedBy: admin.uid, updatedAt: now };
+  });
+}
+
+/**
+ * Toggles withdrawal-only suspension strictly inside Affiliate MongoDB.
+ * NEVER blocks referral link, new referrals, eligible commissions, pending payouts,
+ * or the customer's PHANTOM account / WhatsApp bot.
+ */
+export async function setAffiliateWithdrawalSuspension(
+  db: Db,
+  affiliateUid: string,
+  admin: AffiliateAdminContext,
+  input: { suspended: boolean; reason?: unknown }
+): Promise<AffiliateProfileDoc> {
+  const cleanUid = sanitizeMongoSafeString(affiliateUid, 128);
+  const suspended = Boolean(input.suspended);
+  const reason = suspended ? sanitizeMongoSafeString(input.reason, 500) || null : null;
+  const now = new Date();
+
+  const col = db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles);
+  const existing = await col.findOne({ _id: cleanUid });
+  if (!existing) {
+    throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+  }
+
+  await col.updateOne(
+    { _id: cleanUid },
+    {
+      $set: {
+        withdrawalSuspended: suspended,
+        suspensionReason: reason,
+        updatedAt: now,
+      },
+    }
+  );
+
+  await appendAuditLog(db, {
+    actorUid: admin.uid,
+    actorRole: admin.role,
+    action: suspended ? 'affiliate_withdrawals_suspended' : 'affiliate_withdrawals_reinstated',
+    targetType: 'affiliate_profile',
+    targetId: cleanUid,
+    before: { withdrawalSuspended: existing.withdrawalSuspended },
+    after: { withdrawalSuspended: suspended },
+    note: reason,
+  });
+
+  return { ...existing, withdrawalSuspended: suspended, suspensionReason: reason, updatedAt: now };
+}
+
+export async function listWithdrawalsForAdmin(
+  db: Db,
+  query: { status?: unknown; limit?: unknown; skip?: unknown }
+) {
+  const filter: Record<string, unknown> = {};
+  const status = String(query.status ?? '').trim();
+  if (status === 'pending' || status === 'processing' || status === 'paid' || status === 'rejected') {
+    filter.status = status as WithdrawalStatus;
+  }
+  const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit ?? 50) || 50)));
+  const skip = Math.max(0, Math.floor(Number(query.skip ?? 0) || 0));
+
+  const items = await db
+    .collection<WithdrawalDoc>(COLLECTIONS.withdrawals)
+    .find(filter)
+    .sort({ requestedAt: 1 }) // FIFO queue
+    .skip(skip)
+    .limit(limit)
+    .toArray();
+
+  return { items, limit, skip };
+}
+
+export async function listCommissionsForAdmin(
+  db: Db,
+  query: { status?: unknown; limit?: unknown; skip?: unknown }
+) {
+  const filter: Record<string, unknown> = {};
+  const status = String(query.status ?? '').trim();
+  if (status === 'earned' || status === 'needs_manual_review') {
+    filter.status = status;
+  }
+  const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit ?? 50) || 50)));
+  const skip = Math.max(0, Math.floor(Number(query.skip ?? 0) || 0));
+
+  const items = await db
+    .collection<CommissionDoc>(COLLECTIONS.commissions)
+    .find(filter)
+    .sort({ createdAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .toArray();
+
+  return { items, limit, skip };
+}
+
+export async function resolveManualReviewCommission(
+  mongo: MongoContext,
+  commissionId: string,
+  admin: AffiliateAdminContext,
+  input: { eligibleAmountMinor: unknown; note: unknown }
+): Promise<CommissionDoc> {
+  const cleanId = sanitizeMongoSafeString(commissionId, 128);
+  const eligibleAmountMinor = assertPositiveSafeInteger(input.eligibleAmountMinor);
+  const note = sanitizeMongoSafeString(input.note, 500);
+  if (!eligibleAmountMinor) {
+    throw new AffiliateHttpError(
+      400,
+      'INVALID_AMOUNT',
+      'Provide a positive eligibleAmountMinor in kobo.'
+    );
+  }
+  if (note.length < 3) {
+    throw new AffiliateHttpError(400, 'NOTE_REQUIRED', 'Provide an audit note explaining the resolution.');
+  }
+
+  const now = new Date();
+  return mongo.runInTransaction(async (session) => {
+    const commissions = mongo.db.collection<CommissionDoc>(COLLECTIONS.commissions);
+    const statsCol = mongo.db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats);
+
+    const doc = await commissions.findOne({ _id: cleanId }, { session });
+    if (!doc) {
+      throw new AffiliateHttpError(404, 'COMMISSION_NOT_FOUND', 'Commission record not found.');
+    }
+    if (doc.status !== 'needs_manual_review') {
+      throw new AffiliateHttpError(
+        409,
+        'ALREADY_RESOLVED',
+        'Only needs_manual_review commissions can be resolved here.'
+      );
+    }
+
+    const commissionAmountMinor = calculateCommissionMinor(
+      eligibleAmountMinor,
+      doc.commissionRateBps || COMMISSION_RATE_BPS
+    );
+    await commissions.updateOne(
+      { _id: cleanId, status: 'needs_manual_review' },
+      {
+        $set: {
+          eligibleAmountMinor,
+          commissionAmountMinor,
+          status: 'earned',
+          metadata: {
+            ...doc.metadata,
+            resolvedBy: admin.uid,
+            resolvedAt: now.toISOString(),
+            resolutionNote: note,
+          },
+        },
+      },
+      { session }
+    );
+
+    const priorStats = await statsCol.findOne({ _id: doc.affiliateUid }, { session });
+    const nextAvailable = (priorStats?.availableBalanceMinor ?? 0) + commissionAmountMinor;
+    const nextReserved = priorStats?.reservedBalanceMinor ?? 0;
+    const nextEarned = (priorStats?.totalEarnedMinor ?? 0) + commissionAmountMinor;
+    const nextConversions = (priorStats?.paidConversionsCount ?? 0) + 1;
+
+    if (!priorStats) {
+      await statsCol.insertOne(
+        {
+          _id: doc.affiliateUid,
+          totalEarnedMinor: nextEarned,
+          availableBalanceMinor: nextAvailable,
+          reservedBalanceMinor: nextReserved,
+          totalWithdrawnMinor: 0,
+          referredCustomersCount: 0,
+          paidConversionsCount: nextConversions,
+          updatedAt: now,
+        },
+        { session }
+      );
+    } else {
+      await statsCol.updateOne(
+        { _id: doc.affiliateUid },
+        {
+          $set: {
+            totalEarnedMinor: nextEarned,
+            availableBalanceMinor: nextAvailable,
+            paidConversionsCount: nextConversions,
+            updatedAt: now,
+          },
+        },
+        { session }
+      );
+    }
+
+    await appendLedgerEntry(
+      mongo.db,
+      {
+        affiliateUid: doc.affiliateUid,
+        entryType: 'commission_earned',
+        deltaAvailableMinor: commissionAmountMinor,
+        deltaReservedMinor: 0,
+        deltaTotalEarnedMinor: commissionAmountMinor,
+        deltaTotalWithdrawnMinor: 0,
+        balanceAfterAvailableMinor: nextAvailable,
+        balanceAfterReservedMinor: nextReserved,
+        currency: doc.currency || DEFAULT_CURRENCY,
+        refType: 'commission',
+        refId: cleanId,
+        actorUid: admin.uid,
+        note: `Manual review resolved: ${note}`,
+        createdAt: now,
+      },
+      session
+    );
+
+    await appendAuditLog(
+      mongo.db,
+      {
+        actorUid: admin.uid,
+        actorRole: admin.role,
+        action: 'commission_manual_review_resolved',
+        targetType: 'commission',
+        targetId: cleanId,
+        before: { status: 'needs_manual_review', eligibleAmountMinor: doc.eligibleAmountMinor },
+        after: { status: 'earned', eligibleAmountMinor, commissionAmountMinor },
+        note,
+      },
+      session
+    );
+
+    return {
+      ...doc,
+      eligibleAmountMinor,
+      commissionAmountMinor,
+      status: 'earned',
+    };
+  });
+}
+
+export async function updateAffiliateSettings(
+  db: Db,
+  admin: AffiliateAdminContext,
+  input: {
+    minWithdrawalMinor?: unknown;
+    withdrawalsEnabled?: unknown;
+    processingScheduleText?: unknown;
+    programOpen?: unknown;
+  }
+): Promise<AffiliateSettingsDoc> {
+  const col = db.collection<AffiliateSettingsDoc>(COLLECTIONS.affiliateSettings);
+  const current = (await col.findOne({ _id: 'global' })) ?? {
+    _id: 'global' as const,
+    minWithdrawalMinor: DEFAULT_MIN_WITHDRAWAL_MINOR,
+    withdrawalsEnabled: true,
+    processingScheduleText: 'Withdrawals are reviewed and paid manually by PHANTOM admin.',
+    programOpen: false,
+    commissionRateBps: COMMISSION_RATE_BPS,
+    updatedBy: 'system:bootstrap',
+    updatedAt: new Date(),
+  };
+
+  let minWithdrawalMinor = current.minWithdrawalMinor;
+  if (input.minWithdrawalMinor !== undefined) {
+    const parsed = assertPositiveSafeInteger(input.minWithdrawalMinor);
+    if (!parsed || parsed < 100) {
+      throw new AffiliateHttpError(
+        400,
+        'INVALID_MIN_WITHDRAWAL',
+        'minWithdrawalMinor must be an integer >= 100 kobo.'
+      );
+    }
+    minWithdrawalMinor = parsed;
+  }
+
+  const next: AffiliateSettingsDoc = {
+    ...current,
+    minWithdrawalMinor,
+    withdrawalsEnabled:
+      typeof input.withdrawalsEnabled === 'boolean'
+        ? input.withdrawalsEnabled
+        : current.withdrawalsEnabled,
+    processingScheduleText:
+      typeof input.processingScheduleText === 'string'
+        ? sanitizeMongoSafeString(input.processingScheduleText, 300)
+        : current.processingScheduleText,
+    programOpen:
+      typeof input.programOpen === 'boolean' ? input.programOpen : current.programOpen,
+    commissionRateBps: COMMISSION_RATE_BPS, // Fixed 15% per business rules
+    updatedBy: admin.uid,
+    updatedAt: new Date(),
+  };
+
+  await col.updateOne({ _id: 'global' }, { $set: next }, { upsert: true });
+  await appendAuditLog(db, {
+    actorUid: admin.uid,
+    actorRole: admin.role,
+    action: 'settings_updated',
+    targetType: 'affiliate_settings',
+    targetId: 'global',
+    before: {
+      minWithdrawalMinor: current.minWithdrawalMinor,
+      withdrawalsEnabled: current.withdrawalsEnabled,
+      programOpen: current.programOpen,
+    },
+    after: {
+      minWithdrawalMinor: next.minWithdrawalMinor,
+      withdrawalsEnabled: next.withdrawalsEnabled,
+      programOpen: next.programOpen,
+    },
+  });
+
+  return next;
+}
+
+export async function listAffiliateAdmins(db: Db) {
+  return db
+    .collection<AffiliateAdminDoc>(COLLECTIONS.affiliateAdmins)
+    .find({})
+    .sort({ createdAt: 1 })
+    .toArray();
+}
+
+export async function upsertAffiliateAdmin(
+  db: Db,
+  actor: AffiliateAdminContext,
+  superAdminEmail: string,
+  input: { email: unknown; uid?: unknown; role: unknown; active?: unknown }
+): Promise<AffiliateAdminDoc> {
+  const email = String(input.email ?? '').trim().toLowerCase();
+  if (!email || !email.includes('@')) {
+    throw new AffiliateHttpError(400, 'INVALID_EMAIL', 'Provide a valid admin email address.');
+  }
+  const role = String(input.role ?? '') as AffiliateAdminRole;
+  if (role !== 'super_admin' && role !== 'affiliate_manager' && role !== 'affiliate_auditor') {
+    throw new AffiliateHttpError(400, 'INVALID_ROLE', 'Invalid affiliate admin role.');
+  }
+  const active = typeof input.active === 'boolean' ? input.active : true;
+  if (email === superAdminEmail.trim().toLowerCase() && (!active || role !== 'super_admin')) {
+    throw new AffiliateHttpError(
+      403,
+      'CANNOT_DEMOTE_SUPER_ADMIN',
+      'Primary super admin account cannot be deactivated or demoted.'
+    );
+  }
+
+  const col = db.collection<AffiliateAdminDoc>(COLLECTIONS.affiliateAdmins);
+  const existing = await col.findOne({ email });
+  const now = new Date();
+  const explicitUid = sanitizeMongoSafeString(input.uid, 128);
+
+  if (existing) {
+    await col.updateOne(
+      { _id: existing._id },
+      { $set: { role, active } }
+    );
+    await appendAuditLog(db, {
+      actorUid: actor.uid,
+      actorRole: actor.role,
+      action: 'affiliate_admin_updated',
+      targetType: 'affiliate_admin',
+      targetId: existing._id,
+      before: { role: existing.role, active: existing.active },
+      after: { role, active },
+    });
+    return { ...existing, role, active };
+  }
+
+  const doc: AffiliateAdminDoc = {
+    _id: explicitUid || buildBootstrapAdminId(email),
+    email,
+    role,
+    active,
+    createdBy: actor.uid,
+    createdAt: now,
+  };
+  await col.insertOne(doc);
+  await appendAuditLog(db, {
+    actorUid: actor.uid,
+    actorRole: actor.role,
+    action: 'affiliate_admin_added',
+    targetType: 'affiliate_admin',
+    targetId: doc._id,
+    after: { email, role, active },
+  });
+  return doc;
+}

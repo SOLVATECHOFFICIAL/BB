@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -9,6 +10,7 @@ import {
   RegistrationHttpError,
   changeCustomerPhoneByAdmin,
   deleteCustomerAccountByAdmin,
+  getAdminFirestore,
   getAuthHealth,
   getCustomerPermanentPhone,
   getEmailVerifiedByUidMap,
@@ -86,8 +88,20 @@ import {
   isMongoAppStateConfigured,
   mongoDeleteCollectionDoc,
   mongoGetAppStateDoc,
+  mongoListCollectionDocs,
   mongoUpsertAppStateDoc,
 } from './server/mongoAppStateStore.ts';
+import {
+  PhantomNonceCache,
+  acknowledgeSyncedAffiliateEvents,
+  collectPendingAffiliatePurchaseEvents,
+  getAffiliateClientConfig,
+  hashAffiliateEmail,
+  hashAffiliatePhone,
+  toIsoOrNow,
+  verifyPhantomInboundHmac,
+  type AffiliateAckItem,
+} from './server/affiliateEventClient.ts';
 import {
   getSwapStatus,
   isFirebaseToMongoSwapCompleted,
@@ -402,7 +416,14 @@ async function bootstrap() {
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     next();
   });
-  const defaultJsonParser = express.json({ limit: '128kb' });
+  const defaultJsonParser = express.json({
+    limit: '128kb',
+    verify: (req, _res, buf) => {
+      if (req.url && req.url.startsWith('/api/internal/')) {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      }
+    },
+  });
   const vaultJsonParser = express.json({ limit: '15mb' });
   app.use((req, res, next) => {
     if (req.method === 'POST' && req.path === '/api/whatsapp/session-vault/import') {
@@ -820,6 +841,10 @@ async function bootstrap() {
         password: typeof req.body?.password === 'string' ? req.body.password : '',
         confirmPassword:
           typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '',
+        referralConfirmationToken:
+          typeof req.body?.referralConfirmationToken === 'string'
+            ? req.body.referralConfirmationToken
+            : undefined,
       });
       invalidateAdminOverviewCache();
       invalidateAdminPaymentOrdersCache();
@@ -2962,6 +2987,7 @@ async function bootstrap() {
         planId,
         customDurationDays,
         isLifetime,
+        saleType: req.body?.saleType === 'paid' ? 'paid' : 'free',
       });
       invalidateAdminOverviewCache();
       res.status(201).json(generated);
@@ -5053,6 +5079,202 @@ async function bootstrap() {
       sendBroadcastError(res, err, 'Failed to send test message.');
     }
   });
+
+  // Internal HMAC-authenticated endpoints consumed exclusively by the standalone Affiliate API.
+  const affiliateInboundNonceCache = new PhantomNonceCache();
+  const requireAffiliateInternalHmac: express.RequestHandler = (req, res, next) => {
+    const cfg = getAffiliateClientConfig();
+    const rawBody = (req as express.Request & { rawBody?: string }).rawBody ?? '';
+    const check = verifyPhantomInboundHmac({
+      secret: cfg.inboundSecret,
+      method: req.method,
+      path: req.path,
+      timestamp: String(req.headers['x-phantom-timestamp'] ?? ''),
+      nonce: String(req.headers['x-phantom-nonce'] ?? ''),
+      signature: String(req.headers['x-phantom-signature'] ?? ''),
+      rawBody,
+      nonceCache: affiliateInboundNonceCache,
+    });
+    if (!check.valid) {
+      res.status(401).json({ error: check.reason, code: 'INVALID_HMAC' });
+      return;
+    }
+    next();
+  };
+
+  app.get(
+    '/api/internal/affiliate-sync/purchases',
+    requireAffiliateInternalHmac,
+    async (req, res) => {
+      try {
+        const db = getAdminFirestore();
+        if (!db) {
+          res.status(503).json({ error: 'Database not configured.', code: 'DB_UNAVAILABLE' });
+          return;
+        }
+        const rawLimit = Number(req.query.limit ?? 100);
+        const limit = Number.isFinite(rawLimit) ? rawLimit : 100;
+        const events = await collectPendingAffiliatePurchaseEvents(db, limit);
+        res.json({ events });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to collect pending affiliate events.',
+          code: 'AFFILIATE_SYNC_ERROR',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/internal/affiliate-sync/ack',
+    requireAffiliateInternalHmac,
+    async (req, res) => {
+      try {
+        const db = getAdminFirestore();
+        if (!db) {
+          res.status(503).json({ error: 'Database not configured.', code: 'DB_UNAVAILABLE' });
+          return;
+        }
+        const acksRaw = Array.isArray(req.body?.acks) ? req.body.acks : [];
+        const acks: AffiliateAckItem[] = (acksRaw as unknown[])
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+          .slice(0, 200)
+          .map((a) => ({
+            eventId: typeof a.eventId === 'string' ? a.eventId : '',
+            sourceType: a.sourceType as AffiliateAckItem['sourceType'],
+            sourceId: typeof a.sourceId === 'string' ? a.sourceId : '',
+          }));
+        const result = await acknowledgeSyncedAffiliateEvents(db, acks);
+        res.json({ ok: true, updated: result.updated });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to acknowledge affiliate events.',
+          code: 'AFFILIATE_ACK_ERROR',
+        });
+      }
+    }
+  );
+
+  app.get(
+    '/api/internal/affiliate-sync/verify-registration',
+    requireAffiliateInternalHmac,
+    async (req, res) => {
+      try {
+        const cfg = getAffiliateClientConfig();
+        if (!cfg.hashSalt) {
+          res.status(503).json({ error: 'AFFILIATE_HASH_SALT is not configured.', code: 'CONFIG_MISSING' });
+          return;
+        }
+        const emailHash = typeof req.query.emailHash === 'string' ? req.query.emailHash.trim().toLowerCase() : '';
+        const phoneHash = typeof req.query.phoneHash === 'string' ? req.query.phoneHash.trim().toLowerCase() : '';
+        if (!emailHash && !phoneHash) {
+          res.status(400).json({ error: 'Provide emailHash or phoneHash.', code: 'INVALID_QUERY' });
+          return;
+        }
+        const afterMs = typeof req.query.afterIso === 'string' ? Date.parse(req.query.afterIso) : NaN;
+        const beforeMs = typeof req.query.beforeIso === 'string' ? Date.parse(req.query.beforeIso) : NaN;
+
+        const timingMatch = (a: string | null, b: string): boolean => {
+          if (!a || !b || a.length !== b.length) return false;
+          const bufA = Buffer.from(a, 'utf8');
+          const bufB = Buffer.from(b, 'utf8');
+          return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+        };
+
+        let candidates: Array<{ id: string; data: Record<string, unknown> }> = [];
+        if (isMongoAppStateConfigured()) {
+          candidates = await mongoListCollectionDocs('fs_users_mirror');
+        }
+        if (candidates.length === 0) {
+          const db = getAdminFirestore();
+          if (db) {
+            const snap = await db.collection('users').limit(1000).get();
+            candidates = snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> }));
+          }
+        }
+
+        for (const doc of candidates) {
+          const createdMs = Date.parse(toIsoOrNow(doc.data.createdAt, ''));
+          if (Number.isFinite(afterMs) && Number.isFinite(createdMs) && createdMs < afterMs) continue;
+          if (Number.isFinite(beforeMs) && Number.isFinite(createdMs) && createdMs > beforeMs) continue;
+
+          const email = typeof doc.data.email === 'string' ? doc.data.email.trim().toLowerCase() : null;
+          const phone =
+            typeof doc.data.phoneNumberNormalized === 'string'
+              ? doc.data.phoneNumberNormalized.trim()
+              : typeof doc.data.phoneNumber === 'string'
+              ? doc.data.phoneNumber.trim()
+              : null;
+
+          const emailMatched = Boolean(emailHash && timingMatch(hashAffiliateEmail(email, cfg.hashSalt), emailHash));
+          const phoneMatched = Boolean(phoneHash && timingMatch(hashAffiliatePhone(phone, cfg.hashSalt), phoneHash));
+
+          if (emailMatched || phoneMatched) {
+            res.json({
+              found: true,
+              customerUid: typeof doc.data.uid === 'string' ? doc.data.uid : doc.id,
+              email: email || undefined,
+              phone: phone || undefined,
+            });
+            return;
+          }
+        }
+
+        res.json({ found: false });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to verify registration.',
+          code: 'AFFILIATE_VERIFY_ERROR',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/internal/notifications/affiliate',
+    requireAffiliateInternalHmac,
+    async (req, res) => {
+      try {
+        const recipientUid =
+          typeof req.body?.recipientUid === 'string' && req.body.recipientUid.trim()
+            ? req.body.recipientUid.trim()
+            : null;
+        const recipientRole: 'customer' | 'admin' =
+          req.body?.recipientRole === 'admin' ? 'admin' : 'customer';
+        const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 120) : '';
+        const message =
+          typeof req.body?.message === 'string' ? req.body.message.trim().slice(0, 500) : '';
+        if (!title || !message) {
+          res.status(400).json({ error: 'title and message are required.', code: 'INVALID_INPUT' });
+          return;
+        }
+        const severity =
+          req.body?.severity === 'critical' || req.body?.severity === 'important'
+            ? 'important'
+            : 'info';
+        const type =
+          typeof req.body?.type === 'string' && req.body.type.trim()
+            ? req.body.type.trim().slice(0, 64)
+            : 'affiliate_update';
+
+        await createNotification({
+          recipientUid,
+          recipientRole,
+          type,
+          title,
+          message,
+          severity,
+          linkTab: null,
+        });
+        res.status(201).json({ ok: true });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Failed to deliver affiliate notification.',
+          code: 'AFFILIATE_NOTIFY_ERROR',
+        });
+      }
+    }
+  );
 
   // Return structured JSON 404 for unknown API endpoints instead of SPA HTML
   app.all('/api/*', (_req, res) => {

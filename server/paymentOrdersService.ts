@@ -43,6 +43,13 @@ import {
   type PaymentOrderSubmitInput,
   type SuspensionHistoryEntry,
 } from '../src/utils/subscription.ts';
+import {
+  buildOrderPaymentIdentifierLockKey,
+  buildPurchaseEventFromOrder,
+  emitPurchaseEventNonBlocking,
+  generateOrderPaymentIdentifier,
+  isEligibleOrderForAffiliate,
+} from './affiliateEventClient.ts';
 
 export class PaymentOrderHttpError extends Error {
   status: number;
@@ -112,6 +119,21 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): PaymentOrder {
     planName: typeof data.planName === 'string' ? data.planName : '',
     planDurationDays: typeof data.planDurationDays === 'number' ? data.planDurationDays : 30,
     expectedAmount: typeof data.expectedAmount === 'number' ? data.expectedAmount : 0,
+    originalAmount:
+      typeof data.originalAmount === 'number' && Number.isFinite(data.originalAmount)
+        ? data.originalAmount
+        : undefined,
+    discountPercent:
+      typeof data.discountPercent === 'number' && Number.isFinite(data.discountPercent)
+        ? data.discountPercent
+        : undefined,
+    promoLabel: typeof data.promoLabel === 'string' ? data.promoLabel : null,
+    paymentIdentifier:
+      typeof data.paymentIdentifier === 'string' ? data.paymentIdentifier : null,
+    affiliateSyncStatus:
+      data.affiliateSyncStatus === 'pending' || data.affiliateSyncStatus === 'synced'
+        ? data.affiliateSyncStatus
+        : 'none',
     currency: typeof data.currency === 'string' ? data.currency : 'NGN',
     status,
     windowStartedAt: toIso(data.windowStartedAt) || new Date(0).toISOString(),
@@ -320,36 +342,76 @@ export async function createPaymentOrder(
   const seasonState = await getSeasonUpdateState();
   const pricing = computeSeasonalPrice(price, seasonState.enabled, seasonState.activeUpdate);
 
-  await orderRef.create({
-    id: orderId,
-    uid: user.uid,
-    customerName,
-    customerEmail,
-    planId: cleanPlanId,
-    planName,
-    planDurationDays,
-    expectedAmount: pricing.finalPrice,
-    originalAmount: pricing.basePrice,
-    discountPercent: pricing.hasDiscount ? pricing.discountPercent : 0,
-    promoLabel: pricing.hasDiscount ? seasonState.activeUpdate.shortLabel : null,
-    currency,
-    status: 'awaiting_transfer',
-    windowStartedAt: Timestamp.fromMillis(nowMs),
-    windowExpiresAt: Timestamp.fromMillis(windowExpiresMs),
-    senderAccountName: null,
-    senderName: null,
-    senderBank: null,
-    transactionReference: null,
-    referenceHash: null,
-    submittedAt: null,
-    adminNote: null,
-    rejectionReason: null,
-    reviewedBy: null,
-    reviewedAt: null,
-    appliedToSubscription: false,
-    createdAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  });
+  let createdWithIdentifier = false;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidatePid = generateOrderPaymentIdentifier();
+    const pidLockRef = db
+      .collection('paymentReferences')
+      .doc(buildOrderPaymentIdentifierLockKey(candidatePid));
+
+    try {
+      await db.runTransaction(async (tx) => {
+        const existingPidSnap = await tx.get(pidLockRef);
+        if (existingPidSnap.exists) {
+          throw new Error('ORDER_PID_COLLISION');
+        }
+        const serverNow = FieldValue.serverTimestamp();
+        tx.create(pidLockRef, {
+          kind: 'order_payment_identifier',
+          paymentIdentifier: candidatePid,
+          orderId,
+          uid: user.uid,
+          createdAt: serverNow,
+        });
+        tx.create(orderRef, {
+          id: orderId,
+          uid: user.uid,
+          customerName,
+          customerEmail,
+          planId: cleanPlanId,
+          planName,
+          planDurationDays,
+          expectedAmount: pricing.finalPrice,
+          originalAmount: pricing.basePrice,
+          discountPercent: pricing.hasDiscount ? pricing.discountPercent : 0,
+          promoLabel: pricing.hasDiscount ? seasonState.activeUpdate.shortLabel : null,
+          paymentIdentifier: candidatePid,
+          affiliateSyncStatus: 'none',
+          currency,
+          status: 'awaiting_transfer',
+          windowStartedAt: Timestamp.fromMillis(nowMs),
+          windowExpiresAt: Timestamp.fromMillis(windowExpiresMs),
+          senderAccountName: null,
+          senderName: null,
+          senderBank: null,
+          transactionReference: null,
+          referenceHash: null,
+          submittedAt: null,
+          adminNote: null,
+          rejectionReason: null,
+          reviewedBy: null,
+          reviewedAt: null,
+          appliedToSubscription: false,
+          createdAt: serverNow,
+          updatedAt: serverNow,
+        });
+      });
+      createdWithIdentifier = true;
+      break;
+    } catch (err) {
+      if (err instanceof Error && err.message === 'ORDER_PID_COLLISION' && attempt < 4) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!createdWithIdentifier) {
+    throw new PaymentOrderHttpError(
+      503,
+      'PAYMENT_ID_GENERATION_FAILED',
+      'Could not allocate a unique payment identifier. Please try again.'
+    );
+  }
 
   invalidateCustomerOrdersCache(user.uid);
   invalidateAdminPaymentOrdersCache();
@@ -629,6 +691,8 @@ export async function approvePaymentOrderByAdmin(params: {
         ? Date.parse(toIso(subData?.activatedAt)!)
         : nowMs;
 
+    const rawOrderData = orderSnap.data() as Record<string, unknown>;
+    const affiliateEligible = isEligibleOrderForAffiliate(rawOrderData);
     const noteText = params.note ? String(params.note).trim().slice(0, 500) : null;
     const serverNow = FieldValue.serverTimestamp();
 
@@ -638,6 +702,7 @@ export async function approvePaymentOrderByAdmin(params: {
       reviewedBy: params.adminUser.uid,
       reviewedAt: serverNow,
       appliedToSubscription: true,
+      affiliateSyncStatus: affiliateEligible ? 'pending' : 'none',
       updatedAt: serverNow,
     });
 
@@ -691,8 +756,23 @@ export async function approvePaymentOrderByAdmin(params: {
       planName: alreadyLifetime ? (subData?.planName as string) || order.planName : order.planName,
       isLifetime: alreadyLifetime,
       expiresAtIso: nextExpiryMs !== null ? new Date(nextExpiryMs).toISOString() : null,
+      affiliateEligible,
+      // Strictly preserves original order-time expectedAmount — never recalculated on approval.
+      orderSnapshot: {
+        ...rawOrderData,
+        status: 'approved',
+        reviewedAt: new Date(nowMs).toISOString(),
+        affiliateSyncStatus: affiliateEligible ? 'pending' : 'none',
+      },
     };
   });
+
+  if (outcome.affiliateEligible) {
+    emitPurchaseEventNonBlocking(
+      db,
+      buildPurchaseEventFromOrder(outcome.orderId, outcome.orderSnapshot)
+    );
+  }
 
   await db.collection('paymentAuditLogs').add({
     action: 'approved',

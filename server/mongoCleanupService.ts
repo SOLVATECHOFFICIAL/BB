@@ -352,9 +352,11 @@ function parseAnyDateMs(raw: unknown): number {
 /**
  * Checks whether a licence key doc is safe to remove in Recycle Bin:
  * ONLY redeemed/revoked/expired keys older than 7 days.
- * Unused active keys are ALWAYS 100% protected!
+ * Unused active keys, paid keys, and keys pending affiliate sync are ALWAYS 100% protected!
  */
-function isJunkLicenseKeyDoc(data: Record<string, unknown>, nowMs: number): boolean {
+export function isJunkLicenseKeyDoc(data: Record<string, unknown>, nowMs: number): boolean {
+  if (String(data.saleType ?? '').trim().toLowerCase() === 'paid') return false;
+  if (String(data.affiliateSyncStatus ?? '').trim().toLowerCase() === 'pending') return false;
   const status = String(data.status || '').toLowerCase();
   const isRedeemedOrDead =
     status === 'redeemed' ||

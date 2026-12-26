@@ -1,0 +1,14 @@
+# Railway / Nixpacks configuration for the standalone PHANTOM Affiliate API service.
+# Set Railway service Root Directory to `affiliate-api`.
+
+[phases.setup]
+nixPkgs = ["nodejs_22"]
+
+[phases.install]
+cmds = ["sh -c 'if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi'"]
+
+[phases.build]
+cmds = ["npm run build"]
+
+[start]
+cmd = "npm start"

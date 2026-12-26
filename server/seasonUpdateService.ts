@@ -107,6 +107,44 @@ export async function getSeasonUpdateState(): Promise<SeasonUpdatePublicStatus> 
   };
 }
 
+/**
+ * Reads the latest persisted season toggle directly from MongoDB app-state when configured,
+ * falling back cleanly to the in-memory `getSeasonUpdateState()` cache without throwing.
+ */
+export async function getFreshSeasonUpdateState(): Promise<{
+  status: SeasonUpdatePublicStatus;
+  source: 'mongo_live' | 'season_cache_fallback';
+}> {
+  if (isMongoAppStateConfigured()) {
+    try {
+      const doc = await mongoGetBotConfigDoc(SEASON_DOC_ID);
+      if (doc && typeof doc.enabled === 'boolean') {
+        const refreshed: PersistedSeasonState = {
+          enabled: doc.enabled,
+          updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : null,
+          updatedBy: typeof doc.updatedBy === 'string' ? doc.updatedBy : null,
+        };
+        cachedState = refreshed;
+        loadedOnce = true;
+        return {
+          status: {
+            enabled: refreshed.enabled,
+            updatedAt: refreshed.updatedAt,
+            activeUpdate: ACTIVE_SEASON_UPDATE,
+          },
+          source: 'mongo_live',
+        };
+      }
+    } catch {
+      // Safe fallback to cached season state below
+    }
+  }
+  return {
+    status: await getSeasonUpdateState(),
+    source: 'season_cache_fallback',
+  };
+}
+
 export async function setSeasonUpdateEnabled(
   enabled: boolean,
   updatedBy?: string | null

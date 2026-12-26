@@ -24,7 +24,15 @@ import {
   mongoSaveAccessCache,
   mongoUpsertBotConfigDoc,
 } from './mongoAppStateStore.ts';
-import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import { getFreshSeasonUpdateState, getSeasonUpdateState } from './seasonUpdateService.ts';
+import {
+  buildPurchaseEventFromLicenseCode,
+  buildPurchaseEventFromPaymentSubmission,
+  emitPurchaseEventNonBlocking,
+  isCommissionablePaidLicenseCode,
+  isEligiblePaymentSubmissionForAffiliate,
+  toMinorUnits,
+} from './affiliateEventClient.ts';
 import { getFreeAccessState, getFreeAccessStateSync } from './freeAccessService.ts';
 import { resolveSubscriptionPauseInfo } from '../src/utils/freeAccess.ts';
 import { computeSeasonalPrice } from '../src/config/update.ts';
@@ -105,7 +113,7 @@ function requireDb(): Firestore {
   return db;
 }
 
-function generateSecureLicenseCode(): string {
+function generateSecureLicenseCode(saleType: 'paid' | 'free' = 'free'): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   const makeGroup = (len: number) => {
     const bytes = crypto.randomBytes(len);
@@ -115,7 +123,8 @@ function generateSecureLicenseCode(): string {
     }
     return out;
   };
-  return `PHM-${makeGroup(4)}-${makeGroup(4)}-${makeGroup(4)}`;
+  const prefix = saleType === 'paid' ? 'PHM' : 'FREE';
+  return `${prefix}-${makeGroup(4)}-${makeGroup(4)}-${makeGroup(4)}`;
 }
 
 async function appendAuditLog(
@@ -174,6 +183,18 @@ function mapPaymentDoc(id: string, data: Record<string, unknown>): PaymentSubmis
       typeof data.expectedAmount === 'number' && Number.isFinite(data.expectedAmount)
         ? data.expectedAmount
         : null,
+    originalAmount:
+      typeof data.originalAmount === 'number' && Number.isFinite(data.originalAmount)
+        ? data.originalAmount
+        : null,
+    discountPercent:
+      typeof data.discountPercent === 'number' && Number.isFinite(data.discountPercent)
+        ? data.discountPercent
+        : 0,
+    affiliateSyncStatus:
+      data.affiliateSyncStatus === 'pending' || data.affiliateSyncStatus === 'synced'
+        ? data.affiliateSyncStatus
+        : 'none',
     currency: typeof data.currency === 'string' ? data.currency : 'NGN',
     senderAccountName: typeof data.senderAccountName === 'string' ? data.senderAccountName : '',
     senderBank: typeof data.senderBank === 'string' ? data.senderBank : '',
@@ -375,6 +396,7 @@ type PlansResult = {
 
 let plansCache: { data: PlansResult; cachedAtMs: number } | null = null;
 let plansInFlight: Promise<PlansResult> | null = null;
+let plansCacheEpoch = 0;
 let pricingRulerCache: { step: number; cachedAtMs: number } | null = null;
 let bankDetailsCache: {
   data: { details: BankPaymentDetails; adminConfigured: boolean };
@@ -398,7 +420,9 @@ const customerDashboardCache = new Map<string, { data: CustomerDashboardResult; 
 const customerDashboardInFlight = new Map<string, Promise<CustomerDashboardResult>>();
 
 export function invalidatePlansCache(): void {
+  plansCacheEpoch += 1;
   plansCache = null;
+  plansInFlight = null;
   pricingRulerCache = null;
   bumpConfigSyncVersion();
 }
@@ -459,6 +483,7 @@ export async function getPlans(includeInactive = false): Promise<PlansResult> {
   }
 
   if (!plansInFlight) {
+    const myEpoch = plansCacheEpoch;
     const run = (async (): Promise<PlansResult> => {
       const [snap, rulerStep] = await Promise.all([
         db.collection('subscriptionPlans').get(),
@@ -486,7 +511,9 @@ export async function getPlans(includeInactive = false): Promise<PlansResult> {
           rulerStep,
           rulerMultiplier,
         };
-        plansCache = { data: result, cachedAtMs: Date.now() };
+        if (myEpoch === plansCacheEpoch) {
+          plansCache = { data: result, cachedAtMs: Date.now() };
+        }
         return result;
       }
 
@@ -503,7 +530,9 @@ export async function getPlans(includeInactive = false): Promise<PlansResult> {
         rulerStep,
         rulerMultiplier,
       };
-      plansCache = { data: result, cachedAtMs: Date.now() };
+      if (myEpoch === plansCacheEpoch) {
+        plansCache = { data: result, cachedAtMs: Date.now() };
+      }
       return result;
     })();
     plansInFlight = run;
@@ -1093,6 +1122,7 @@ export async function submitBankTransferPayment(
       expectedAmount: pricing.finalPrice,
       originalAmount: pricing.basePrice,
       discountPercent: pricing.hasDiscount ? pricing.discountPercent : 0,
+      affiliateSyncStatus: 'none',
       currency: plan.currency,
       senderAccountName,
       senderBank,
@@ -1255,6 +1285,8 @@ export async function approvePaymentByAdmin(params: {
         ? Date.parse(currentSub.activatedAt)
         : nowMs;
 
+    const rawPaymentData = paymentSnap.data() as Record<string, unknown>;
+    const affiliateEligible = isEligiblePaymentSubmissionForAffiliate(rawPaymentData);
     const serverNow = FieldValue.serverTimestamp();
     const noteText = params.note ? String(params.note).trim().slice(0, 500) : null;
 
@@ -1264,6 +1296,7 @@ export async function approvePaymentByAdmin(params: {
       reviewedBy: params.adminUser.uid,
       reviewedAt: serverNow,
       appliedToSubscription: true,
+      affiliateSyncStatus: affiliateEligible ? 'pending' : 'none',
       updatedAt: serverNow,
     });
 
@@ -1310,10 +1343,26 @@ export async function approvePaymentByAdmin(params: {
       isLifetime: keepLifetime,
       expiresAtIso: nextExpiryMs === null ? null : new Date(nextExpiryMs).toISOString(),
       noteText,
+      affiliateEligible,
+      // Strictly preserves submission-time expectedAmount (never customer-typed amountTransferred).
+      paymentSnapshot: {
+        ...rawPaymentData,
+        uid: payment.uid,
+        status: 'approved',
+        reviewedAt: new Date(nowMs).toISOString(),
+        affiliateSyncStatus: affiliateEligible ? 'pending' : 'none',
+      },
     };
   });
 
   recordFirestoreWrite(4);
+
+  if (outcome.affiliateEligible) {
+    emitPurchaseEventNonBlocking(
+      db,
+      buildPurchaseEventFromPaymentSubmission(outcome.paymentId, outcome.paymentSnapshot)
+    );
+  }
 
   await appendAuditLog(db, {
     action: 'approved',
@@ -1657,7 +1706,12 @@ export async function updateBankDetailsByAdmin(
 
 export async function generateLicenseCodeByAdmin(
   adminUser: VerifiedRequestUser,
-  params: { planId: string; customDurationDays?: number; isLifetime?: boolean }
+  params: {
+    planId: string;
+    customDurationDays?: number;
+    isLifetime?: boolean;
+    saleType?: 'paid' | 'free';
+  }
 ): Promise<{ plainCode: string; record: LicenseCodeRecord }> {
   const db = requireDb();
   const makeLifetime = Boolean(params.isLifetime || params.planId === LIFETIME_PLAN_ID);
@@ -1665,6 +1719,7 @@ export async function generateLicenseCodeByAdmin(
   let planId = LIFETIME_PLAN_ID;
   let planName = LIFETIME_PLAN_NAME;
   let durationDays = 0;
+  let isCustomDuration = false;
 
   if (!makeLifetime) {
     const planSnap = await db.collection('subscriptionPlans').doc(params.planId).get();
@@ -1683,13 +1738,28 @@ export async function generateLicenseCodeByAdmin(
 
     planId = plan.id;
     planName = plan.name;
+    const requestedCustomDays =
+      params.customDurationDays !== undefined && Number.isFinite(Number(params.customDurationDays))
+        ? Math.floor(Number(params.customDurationDays))
+        : 0;
+    isCustomDuration = requestedCustomDays > 0 && requestedCustomDays !== plan.durationDays;
     durationDays = Math.max(
       1,
-      Math.min(3650, Math.floor(Number(params.customDurationDays) || plan.durationDays))
+      Math.min(3650, requestedCustomDays > 0 ? requestedCustomDays : plan.durationDays)
     );
   }
 
-  const plainCode = generateSecureLicenseCode();
+  // Lifetime and custom-duration keys are always non-commissionable FREE keys.
+  // No transaction reference is required when generating manual PAID keys.
+  const effectiveSaleType: 'paid' | 'free' =
+    makeLifetime || isCustomDuration
+      ? 'free'
+      : params.saleType === 'paid'
+      ? 'paid'
+      : 'free';
+  const licenseCodePrefix: 'PHM' | 'FREE' = effectiveSaleType === 'paid' ? 'PHM' : 'FREE';
+
+  const plainCode = generateSecureLicenseCode(effectiveSaleType);
   const codeHash = sha256Hex(plainCode);
   const maskedCode = maskLicenseCode(plainCode);
   const codeRef = db.collection('licenseCodes').doc(codeHash);
@@ -1701,6 +1771,10 @@ export async function generateLicenseCodeByAdmin(
     planName,
     durationDays,
     isLifetime: makeLifetime,
+    saleType: effectiveSaleType,
+    isCustomDuration,
+    licenseCodePrefix,
+    affiliateSyncStatus: 'none',
     status: 'unused',
     createdBy: adminUser.uid,
     createdAt: FieldValue.serverTimestamp(),
@@ -1714,8 +1788,8 @@ export async function generateLicenseCodeByAdmin(
     action: 'license_generated',
     actorUid: adminUser.uid,
     note: makeLifetime
-      ? `Generated UNLIMITED (Lifetime) licence ${maskedCode}.`
-      : `Generated licence ${maskedCode} for ${planName} (${durationDays} days).`,
+      ? `Generated UNLIMITED (Lifetime) FREE licence ${maskedCode}.`
+      : `Generated ${effectiveSaleType.toUpperCase()} licence ${maskedCode} for ${planName} (${durationDays} days).`,
   });
 
   const saved = await codeRef.get();
@@ -1729,6 +1803,10 @@ export async function generateLicenseCodeByAdmin(
       planName,
       durationDays,
       isLifetime: makeLifetime,
+      saleType: effectiveSaleType,
+      isCustomDuration,
+      licenseCodePrefix,
+      affiliateSyncStatus: 'none',
       status: 'unused',
       createdBy: adminUser.uid,
       createdAt: toIso(d.createdAt),
@@ -1892,6 +1970,7 @@ export async function redeemLicenseCode(
   const codeRef = db.collection('licenseCodes').doc(codeHash);
   const subRef = db.collection('subscriptions').doc(user.uid);
   const nowMs = Date.now();
+  const freshSeason = await getFreshSeasonUpdateState();
 
   const outcome = await db.runTransaction(async (tx) => {
     const codeSnap = await tx.get(codeRef);
@@ -1978,12 +2057,71 @@ export async function redeemLicenseCode(
         ? Date.parse(currentSub.activatedAt)
         : nowMs;
 
+    // Snapshot live discounted plan price atomically at redemption for commissionable PAID keys.
+    const isCommissionable = isCommissionablePaidLicenseCode(codeData, normalized);
+    let redemptionPricing: Record<string, unknown> | null = null;
+    if (isCommissionable) {
+      const serverTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const livePlanSnap = await tx.get(db.collection('subscriptionPlans').doc(planId));
+      const livePlanData = livePlanSnap.exists
+        ? (livePlanSnap.data() as Record<string, unknown>)
+        : null;
+      const livePlanPrice =
+        livePlanData && typeof livePlanData.price === 'number' && Number.isFinite(livePlanData.price)
+          ? livePlanData.price
+          : null;
+      const liveCurrency =
+        livePlanData && typeof livePlanData.currency === 'string' && livePlanData.currency.trim()
+          ? livePlanData.currency.trim().toUpperCase()
+          : 'NGN';
+
+      if (livePlanPrice !== null && livePlanPrice > 0) {
+        const seasonalPricing = computeSeasonalPrice(
+          livePlanPrice,
+          freshSeason.status.enabled,
+          freshSeason.status.activeUpdate,
+          nowMs
+        );
+        const basePriceMinor = toMinorUnits(seasonalPricing.basePrice) ?? 0;
+        const eligibleAmountMinor = toMinorUnits(seasonalPricing.finalPrice) ?? 0;
+        redemptionPricing = {
+          basePriceMinor,
+          discountPercent: seasonalPricing.hasDiscount ? seasonalPricing.discountPercent : 0,
+          eligibleAmountMinor,
+          currency: liveCurrency,
+          pricingSource: freshSeason.source,
+          computedAtIso: new Date(nowMs).toISOString(),
+          needsManualReview: eligibleAmountMinor <= 0,
+          seasonEnabled: freshSeason.status.enabled,
+          serverTimezone,
+        };
+      } else {
+        // Still activate the customer's license, flagging affiliate review instead of failing redemption.
+        redemptionPricing = {
+          basePriceMinor: 0,
+          discountPercent: 0,
+          eligibleAmountMinor: 0,
+          currency: liveCurrency,
+          pricingSource: livePlanSnap.exists ? 'plan_price_missing' : 'plan_not_found',
+          computedAtIso: new Date(nowMs).toISOString(),
+          needsManualReview: true,
+          seasonEnabled: freshSeason.status.enabled,
+          serverTimezone,
+        };
+      }
+    }
+
     const serverNow = FieldValue.serverTimestamp();
-    tx.update(codeRef, {
+    const codeUpdatePayload: Record<string, unknown> = {
       status: 'redeemed',
       redeemedBy: user.uid,
       redeemedAt: serverNow,
-    });
+      affiliateSyncStatus: isCommissionable ? 'pending' : 'none',
+    };
+    if (redemptionPricing) {
+      codeUpdatePayload.redemptionPricing = redemptionPricing;
+    }
+    tx.update(codeRef, codeUpdatePayload);
     tx.set(subRef, {
       uid: user.uid,
       planId,
@@ -2026,10 +2164,26 @@ export async function redeemLicenseCode(
       durationDays,
       isLifetime: keepLifetime,
       expiresAtIso: nextExpiryMs === null ? null : new Date(nextExpiryMs).toISOString(),
+      affiliateEligible: isCommissionable,
+      licenseSnapshot: {
+        ...codeData,
+        status: 'redeemed',
+        redeemedBy: user.uid,
+        redeemedAt: new Date(nowMs).toISOString(),
+        affiliateSyncStatus: isCommissionable ? 'pending' : 'none',
+        ...(redemptionPricing ? { redemptionPricing } : {}),
+      },
     };
   });
 
   recordFirestoreWrite(3);
+
+  if (outcome.affiliateEligible) {
+    emitPurchaseEventNonBlocking(
+      db,
+      buildPurchaseEventFromLicenseCode(codeHash, outcome.licenseSnapshot)
+    );
+  }
 
   await appendAuditLog(db, {
     action: 'license_redeemed',
@@ -2598,6 +2752,18 @@ export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
           planName: typeof data.planName === 'string' ? data.planName : '',
           durationDays: typeof data.durationDays === 'number' ? data.durationDays : 30,
           isLifetime: Boolean(data.isLifetime || data.planId === LIFETIME_PLAN_ID),
+          saleType: (data.saleType === 'paid' || data.saleType === 'free'
+            ? data.saleType
+            : undefined) as LicenseCodeRecord['saleType'],
+          isCustomDuration:
+            typeof data.isCustomDuration === 'boolean' ? data.isCustomDuration : undefined,
+          licenseCodePrefix: (data.licenseCodePrefix === 'PHM' || data.licenseCodePrefix === 'FREE'
+            ? data.licenseCodePrefix
+            : undefined) as LicenseCodeRecord['licenseCodePrefix'],
+          affiliateSyncStatus: (data.affiliateSyncStatus === 'pending' ||
+          data.affiliateSyncStatus === 'synced'
+            ? data.affiliateSyncStatus
+            : 'none') as LicenseCodeRecord['affiliateSyncStatus'],
           status: (data.status === 'redeemed' || data.status === 'revoked'
             ? data.status
             : 'unused') as LicenseCodeRecord['status'],
