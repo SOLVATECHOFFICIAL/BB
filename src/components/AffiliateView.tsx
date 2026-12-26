@@ -221,12 +221,12 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
   }, []);
 
   const loadMe = useCallback(
-    async (silent = false): Promise<AffiliateMeResponse | null> => {
+    async (silent = false, forceRefreshToken = false): Promise<AffiliateMeResponse | null> => {
       if (silent) setRefreshing(true);
       else setLoading(true);
       setLoadError(null);
       try {
-        const data = await fetchAffiliateMe(getIdToken);
+        const data = await fetchAffiliateMe(getIdToken, forceRefreshToken);
         setMe(data);
         syncBankForm(data);
         if (!data.profile) {
@@ -617,7 +617,7 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void loadMe(false)}
+            onClick={() => void loadMe(false, true)}
             className="inline-flex items-center gap-1.5 min-h-[38px] px-4 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />

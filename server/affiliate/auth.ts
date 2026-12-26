@@ -1,6 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { Db } from 'mongodb';
-import { verifyIdTokenWithRevocation } from '../firebaseAdmin.ts';
+import {
+  resolveEffectiveEmailVerified,
+  verifyIdTokenWithRevocation,
+} from '../firebaseAdmin.ts';
 import { isMongoDuplicateKeyError } from './crypto.ts';
 import { AFFILIATE_COLLECTIONS } from './schema.ts';
 import type {
@@ -37,10 +40,11 @@ export const defaultAffiliateTokenVerifier: AffiliateTokenVerifier = async (
   if (!verified) {
     throw new Error('Invalid authentication token.');
   }
+  const emailVerified = await resolveEffectiveEmailVerified(verified);
   return {
     uid: verified.uid,
     email: typeof verified.email === 'string' ? verified.email.trim().toLowerCase() : '',
-    emailVerified: Boolean(verified.email_verified),
+    emailVerified,
     name: typeof verified.name === 'string' ? verified.name.trim() : '',
   };
 };

@@ -667,6 +667,53 @@ export async function verifyBearerHeader(
   return { ok: true, decoded };
 }
 
+const AUTH_EMAIL_VERIFIED_TRUE_TTL_MS = 10 * 60_000;
+const AUTH_EMAIL_VERIFIED_FALSE_TTL_MS = 10_000;
+const AUTH_EMAIL_VERIFIED_CACHE_MAX = 500;
+const authEmailVerifiedCache = new Map<string, { verified: boolean; expiresAtMs: number }>();
+
+/**
+ * Authoritatively checks Firebase Auth directly when a client sends a stale ID token
+ * whose JWT claim still has `email_verified: false` (e.g., right after verifying email
+ * before forcing a token refresh). Fails closed if Admin credentials are absent,
+ * the account is disabled, or the lookup errors.
+ */
+async function confirmEmailVerifiedWithFirebaseAdmin(uid: string): Promise<boolean> {
+  if (!uid) return false;
+  const now = Date.now();
+  const cached = authEmailVerifiedCache.get(uid);
+  if (cached && cached.expiresAtMs > now) {
+    return cached.verified;
+  }
+  initAdminResources();
+  if (!adminApp || adminCredentialsSource === 'none') {
+    return false;
+  }
+  try {
+    const fbUser = await getAuth(adminApp).getUser(uid);
+    const verified = Boolean(fbUser.emailVerified && !fbUser.disabled);
+    if (authEmailVerifiedCache.size >= AUTH_EMAIL_VERIFIED_CACHE_MAX) {
+      const oldest = authEmailVerifiedCache.keys().next().value;
+      if (oldest) authEmailVerifiedCache.delete(oldest);
+    }
+    authEmailVerifiedCache.set(uid, {
+      verified,
+      expiresAtMs:
+        now + (verified ? AUTH_EMAIL_VERIFIED_TRUE_TTL_MS : AUTH_EMAIL_VERIFIED_FALSE_TTL_MS),
+    });
+    return verified;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveEffectiveEmailVerified(
+  decoded: Pick<DecodedIdToken, 'uid' | 'email_verified'>
+): Promise<boolean> {
+  if (decoded.email_verified === true) return true;
+  return confirmEmailVerifiedWithFirebaseAdmin(decoded.uid);
+}
+
 export async function requireAuthenticatedUser(
   req: Request,
   res: Response,
@@ -678,10 +725,11 @@ export async function requireAuthenticatedUser(
     return;
   }
 
+  const emailVerified = await resolveEffectiveEmailVerified(result.decoded);
   req.authUser = {
     uid: result.decoded.uid,
     email: result.decoded.email ?? null,
-    emailVerified: Boolean(result.decoded.email_verified),
+    emailVerified,
     name: typeof result.decoded.name === 'string' ? result.decoded.name : null,
   };
   next();
@@ -698,7 +746,8 @@ export async function requireVerifiedUser(
     return;
   }
 
-  if (!result.decoded.email_verified) {
+  const emailVerified = await resolveEffectiveEmailVerified(result.decoded);
+  if (!emailVerified) {
     res.status(403).json({
       error: 'Please verify your email address before accessing PHANTOM.',
       code: 'EMAIL_NOT_VERIFIED',

@@ -405,6 +405,7 @@ async function affiliateFetchJson<T>(
     method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
     body?: Record<string, unknown>;
     getIdToken?: GetIdTokenFn;
+    forceRefreshToken?: boolean;
     timeoutMs?: number;
   } = {}
 ): Promise<T> {
@@ -446,8 +447,9 @@ async function affiliateFetchJson<T>(
   };
 
   let token: string | null = null;
+  let usedForcedRefresh = Boolean(options.forceRefreshToken);
   if (options.getIdToken) {
-    token = await options.getIdToken(false);
+    token = await options.getIdToken(usedForcedRefresh);
     if (!token) {
       throw new AffiliateApiError({
         status: 401,
@@ -458,17 +460,29 @@ async function affiliateFetchJson<T>(
   }
 
   let res = await execute(token);
-  if (res.status === 401 && options.getIdToken) {
-    const refreshed = await options.getIdToken(true);
-    if (refreshed) {
-      res = await execute(refreshed);
-    }
-  }
-
-  const data = (await res.json().catch(() => ({}))) as {
+  let data = (await res.json().catch(() => ({}))) as {
     code?: string;
     error?: string;
   };
+
+  // Retry once with a fresh Firebase ID token when the cached token is expired (401)
+  // or still carries a stale email_verified=false claim (403 EMAIL_NOT_VERIFIED).
+  const shouldRefreshAndRetry =
+    !usedForcedRefresh &&
+    Boolean(options.getIdToken) &&
+    (res.status === 401 || (res.status === 403 && data.code === 'EMAIL_NOT_VERIFIED'));
+
+  if (shouldRefreshAndRetry && options.getIdToken) {
+    usedForcedRefresh = true;
+    const refreshed = await options.getIdToken(true);
+    if (refreshed) {
+      res = await execute(refreshed);
+      data = (await res.json().catch(() => ({}))) as {
+        code?: string;
+        error?: string;
+      };
+    }
+  }
 
   if (!res.ok) {
     throw new AffiliateApiError({
@@ -504,8 +518,11 @@ export async function verifyPublicReferralCode(
 }
 
 // --- Authenticated Affiliate Customer Endpoints ---
-export function fetchAffiliateMe(getIdToken: GetIdTokenFn) {
-  return affiliateFetchJson<AffiliateMeResponse>('/api/affiliate/me', { getIdToken });
+export function fetchAffiliateMe(getIdToken: GetIdTokenFn, forceRefreshToken = false) {
+  return affiliateFetchJson<AffiliateMeResponse>('/api/affiliate/me', {
+    getIdToken,
+    forceRefreshToken,
+  });
 }
 
 export function applyAffiliate(getIdToken: GetIdTokenFn, displayName: string) {

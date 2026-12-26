@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   AffiliateApiError,
   buildAffiliateShareUrl,
+  fetchAffiliateMe,
   formatCommissionRate,
   formatMinorAmount,
   normalizeReferralCodeInput,
@@ -160,6 +161,95 @@ test('verifyPublicReferralCode uses same-origin /api/public/referrals/verify and
       }
     );
     assert.equal(capturedUrl, '/api/public/referrals/verify');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchAffiliateMe retries once with force-refreshed token on 403 EMAIL_NOT_VERIFIED', async () => {
+  const originalFetch = globalThis.fetch;
+  const forceFlags: boolean[] = [];
+  const authHeaders: Array<string | null> = [];
+  try {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const auth = headers.get('Authorization');
+      authHeaders.push(auth);
+      if (auth === 'Bearer stale-token') {
+        return new Response(
+          JSON.stringify({
+            code: 'EMAIL_NOT_VERIFIED',
+            error: 'Verify your email address before accessing the PHANTOM Affiliate program.',
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          profile: null,
+          settings: {
+            programOpen: true,
+            commissionRateBps: 1500,
+            minWithdrawalMinor: 500000,
+            withdrawalsEnabled: true,
+            processingScheduleText: 'Weekly',
+          },
+          stats: {
+            totalReferrals: 0,
+            paidCustomers: 0,
+            totalEarnedMinor: 0,
+            availableBalanceMinor: 0,
+            pendingWithdrawalsMinor: 0,
+            totalWithdrawnMinor: 0,
+            manualReviewCount: 0,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const getIdToken = async (forceRefresh = false) => {
+      forceFlags.push(forceRefresh);
+      return forceRefresh ? 'fresh-verified-token' : 'stale-token';
+    };
+
+    const me = await fetchAffiliateMe(getIdToken);
+    assert.equal(me.settings.programOpen, true);
+    assert.deepEqual(forceFlags, [false, true]);
+    assert.deepEqual(authHeaders, ['Bearer stale-token', 'Bearer fresh-verified-token']);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('fetchAffiliateMe throws after one refreshed attempt if email is still unverified', async () => {
+  const originalFetch = globalThis.fetch;
+  const forceFlags: boolean[] = [];
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          code: 'EMAIL_NOT_VERIFIED',
+          error: 'Verify your email address before accessing the PHANTOM Affiliate program.',
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const getIdToken = async (forceRefresh = false) => {
+      forceFlags.push(forceRefresh);
+      return forceRefresh ? 'fresh-still-unverified' : 'stale-unverified';
+    };
+
+    await assert.rejects(
+      () => fetchAffiliateMe(getIdToken),
+      (err: unknown) => {
+        assert.ok(err instanceof AffiliateApiError);
+        assert.equal(err.status, 403);
+        assert.equal(err.code, 'EMAIL_NOT_VERIFIED');
+        return true;
+      }
+    );
+    assert.deepEqual(forceFlags, [false, true]);
   } finally {
     globalThis.fetch = originalFetch;
   }

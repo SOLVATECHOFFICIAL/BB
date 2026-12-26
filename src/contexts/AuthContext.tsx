@@ -107,6 +107,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!mountedRef.current) return;
       setUser(firebaseUser);
       setEmailVerified(Boolean(firebaseUser?.emailVerified));
+      if (firebaseUser?.emailVerified) {
+        // Keep the cached ID token claim in sync if emailVerified became true in another tab/flow
+        void firebaseUser
+          .getIdTokenResult(false)
+          .then((res) => {
+            if (res.claims.email_verified !== true) {
+              return firebaseUser.getIdToken(true);
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
       if (!firebaseUser) {
         setProfile(null);
         setProfileError(null);
@@ -167,17 +179,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       };
 
       const firstRes = await fetch(input, { ...init, headers: buildHeaders(token) });
-      if (firstRes.status !== 401) {
+      let shouldRefresh = firstRes.status === 401;
+      if (!shouldRefresh && firstRes.status === 403) {
+        try {
+          const payload = (await firstRes.clone().json()) as { code?: string };
+          if (payload?.code === 'EMAIL_NOT_VERIFIED') {
+            shouldRefresh = true;
+          }
+        } catch {
+          // Non-JSON 403 response — return as-is
+        }
+      }
+      if (!shouldRefresh) {
         return firstRes;
       }
 
-      // Attempt one silent token refresh on expired token before signing out
+      // Attempt one silent token refresh on expired token or stale email_verified claim
       const refreshed = await getIdToken(true);
       if (!refreshed) {
         return firstRes;
       }
       const retryRes = await fetch(input, { ...init, headers: buildHeaders(refreshed) });
-      if (retryRes.status === 401) {
+      if (retryRes.status === 401 && firstRes.status === 401) {
         await signOutUser('Your session expired or is invalid. Please sign in again.');
       }
       return retryRes;

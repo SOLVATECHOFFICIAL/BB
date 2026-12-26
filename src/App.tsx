@@ -1619,10 +1619,14 @@ export default function App() {
             return;
           }
           if (parsed.type === 'auth_error') {
-            if (parsed.code === 'INVALID_TOKEN' || parsed.code === 'AUTH_REQUIRED') {
+            if (
+              parsed.code === 'INVALID_TOKEN' ||
+              parsed.code === 'AUTH_REQUIRED' ||
+              parsed.code === 'EMAIL_NOT_VERIFIED'
+            ) {
               void (async () => {
                 const refreshed = await getIdToken(true);
-                if (!refreshed && !closed) {
+                if (!refreshed && !closed && parsed.code !== 'EMAIL_NOT_VERIFIED') {
                   await signOutUser(
                     parsed.error || 'Your session expired. Please sign in again.'
                   );

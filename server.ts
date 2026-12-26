@@ -22,6 +22,7 @@ import {
   requireAuthenticatedUser,
   requireSuperAdminUser,
   requireVerifiedUser,
+  resolveEffectiveEmailVerified,
   syncAndGetServerProfile,
   verifyIdTokenString,
 } from './server/firebaseAdmin.ts';
@@ -5702,7 +5703,8 @@ async function bootstrap() {
             return;
           }
 
-          if (!decoded.email_verified) {
+          const emailVerified = await resolveEffectiveEmailVerified(decoded);
+          if (!emailVerified) {
             ws.send(
               JSON.stringify({
                 type: 'auth_error',

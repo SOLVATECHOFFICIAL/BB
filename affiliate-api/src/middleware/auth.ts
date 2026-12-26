@@ -84,16 +84,46 @@ function getVerifierApp(projectId: string): App {
   return verifierApp;
 }
 
+const EMAIL_VERIFIED_TRUE_TTL_MS = 10 * 60_000;
+const EMAIL_VERIFIED_FALSE_TTL_MS = 10_000;
+const EMAIL_VERIFIED_CACHE_MAX = 500;
+const emailVerifiedFallbackCache = new Map<string, { verified: boolean; expiresAtMs: number }>();
+
 export function createFirebaseTokenVerifier(projectId: string): TokenVerifier {
   return async (idToken: string, checkRevoked: boolean): Promise<VerifiedAuthUser> => {
     const app = getVerifierApp(projectId);
+    const hasAdminCreds = hasFirebaseAdminRevocationCredentials();
     // verifyIdToken(..., true) calls getUser(sub) internally, which fails in projectId-only mode.
-    const shouldCheckRevoked = checkRevoked && hasFirebaseAdminRevocationCredentials();
+    const shouldCheckRevoked = checkRevoked && hasAdminCreds;
     const decoded = await getAuth(app).verifyIdToken(idToken, shouldCheckRevoked);
+    let emailVerified = Boolean(decoded.email_verified);
+    if (!emailVerified && hasAdminCreds && decoded.uid) {
+      const now = Date.now();
+      const cached = emailVerifiedFallbackCache.get(decoded.uid);
+      if (cached && cached.expiresAtMs > now) {
+        emailVerified = cached.verified;
+      } else {
+        try {
+          const fbUser = await getAuth(app).getUser(decoded.uid);
+          emailVerified = Boolean(fbUser.emailVerified && !fbUser.disabled);
+          if (emailVerifiedFallbackCache.size >= EMAIL_VERIFIED_CACHE_MAX) {
+            const oldest = emailVerifiedFallbackCache.keys().next().value;
+            if (oldest) emailVerifiedFallbackCache.delete(oldest);
+          }
+          emailVerifiedFallbackCache.set(decoded.uid, {
+            verified: emailVerified,
+            expiresAtMs:
+              now + (emailVerified ? EMAIL_VERIFIED_TRUE_TTL_MS : EMAIL_VERIFIED_FALSE_TTL_MS),
+          });
+        } catch {
+          emailVerified = false;
+        }
+      }
+    }
     return {
       uid: decoded.uid,
       email: typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '',
-      emailVerified: Boolean(decoded.email_verified),
+      emailVerified,
       name: typeof decoded.name === 'string' ? decoded.name.trim() : '',
     };
   };
