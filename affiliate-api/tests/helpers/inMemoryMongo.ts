@@ -169,9 +169,54 @@ export function createInMemoryMongoContext(): MongoContext {
           const hit = getStore(name).find((d) => matchesFilter(d, filter));
           return hit ? clone(hit) : null;
         },
-        find(filter: Doc = {}) {
-          const matched = getStore(name).filter((d) => matchesFilter(d, filter));
+        find(filter: Doc = {}, options?: { projection?: Record<string, number> }) {
+          let matched = getStore(name).filter((d) => matchesFilter(d, filter));
+          if (options?.projection) {
+            const includeKeys = Object.entries(options.projection)
+              .filter(([, v]) => v === 1)
+              .map(([k]) => k);
+            if (includeKeys.length > 0) {
+              matched = matched.map((doc) => {
+                const projected: Doc = { _id: doc._id };
+                for (const k of includeKeys) {
+                  if (k in doc) projected[k] = doc[k];
+                }
+                return projected;
+              });
+            }
+          }
           return makeCursor(matched);
+        },
+        async countDocuments(filter: Doc = {}) {
+          return getStore(name).filter((d) => matchesFilter(d, filter)).length;
+        },
+        aggregate(pipeline: Doc[] = []) {
+          let items = getStore(name).map((d) => clone(d));
+          for (const stage of pipeline) {
+            if (stage.$match && typeof stage.$match === 'object') {
+              items = items.filter((d) => matchesFilter(d, stage.$match as Doc));
+            } else if (stage.$group && typeof stage.$group === 'object') {
+              const spec = stage.$group as Doc;
+              const acc: Doc = { _id: spec._id ?? null };
+              for (const [outKey, expr] of Object.entries(spec)) {
+                if (outKey === '_id') continue;
+                if (expr && typeof expr === 'object' && '$sum' in (expr as Doc)) {
+                  const sumExpr = (expr as Doc).$sum;
+                  if (typeof sumExpr === 'string' && sumExpr.startsWith('$')) {
+                    const field = sumExpr.slice(1);
+                    acc[outKey] = items.reduce(
+                      (total, row) => total + (typeof row[field] === 'number' ? (row[field] as number) : 0),
+                      0
+                    );
+                  } else if (typeof sumExpr === 'number') {
+                    acc[outKey] = items.length * sumExpr;
+                  }
+                }
+              }
+              items = items.length > 0 ? [acc] : [];
+            }
+          }
+          return makeCursor(items);
         },
         async insertOne(doc: Doc) {
           const store = getStore(name);

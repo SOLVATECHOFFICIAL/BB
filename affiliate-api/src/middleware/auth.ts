@@ -1,7 +1,8 @@
 import type { Request, Response, NextFunction } from 'express';
-import { getApps, initializeApp, type App } from 'firebase-admin/app';
+import { cert, getApps, initializeApp, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import type { Db } from 'mongodb';
+import { isMongoDuplicateKeyError } from '../crypto.ts';
 import { COLLECTIONS } from '../db/schema.ts';
 import type { AffiliateAdminDoc, AffiliateAdminRole, VerifiedAuthUser } from '../types.ts';
 
@@ -27,6 +28,42 @@ const VERIFIER_APP_NAME = 'phantom-affiliate-verifier';
 
 let verifierApp: App | null = null;
 
+function parseServiceAccountFromEnv(): ServiceAccount | null {
+  const raw = String(
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ?? process.env.FIREBASE_SERVICE_ACCOUNT ?? ''
+  ).trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as ServiceAccount;
+    if (parsed && typeof parsed === 'object' && parsed.projectId && parsed.privateKey) {
+      return parsed;
+    }
+    // Support snake_case Firebase service account JSON keys as well.
+    const snake = parsed as unknown as {
+      project_id?: string;
+      client_email?: string;
+      private_key?: string;
+    };
+    if (snake.project_id && snake.client_email && snake.private_key) {
+      return {
+        projectId: snake.project_id,
+        clientEmail: snake.client_email,
+        privateKey: snake.private_key,
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function hasFirebaseAdminRevocationCredentials(): boolean {
+  if (String(process.env.GOOGLE_APPLICATION_CREDENTIALS ?? '').trim()) {
+    return true;
+  }
+  return parseServiceAccountFromEnv() !== null;
+}
+
 function getVerifierApp(projectId: string): App {
   if (verifierApp) return verifierApp;
   const existing = getApps().find((a) => a.name === VERIFIER_APP_NAME);
@@ -37,7 +74,12 @@ function getVerifierApp(projectId: string): App {
   if (!projectId) {
     throw new Error('FIREBASE_PROJECT_ID is not configured.');
   }
-  // Strictly projectId only: no service account, no Firestore, zero database reads.
+  const serviceAccount = parseServiceAccountFromEnv();
+  if (serviceAccount) {
+    verifierApp = initializeApp({ projectId, credential: cert(serviceAccount) }, VERIFIER_APP_NAME);
+    return verifierApp;
+  }
+  // projectId-only mode: no Firestore reads; revocation lookup requires service account / ADC.
   verifierApp = initializeApp({ projectId }, VERIFIER_APP_NAME);
   return verifierApp;
 }
@@ -45,7 +87,9 @@ function getVerifierApp(projectId: string): App {
 export function createFirebaseTokenVerifier(projectId: string): TokenVerifier {
   return async (idToken: string, checkRevoked: boolean): Promise<VerifiedAuthUser> => {
     const app = getVerifierApp(projectId);
-    const decoded = await getAuth(app).verifyIdToken(idToken, checkRevoked);
+    // verifyIdToken(..., true) calls getUser(sub) internally, which fails in projectId-only mode.
+    const shouldCheckRevoked = checkRevoked && hasFirebaseAdminRevocationCredentials();
+    const decoded = await getAuth(app).verifyIdToken(idToken, shouldCheckRevoked);
     return {
       uid: decoded.uid,
       email: typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '',
@@ -127,11 +171,15 @@ export async function resolveAffiliateAdmin(
     await col.deleteOne({ _id: byEmail._id });
     try {
       await col.insertOne(promoted);
-    } catch {
-      // Another concurrent login may have already promoted the record.
-      const raced = await col.findOne({ _id: user.uid, active: true });
-      if (raced) return { uid: user.uid, email: raced.email, role: raced.role };
-      return null;
+    } catch (err) {
+      if (isMongoDuplicateKeyError(err)) {
+        // Another concurrent login may have already promoted the record.
+        const raced = await col.findOne({ _id: user.uid, active: true });
+        if (raced) return { uid: user.uid, email: raced.email, role: raced.role };
+      }
+      // Restore bootstrap record on non-duplicate failures so admin access is never lost.
+      await col.insertOne(byEmail).catch(() => undefined);
+      throw err;
     }
     return { uid: user.uid, email: promoted.email, role: promoted.role };
   }

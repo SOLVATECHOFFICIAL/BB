@@ -38,9 +38,6 @@ export function createRateLimiter(options: RateLimitOptions) {
 }
 
 export function getClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    return forwarded.split(',')[0].trim();
-  }
+  // Rely on Express req.ip (with `trust proxy: 1` set in app.ts) rather than spoofable X-Forwarded-For[0].
   return req.ip || req.socket.remoteAddress || 'unknown';
 }

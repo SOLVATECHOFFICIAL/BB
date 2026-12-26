@@ -11,6 +11,7 @@ import {
   Radio,
   Share,
   ShieldCheck,
+  Users,
 } from 'lucide-react';
 import type { AppTabId } from '../types/whatsapp';
 import { useNotificationSupport, usePWAInstall } from '../utils/pwa';
@@ -268,6 +269,26 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
               </p>
               <p className="text-[12px] text-zinc-400 mt-0.5 truncate">
                 Inspect WhatsApp channel info, creator &amp; admins
+              </p>
+            </div>
+            <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-zinc-100 shrink-0 transition" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="settings-open-affiliate"
+            onClick={() => onNavigateTab('affiliate')}
+            className="group text-left rounded-xl border border-zinc-800 bg-[#11111A] hover:bg-[#19142B] hover:border-[#8B5CF6]/40 p-4 transition flex items-center gap-3.5 cursor-pointer"
+          >
+            <div className="w-10 h-10 rounded-lg bg-[#8B5CF6]/15 text-[#A78BFA] flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-[14px] font-semibold text-zinc-100 leading-tight">
+                Affiliate Program
+              </p>
+              <p className="text-[12px] text-zinc-400 mt-0.5 truncate">
+                Share referrals, track commissions &amp; withdraw
               </p>
             </div>
             <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-zinc-100 shrink-0 transition" />

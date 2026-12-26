@@ -190,12 +190,9 @@ export async function runReconciliationCycle(
       purchasesAcked = ackItems.length;
     }
 
-    const pendingReviewCount = (
-      await mongo.db
-        .collection<CommissionDoc>(COLLECTIONS.commissions)
-        .find({ status: 'needs_manual_review' })
-        .toArray()
-    ).length;
+    const pendingReviewCount = await mongo.db
+      .collection<CommissionDoc>(COLLECTIONS.commissions)
+      .countDocuments({ status: 'needs_manual_review' });
 
     await mongo.db.collection<SyncStateDoc>(COLLECTIONS.syncState).updateOne(
       { _id: 'phantom_sync' },

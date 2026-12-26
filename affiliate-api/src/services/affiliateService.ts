@@ -178,21 +178,28 @@ export async function listAffiliateReferrals(
   query: { limit?: unknown; skip?: unknown }
 ) {
   const { limit, skip } = normalizePagination(query.limit, query.skip);
-  const [attributions, commissions] = await Promise.all([
-    db
-      .collection<AttributionDoc>(COLLECTIONS.attributions)
-      .find({ affiliateUid })
-      .sort({ attributedAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .toArray(),
-    db
-      .collection<CommissionDoc>(COLLECTIONS.commissions)
-      .find({ affiliateUid, status: 'earned' })
-      .toArray(),
-  ]);
+  const attributions = await db
+    .collection<AttributionDoc>(COLLECTIONS.attributions)
+    .find({ affiliateUid })
+    .sort({ attributedAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .toArray();
 
-  const convertedUids = new Set(commissions.map((c) => c.customerUid));
+  const convertedUids = new Set<string>();
+  if (attributions.length > 0) {
+    const pageCustomerUids = attributions.map((a) => a._id);
+    const commissions = await db
+      .collection<CommissionDoc>(COLLECTIONS.commissions)
+      .find(
+        { affiliateUid, status: 'earned', customerUid: { $in: pageCustomerUids } },
+        { projection: { customerUid: 1 } }
+      )
+      .toArray();
+    for (const c of commissions) {
+      convertedUids.add(c.customerUid);
+    }
+  }
 
   // Strictly masked summary: zero customer email, phone, or raw UID exposed.
   return {

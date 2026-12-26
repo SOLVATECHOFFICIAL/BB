@@ -105,6 +105,8 @@ export function AppHeader({
       ? 'Account'
       : activeTab === 'subscription'
       ? 'My Plan & Payments'
+      : activeTab === 'affiliate'
+      ? 'Affiliate Program'
       : activeTab === 'guides'
       ? 'Guides'
       : activeTab === 'channel_check'

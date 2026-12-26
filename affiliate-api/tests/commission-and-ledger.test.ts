@@ -393,5 +393,30 @@ test('Concurrent withdrawals cannot double-spend; dual-bucket ledger invariants 
   assert.equal(audit.totals.totalWithdrawnMinor, 500_000);
   assert.equal(audit.totals.conservationDeltaMinor, 0);
 
+  // Verify optimized overview aggregation, page-scoped affiliate list, and masked referral lookup
+  const { getAdminOverview, listAffiliatesForAdmin } = await import('../src/services/adminService.ts');
+  const { listAffiliateReferrals } = await import('../src/services/affiliateService.ts');
+
+  const overview = await getAdminOverview(mongo.db);
+  assert.equal(overview.affiliates.total, 1);
+  assert.equal(overview.affiliates.active, 1);
+  assert.equal(overview.affiliates.withdrawalSuspended, 1);
+  assert.equal(overview.liability.totalEarnedMinor, 530_000);
+  assert.equal(overview.liability.totalAvailableMinor, 30_000);
+  assert.equal(overview.liability.totalReservedMinor, 0);
+  assert.equal(overview.liability.totalWithdrawnMinor, 500_000);
+  assert.equal(overview.liability.outstandingMinor, 30_000);
+  assert.equal(overview.withdrawals.paid, 1);
+  assert.equal(overview.withdrawals.rejected, 1);
+
+  const pageList = await listAffiliatesForAdmin(mongo.db, { status: 'active', limit: 10, skip: 0 });
+  assert.equal(pageList.items.length, 1);
+  assert.equal(pageList.items[0].stats?.availableBalanceMinor, 30_000);
+
+  const refs = await listAffiliateReferrals(mongo.db, affUser.uid, { limit: 10, skip: 0 });
+  assert.equal(refs.items.length, 1);
+  assert.equal(refs.items[0].converted, true);
+  assert.match(refs.items[0].reference, /^CUST-/);
+
   await mongo.close();
 });

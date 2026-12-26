@@ -542,3 +542,22 @@ test('11. HMAC signing, replay rejection, deterministic 4xx non-retry, and salte
     hashAffiliatePhone('+2348012345678', 'salt-1')
   );
 });
+
+test('12. Pre-deletion ACK guard fails closed if database read fails', async () => {
+  const failingDb = {
+    collection: () => ({
+      where: () => ({
+        get: async () => {
+          throw new Error('simulated transient read outage');
+        },
+      }),
+    }),
+  } as unknown as Firestore;
+
+  const result = await ensureCustomerAffiliateEventsAckedBeforeDelete(failingDb, 'cust_err');
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.pendingCount, -1);
+    assert.match(result.reason, /unable to verify pending affiliate purchase sync/i);
+  }
+});

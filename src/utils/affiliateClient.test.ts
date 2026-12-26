@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AffiliateApiError,
+  buildAffiliateShareUrl,
+  formatCommissionRate,
+  formatMinorAmount,
+  normalizeReferralCodeInput,
+  parseMajorToMinor,
+  readReferralCodeFromSearch,
+  resolveReferralSubmissionDecision,
+  verifyPublicReferralCode,
+} from './affiliateClient.ts';
+
+test('normalizeReferralCodeInput cleans, uppercases, and truncates safely', () => {
+  assert.equal(normalizeReferralCodeInput('  phm-ab12cd!@#  '), 'PHM-AB12CD');
+  assert.equal(normalizeReferralCodeInput(''), '');
+  assert.equal(normalizeReferralCodeInput('a'.repeat(50)).length, 32);
+});
+
+test('readReferralCodeFromSearch extracts normalized ref parameter', () => {
+  assert.equal(readReferralCodeFromSearch('?ref=phm-xyz789&tab=pair'), 'PHM-XYZ789');
+  assert.equal(readReferralCodeFromSearch('?other=1'), '');
+  assert.equal(readReferralCodeFromSearch(''), '');
+});
+
+test('buildAffiliateShareUrl builds clean referral URL on origin', () => {
+  assert.equal(
+    buildAffiliateShareUrl('phm-ab12', 'https://phantom.example.com/'),
+    'https://phantom.example.com/?ref=PHM-AB12'
+  );
+  assert.equal(buildAffiliateShareUrl('', 'https://phantom.example.com'), '');
+  assert.equal(buildAffiliateShareUrl('PHM-AB12', 'not-a-url'), '');
+});
+
+test('formatMinorAmount and parseMajorToMinor round-trip NGN minor units accurately', () => {
+  assert.equal(formatMinorAmount(500000, 'NGN'), '₦5,000');
+  assert.equal(formatMinorAmount(123450, 'NGN'), '₦1,234.50');
+  assert.equal(formatMinorAmount(-25000, 'NGN'), '-₦250');
+
+  assert.equal(parseMajorToMinor('5000'), 500000);
+  assert.equal(parseMajorToMinor('₦5,000.50'), 500050);
+  assert.equal(parseMajorToMinor('0'), null);
+  assert.equal(parseMajorToMinor('-100'), null);
+  assert.equal(parseMajorToMinor('abc'), null);
+  assert.equal(parseMajorToMinor('10.123'), null);
+});
+
+test('formatCommissionRate formats basis points cleanly', () => {
+  assert.equal(formatCommissionRate(1500), '15%');
+  assert.equal(formatCommissionRate(1250), '12.50%');
+});
+
+test('resolveReferralSubmissionDecision enforces explicit confirmation without blocking absent or invalid referrals', () => {
+  // Absent referral code
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: '',
+      verifyState: 'idle',
+      confirmed: false,
+      confirmationToken: null,
+      skipReferral: false,
+    }),
+    { action: 'submit' }
+  );
+
+  // Invalid optional referral code never blocks ordinary registration
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'BADCODE',
+      verifyState: 'invalid',
+      confirmed: false,
+      confirmationToken: null,
+      skipReferral: false,
+    }),
+    { action: 'submit' }
+  );
+
+  // Valid referral requires explicit customer confirmation
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'PHM-GOOD',
+      verifyState: 'valid',
+      confirmed: false,
+      confirmationToken: 'tok_123',
+      skipReferral: false,
+    }),
+    { action: 'need_confirm' }
+  );
+
+  // Valid + confirmed attaches token
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'PHM-GOOD',
+      verifyState: 'valid',
+      confirmed: true,
+      confirmationToken: 'tok_123',
+      skipReferral: false,
+    }),
+    { action: 'submit', referralConfirmationToken: 'tok_123' }
+  );
+
+  // Entered but not verified prompts verify
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'PHM-NEW',
+      verifyState: 'idle',
+      confirmed: false,
+      confirmationToken: null,
+      skipReferral: false,
+    }),
+    { action: 'need_verify' }
+  );
+
+  // Affiliate API unavailable blocks only until user retries or skips
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'PHM-GOOD',
+      verifyState: 'unavailable',
+      confirmed: false,
+      confirmationToken: null,
+      skipReferral: false,
+    }),
+    { action: 'blocked_unavailable' }
+  );
+
+  // Continue without referral always proceeds cleanly without token
+  assert.deepEqual(
+    resolveReferralSubmissionDecision({
+      rawCode: 'PHM-GOOD',
+      verifyState: 'unavailable',
+      confirmed: false,
+      confirmationToken: null,
+      skipReferral: true,
+    }),
+    { action: 'submit' }
+  );
+});
+
+test('verifyPublicReferralCode fails gracefully as unavailable when API URL is not configured', async () => {
+  await assert.rejects(
+    () => verifyPublicReferralCode('PHM-TEST'),
+    (err: unknown) => {
+      assert.ok(err instanceof AffiliateApiError);
+      assert.equal(err.code, 'AFFILIATE_API_UNCONFIGURED');
+      assert.equal(err.isUnavailable, true);
+      return true;
+    }
+  );
+});

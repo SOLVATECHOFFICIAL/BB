@@ -67,6 +67,7 @@ export type AppTabId =
   | 'broadcast'
   | 'users'
   | 'subscription'
+  | 'affiliate'
   | 'guides'
   | 'admin'
   | 'company';

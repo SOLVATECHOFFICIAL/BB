@@ -37,7 +37,8 @@ import { ALL_COUNTRIES } from '../utils/countries';
 import { normalizePhoneToE164 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
 import { useSeason } from '../context/SeasonContext';
-import type { SeasonUpdatePublicStatus } from '../config/update';
+import { computeSeasonalPrice, type SeasonUpdatePublicStatus } from '../config/update';
+import { type GetIdTokenFn } from '../utils/affiliateClient';
 import { FreeAccessWizardModal } from './FreeAccessWizardModal';
 import { FreeAccessSchedulePanel } from './FreeAccessSchedulePanel';
 import type { FreeAccessAdminStatus, FreeAccessPublicStatus } from '../utils/freeAccess';
@@ -65,6 +66,7 @@ import {
   type SuspensionHistoryEntry,
 } from '../utils/subscription';
 import { AdminVideoGuidesPanel } from './AdminVideoGuidesPanel';
+import { AdminAffiliatesPanel } from './AdminAffiliatesPanel';
 import { ConnectingTabView } from './ConnectingTabView';
 import { CompanyHubView } from './CompanyHubView';
 import { SwapToMongoCard } from './SwapToMongoCard';
@@ -76,6 +78,7 @@ export type AdminSectionTab =
   | 'orders'
   | 'licenses'
   | 'plans'
+  | 'affiliates'
   | 'videos'
   | 'notify'
   | 'promo'
@@ -100,7 +103,7 @@ const ADMIN_GROUPS: Array<{
     id: 'money',
     label: 'Money',
     defaultTab: 'orders',
-    tabs: ['orders', 'licenses', 'plans'],
+    tabs: ['orders', 'licenses', 'plans', 'affiliates'],
   },
   {
     id: 'content',
@@ -122,6 +125,7 @@ function getAdminGroupForSection(section: AdminSectionTab): AdminGroupId {
 
 interface AdminPanelViewProps {
   authFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+  getIdToken?: GetIdTokenFn;
   currentUid?: string;
   initialSection?: AdminSectionTab;
   onNavigatePair?: () => void;
@@ -370,6 +374,7 @@ function writeCachedAdminSnapshot(uid: string, snap: CachedAdminSnapshot): void 
 
 export const AdminPanelView = memo(function AdminPanelView({
   authFetch,
+  getIdToken,
   currentUid,
   initialSection = 'users',
   onNavigatePair,
@@ -626,6 +631,7 @@ export const AdminPanelView = memo(function AdminPanelView({
     );
     return resolved[0]?.id || 'plan_1d';
   });
+  const [licenseSaleType, setLicenseSaleType] = useState<'paid' | 'free'>('free');
   const [licenseDurationOverride, setLicenseDurationOverride] = useState('');
   const [generatingLicense, setGeneratingLicense] = useState(false);
   const [lastGeneratedCode, setLastGeneratedCode] = useState<string | null>(null);
@@ -1524,12 +1530,19 @@ export const AdminPanelView = memo(function AdminPanelView({
     setLastGeneratedCode(null);
     setLastGeneratedLabel(null);
     try {
-      const isLifetime = licensePlanId === LIFETIME_PLAN_ID;
-      const body: { planId: string; customDurationDays?: number; isLifetime?: boolean } = {
+      const isPaidSale = licenseSaleType === 'paid';
+      const isLifetime = !isPaidSale && licensePlanId === LIFETIME_PLAN_ID;
+      const body: {
+        planId: string;
+        customDurationDays?: number;
+        isLifetime?: boolean;
+        saleType: 'paid' | 'free';
+      } = {
         planId: licensePlanId,
         isLifetime,
+        saleType: isPaidSale ? 'paid' : 'free',
       };
-      if (!isLifetime && licenseDurationOverride.trim()) {
+      if (!isPaidSale && !isLifetime && licenseDurationOverride.trim()) {
         body.customDurationDays = Number(licenseDurationOverride);
       }
       const res = await authFetch('/api/admin/licenses', {
@@ -1553,17 +1566,21 @@ export const AdminPanelView = memo(function AdminPanelView({
       setLastGeneratedCode(data.plainCode as string);
       setLastGeneratedLabel(
         isLifetime
-          ? '∞ Unlimited (Lifetime)'
-          : data.record?.planName ||
+          ? '∞ Unlimited (Lifetime) · FREE'
+          : `${
+              data.record?.planName ||
               licensePlanOptions.find((p) => p.id === licensePlanId)?.name ||
               licensePlanId
+            } · ${isPaidSale ? 'PAID' : 'FREE'}`
       );
       setLicenseDurationOverride('');
       setNotice({
         tone: 'ok',
         text: isLifetime
-          ? '∞ Unlimited (Lifetime) code generated. Copy it now — shown once.'
-          : 'Single-use licence generated. Copy it now — only the SHA-256 hash is stored.',
+          ? '∞ Unlimited (Lifetime) FREE code generated. Copy it now — shown once.'
+          : isPaidSale
+          ? 'Single-use PAID licence generated (PHM-). Copy it now — only the SHA-256 hash is stored.'
+          : 'Single-use FREE licence generated (FREE-). Copy it now — only the SHA-256 hash is stored.',
       });
       await loadAdminData(true);
     } catch {
@@ -1696,7 +1713,16 @@ export const AdminPanelView = memo(function AdminPanelView({
     );
   }
 
-  const isLifetimeSelected = licensePlanId === LIFETIME_PLAN_ID;
+  const isLifetimeSelected = licenseSaleType === 'free' && licensePlanId === LIFETIME_PLAN_ID;
+  const selectedLicensePlan =
+    licensePlanOptions.find((p) => p.id === licensePlanId) || licensePlanOptions[0] || null;
+  const selectedLicensePricing = selectedLicensePlan
+    ? computeSeasonalPrice(
+        typeof selectedLicensePlan.price === 'number' ? selectedLicensePlan.price : 0,
+        season.enabled,
+        season.activeUpdate
+      )
+    : null;
 
   return (
     <div className="space-y-6 phantom-view-enter" data-testid="admin-panel-view">
@@ -1838,6 +1864,7 @@ export const AdminPanelView = memo(function AdminPanelView({
                 orders: `Orders (${pendingOrdersCount})`,
                 licenses: 'Licences',
                 plans: 'Plans & Bank',
+                affiliates: 'Affiliates',
                 videos: 'Video Guides',
                 notify: 'Broadcast',
                 promo: 'Promo & Season',
@@ -3259,10 +3286,91 @@ export const AdminPanelView = memo(function AdminPanelView({
                 Single-Use Licence Generator
               </h2>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Includes all preset plans, custom duration days, and private ∞ Unlimited (Lifetime)
-                codes (never shown on customer dashboards).
+                Choose <strong className="text-zinc-200">PAID</strong> for sold preset plans (PHM- prefix, affiliate-eligible at backend pricing) or <strong className="text-zinc-200">FREE</strong> for giveaways, custom durations, and private ∞ Lifetime codes (FREE- prefix).
               </p>
             </div>
+
+            {/* Clear PAID / FREE Segmented Selector */}
+            <div
+              role="radiogroup"
+              aria-label="Licence sale type"
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#0D0D14] border border-zinc-800 max-w-sm"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={licenseSaleType === 'paid'}
+                data-testid="license-type-paid"
+                onClick={() => {
+                  setLicenseSaleType('paid');
+                  setLicenseDurationOverride('');
+                  if (licensePlanId === LIFETIME_PLAN_ID) {
+                    setLicensePlanId(licensePlanOptions[0]?.id || 'plan_1d');
+                  }
+                }}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                  licenseSaleType === 'paid'
+                    ? 'bg-[#8B5CF6] text-white'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                PAID (PHM-)
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={licenseSaleType === 'free'}
+                data-testid="license-type-free"
+                onClick={() => setLicenseSaleType('free')}
+                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                  licenseSaleType === 'free'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                FREE / Giveaway (FREE-)
+              </button>
+            </div>
+
+            {licenseSaleType === 'paid' && selectedLicensePlan && selectedLicensePricing && (
+              <div
+                data-testid="license-paid-pricing-summary"
+                className="rounded-xl bg-[#151324] border border-[#8B5CF6]/40 px-4 py-3 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="space-y-0.5">
+                  <p className="text-zinc-200 font-medium">
+                    Authoritative Preset Pricing · <strong className="text-white">{selectedLicensePlan.name}</strong> ({selectedLicensePlan.durationDays}d)
+                  </p>
+                  <p className="text-[11px] text-zinc-400">
+                    Custom durations and Lifetime are disabled for PAID keys. Final price &amp; eligible commission amount are locked server-side at redemption.
+                  </p>
+                </div>
+                <div className="sm:text-right shrink-0">
+                  {selectedLicensePricing.hasDiscount ? (
+                    <div className="space-y-0.5">
+                      <div className="flex sm:justify-end items-center gap-1.5">
+                        <span className="text-zinc-500 line-through tabular-nums">
+                          {formatPlanPrice(selectedLicensePlan)}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-300/35 text-[10px] font-bold text-amber-200 tabular-nums">
+                          -{selectedLicensePricing.discountPercent}% {season.activeUpdate.badgeText}
+                        </span>
+                      </div>
+                      <p className="text-base font-bold text-[#C4B5FD] tabular-nums">
+                        {formatPlanPrice({
+                          ...selectedLicensePlan,
+                          price: selectedLicensePricing.finalPrice,
+                        })}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-base font-bold text-[#C4B5FD] tabular-nums">
+                      {formatPlanPrice(selectedLicensePlan)}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
 
             {codeGenStatus && !codeGenStatus.allowed && (
               <div
@@ -3295,10 +3403,12 @@ export const AdminPanelView = memo(function AdminPanelView({
                     {p.name} — {formatPlanPrice(p)} ({p.durationDays}d)
                   </option>
                 ))}
-                <option value={LIFETIME_PLAN_ID}>∞ {LIFETIME_PLAN_NAME} — Admin Only</option>
+                {licenseSaleType === 'free' && (
+                  <option value={LIFETIME_PLAN_ID}>∞ {LIFETIME_PLAN_NAME} — Admin Only</option>
+                )}
               </select>
 
-              {!isLifetimeSelected && (
+              {licenseSaleType === 'free' && !isLifetimeSelected && (
                 <input
                   type="number"
                   min="1"
@@ -3320,7 +3430,9 @@ export const AdminPanelView = memo(function AdminPanelView({
                   ? 'Generating...'
                   : isLifetimeSelected
                   ? 'Generate ∞ Lifetime Code'
-                  : 'Generate Code'}
+                  : licenseSaleType === 'paid'
+                  ? 'Generate PAID Code'
+                  : 'Generate FREE Code'}
               </button>
             </form>
 
@@ -3366,10 +3478,23 @@ export const AdminPanelView = memo(function AdminPanelView({
                   className="rounded-xl bg-[#181824] border border-zinc-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                 >
                   <div>
-                    <p className="text-sm font-mono font-semibold text-zinc-100">
-                      {lic.maskedCode}{' '}
+                    <p className="text-sm font-mono font-semibold text-zinc-100 flex flex-wrap items-center gap-2">
+                      <span>{lic.maskedCode}</span>
+                      {(lic.saleType || lic.licenseCodePrefix) && (
+                        <span
+                          className={`font-sans text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                            lic.saleType === 'paid' || lic.licenseCodePrefix === 'PHM'
+                              ? 'bg-[#8B5CF6]/15 border-[#8B5CF6]/40 text-[#C4B5FD]'
+                              : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                          }`}
+                        >
+                          {lic.saleType === 'paid' || lic.licenseCodePrefix === 'PHM'
+                            ? 'PAID'
+                            : 'FREE'}
+                        </span>
+                      )}
                       <span
-                        className={`ml-2 font-sans text-xs font-semibold capitalize ${
+                        className={`font-sans text-xs font-semibold capitalize ${
                           lic.status === 'unused'
                             ? 'text-[#C4B5FD]'
                             : lic.status === 'redeemed'
@@ -3962,6 +4087,11 @@ export const AdminPanelView = memo(function AdminPanelView({
             )}
           </section>
         </div>
+      )}
+
+      {/* AFFILIATES TAB (Independent Affiliate API — RBAC enforced by backend) */}
+      {section === 'affiliates' && (
+        <AdminAffiliatesPanel getIdToken={getIdToken ?? (async () => null)} />
       )}
 
       {/* WhatsApp Direct Message / Broadcast Compose Modal with 48+ templates, auto-links & AI generator */}

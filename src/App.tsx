@@ -13,6 +13,7 @@ import { VaultTabView } from './components/VaultTabView';
 import { BroadcastTabView } from './components/BroadcastTabView';
 import { UsersTabView } from './components/UsersTabView';
 import { SubscriptionTabView } from './components/SubscriptionTabView';
+import { AffiliateView } from './components/AffiliateView';
 import { AdminPanelView, type AdminSectionTab } from './components/AdminPanelView';
 import { CompanyHubView } from './components/CompanyHubView';
 import { NotificationsView } from './components/NotificationsView';
@@ -217,6 +218,7 @@ function isValidTabId(value: string | null): value is AppTabId {
     value === 'vault' ||
     value === 'channel_check' ||
     value === 'subscription' ||
+    value === 'affiliate' ||
     value === 'guides' ||
     value === 'admin' ||
     value === 'company'
@@ -290,7 +292,7 @@ export default function App() {
   const controlsSubTabRef = useRef<AutomationSubTab>(controlsSubTab);
   controlsSubTabRef.current = controlsSubTab;
   const settingsSubTabsRef = useRef<Set<AppTabId>>(
-    new Set(['settings', 'security', 'vault', 'channel_check', 'subscription', 'admin', 'dashboard'])
+    new Set(['settings', 'security', 'vault', 'channel_check', 'subscription', 'affiliate', 'admin', 'dashboard'])
   );
   const settingsLastSubTabRef = useRef<AppTabId>(
     settingsSubTabsRef.current.has(activeTab) ? activeTab : 'settings'
@@ -4235,6 +4237,15 @@ export default function App() {
               onDashboardSync={handleSubscriptionSync}
             />
           )}
+
+          {activeTab === 'affiliate' && (
+            <AffiliateView
+              getIdToken={getIdToken}
+              userName={profile?.fullName || user.displayName}
+              onNavigateNotifications={() => handleNavigateTab('notifications')}
+              onBack={() => handleNavigateTab('settings')}
+            />
+          )}
           </>
           )}
           </fieldset>
@@ -4244,6 +4255,7 @@ export default function App() {
           {activeTab === 'admin' && isAdmin && (
             <AdminPanelView
               authFetch={apiFetch}
+              getIdToken={getIdToken}
               currentUid={user.uid}
               initialSection={adminInitialSection}
               onNavigatePair={() => handleNavigateTab('pair')}

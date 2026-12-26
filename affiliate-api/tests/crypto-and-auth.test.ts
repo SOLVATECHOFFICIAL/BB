@@ -299,3 +299,169 @@ test('HTTP auth, emailVerified gate, CORS allowlist, bootstrap super_admin promo
     assert.equal(unsignedInternal.status, 401);
   });
 });
+
+test('Phase D: affiliate_manager RBAC limits, super_admin demotion block, bootstrap failure recovery, and IP spoofing defense', async () => {
+  const { hasFirebaseAdminRevocationCredentials, resolveAffiliateAdmin } = await import(
+    '../src/middleware/auth.ts'
+  );
+  const { getClientIp } = await import('../src/middleware/rateLimit.ts');
+
+  // 1. projectId-only credential detection (no env vars set -> false)
+  const prevCreds = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const prevSaJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const prevSa = process.env.FIREBASE_SERVICE_ACCOUNT;
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  delete process.env.FIREBASE_SERVICE_ACCOUNT;
+  try {
+    assert.equal(hasFirebaseAdminRevocationCredentials(), false);
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      project_id: 'phantom-test',
+      client_email: 'sa@phantom-test.iam.gserviceaccount.com',
+      private_key: '-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n',
+    });
+    assert.equal(hasFirebaseAdminRevocationCredentials(), true);
+  } finally {
+    if (prevCreds !== undefined) process.env.GOOGLE_APPLICATION_CREDENTIALS = prevCreds;
+    else delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    if (prevSaJson !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT_JSON = prevSaJson;
+    else delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    if (prevSa !== undefined) process.env.FIREBASE_SERVICE_ACCOUNT = prevSa;
+    else delete process.env.FIREBASE_SERVICE_ACCOUNT;
+  }
+
+  // 2. Spoofed X-Forwarded-For header must be ignored in favor of Express req.ip
+  const spoofedReq = {
+    headers: { 'x-forwarded-for': '203.0.113.9, 10.0.0.1' },
+    ip: '198.51.100.42',
+    socket: { remoteAddress: '127.0.0.1' },
+  } as unknown as Parameters<typeof getClientIp>[0];
+  assert.equal(getClientIp(spoofedReq), '198.51.100.42');
+
+  // 3. affiliate_manager cannot mutate global settings, view/edit admins, or demote super_admin
+  const users: Record<string, VerifiedAuthUser> = {
+    tok_super: {
+      uid: 'uid_super_real',
+      email: 'solvatechofficial@gmail.com',
+      emailVerified: true,
+      name: 'Super Admin',
+    },
+    tok_mgr: {
+      uid: 'uid_mgr',
+      email: 'manager@example.com',
+      emailVerified: true,
+      name: 'Manager',
+    },
+  };
+
+  await withServer(users, async (baseUrl, mongo) => {
+    const addMgr = await fetch(`${baseUrl}/api/admin/affiliates/admins`, {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer tok_super',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email: 'manager@example.com',
+        uid: 'uid_mgr',
+        role: 'affiliate_manager',
+      }),
+    });
+    assert.equal(addMgr.status, 200);
+
+    // Super admin cannot be demoted or deactivated
+    const demoteSuper = await fetch(`${baseUrl}/api/admin/affiliates/admins`, {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer tok_super',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email: 'solvatechofficial@gmail.com',
+        role: 'affiliate_auditor',
+        active: false,
+      }),
+    });
+    assert.equal(demoteSuper.status, 403);
+
+    // Manager can read overview
+    const mgrOv = await fetch(`${baseUrl}/api/admin/affiliates/overview`, {
+      headers: { Authorization: 'Bearer tok_mgr' },
+    });
+    assert.equal(mgrOv.status, 200);
+
+    // Manager CANNOT change global settings or list/modify affiliate admins
+    const mgrSettings = await fetch(`${baseUrl}/api/admin/affiliates/settings`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer tok_mgr',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ programOpen: true }),
+    });
+    assert.equal(mgrSettings.status, 403);
+
+    const mgrAdminsList = await fetch(`${baseUrl}/api/admin/affiliates/admins`, {
+      headers: { Authorization: 'Bearer tok_mgr' },
+    });
+    assert.equal(mgrAdminsList.status, 403);
+
+    const mgrAdminsPut = await fetch(`${baseUrl}/api/admin/affiliates/admins`, {
+      method: 'PUT',
+      headers: {
+        Authorization: 'Bearer tok_mgr',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email: 'hacker@example.com',
+        role: 'super_admin',
+      }),
+    });
+    assert.equal(mgrAdminsPut.status, 403);
+
+    // 4. Bootstrap promotion restores bootstrap:<hash> record on non-duplicate insert error
+    const col = mongo.db.collection<AffiliateAdminDoc>(COLLECTIONS.affiliateAdmins);
+    const bootstrapDoc: AffiliateAdminDoc = {
+      _id: 'bootstrap:recover_test_1',
+      email: 'recover-super@example.com',
+      role: 'super_admin',
+      active: true,
+      createdBy: 'system:bootstrap',
+      createdAt: new Date(),
+    };
+    await col.insertOne(bootstrapDoc);
+
+    const origInsertOne = col.insertOne.bind(col);
+    let failFirst = true;
+    const wrappedDb = {
+      collection: () => ({
+        findOne: col.findOne.bind(col),
+        deleteOne: col.deleteOne.bind(col),
+        insertOne: async (doc: AffiliateAdminDoc) => {
+          if (failFirst) {
+            failFirst = false;
+            throw new Error('transient network failure');
+          }
+          return origInsertOne(doc);
+        },
+      }),
+    } as unknown as Parameters<typeof resolveAffiliateAdmin>[0];
+
+    await assert.rejects(() =>
+      resolveAffiliateAdmin(
+        wrappedDb,
+        {
+          uid: 'uid_recover_real',
+          email: 'recover-super@example.com',
+          emailVerified: true,
+          name: 'Recover',
+        },
+        'recover-super@example.com'
+      )
+    );
+
+    const restored = await col.findOne({ _id: 'bootstrap:recover_test_1' });
+    assert.equal(restored?.email, 'recover-super@example.com');
+    assert.equal(restored?.role, 'super_admin');
+  });
+});

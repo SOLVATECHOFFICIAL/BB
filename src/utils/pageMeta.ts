@@ -214,6 +214,21 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     secondaryHex: '#F97316',
     iconKey: 'subscription',
   },
+  affiliate: {
+    key: 'affiliate',
+    tab: 'affiliate',
+    shortPath: '/aff',
+    badgeLabel: 'AFFILIATE',
+    headline: 'Affiliate Program',
+    subtitle: 'Share your referral link, track commissions & request payouts',
+    title: 'Affiliate Program · PHANTOM',
+    description:
+      'Apply to join the PHANTOM Affiliate Program, view your referral code and commissions, manage payout bank details, and track withdrawals.',
+    ogImage: '/og/subscription.png',
+    accentHex: '#8B5CF6',
+    secondaryHex: '#10B981',
+    iconKey: 'affiliate',
+  },
   settings: {
     key: 'settings',
     tab: 'settings',
@@ -320,6 +335,8 @@ const SHORT_PATH_TO_KEY: Record<string, PageMetaKey> = {
   '/s': 'subscription',
   '/plans': 'subscription',
   '/sub': 'subscription',
+  '/aff': 'affiliate',
+  '/affiliate': 'affiliate',
   '/set': 'settings',
   '/settings': 'settings',
   '/n': 'notifications',
@@ -346,6 +363,7 @@ const VALID_TAB_SET = new Set<AppTabId>([
   'vault',
   'channel_check',
   'subscription',
+  'affiliate',
   'guides',
   'settings',
   'notifications',
@@ -507,4 +525,4 @@ export function syncDocumentMeta(meta: PageMetaEntry, fullUrl?: string): void {
 }
 
 export const SHORT_LINK_PATHS_REGEX_FRAGMENT =
-  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|b|broadcast|broadcasts|users|sec|security|v|vault|c|channels|channel|s|plans|sub|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';
+  '(?:\\/(?:d|dashboard|p|pair|g|groups|u|automation|a|autoreply|auto-reply|b|broadcast|broadcasts|users|sec|security|v|vault|c|channels|channel|s|plans|sub|aff|affiliate|set|settings|n|updates|guides|guide|videos|vid|adm|admin|co|company)|\\/(?:h|hud)\\/[A-Za-z0-9]{6,12})';

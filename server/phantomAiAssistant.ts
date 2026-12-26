@@ -94,6 +94,7 @@ const TAB_LABELS: Record<AppTabId, string> = {
   vault: 'Bot → Vault',
   channel_check: 'Channel Check',
   subscription: 'My Plan & Payments',
+  affiliate: 'Affiliate Program',
   guides: 'Guides',
   admin: 'Admin Hub',
   company: 'Admin Hub → Recovery Hub',

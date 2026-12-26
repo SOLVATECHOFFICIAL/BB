@@ -9,6 +9,7 @@ import {
   Mail,
   Phone,
   ShieldCheck,
+  Tag,
   UserRound,
 } from 'lucide-react';
 import { PhantomLogo } from './PhantomBrand';
@@ -25,12 +26,32 @@ import {
   validateRegistrationInput,
 } from '../utils/phoneAuth';
 import {
+  AffiliateApiError,
+  normalizeReferralCodeInput,
+  readReferralCodeFromSearch,
+  resolveReferralSubmissionDecision,
+  verifyPublicReferralCode,
+} from '../utils/affiliateClient';
+import {
   type PhantomAiAuthAction,
   type PhantomAiAuthStageContext,
 } from '../utils/phantomAi';
 import { showErrorPopup } from '../utils/errorPopup';
 
 type AuthMode = 'login' | 'register' | 'forgot';
+
+type ReferralVerificationState =
+  | { status: 'idle' }
+  | { status: 'verifying' }
+  | {
+      status: 'valid';
+      code: string;
+      displayName: string;
+      confirmationToken: string;
+      expiresAt: string;
+    }
+  | { status: 'invalid'; code: string; message: string }
+  | { status: 'unavailable'; code: string; message: string };
 
 export function AuthScreen() {
   const { signIn, register, sendPasswordReset, sessionNotice, clearSessionNotice, authHealth } =
@@ -49,6 +70,72 @@ export function AuthScreen() {
   const [error, setError] = useState<string | null>(null);
   const [lastAiError, setLastAiError] = useState<string | null>(null);
   const [resetSent, setResetSent] = useState(false);
+
+  // Optional referral code state (independent Affiliate API — never blocks normal registration)
+  const [referralCode, setReferralCode] = useState('');
+  const [referralState, setReferralState] = useState<ReferralVerificationState>({ status: 'idle' });
+  const [referralConfirmed, setReferralConfirmed] = useState(false);
+  const [referralSubmitError, setReferralSubmitError] = useState<string | null>(null);
+
+  const runReferralVerification = useCallback(async (rawInput: string) => {
+    const normalized = normalizeReferralCodeInput(rawInput);
+    setReferralConfirmed(false);
+    setReferralSubmitError(null);
+    if (!normalized) {
+      setReferralState({ status: 'idle' });
+      return;
+    }
+    setReferralCode(normalized);
+    setReferralState({ status: 'verifying' });
+    try {
+      const result = await verifyPublicReferralCode(normalized);
+      if (result.valid) {
+        setReferralState({
+          status: 'valid',
+          code: normalized,
+          displayName: result.displayName,
+          confirmationToken: result.confirmationToken,
+          expiresAt: result.expiresAt,
+        });
+      } else {
+        setReferralState({
+          status: 'invalid',
+          code: normalized,
+          message: 'Referral code was not found or is inactive. You can continue registering without it.',
+        });
+      }
+    } catch (err) {
+      const apiErr = err instanceof AffiliateApiError ? err : null;
+      const isUnavailable = apiErr ? apiErr.isUnavailable : true;
+      if (isUnavailable) {
+        setReferralState({
+          status: 'unavailable',
+          code: normalized,
+          message:
+            apiErr?.message ||
+            'Referral verification is temporarily unavailable. You can retry or continue without a referral.',
+        });
+      } else {
+        setReferralState({
+          status: 'invalid',
+          code: normalized,
+          message:
+            apiErr?.message ||
+            'Referral code could not be verified. You can continue registering without it.',
+        });
+      }
+    }
+  }, []);
+
+  // Auto-prefill ?ref=CODE from referral link and verify once
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const fromUrl = readReferralCodeFromSearch(window.location.search);
+    if (!fromUrl) return;
+    setMode('register');
+    setReferralCode(fromUrl);
+    void runReferralVerification(fromUrl);
+  }, [runReferralVerification]);
 
   useEffect(() => {
     if (!error) return;
@@ -153,11 +240,97 @@ export function AuthScreen() {
     submitting,
   ]);
 
+  const performRegistration = useCallback(
+    async (options: { skipReferral?: boolean } = {}) => {
+      const validated = validateRegistrationInput({
+        fullName,
+        email,
+        countryDialCode: selectedCountry.dialCode,
+        phoneNumber,
+        password,
+        confirmPassword,
+      });
+      if (!validated.valid) {
+        setError(validated.error);
+        return;
+      }
+
+      const decision = resolveReferralSubmissionDecision({
+        rawCode: referralCode,
+        verifyState: referralState.status,
+        confirmed: referralConfirmed,
+        confirmationToken:
+          referralState.status === 'valid' ? referralState.confirmationToken : null,
+        skipReferral: Boolean(options.skipReferral),
+      });
+
+      if (decision.action === 'need_confirm') {
+        setReferralSubmitError(
+          'Please check the confirmation box to attach this referral, or clear the code to continue without one.'
+        );
+        return;
+      }
+      if (decision.action === 'need_verify') {
+        setReferralSubmitError(
+          'Tap Verify to check your referral code first, or clear the field to register without a referral.'
+        );
+        return;
+      }
+      if (decision.action === 'blocked_unavailable') {
+        setReferralSubmitError(
+          'Referral verification is currently unavailable. Retry verifying or tap Continue without referral.'
+        );
+        return;
+      }
+
+      setReferralSubmitError(null);
+
+      setSubmitting(true);
+      try {
+        await register({
+          fullName,
+          email,
+          countryDialCode: selectedCountry.dialCode,
+          phoneNumber,
+          password,
+          confirmPassword,
+          ...(decision.referralConfirmationToken
+            ? { referralConfirmationToken: decision.referralConfirmationToken }
+            : {}),
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to create account.';
+        if (decision.referralConfirmationToken && /referral|reservation/i.test(message)) {
+          setReferralSubmitError(
+            `${message} You can retry verifying your referral code or continue registering without a referral.`
+          );
+        } else {
+          setError(message);
+        }
+      } finally {
+        setSubmitting(false);
+      }
+    },
+    [
+      confirmPassword,
+      email,
+      fullName,
+      password,
+      phoneNumber,
+      referralCode,
+      referralConfirmed,
+      referralState,
+      register,
+      selectedCountry.dialCode,
+    ]
+  );
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     setError(null);
     setLastAiError(null);
     setResetSent(false);
+    setReferralSubmitError(null);
     clearSessionNotice();
 
     if (mode === 'forgot') {
@@ -199,35 +372,7 @@ export function AuthScreen() {
       return;
     }
 
-    // Registration mode
-    const validated = validateRegistrationInput({
-      fullName,
-      email,
-      countryDialCode: selectedCountry.dialCode,
-      phoneNumber,
-      password,
-      confirmPassword,
-    });
-    if (!validated.valid) {
-      setError(validated.error);
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      await register({
-        fullName,
-        email,
-        countryDialCode: selectedCountry.dialCode,
-        phoneNumber,
-        password,
-        confirmPassword,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to create account.');
-    } finally {
-      setSubmitting(false);
-    }
+    await performRegistration({ skipReferral: false });
   };
 
   const heading =
@@ -558,6 +703,170 @@ export function AuthScreen() {
                       )}
                     </button>
                   </div>
+                </div>
+              )}
+
+              {mode === 'register' && (
+                <div className="space-y-2 rounded-xl bg-[#0E0E15]/80 border border-zinc-800/90 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="auth-referral-code"
+                      className="text-xs font-medium text-zinc-300 flex items-center gap-1.5"
+                    >
+                      <Tag className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                      Referral code <span className="text-zinc-500 font-normal">(optional)</span>
+                    </label>
+                    {referralCode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReferralCode('');
+                          setReferralState({ status: 'idle' });
+                          setReferralConfirmed(false);
+                          setReferralSubmitError(null);
+                        }}
+                        className="text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex gap-2">
+                    <input
+                      id="auth-referral-code"
+                      data-testid="auth-referral-input"
+                      type="text"
+                      autoComplete="off"
+                      maxLength={32}
+                      value={referralCode}
+                      onChange={(e) => {
+                        const next = e.target.value.toUpperCase();
+                        setReferralCode(next);
+                        setReferralState({ status: 'idle' });
+                        setReferralConfirmed(false);
+                        setReferralSubmitError(null);
+                      }}
+                      placeholder="e.g. PHM-AB12CD"
+                      className="flex-1 min-w-0 min-h-[42px] px-3 py-2 text-xs sm:text-sm font-mono uppercase rounded-xl bg-[#0A0A0F] border border-zinc-800 text-zinc-100 placeholder:font-sans placeholder:normal-case placeholder:text-zinc-500 focus:border-[#8B5CF6] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="auth-referral-verify"
+                      disabled={referralState.status === 'verifying' || !normalizeReferralCodeInput(referralCode)}
+                      onClick={() => void runReferralVerification(referralCode)}
+                      className="shrink-0 min-h-[42px] px-3.5 rounded-xl bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/45 disabled:opacity-50 text-xs font-semibold text-[#C4B5FD] transition-colors inline-flex items-center gap-1.5"
+                    >
+                      {referralState.status === 'verifying' && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      )}
+                      Verify
+                    </button>
+                  </div>
+
+                  {referralState.status === 'valid' && (
+                    <div
+                      data-testid="auth-referral-valid"
+                      className="rounded-lg bg-emerald-500/10 border border-emerald-500/30 p-3 space-y-2.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2 text-emerald-200">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" aria-hidden="true" />
+                        <div className="min-w-0">
+                          <p className="font-semibold text-white">
+                            Referred by {referralState.displayName}
+                          </p>
+                          <p className="text-[11px] text-emerald-200/80 mt-0.5">
+                            Code <span className="font-mono">{referralState.code}</span> verified. Confirm below to attach this referral to your new account.
+                          </p>
+                        </div>
+                      </div>
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none pt-1 border-t border-emerald-500/20">
+                        <input
+                          type="checkbox"
+                          data-testid="auth-referral-confirm"
+                          checked={referralConfirmed}
+                          onChange={(e) => {
+                            setReferralConfirmed(e.target.checked);
+                            setReferralSubmitError(null);
+                          }}
+                          className="mt-0.5 w-4 h-4 rounded border-zinc-600 bg-[#0A0A0F] accent-[#8B5CF6] shrink-0"
+                        />
+                        <span className="text-[11px] text-zinc-200 leading-relaxed">
+                          Yes, I confirm I was referred by{' '}
+                          <strong className="text-white">{referralState.displayName}</strong>.
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
+                  {referralState.status === 'invalid' && (
+                    <div
+                      data-testid="auth-referral-invalid"
+                      className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-2.5 flex items-start gap-2 text-[11px] text-amber-200 leading-relaxed"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{referralState.message}</span>
+                    </div>
+                  )}
+
+                  {referralState.status === 'unavailable' && (
+                    <div
+                      data-testid="auth-referral-unavailable"
+                      className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3 space-y-2.5 text-[11px] text-amber-200 leading-relaxed"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{referralState.message}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void runReferralVerification(referralCode)}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/45 text-xs font-medium text-[#C4B5FD]"
+                        >
+                          Retry with referral
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => void performRegistration({ skipReferral: true })}
+                          className="min-h-[34px] px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 disabled:opacity-50"
+                        >
+                          Continue without referral
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {referralSubmitError && (
+                    <div
+                      role="alert"
+                      data-testid="auth-referral-submit-error"
+                      className="rounded-lg bg-rose-500/10 border border-rose-500/30 p-3 space-y-2.5 text-[11px] text-rose-200 leading-relaxed"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{referralSubmitError}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void runReferralVerification(referralCode)}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#8B5CF6]/20 hover:bg-[#8B5CF6]/30 border border-[#8B5CF6]/45 text-xs font-medium text-[#C4B5FD]"
+                        >
+                          Retry with referral
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => void performRegistration({ skipReferral: true })}
+                          className="min-h-[34px] px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-xs font-medium text-zinc-200 disabled:opacity-50"
+                        >
+                          Continue without referral
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

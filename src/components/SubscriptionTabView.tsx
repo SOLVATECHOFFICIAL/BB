@@ -187,6 +187,7 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
   }, [licenseMessage]);
 
   const [copiedAccount, setCopiedAccount] = useState(false);
+  const [copiedPaymentId, setCopiedPaymentId] = useState(false);
   const orderPanelRef = useRef<HTMLDivElement | null>(null);
   const plansSectionRef = useRef<HTMLElement | null>(null);
 
@@ -480,6 +481,17 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
       await navigator.clipboard.writeText(bankDetails.accountNumber);
       setCopiedAccount(true);
       window.setTimeout(() => setCopiedAccount(false), 2000);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const handleCopyPaymentIdentifier = async (value: string) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedPaymentId(true);
+      window.setTimeout(() => setCopiedPaymentId(false), 2000);
     } catch {
       // Ignore clipboard failures
     }
@@ -1034,7 +1046,15 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs pt-1">
+              {submittedOrder.paymentIdentifier && (
+                <div className="rounded-lg bg-[#12121A] border border-[#8B5CF6]/35 p-2.5">
+                  <p className="text-zinc-500">Payment ID</p>
+                  <p className="text-[#C4B5FD] font-mono font-bold tracking-wider mt-0.5">
+                    {submittedOrder.paymentIdentifier}
+                  </p>
+                </div>
+              )}
               <div className="rounded-lg bg-[#12121A] border border-zinc-800 p-2.5">
                 <p className="text-zinc-500">Sender Account Name</p>
                 <p className="text-zinc-100 font-medium mt-0.5 truncate">
@@ -1048,7 +1068,7 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
                 </p>
               </div>
               <div className="rounded-lg bg-[#12121A] border border-zinc-800 p-2.5">
-                <p className="text-zinc-500">Reference</p>
+                <p className="text-zinc-500">Bank Reference</p>
                 <p className="text-[#C4B5FD] font-mono font-medium mt-0.5 break-all">
                   {submittedOrder.transactionReference || '—'}
                 </p>
@@ -1153,6 +1173,49 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
                     {bankDetails.instructions}
                   </p>
                 )}
+              </div>
+            )}
+
+            {/* Backend-generated unique 10-character payment identifier (never generated client-side) */}
+            {activeOrder.paymentIdentifier && (
+              <div
+                data-testid="active-payment-identifier-card"
+                className="rounded-xl bg-[#8B5CF6]/10 border border-[#8B5CF6]/45 p-4 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[#A78BFA]">
+                      Unique Payment ID (Remark / Narration)
+                    </p>
+                    <p
+                      data-testid="active-payment-identifier-value"
+                      className="text-xl font-mono font-bold text-white tracking-[0.14em] tabular-nums mt-0.5 select-all"
+                    >
+                      {activeOrder.paymentIdentifier}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="copy-payment-identifier-btn"
+                    onClick={() => void handleCopyPaymentIdentifier(activeOrder.paymentIdentifier || '')}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] text-xs font-semibold text-white transition-colors"
+                  >
+                    {copiedPaymentId ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        Copied ID
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                        Copy Payment ID
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  Paste this 10-character code in your bank app&apos;s <strong className="text-white">transfer remark / narration / description</strong> so we can match your payment accurately. It is <strong className="text-white">not</strong> your bank transaction reference — enter the bank receipt&apos;s reference/session ID in the <em>Transaction Reference</em> field below.
+                </p>
               </div>
             )}
 
@@ -1389,10 +1452,11 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
                         {formatOrderStatusLabel(order.status)}
                       </span>
                     </div>
-                    {(order.transactionReference || order.senderBank || order.senderAccountName) && (
+                    {(order.paymentIdentifier || order.transactionReference || order.senderBank || order.senderAccountName) && (
                       <p className="text-xs text-zinc-400 font-mono break-all">
                         {[
-                          order.transactionReference ? `Ref: ${order.transactionReference}` : null,
+                          order.paymentIdentifier ? `Payment ID: ${order.paymentIdentifier}` : null,
+                          order.transactionReference ? `Bank Ref: ${order.transactionReference}` : null,
                           order.senderBank || null,
                           order.senderAccountName || null,
                         ]

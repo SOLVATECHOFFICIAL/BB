@@ -33,52 +33,86 @@ import { calculateCommissionMinor } from './commissionService.ts';
 import { appendLedgerEntry } from './ledgerService.ts';
 
 export async function getAdminOverview(db: Db) {
-  const [profiles, stats, withdrawals, manualReviewCount, syncState, settings] =
-    await Promise.all([
-      db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles).find({}).toArray(),
-      db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats).find({}).toArray(),
-      db.collection<WithdrawalDoc>(COLLECTIONS.withdrawals).find({}).toArray(),
-      db
-        .collection<CommissionDoc>(COLLECTIONS.commissions)
-        .find({ status: 'needs_manual_review' })
-        .toArray(),
-      db.collection<SyncStateDoc>(COLLECTIONS.syncState).findOne({ _id: 'phantom_sync' }),
-      db.collection<AffiliateSettingsDoc>(COLLECTIONS.affiliateSettings).findOne({ _id: 'global' }),
-    ]);
+  const profilesCol = db.collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles);
+  const statsCol = db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats);
+  const withdrawalsCol = db.collection<WithdrawalDoc>(COLLECTIONS.withdrawals);
 
-  let totalEarnedMinor = 0;
-  let totalAvailableMinor = 0;
-  let totalReservedMinor = 0;
-  let totalWithdrawnMinor = 0;
-  for (const s of stats) {
-    totalEarnedMinor += s.totalEarnedMinor;
-    totalAvailableMinor += s.availableBalanceMinor;
-    totalReservedMinor += s.reservedBalanceMinor;
-    totalWithdrawnMinor += s.totalWithdrawnMinor;
-  }
+  const [
+    totalProfiles,
+    activeProfiles,
+    pendingProfiles,
+    rejectedProfiles,
+    suspendedProfiles,
+    liabilityAgg,
+    pendingWithdrawals,
+    processingWithdrawals,
+    paidWithdrawals,
+    rejectedWithdrawals,
+    manualReviewCount,
+    syncState,
+    settings,
+  ] = await Promise.all([
+    profilesCol.countDocuments({}),
+    profilesCol.countDocuments({ status: 'active' }),
+    profilesCol.countDocuments({ status: 'pending' }),
+    profilesCol.countDocuments({ status: 'rejected' }),
+    profilesCol.countDocuments({ withdrawalSuspended: true }),
+    statsCol
+      .aggregate<{
+        totalEarnedMinor: number;
+        totalAvailableMinor: number;
+        totalReservedMinor: number;
+        totalWithdrawnMinor: number;
+      }>([
+        {
+          $group: {
+            _id: null,
+            totalEarnedMinor: { $sum: '$totalEarnedMinor' },
+            totalAvailableMinor: { $sum: '$availableBalanceMinor' },
+            totalReservedMinor: { $sum: '$reservedBalanceMinor' },
+            totalWithdrawnMinor: { $sum: '$totalWithdrawnMinor' },
+          },
+        },
+      ])
+      .toArray(),
+    withdrawalsCol.countDocuments({ status: 'pending' }),
+    withdrawalsCol.countDocuments({ status: 'processing' }),
+    withdrawalsCol.countDocuments({ status: 'paid' }),
+    withdrawalsCol.countDocuments({ status: 'rejected' }),
+    db.collection<CommissionDoc>(COLLECTIONS.commissions).countDocuments({ status: 'needs_manual_review' }),
+    db.collection<SyncStateDoc>(COLLECTIONS.syncState).findOne({ _id: 'phantom_sync' }),
+    db.collection<AffiliateSettingsDoc>(COLLECTIONS.affiliateSettings).findOne({ _id: 'global' }),
+  ]);
+
+  const totals = liabilityAgg[0] ?? {
+    totalEarnedMinor: 0,
+    totalAvailableMinor: 0,
+    totalReservedMinor: 0,
+    totalWithdrawnMinor: 0,
+  };
 
   return {
     affiliates: {
-      total: profiles.length,
-      active: profiles.filter((p) => p.status === 'active').length,
-      pending: profiles.filter((p) => p.status === 'pending').length,
-      rejected: profiles.filter((p) => p.status === 'rejected').length,
-      withdrawalSuspended: profiles.filter((p) => p.withdrawalSuspended).length,
+      total: totalProfiles,
+      active: activeProfiles,
+      pending: pendingProfiles,
+      rejected: rejectedProfiles,
+      withdrawalSuspended: suspendedProfiles,
     },
     liability: {
-      totalEarnedMinor,
-      totalAvailableMinor,
-      totalReservedMinor,
-      totalWithdrawnMinor,
-      outstandingMinor: totalAvailableMinor + totalReservedMinor,
+      totalEarnedMinor: totals.totalEarnedMinor,
+      totalAvailableMinor: totals.totalAvailableMinor,
+      totalReservedMinor: totals.totalReservedMinor,
+      totalWithdrawnMinor: totals.totalWithdrawnMinor,
+      outstandingMinor: totals.totalAvailableMinor + totals.totalReservedMinor,
     },
     withdrawals: {
-      pending: withdrawals.filter((w) => w.status === 'pending').length,
-      processing: withdrawals.filter((w) => w.status === 'processing').length,
-      paid: withdrawals.filter((w) => w.status === 'paid').length,
-      rejected: withdrawals.filter((w) => w.status === 'rejected').length,
+      pending: pendingWithdrawals,
+      processing: processingWithdrawals,
+      paid: paidWithdrawals,
+      rejected: rejectedWithdrawals,
     },
-    manualReviewCommissions: manualReviewCount.length,
+    manualReviewCommissions: manualReviewCount,
     syncState,
     settings,
   };
@@ -96,17 +130,25 @@ export async function listAffiliatesForAdmin(
   const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit ?? 50) || 50)));
   const skip = Math.max(0, Math.floor(Number(query.skip ?? 0) || 0));
 
-  const [profiles, stats] = await Promise.all([
-    db
-      .collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles)
-      .find(filter)
-      .sort({ appliedAt: -1 })
-      .skip(skip)
-      .limit(limit)
-      .toArray(),
-    db.collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats).find({}).toArray(),
-  ]);
-  const statsMap = new Map(stats.map((s) => [s._id, s]));
+  const profiles = await db
+    .collection<AffiliateProfileDoc>(COLLECTIONS.affiliateProfiles)
+    .find(filter)
+    .sort({ appliedAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .toArray();
+
+  const statsMap = new Map<string, AffiliateStatsDoc>();
+  if (profiles.length > 0) {
+    const pageIds = profiles.map((p) => p._id);
+    const stats = await db
+      .collection<AffiliateStatsDoc>(COLLECTIONS.affiliateStats)
+      .find({ _id: { $in: pageIds } })
+      .toArray();
+    for (const s of stats) {
+      statsMap.set(s._id, s);
+    }
+  }
 
   return {
     items: profiles.map((p) => ({

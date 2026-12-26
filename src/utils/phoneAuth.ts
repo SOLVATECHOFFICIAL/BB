@@ -20,6 +20,7 @@ export interface RegistrationInput {
   phoneNumber: string;
   password: string;
   confirmPassword: string;
+  referralConfirmationToken?: string;
 }
 
 export interface ValidatedRegistration {

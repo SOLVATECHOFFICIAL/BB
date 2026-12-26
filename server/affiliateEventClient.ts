@@ -695,11 +695,22 @@ export async function ensureCustomerAffiliateEventsAckedBeforeDelete(
   uid: string,
   options?: { config?: AffiliateClientConfig; fetchImpl?: typeof fetch }
 ): Promise<{ ok: true; syncedCount: number } | { ok: false; pendingCount: number; reason: string }> {
-  const [ordersSnap, paymentsSnap, licensesSnap] = await Promise.all([
-    db.collection('paymentOrders').where('uid', '==', uid).get().catch(() => null),
-    db.collection('paymentSubmissions').where('uid', '==', uid).get().catch(() => null),
-    db.collection('licenseCodes').where('redeemedBy', '==', uid).get().catch(() => null),
-  ]);
+  let ordersSnap;
+  let paymentsSnap;
+  let licensesSnap;
+  try {
+    [ordersSnap, paymentsSnap, licensesSnap] = await Promise.all([
+      db.collection('paymentOrders').where('uid', '==', uid).get(),
+      db.collection('paymentSubmissions').where('uid', '==', uid).get(),
+      db.collection('licenseCodes').where('redeemedBy', '==', uid).get(),
+    ]);
+  } catch (err) {
+    return {
+      ok: false,
+      pendingCount: -1,
+      reason: `Cannot permanently delete customer yet: unable to verify pending affiliate purchase sync (${err instanceof Error ? err.message : 'database read error'}).`,
+    };
+  }
 
   const pendingEvents: AffiliatePurchaseEventPayload[] = [];
   for (const doc of ordersSnap?.docs ?? []) {

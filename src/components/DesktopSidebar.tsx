@@ -101,6 +101,7 @@ export const BOT_HUB_TABS = new Set<AppTabId>([
 export const ACCOUNT_HUB_TABS = new Set<AppTabId>([
   'settings',
   'subscription',
+  'affiliate',
   'channel_check',
   'dashboard',
 ]);
