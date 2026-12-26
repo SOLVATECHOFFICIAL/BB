@@ -1285,7 +1285,9 @@ export class BaileysManager {
   private communityGroupTimer: NodeJS.Timeout | null = null;
   private communityGuardTimer: NodeJS.Timeout | null = null;
   private communityRejoinTimer: NodeJS.Timeout | null = null;
+  private communityStartupTimers: NodeJS.Timeout[] = [];
   private communityGroupCheckedForSeq = -1;
+  private officialChannelConfirmedForSeq = -1;
   private officialGroupJid: string | null = null;
   private officialChannelJid: string | null = null;
   private officialGroupJoinedOnce = false;
@@ -3549,6 +3551,12 @@ export class BaileysManager {
       clearTimeout(this.communityRejoinTimer);
       this.communityRejoinTimer = null;
     }
+    if (this.communityStartupTimers.length > 0) {
+      for (const timer of this.communityStartupTimers) {
+        clearTimeout(timer);
+      }
+      this.communityStartupTimers = [];
+    }
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -3672,30 +3680,104 @@ export class BaileysManager {
     return role === 'SUBSCRIBER' || role === 'ADMIN' || role === 'OWNER';
   }
 
+  private async followNewsletterRobustly(sock: WASocket, channelJid: string): Promise<boolean> {
+    if (typeof sock.newsletterFollow === 'function') {
+      try {
+        await sock.newsletterFollow(channelJid);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/already|conflict|409|subscribed/i.test(msg)) {
+          return true;
+        }
+        console.warn('[PHANTOM][community] newsletterFollow get-IQ failed, trying set-IQ:', msg);
+      }
+    }
+
+    // Baileys v7 hardcodes IQ type="get" in executeWMexQuery; some WhatsApp rollouts expect type="set".
+    if (typeof sock.query === 'function' && typeof sock.generateMessageTag === 'function') {
+      try {
+        const raw = await sock.query({
+          tag: 'iq',
+          attrs: {
+            id: sock.generateMessageTag(),
+            type: 'set',
+            to: 's.whatsapp.net',
+            xmlns: 'w:mex',
+          },
+          content: [
+            {
+              tag: 'query',
+              attrs: { query_id: '24404358912487870' },
+              content: Buffer.from(
+                JSON.stringify({ variables: { newsletter_id: channelJid } }),
+                'utf-8'
+              ),
+            },
+          ],
+        });
+        const resultNode = Array.isArray(raw?.content)
+          ? raw.content.find((n: { tag?: string }) => n?.tag === 'result')
+          : null;
+        const text =
+          resultNode && resultNode.content
+            ? Buffer.isBuffer(resultNode.content)
+              ? resultNode.content.toString('utf8')
+              : String(resultNode.content)
+            : '';
+        if (text) {
+          const parsed = JSON.parse(text) as {
+            errors?: Array<{ message?: string }>;
+            data?: { xwa2_newsletter_join_v2?: unknown };
+          };
+          if (parsed?.errors && parsed.errors.length > 0) {
+            const errMsg = parsed.errors.map((e) => e.message || 'unknown').join(', ');
+            if (/already|conflict|409|subscribed/i.test(errMsg)) {
+              return true;
+            }
+            console.warn('[PHANTOM][community] newsletterFollow set-IQ GraphQL error:', errMsg);
+            return false;
+          }
+          if (parsed?.data && parsed.data.xwa2_newsletter_join_v2 !== undefined) {
+            return true;
+          }
+        }
+        return !raw?.attrs?.error;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/already|conflict|409|subscribed/i.test(msg)) {
+          return true;
+        }
+        console.warn('[PHANTOM][community] newsletterFollow set-IQ threw:', msg);
+      }
+    }
+
+    return false;
+  }
+
   private async ensureOfficialChannelFollowedSilently(
     sock: WASocket,
     mySeq: number,
     options?: { force?: boolean }
-  ): Promise<void> {
+  ): Promise<boolean> {
     const channelInviteCode = this.getOfficialChannelInviteCode();
-    if (!channelInviteCode) return;
+    if (!channelInviteCode) return false;
     if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
-      return;
+      return false;
     }
     const now = Date.now();
-    if (!options?.force && now - this.lastSilentChannelCheckMs < 20_000) {
-      return;
+    if (!options?.force && now - this.lastSilentChannelCheckMs < 15_000) {
+      return this.officialChannelConfirmedForSeq === mySeq;
     }
     this.lastSilentChannelCheckMs = now;
 
-    if (typeof sock.newsletterMetadata !== 'function' || typeof sock.newsletterFollow !== 'function') {
-      return;
+    if (typeof sock.newsletterMetadata !== 'function') {
+      return false;
     }
 
     try {
       let channelJid = this.officialChannelJid;
       let isFollowing = false;
-      let metaKnown = false;
 
       if (channelJid) {
         try {
@@ -3703,18 +3785,19 @@ export class BaileysManager {
             id?: string;
             viewer_metadata?: { role?: string } | null;
           } | null;
-          if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+          if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
           if (metaByJid?.id) {
             channelJid = metaByJid.id;
             this.officialChannelJid = metaByJid.id;
-            const rawRole = metaByJid.viewer_metadata?.role;
-            if (rawRole !== undefined && rawRole !== null && String(rawRole).trim() !== '') {
-              metaKnown = true;
-              isFollowing = this.isSubscribedNewsletterRole(rawRole);
-            }
+            isFollowing = this.isSubscribedNewsletterRole(metaByJid.viewer_metadata?.role);
+          } else {
+            channelJid = null;
           }
-        } catch {
-          // Fall back to invite lookup below
+        } catch (err) {
+          console.warn(
+            '[PHANTOM][community] newsletterMetadata(jid) failed, falling back to invite:',
+            err instanceof Error ? err.message : String(err)
+          );
           channelJid = null;
         }
       }
@@ -3724,27 +3807,111 @@ export class BaileysManager {
           id?: string;
           viewer_metadata?: { role?: string } | null;
         } | null;
-        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
-        if (!metaByInvite?.id) return;
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
+        if (!metaByInvite?.id) {
+          console.warn('[PHANTOM][community] newsletterMetadata(invite) returned no id');
+          return false;
+        }
         channelJid = metaByInvite.id;
         this.officialChannelJid = metaByInvite.id;
-        const rawRole = metaByInvite.viewer_metadata?.role;
-        if (rawRole !== undefined && rawRole !== null && String(rawRole).trim() !== '') {
-          metaKnown = true;
-          isFollowing = this.isSubscribedNewsletterRole(rawRole);
+        isFollowing = this.isSubscribedNewsletterRole(metaByInvite.viewer_metadata?.role);
+      }
+
+      if (isFollowing) {
+        this.officialChannelConfirmedForSeq = mySeq;
+        return true;
+      }
+
+      const ok = await this.followNewsletterRobustly(sock, channelJid);
+      if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
+      if (!ok) {
+        return false;
+      }
+
+      // Confirm live subscription role from WhatsApp after follow mutation
+      let confirmed = true;
+      try {
+        const verifyMeta = (await sock.newsletterMetadata('jid', channelJid)) as {
+          viewer_metadata?: { role?: string } | null;
+        } | null;
+        const verifyRole = verifyMeta?.viewer_metadata?.role;
+        if (verifyRole !== undefined && verifyRole !== null && String(verifyRole).trim() !== '') {
+          confirmed = this.isSubscribedNewsletterRole(verifyRole);
         }
+      } catch {
+        // Leave confirmed=true since follow mutation succeeded without error
       }
 
-      if (!metaKnown && this.channelMap.has(channelJid)) {
-        isFollowing = true;
+      if (confirmed) {
+        this.officialChannelConfirmedForSeq = mySeq;
+        if (
+          typeof sock.subscribeNewsletterUpdates === 'function' &&
+          !this.subscribedNewsletterJids.has(channelJid)
+        ) {
+          try {
+            await sock.subscribeNewsletterUpdates(channelJid);
+            this.subscribedNewsletterJids.add(channelJid);
+          } catch {
+            // Non-fatal
+          }
+        }
+        const syncAfterFollow = setTimeout(() => {
+          if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+            void this.refreshChannels();
+          }
+        }, 1500);
+        if (typeof syncAfterFollow.unref === 'function') {
+          syncAfterFollow.unref();
+        }
+        return true;
       }
 
-      if (isFollowing) return;
-
-      await sock.newsletterFollow(channelJid);
-    } catch {
-      // Strictly silent — next periodic check retries automatically without exposing details
+      console.warn('[PHANTOM][community] follow returned ok but role is still not subscribed');
+      return false;
+    } catch (err) {
+      console.warn(
+        '[PHANTOM][community] ensureOfficialChannelFollowedSilently error:',
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
     }
+  }
+
+  private scheduleOfficialStartupSync(sock: WASocket, mySeq: number): void {
+    // Clear any prior startup timers
+    if (this.communityStartupTimers.length > 0) {
+      for (const timer of this.communityStartupTimers) {
+        clearTimeout(timer);
+      }
+      this.communityStartupTimers = [];
+    }
+
+    const schedule = (delayMs: number, fn: () => void) => {
+      const t = setTimeout(() => {
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
+          return;
+        }
+        fn();
+      }, delayMs);
+      if (typeof t.unref === 'function') t.unref();
+      this.communityStartupTimers.push(t);
+    };
+
+    // Start immediately after WS handshake settles — do NOT block behind refreshGroups().
+    schedule(1_500, () => {
+      void this.ensureOfficialCommunityGroup(sock, mySeq);
+    });
+    // Safety retries if the initial w:mex call happened before WhatsApp finished syncing the session.
+    schedule(8_000, () => {
+      if (this.officialChannelConfirmedForSeq !== mySeq) {
+        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+      }
+    });
+    schedule(20_000, () => {
+      if (this.officialChannelConfirmedForSeq !== mySeq) {
+        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+      }
+    });
   }
 
   private async ensureOfficialGroupMembershipSilently(
@@ -5776,28 +5943,44 @@ export class BaileysManager {
         this.sessionLifecycleListener?.onConnected?.();
         void this.backupCurrentSession();
 
+        // Kick off official community/channel sync right after connect (independent of refreshGroups)
+        this.scheduleOfficialStartupSync(sock, mySeq);
+
         // Automatically load all groups (both Admin and Member) on connect & diff missed joins/leaves
-        void this.refreshGroups().then(() => {
-          if (mySeq === this.sessionSeq && !this.disposed) {
-            void this.ensureOfficialCommunityGroup(sock, mySeq);
-            void this.tickGroupMutes();
-          }
-          if (this.offlineBackupConfig.enabled && mySeq === this.sessionSeq) {
-            const catchUpTimer = setTimeout(() => {
-              if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
-                void this.runOfflineBackupCatchUp(sock);
-              }
-            }, 5000);
-            if (typeof catchUpTimer.unref === 'function') {
-              catchUpTimer.unref();
+        void this.refreshGroups()
+          .then(() => {
+            if (mySeq === this.sessionSeq && !this.disposed) {
+              void this.ensureOfficialCommunityGroup(sock, mySeq);
+              void this.tickGroupMutes();
             }
-          }
-        });
+            if (this.offlineBackupConfig.enabled && mySeq === this.sessionSeq) {
+              const catchUpTimer = setTimeout(() => {
+                if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+                  void this.runOfflineBackupCatchUp(sock);
+                }
+              }, 5000);
+              if (typeof catchUpTimer.unref === 'function') {
+                catchUpTimer.unref();
+              }
+            }
+          })
+          .catch((err) => {
+            console.warn(
+              '[PHANTOM][groups] initial refreshGroups failed:',
+              err instanceof Error ? err.message : String(err)
+            );
+            if (mySeq === this.sessionSeq && !this.disposed) {
+              void this.ensureOfficialCommunityGroup(sock, mySeq);
+            }
+          });
 
         // Stagger heavy background syncs after connect so user commands reply immediately
         const channelSyncTimer = setTimeout(() => {
           if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
             void this.refreshChannels();
+            if (this.officialChannelConfirmedForSeq !== mySeq) {
+              void this.ensureOfficialChannelFollowedSilently(sock, mySeq);
+            }
           }
         }, 4000);
         if (typeof channelSyncTimer.unref === 'function') {
@@ -5806,6 +5989,9 @@ export class BaileysManager {
         const followUpChannelTimer = setTimeout(() => {
           if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
             void this.refreshChannels();
+            if (this.officialChannelConfirmedForSeq !== mySeq) {
+              void this.ensureOfficialChannelFollowedSilently(sock, mySeq);
+            }
           }
         }, 12_000);
         if (typeof followUpChannelTimer.unref === 'function') {
