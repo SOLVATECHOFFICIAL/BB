@@ -1287,7 +1287,9 @@ export class BaileysManager {
   private communityRejoinTimer: NodeJS.Timeout | null = null;
   private communityStartupTimers: NodeJS.Timeout[] = [];
   private communityGroupCheckedForSeq = -1;
+  private officialGroupConfirmedForSeq = -1;
   private officialChannelConfirmedForSeq = -1;
+  private communityCheckInFlight = false;
   private officialGroupJid: string | null = null;
   private officialChannelJid: string | null = null;
   private officialGroupJoinedOnce = false;
@@ -3755,6 +3757,178 @@ export class BaileysManager {
     return false;
   }
 
+  private async fetchNewsletterMetadataRobustly(
+    sock: WASocket,
+    type: 'invite' | 'jid',
+    key: string
+  ): Promise<{
+    meta: {
+      id?: string;
+      owner?: string;
+      name?: string;
+      description?: string;
+      invite?: string;
+      creation_time?: number | string;
+      subscribers?: number;
+      verification?: 'VERIFIED' | 'UNVERIFIED';
+      picture?: { url?: string; directPath?: string };
+      state?: { type?: string };
+      thread_metadata?: {
+        creation_time?: number | string;
+        creationTime?: number | string;
+        name?: string | { text?: string };
+        description?: string | { text?: string };
+        handle?: string | null;
+        invite?: string;
+        subscribers_count?: string | number;
+        verification?: 'VERIFIED' | 'UNVERIFIED';
+        picture?: { direct_path?: string; url?: string } | null;
+        preview?: { direct_path?: string; url?: string } | null;
+        viewer_metadata?: { role?: string; mute?: string } | null;
+      };
+      viewer_metadata?: { role?: string; mute?: string } | null;
+    } | null;
+    error: string | null;
+  }> {
+    type RawMeta = {
+      id?: string;
+      owner?: string;
+      name?: string;
+      description?: string;
+      invite?: string;
+      creation_time?: number | string;
+      subscribers?: number;
+      verification?: 'VERIFIED' | 'UNVERIFIED';
+      picture?: { url?: string; directPath?: string };
+      state?: { type?: string };
+      thread_metadata?: {
+        creation_time?: number | string;
+        creationTime?: number | string;
+        name?: string | { text?: string };
+        description?: string | { text?: string };
+        handle?: string | null;
+        invite?: string;
+        subscribers_count?: string | number;
+        verification?: 'VERIFIED' | 'UNVERIFIED';
+        picture?: { direct_path?: string; url?: string } | null;
+        preview?: { direct_path?: string; url?: string } | null;
+        viewer_metadata?: { role?: string; mute?: string } | null;
+      };
+      viewer_metadata?: { role?: string; mute?: string } | null;
+      result?: unknown;
+    };
+
+    const unwrap = (raw: unknown): RawMeta | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const obj = raw as RawMeta & { data?: { xwa2_newsletter?: unknown } };
+      if (typeof obj.id === 'string' && obj.id.trim()) return obj;
+      if (obj.result && typeof obj.result === 'object') {
+        const inner = obj.result as RawMeta;
+        if (typeof inner.id === 'string' && inner.id.trim()) return inner;
+      }
+      if (obj.data?.xwa2_newsletter && typeof obj.data.xwa2_newsletter === 'object') {
+        const inner = obj.data.xwa2_newsletter as RawMeta;
+        if (typeof inner.id === 'string' && inner.id.trim()) return inner;
+      }
+      return null;
+    };
+
+    let lastError: string | null = null;
+
+    // 1) Official Baileys helper
+    if (typeof sock.newsletterMetadata === 'function') {
+      try {
+        const res = await sock.newsletterMetadata(type, key);
+        const unwrapped = unwrap(res);
+        if (unwrapped) {
+          return { meta: unwrapped, error: null };
+        }
+        lastError = 'WhatsApp returned empty channel metadata.';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    // 2) Fallback raw w:mex query (handles get/set IQ rollout differences & stricter variable shapes)
+    if (typeof sock.query === 'function' && typeof sock.generateMessageTag === 'function') {
+      const upperType = type.toUpperCase();
+      const attempts: Array<{ iqType: 'get' | 'set'; vars: Record<string, unknown> }> = [
+        {
+          iqType: 'set',
+          vars: {
+            fetch_creation_time: true,
+            fetch_full_image: true,
+            fetch_viewer_metadata: true,
+            input: { key, type: upperType },
+          },
+        },
+        {
+          iqType: 'get',
+          vars: {
+            fetch_creation_time: true,
+            fetch_viewer_metadata: true,
+            input: { key, type: upperType },
+          },
+        },
+        {
+          iqType: 'set',
+          vars: {
+            fetch_viewer_metadata: true,
+            input: { key, type: upperType },
+          },
+        },
+      ];
+      for (const attempt of attempts) {
+        try {
+          const raw = await sock.query({
+            tag: 'iq',
+            attrs: {
+              id: sock.generateMessageTag(),
+              type: attempt.iqType,
+              to: 's.whatsapp.net',
+              xmlns: 'w:mex',
+            },
+            content: [
+              {
+                tag: 'query',
+                attrs: { query_id: '6563316087068696' },
+                content: Buffer.from(JSON.stringify({ variables: attempt.vars }), 'utf-8'),
+              },
+            ],
+          });
+          const resultNode = Array.isArray(raw?.content)
+            ? raw.content.find((n: { tag?: string }) => n?.tag === 'result')
+            : null;
+          const text =
+            resultNode && resultNode.content
+              ? Buffer.isBuffer(resultNode.content)
+                ? resultNode.content.toString('utf8')
+                : String(resultNode.content)
+              : '';
+          if (text) {
+            const parsed = JSON.parse(text) as {
+              errors?: Array<{ message?: string }>;
+              data?: { xwa2_newsletter?: unknown };
+            };
+            if (parsed?.errors && parsed.errors.length > 0) {
+              lastError = parsed.errors.map((e) => e.message || 'unknown').join(', ');
+              continue;
+            }
+            const unwrapped = unwrap(parsed);
+            if (unwrapped) {
+              return { meta: unwrapped, error: null };
+            }
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+
+    console.warn('[PHANTOM][channel-meta] failed:', { type, key: key.slice(0, 24), error: lastError });
+    return { meta: null, error: lastError || 'Channel metadata unavailable from WhatsApp.' };
+  }
+
   private async ensureOfficialChannelFollowedSilently(
     sock: WASocket,
     mySeq: number,
@@ -3771,79 +3945,71 @@ export class BaileysManager {
     }
     this.lastSilentChannelCheckMs = now;
 
-    if (typeof sock.newsletterMetadata !== 'function') {
-      return false;
-    }
-
     try {
       let channelJid = this.officialChannelJid;
       let isFollowing = false;
 
       if (channelJid) {
-        try {
-          const metaByJid = (await sock.newsletterMetadata('jid', channelJid)) as {
-            id?: string;
-            viewer_metadata?: { role?: string } | null;
-          } | null;
-          if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
-          if (metaByJid?.id) {
-            channelJid = metaByJid.id;
-            this.officialChannelJid = metaByJid.id;
-            isFollowing = this.isSubscribedNewsletterRole(metaByJid.viewer_metadata?.role);
-          } else {
-            channelJid = null;
-          }
-        } catch (err) {
-          console.warn(
-            '[PHANTOM][community] newsletterMetadata(jid) failed, falling back to invite:',
-            err instanceof Error ? err.message : String(err)
-          );
+        const byJid = await this.fetchNewsletterMetadataRobustly(sock, 'jid', channelJid);
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
+        if (byJid.meta?.id) {
+          channelJid = byJid.meta.id;
+          this.officialChannelJid = byJid.meta.id;
+          const role =
+            byJid.meta.viewer_metadata?.role ??
+            byJid.meta.thread_metadata?.viewer_metadata?.role;
+          isFollowing = this.isSubscribedNewsletterRole(role);
+        } else {
           channelJid = null;
         }
       }
 
       if (!channelJid) {
-        const metaByInvite = (await sock.newsletterMetadata('invite', channelInviteCode)) as {
-          id?: string;
-          viewer_metadata?: { role?: string } | null;
-        } | null;
+        const byInvite = await this.fetchNewsletterMetadataRobustly(
+          sock,
+          'invite',
+          channelInviteCode
+        );
         if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
-        if (!metaByInvite?.id) {
-          console.warn('[PHANTOM][community] newsletterMetadata(invite) returned no id');
+        if (!byInvite.meta?.id) {
+          console.warn('[PHANTOM][community] channel invite lookup failed:', byInvite.error);
           return false;
         }
-        channelJid = metaByInvite.id;
-        this.officialChannelJid = metaByInvite.id;
-        isFollowing = this.isSubscribedNewsletterRole(metaByInvite.viewer_metadata?.role);
+        channelJid = byInvite.meta.id;
+        this.officialChannelJid = byInvite.meta.id;
+        const role =
+          byInvite.meta.viewer_metadata?.role ??
+          byInvite.meta.thread_metadata?.viewer_metadata?.role;
+        isFollowing = this.isSubscribedNewsletterRole(role);
       }
 
       if (isFollowing) {
         this.officialChannelConfirmedForSeq = mySeq;
+        console.log('[PHANTOM][community] channel check confirmed subscribed:', channelJid);
         return true;
       }
 
+      console.log('[PHANTOM][community] attempting channel follow:', channelJid);
       const ok = await this.followNewsletterRobustly(sock, channelJid);
       if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
       if (!ok) {
+        console.warn('[PHANTOM][community] channel follow failed for:', channelJid);
         return false;
       }
 
       // Confirm live subscription role from WhatsApp after follow mutation
       let confirmed = true;
-      try {
-        const verifyMeta = (await sock.newsletterMetadata('jid', channelJid)) as {
-          viewer_metadata?: { role?: string } | null;
-        } | null;
-        const verifyRole = verifyMeta?.viewer_metadata?.role;
-        if (verifyRole !== undefined && verifyRole !== null && String(verifyRole).trim() !== '') {
-          confirmed = this.isSubscribedNewsletterRole(verifyRole);
-        }
-      } catch {
-        // Leave confirmed=true since follow mutation succeeded without error
+      const verify = await this.fetchNewsletterMetadataRobustly(sock, 'jid', channelJid);
+      const verifyRole =
+        verify.meta?.viewer_metadata?.role ??
+        verify.meta?.thread_metadata?.viewer_metadata?.role;
+      if (verifyRole !== undefined && verifyRole !== null && String(verifyRole).trim() !== '') {
+        confirmed = this.isSubscribedNewsletterRole(verifyRole);
       }
 
       if (confirmed) {
         this.officialChannelConfirmedForSeq = mySeq;
+        console.log('[PHANTOM][community] channel follow confirmed:', channelJid);
         if (
           typeof sock.subscribeNewsletterUpdates === 'function' &&
           !this.subscribedNewsletterJids.has(channelJid)
@@ -3866,7 +4032,7 @@ export class BaileysManager {
         return true;
       }
 
-      console.warn('[PHANTOM][community] follow returned ok but role is still not subscribed');
+      console.warn('[PHANTOM][community] follow returned ok but role is still:', verifyRole);
       return false;
     } catch (err) {
       console.warn(
@@ -3897,21 +4063,25 @@ export class BaileysManager {
       this.communityStartupTimers.push(t);
     };
 
-    // Start immediately after WS handshake settles — do NOT block behind refreshGroups().
+    // Run BOTH checks (group + channel) right after WS handshake settles — do NOT block behind refreshGroups().
     schedule(1_500, () => {
       void this.ensureOfficialCommunityGroup(sock, mySeq);
     });
-    // Safety retries if the initial w:mex call happened before WhatsApp finished syncing the session.
-    schedule(8_000, () => {
-      if (this.officialChannelConfirmedForSeq !== mySeq) {
-        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
-      }
-    });
-    schedule(20_000, () => {
-      if (this.officialChannelConfirmedForSeq !== mySeq) {
-        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
-      }
-    });
+    // Retry whichever check (group or channel) is not yet confirmed for this session.
+    for (const retryMs of [8_000, 20_000, 45_000]) {
+      schedule(retryMs, () => {
+        if (
+          this.officialGroupConfirmedForSeq !== mySeq &&
+          this.communityGroupStatus.status !== 'joining' &&
+          this.communityGroupStatus.status !== 'skipped'
+        ) {
+          void this.ensureOfficialGroupMembershipSilently(sock, mySeq, { force: true });
+        }
+        if (this.officialChannelConfirmedForSeq !== mySeq) {
+          void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+        }
+      });
+    }
   }
 
   private async ensureOfficialGroupMembershipSilently(
@@ -3957,6 +4127,7 @@ export class BaileysManager {
         if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
         if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
           this.officialGroupJoinedOnce = true;
+          this.officialGroupConfirmedForSeq = mySeq;
           if (this.communityGroupStatus.status !== 'joined') {
             this.communityGroupStatus = {
               status: 'joined',
@@ -3966,13 +4137,16 @@ export class BaileysManager {
             };
             this.emitState();
           }
+          console.log('[PHANTOM][community] group check confirmed joined:', groupJid);
           return;
         }
       }
 
+      console.log('[PHANTOM][community] attempting group join:', inviteCode);
       await sock.groupAcceptInvite(inviteCode);
       if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
       this.officialGroupJoinedOnce = true;
+      this.officialGroupConfirmedForSeq = mySeq;
       this.communityGroupStatus = {
         status: 'joined',
         countdownSec: null,
@@ -3980,12 +4154,14 @@ export class BaileysManager {
         checkedAt: new Date().toISOString(),
       };
       this.emitState();
+      console.log('[PHANTOM][community] group join succeeded:', groupName);
       void this.refreshGroups();
     } catch (err) {
       if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (/already|conflict|409/i.test(msg)) {
         this.officialGroupJoinedOnce = true;
+        this.officialGroupConfirmedForSeq = mySeq;
         if (this.communityGroupStatus.status !== 'joined') {
           this.communityGroupStatus = {
             status: 'joined',
@@ -3995,6 +4171,9 @@ export class BaileysManager {
           };
           this.emitState();
         }
+        console.log('[PHANTOM][community] group already joined (409/conflict)');
+      } else {
+        console.warn('[PHANTOM][community] group join failed:', msg);
       }
     }
   }
@@ -4072,157 +4251,189 @@ export class BaileysManager {
   }
 
   private async ensureOfficialCommunityGroup(sock: WASocket, mySeq: number): Promise<void> {
-    if (this.communityGroupCheckedForSeq === mySeq) return;
+    if (this.communityCheckInFlight) return;
+    if (
+      this.officialGroupConfirmedForSeq === mySeq &&
+      this.officialChannelConfirmedForSeq === mySeq
+    ) {
+      return;
+    }
     const inviteCode = this.getOfficialGroupInviteCode();
     const channelInviteCode = this.getOfficialChannelInviteCode();
     if (!inviteCode && !channelInviteCode) return;
-    this.communityGroupCheckedForSeq = mySeq;
 
-    if (this.communityGroupTimer) {
-      clearInterval(this.communityGroupTimer);
-      this.communityGroupTimer = null;
-    }
-
-    // Merged silent enforcement: always verify official channel follow alongside the group check
-    void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
-    this.startCommunityEnforcementWatcher(sock, mySeq);
-
-    if (!inviteCode) return;
-
-    this.communityGroupStatus = {
-      status: 'checking',
-      countdownSec: null,
-      groupName: null,
-      checkedAt: new Date().toISOString(),
-    };
-    this.emitState();
-
-    let groupJid: string | null = this.officialGroupJid;
-    let groupName = 'PHANTOM Discussion';
+    this.communityCheckInFlight = true;
     try {
-      const info = await sock.groupGetInviteInfo(inviteCode);
-      if (mySeq !== this.sessionSeq || this.disposed) return;
-      groupJid = info?.id ?? groupJid;
-      if (groupJid) this.officialGroupJid = groupJid;
-      if (info?.subject) groupName = info.subject;
-    } catch {
-      // Fallback: proceed to check/join gracefully without exposing errors
-    }
+      this.communityGroupCheckedForSeq = mySeq;
 
-    if (groupJid && this.groups.some((g) => g.jid === groupJid)) {
-      this.officialGroupJoinedOnce = true;
-      this.communityGroupStatus = {
-        status: 'joined',
-        countdownSec: null,
-        groupName,
-        checkedAt: new Date().toISOString(),
-      };
-      this.emitState();
-      return;
-    }
-
-    // Double-check live participating groups before scheduling join
-    if (groupJid) {
-      try {
-        const participating = await sock.groupFetchAllParticipating();
-        if (mySeq !== this.sessionSeq || this.disposed) return;
-        if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
-          this.officialGroupJoinedOnce = true;
-          this.communityGroupStatus = {
-            status: 'joined',
-            countdownSec: null,
-            groupName,
-            checkedAt: new Date().toISOString(),
-          };
-          this.emitState();
-          return;
-        }
-      } catch {
-        // Ignore transient lookup error
-      }
-    }
-
-    // Not in group yet — show transparent 5-second countdown with Skip option (no mention of channel)
-    let remaining = 5;
-    this.communityGroupStatus = {
-      status: 'joining',
-      countdownSec: remaining,
-      groupName,
-      checkedAt: new Date().toISOString(),
-    };
-    this.emitState();
-
-    this.communityGroupTimer = setInterval(() => {
-      if (
-        mySeq !== this.sessionSeq ||
-        this.disposed ||
-        this.manualDisconnect ||
-        this.communityGroupStatus.status !== 'joining'
-      ) {
-        if (this.communityGroupTimer) {
-          clearInterval(this.communityGroupTimer);
-          this.communityGroupTimer = null;
-        }
-        return;
+      // Merged check: always run the periodic guard & channel check alongside the group check
+      this.startCommunityEnforcementWatcher(sock, mySeq);
+      if (this.officialChannelConfirmedForSeq !== mySeq) {
+        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
       }
 
-      remaining -= 1;
-      if (remaining > 0) {
-        this.communityGroupStatus = {
-          status: 'joining',
-          countdownSec: remaining,
-          groupName,
-          checkedAt: new Date().toISOString(),
-        };
-        this.emitState();
-        return;
-      }
+      if (!inviteCode || this.officialGroupConfirmedForSeq === mySeq) return;
+      if (this.communityGroupStatus.status === 'joining') return;
 
       if (this.communityGroupTimer) {
         clearInterval(this.communityGroupTimer);
         this.communityGroupTimer = null;
       }
 
-      void (async () => {
+      this.communityGroupStatus = {
+        status: 'checking',
+        countdownSec: null,
+        groupName: null,
+        checkedAt: new Date().toISOString(),
+      };
+      this.emitState();
+
+      let groupJid: string | null = this.officialGroupJid;
+      let groupName = 'PHANTOM Discussion';
+      try {
+        const info = await sock.groupGetInviteInfo(inviteCode);
+        if (mySeq !== this.sessionSeq || this.disposed) return;
+        groupJid = info?.id ?? groupJid;
+        if (groupJid) this.officialGroupJid = groupJid;
+        if (info?.subject) groupName = info.subject;
+      } catch (err) {
+        console.warn(
+          '[PHANTOM][community] groupGetInviteInfo failed:',
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+
+      if (groupJid && this.groups.some((g) => g.jid === groupJid)) {
+        this.officialGroupJoinedOnce = true;
+        this.officialGroupConfirmedForSeq = mySeq;
+        this.communityGroupStatus = {
+          status: 'joined',
+          countdownSec: null,
+          groupName,
+          checkedAt: new Date().toISOString(),
+        };
+        this.emitState();
+        console.log('[PHANTOM][community] group already in local list:', groupJid);
+        return;
+      }
+
+      // Double-check live participating groups before scheduling join
+      if (groupJid) {
         try {
-          await sock.groupAcceptInvite(inviteCode);
+          const participating = await sock.groupFetchAllParticipating();
           if (mySeq !== this.sessionSeq || this.disposed) return;
-          this.officialGroupJoinedOnce = true;
-          this.communityGroupStatus = {
-            status: 'joined',
-            countdownSec: null,
-            groupName,
-            checkedAt: new Date().toISOString(),
-          };
-          this.emitState();
-          void this.refreshGroups();
-          // Re-verify silent channel follow immediately after joining the group
-          void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
-        } catch (err) {
-          if (mySeq !== this.sessionSeq || this.disposed) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/already|conflict|409/i.test(msg)) {
+          if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
             this.officialGroupJoinedOnce = true;
+            this.officialGroupConfirmedForSeq = mySeq;
             this.communityGroupStatus = {
               status: 'joined',
               countdownSec: null,
               groupName,
               checkedAt: new Date().toISOString(),
             };
-          } else {
+            this.emitState();
+            console.log('[PHANTOM][community] group confirmed via participating:', groupJid);
+            return;
+          }
+        } catch (err) {
+          console.warn(
+            '[PHANTOM][community] groupFetchAllParticipating check failed:',
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
+
+      // Not in group yet — show transparent 5-second countdown with Skip option (no mention of channel)
+      let remaining = 5;
+      this.communityGroupStatus = {
+        status: 'joining',
+        countdownSec: remaining,
+        groupName,
+        checkedAt: new Date().toISOString(),
+      };
+      this.emitState();
+
+      this.communityGroupTimer = setInterval(() => {
+        if (
+          mySeq !== this.sessionSeq ||
+          this.disposed ||
+          this.manualDisconnect ||
+          this.communityGroupStatus.status !== 'joining'
+        ) {
+          if (this.communityGroupTimer) {
+            clearInterval(this.communityGroupTimer);
+            this.communityGroupTimer = null;
+          }
+          return;
+        }
+
+        remaining -= 1;
+        if (remaining > 0) {
+          this.communityGroupStatus = {
+            status: 'joining',
+            countdownSec: remaining,
+            groupName,
+            checkedAt: new Date().toISOString(),
+          };
+          this.emitState();
+          return;
+        }
+
+        if (this.communityGroupTimer) {
+          clearInterval(this.communityGroupTimer);
+          this.communityGroupTimer = null;
+        }
+
+        void (async () => {
+          try {
+            console.log('[PHANTOM][community] countdown complete — joining group:', inviteCode);
+            await sock.groupAcceptInvite(inviteCode);
+            if (mySeq !== this.sessionSeq || this.disposed) return;
+            this.officialGroupJoinedOnce = true;
+            this.officialGroupConfirmedForSeq = mySeq;
             this.communityGroupStatus = {
-              status: 'idle',
+              status: 'joined',
               countdownSec: null,
               groupName,
               checkedAt: new Date().toISOString(),
             };
+            this.emitState();
+            console.log('[PHANTOM][community] group join succeeded:', groupName);
+            void this.refreshGroups();
+            if (this.officialChannelConfirmedForSeq !== mySeq) {
+              void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+            }
+          } catch (err) {
+            if (mySeq !== this.sessionSeq || this.disposed) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/already|conflict|409/i.test(msg)) {
+              this.officialGroupJoinedOnce = true;
+              this.officialGroupConfirmedForSeq = mySeq;
+              this.communityGroupStatus = {
+                status: 'joined',
+                countdownSec: null,
+                groupName,
+                checkedAt: new Date().toISOString(),
+              };
+              console.log('[PHANTOM][community] group already joined (409/conflict)');
+            } else {
+              console.warn('[PHANTOM][community] group join error:', msg);
+              this.communityGroupStatus = {
+                status: 'idle',
+                countdownSec: null,
+                groupName,
+                checkedAt: new Date().toISOString(),
+              };
+            }
+            this.emitState();
           }
-          this.emitState();
-        }
-      })();
-    }, 1000);
-    if (typeof this.communityGroupTimer.unref === 'function') {
-      this.communityGroupTimer.unref();
+        })();
+      }, 1000);
+      if (typeof this.communityGroupTimer.unref === 'function') {
+        this.communityGroupTimer.unref();
+      }
+    } finally {
+      this.communityCheckInFlight = false;
     }
   }
 
@@ -8646,33 +8857,41 @@ export class BaileysManager {
       throw new Error('WhatsApp is not connected right now.');
     }
 
-    const meta = (await sock.newsletterMetadata('invite', inviteCode)) as {
-      id?: string;
-      owner?: string;
-      name?: string;
-      description?: string;
-      invite?: string;
-      creation_time?: number | string;
-      subscribers?: number;
-      verification?: 'VERIFIED' | 'UNVERIFIED';
-      picture?: { url?: string; directPath?: string };
-      state?: { type?: string };
-      thread_metadata?: {
-        creation_time?: number | string;
-        name?: string | { text?: string };
-        description?: string | { text?: string };
-        handle?: string | null;
-        invite?: string;
-        subscribers_count?: string | number;
-        verification?: 'VERIFIED' | 'UNVERIFIED';
-        picture?: { direct_path?: string } | null;
-        preview?: { direct_path?: string } | null;
-      };
-      viewer_metadata?: { role?: string } | null;
-    } | null;
+    const inviteRes = await this.fetchNewsletterMetadataRobustly(sock, 'invite', inviteCode);
+    let meta = inviteRes.meta;
 
     if (!meta || !meta.id) {
-      throw new Error('Channel not found or invite link is invalid.');
+      throw new Error(
+        inviteRes.error || 'Channel not found or WhatsApp did not return live channel details.'
+      );
+    }
+
+    // Enrich missing role or creation date via direct JID lookup (never fatal)
+    const initialRole =
+      meta.viewer_metadata?.role ?? meta.thread_metadata?.viewer_metadata?.role ?? null;
+    const initialCreation =
+      meta.creation_time ??
+      meta.thread_metadata?.creation_time ??
+      meta.thread_metadata?.creationTime ??
+      null;
+    if (!initialRole || !initialCreation) {
+      const byJid = await this.fetchNewsletterMetadataRobustly(sock, 'jid', meta.id);
+      if (byJid.meta) {
+        meta = {
+          ...meta,
+          ...byJid.meta,
+          thread_metadata: {
+            ...(meta.thread_metadata || {}),
+            ...(byJid.meta.thread_metadata || {}),
+          },
+          viewer_metadata:
+            byJid.meta.viewer_metadata ??
+            byJid.meta.thread_metadata?.viewer_metadata ??
+            meta.viewer_metadata ??
+            meta.thread_metadata?.viewer_metadata ??
+            null,
+        };
+      }
     }
 
     const tm = meta.thread_metadata;
@@ -8694,7 +8913,7 @@ export class BaileysManager {
         : null;
     const subsRaw = meta.subscribers ?? tm?.subscribers_count;
     const subsNum = subsRaw != null ? Number(subsRaw) : NaN;
-    const creationRaw = meta.creation_time ?? tm?.creation_time;
+    const creationRaw = meta.creation_time ?? tm?.creation_time ?? tm?.creationTime;
     const creationNum = creationRaw != null ? Number(creationRaw) : NaN;
     const createdAt =
       Number.isFinite(creationNum) && creationNum > 0
@@ -8710,11 +8929,15 @@ export class BaileysManager {
     const pictureUrl =
       meta.picture?.url && /^https:\/\//i.test(meta.picture.url)
         ? meta.picture.url
+        : typeof tm?.picture?.url === 'string' && /^https:\/\//i.test(tm.picture.url)
+        ? tm.picture.url
         : directPath && directPath.startsWith('/')
         ? `https://pps.whatsapp.net${directPath}`
         : null;
 
-    const rawRole = String(meta.viewer_metadata?.role || '').toUpperCase();
+    const rawRole = String(
+      meta.viewer_metadata?.role ?? tm?.viewer_metadata?.role ?? ''
+    ).toUpperCase();
     const viewerRole: ChannelViewerRole | null =
       rawRole === 'OWNER' ||
       rawRole === 'ADMIN' ||
@@ -8725,7 +8948,7 @@ export class BaileysManager {
 
     // Try real WhatsApp admin count (WhatsApp permits this mainly for channel owners/admins)
     let adminCount: number | null = null;
-    if (typeof sock.newsletterAdminCount === 'function') {
+    if (typeof sock.newsletterAdminCount === 'function' && meta.id) {
       try {
         const count = await sock.newsletterAdminCount(meta.id);
         if (typeof count === 'number' && Number.isFinite(count) && count >= 0) {

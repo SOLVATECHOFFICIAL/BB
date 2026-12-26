@@ -4226,6 +4226,10 @@ async function bootstrap() {
       return;
     } catch (err) {
       sessionError = err instanceof Error ? err.message : null;
+      console.warn('[PHANTOM][channel-check] live session lookup failed:', {
+        inviteCode,
+        error: sessionError || 'unknown',
+      });
     }
 
     // 2) Safe public web preview fallback (hardcoded host, timeout & byte limit — zero SSRF)
@@ -4269,6 +4273,9 @@ async function bootstrap() {
           error: sessionError || 'WhatsApp did not return public info for this link. Connect your WhatsApp session and try again.',
         });
         return;
+      }
+      if (sessionError) {
+        result.sessionWarning = sessionError;
       }
       res.json({ ok: true, channel: result });
     } catch {

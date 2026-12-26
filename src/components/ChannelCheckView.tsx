@@ -98,6 +98,21 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
     }
   })();
 
+  const roleLabel = (() => {
+    switch (result?.viewerRole) {
+      case 'OWNER':
+        return 'Owner';
+      case 'ADMIN':
+        return 'Admin';
+      case 'SUBSCRIBER':
+        return 'Follower (Member)';
+      case 'GUEST':
+        return 'Not following';
+      default:
+        return result?.source === 'whatsapp_session' ? 'Unknown' : 'Unavailable (public preview)';
+    }
+  })();
+
   return (
     <div className="max-w-[920px] w-full min-w-0 mx-auto py-1 sm:py-2 space-y-5">
       <div className="sticky top-[var(--phantom-sticky-top,56px)] lg:top-[var(--phantom-sticky-top-lg,64px)] z-20 w-full max-w-full min-w-0 pt-2 pb-2 bg-[#09090F]/95 backdrop-blur-md border-b border-white/[0.06] flex items-start justify-between gap-2.5">
@@ -179,6 +194,21 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
       {/* Result */}
       {result && (
         <div className="rounded-2xl border border-zinc-800 bg-[#11111A] overflow-hidden">
+          {result.source === 'public_web' && result.sessionWarning && (
+            <div
+              role="status"
+              className="px-4 sm:px-6 py-3 bg-amber-500/10 border-b border-amber-500/30 text-[12px] text-amber-200 flex items-start gap-2"
+            >
+              <Info className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              <span>
+                Live WhatsApp lookup could not complete — showing limited public preview (your role
+                and creation date are unavailable here).{' '}
+                <span className="text-amber-100/90 font-mono text-[11px]">
+                  {result.sessionWarning}
+                </span>
+              </span>
+            </div>
+          )}
           <div className="p-4 sm:p-6 flex flex-col sm:flex-row sm:items-start gap-4 border-b border-zinc-800/80">
             {result.pictureUrl ? (
               <img
@@ -284,7 +314,7 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
                 Your Role
               </p>
               <p className="text-[14px] font-semibold text-[#C4B5FD] mt-1">
-                {result.viewerRole || 'Public viewer'}
+                {roleLabel}
               </p>
             </div>
           </div>

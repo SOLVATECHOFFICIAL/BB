@@ -30,6 +30,7 @@ export interface ChannelCheckResult {
   viewerRole: ChannelViewerRole | null;
   owner: ChannelCheckOwnerInfo;
   admins: ChannelCheckAdminsInfo;
+  sessionWarning?: string | null;
   fetchedAt: string;
 }
 
