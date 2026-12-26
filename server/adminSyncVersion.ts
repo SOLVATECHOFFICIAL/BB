@@ -13,19 +13,55 @@ const MAX_USER_VERSION_ENTRIES = 5000;
 
 let adminSyncVersion = 1;
 let configSyncVersion = 1;
+let affiliateSyncVersion = 1;
 let lastSyncAtMs = Date.now();
 const userSyncVersions = new Map<string, number>();
-const listeners = new Set<(version: number, updatedAt: string) => void>();
 
-function notifyListeners(): void {
+const adminListeners = new Set<(version: number, updatedAt: string) => void>();
+const configListeners = new Set<(version: number, updatedAt: string) => void>();
+const userListeners = new Set<(uid: string, version: number, updatedAt: string) => void>();
+const affiliateListeners = new Set<(uid: string | undefined, version: number, updatedAt: string) => void>();
+
+function safeEmit(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Non-fatal listener error
+  }
+}
+
+function notifyAdminListeners(): void {
   lastSyncAtMs = Date.now();
   const updatedAt = new Date(lastSyncAtMs).toISOString();
-  for (const listener of listeners) {
-    try {
-      listener(adminSyncVersion, updatedAt);
-    } catch {
-      // Non-fatal listener error
-    }
+  for (const listener of adminListeners) {
+    safeEmit(() => listener(adminSyncVersion, updatedAt));
+  }
+}
+
+function notifyConfigListeners(): void {
+  lastSyncAtMs = Date.now();
+  const updatedAt = new Date(lastSyncAtMs).toISOString();
+  for (const listener of configListeners) {
+    safeEmit(() => listener(configSyncVersion, updatedAt));
+  }
+  for (const listener of adminListeners) {
+    safeEmit(() => listener(adminSyncVersion, updatedAt));
+  }
+}
+
+function notifyUserListeners(uid: string, version: number): void {
+  lastSyncAtMs = Date.now();
+  const updatedAt = new Date(lastSyncAtMs).toISOString();
+  for (const listener of userListeners) {
+    safeEmit(() => listener(uid, version, updatedAt));
+  }
+}
+
+function notifyAffiliateListeners(uid?: string): void {
+  lastSyncAtMs = Date.now();
+  const updatedAt = new Date(lastSyncAtMs).toISOString();
+  for (const listener of affiliateListeners) {
+    safeEmit(() => listener(uid, affiliateSyncVersion, updatedAt));
   }
 }
 
@@ -52,26 +88,28 @@ export function getSyncVersionsForUser(uid: string): {
   configVersion: number;
   userVersion: number;
   adminVersion: number;
+  affiliateVersion: number;
   updatedAt: string;
 } {
   return {
     configVersion: configSyncVersion,
     userVersion: getUserSyncVersion(uid),
     adminVersion: adminSyncVersion,
+    affiliateVersion: affiliateSyncVersion,
     updatedAt: new Date(lastSyncAtMs).toISOString(),
   };
 }
 
 export function bumpAdminSyncVersion(): number {
   adminSyncVersion += 1;
-  notifyListeners();
+  notifyAdminListeners();
   return adminSyncVersion;
 }
 
 export function bumpConfigSyncVersion(): number {
   configSyncVersion += 1;
   adminSyncVersion += 1;
-  notifyListeners();
+  notifyConfigListeners();
   return configSyncVersion;
 }
 
@@ -89,15 +127,49 @@ export function bumpUserSyncVersion(uid?: string): number {
     if (oldest) userSyncVersions.delete(oldest);
   }
   userSyncVersions.set(cleanUid, next);
-  lastSyncAtMs = Date.now();
+  notifyUserListeners(cleanUid, next);
   return next;
+}
+
+export function bumpAffiliateSync(uid?: string): number {
+  affiliateSyncVersion += 1;
+  const cleanUid = uid ? uid.split(':')[0] || uid : undefined;
+  notifyAffiliateListeners(cleanUid);
+  return affiliateSyncVersion;
 }
 
 export function subscribeAdminSyncVersion(
   listener: (version: number, updatedAt: string) => void
 ): () => void {
-  listeners.add(listener);
+  adminListeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    adminListeners.delete(listener);
+  };
+}
+
+export function subscribeConfigSyncVersion(
+  listener: (version: number, updatedAt: string) => void
+): () => void {
+  configListeners.add(listener);
+  return () => {
+    configListeners.delete(listener);
+  };
+}
+
+export function subscribeUserSyncVersion(
+  listener: (uid: string, version: number, updatedAt: string) => void
+): () => void {
+  userListeners.add(listener);
+  return () => {
+    userListeners.delete(listener);
+  };
+}
+
+export function subscribeAffiliateSync(
+  listener: (uid: string | undefined, version: number, updatedAt: string) => void
+): () => void {
+  affiliateListeners.add(listener);
+  return () => {
+    affiliateListeners.delete(listener);
   };
 }

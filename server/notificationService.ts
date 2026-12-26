@@ -11,6 +11,7 @@ import {
   bumpConfigSyncVersion,
   bumpUserSyncVersion,
 } from './adminSyncVersion.ts';
+import { isFirebaseToMongoSwapCompleted } from './firebaseToMongoSwapService.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import { resolveShortPagePath } from '../src/utils/pageMeta.ts';
@@ -757,7 +758,9 @@ function invalidateAllNotificationCaches(): void {
 
 export async function listGlobalBroadcasts(limitCount = 25): Promise<CustomerNotification[]> {
   const cap = Math.max(1, Math.min(50, limitCount));
+  const liveFromMongo = isFirebaseToMongoSwapCompleted();
   if (
+    !liveFromMongo &&
     globalBroadcastCache &&
     Date.now() - globalBroadcastCache.cachedAt < GLOBAL_NOTIF_CACHE_TTL_MS
   ) {
@@ -777,7 +780,9 @@ export async function listGlobalBroadcasts(limitCount = 25): Promise<CustomerNot
   const items = snap.docs
     .map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>, true))
     .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
-  globalBroadcastCache = { items, cachedAt: Date.now() };
+  if (!liveFromMongo) {
+    globalBroadcastCache = { items, cachedAt: Date.now() };
+  }
   return items.slice(0, cap);
 }
 
@@ -812,9 +817,10 @@ export async function listNotificationsForUser(params: {
   isAdmin: boolean;
   limitCount?: number;
 }): Promise<{ notifications: CustomerNotification[]; unreadCount: number }> {
+  const liveFromMongo = isFirebaseToMongoSwapCompleted();
   const cacheKey = `${params.uid}:${params.isAdmin ? 'admin' : 'user'}`;
   const ttlMs = params.isAdmin ? ADMIN_NOTIF_CACHE_TTL_MS : USER_NOTIF_CACHE_TTL_MS;
-  const cached = userNotifCache.get(cacheKey);
+  const cached = !liveFromMongo ? userNotifCache.get(cacheKey) : undefined;
   if (cached && Date.now() - cached.cachedAt < ttlMs) {
     return cached.result;
   }
@@ -882,11 +888,13 @@ export async function listNotificationsForUser(params: {
     notifications: bounded,
     unreadCount: bounded.filter((n) => !n.read).length,
   };
-  if (userNotifCache.size >= USER_NOTIF_CACHE_MAX_ENTRIES) {
-    const oldest = userNotifCache.keys().next().value;
-    if (oldest) userNotifCache.delete(oldest);
+  if (!liveFromMongo) {
+    if (userNotifCache.size >= USER_NOTIF_CACHE_MAX_ENTRIES) {
+      const oldest = userNotifCache.keys().next().value;
+      if (oldest) userNotifCache.delete(oldest);
+    }
+    userNotifCache.set(cacheKey, { result: finalResult, cachedAt: Date.now() });
   }
-  userNotifCache.set(cacheKey, { result: finalResult, cachedAt: Date.now() });
   return finalResult;
 }
 

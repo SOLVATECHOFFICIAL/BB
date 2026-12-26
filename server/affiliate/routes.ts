@@ -1,4 +1,5 @@
 import { Router, type Express, type NextFunction, type Request, type Response } from 'express';
+import { bumpAffiliateSync } from '../adminSyncVersion.ts';
 import { createNotification } from '../notificationService.ts';
 import {
   approveAffiliateApplication,
@@ -110,17 +111,22 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
   const ensureLiveMongo = async (): Promise<AffiliateMongoContext | null> => {
     const current = getMongo();
     if (current) return current;
-    if (refreshMongo) return refreshMongo();
-    return null;
+    if (!refreshMongo) return null;
+    const first = await refreshMongo();
+    if (first) return first;
+    // Brief retry handles transient Mongo pool rotation mid-request without failing the user click.
+    await new Promise((r) => setTimeout(r, 250));
+    return refreshMongo();
   };
 
   const requireMongo: (req: Request, res: Response, next: NextFunction) => void = (
-    _req,
+    req,
     res,
     next
   ) => {
     const current = getMongo();
     if (current) {
+      req.affiliateMongo = current;
       next();
       return;
     }
@@ -131,7 +137,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
       });
       return;
     }
-    void refreshMongo()
+    void ensureLiveMongo()
       .then((refreshed) => {
         if (!refreshed) {
           res.status(503).json({
@@ -140,6 +146,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           });
           return;
         }
+        req.affiliateMongo = refreshed;
         next();
       })
       .catch(() => {
@@ -264,7 +271,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.get('/me', requireUser, async (req, res, next) => {
     try {
-      const mongo = getMongo()!;
+      const mongo = req.affiliateMongo!;
       const user = toAffiliateUser(req);
       const data = await getAffiliateMe(mongo.db, user);
       let adminRole: string | null = null;
@@ -288,7 +295,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
   customerRouter.post('/apply', requireUser, applyLimiter, async (req, res, next) => {
     try {
       const user = toAffiliateUser(req);
-      const profile = await applyForAffiliateProgram(getMongo()!.db, user, {
+      const profile = await applyForAffiliateProgram(req.affiliateMongo!.db, user, {
         displayName: req.body?.displayName,
       });
       void createNotification({
@@ -308,6 +315,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
         severity: 'info',
         linkTab: 'affiliate',
       }).catch(() => undefined);
+      bumpAffiliateSync(profile._id);
       res.status(201).json({ profile });
     } catch (err) {
       next(err);
@@ -316,12 +324,13 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.patch('/payout-bank', requireUserFresh, payoutBankLimiter, async (req, res, next) => {
     try {
-      const payoutBank = await updatePayoutBank(getMongo()!.db, toAffiliateUser(req), {
+      const payoutBank = await updatePayoutBank(req.affiliateMongo!.db, toAffiliateUser(req), {
         bankName: req.body?.bankName,
         bankCode: req.body?.bankCode,
         accountNumber: req.body?.accountNumber,
         accountName: req.body?.accountName,
       });
+      bumpAffiliateSync(req.authUser!.uid);
       res.json({ payoutBank });
     } catch (err) {
       next(err);
@@ -330,7 +339,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.get('/referrals', requireUser, async (req, res, next) => {
     try {
-      const result = await listAffiliateReferrals(getMongo()!.db, req.authUser!.uid, {
+      const result = await listAffiliateReferrals(req.affiliateMongo!.db, req.authUser!.uid, {
         limit: req.query.limit,
         skip: req.query.skip,
       });
@@ -342,7 +351,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.get('/commissions', requireUser, async (req, res, next) => {
     try {
-      const result = await listAffiliateCommissions(getMongo()!.db, req.authUser!.uid, {
+      const result = await listAffiliateCommissions(req.affiliateMongo!.db, req.authUser!.uid, {
         limit: req.query.limit,
         skip: req.query.skip,
       });
@@ -354,7 +363,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.get('/ledger', requireUser, async (req, res, next) => {
     try {
-      const result = await listAffiliateLedger(getMongo()!.db, req.authUser!.uid, {
+      const result = await listAffiliateLedger(req.affiliateMongo!.db, req.authUser!.uid, {
         limit: req.query.limit,
         skip: req.query.skip,
       });
@@ -366,7 +375,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.get('/withdrawals', requireUser, async (req, res, next) => {
     try {
-      const result = await listAffiliateWithdrawals(getMongo()!.db, req.authUser!.uid, {
+      const result = await listAffiliateWithdrawals(req.affiliateMongo!.db, req.authUser!.uid, {
         limit: req.query.limit,
         skip: req.query.skip,
       });
@@ -378,7 +387,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   customerRouter.post('/withdrawals', requireUserFresh, withdrawalLimiter, async (req, res, next) => {
     try {
-      const withdrawal = await requestWithdrawal(getMongo()!, {
+      const withdrawal = await requestWithdrawal(req.affiliateMongo!, {
         affiliateUid: req.authUser!.uid,
         amountMinor: req.body?.amountMinor,
       });
@@ -393,6 +402,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
         severity: 'important',
         linkTab: 'admin',
       }).catch(() => undefined);
+      bumpAffiliateSync(req.authUser!.uid);
       res.status(201).json({ withdrawal });
     } catch (err) {
       next(err);
@@ -408,16 +418,16 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   adminRouter.get('/overview', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const overview = await getAdminOverview(getMongo()!.db);
+      const overview = await getAdminOverview(req.affiliateMongo!.db);
       res.json({ ...overview, currentAdminRole: req.affiliateAdmin!.role });
     } catch (err) {
       next(err);
     }
   });
 
-  adminRouter.get('/ledger-audit', requireUser, requireAnyAdmin, async (_req, res, next) => {
+  adminRouter.get('/ledger-audit', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const report = await runLedgerConservationAudit(getMongo()!.db);
+      const report = await runLedgerConservationAudit(req.affiliateMongo!.db);
       res.json(report);
     } catch (err) {
       next(err);
@@ -426,7 +436,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   adminRouter.get('/withdrawals', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const data = await listWithdrawalsForAdmin(getMongo()!.db, {
+      const data = await listWithdrawalsForAdmin(req.affiliateMongo!.db, {
         status: req.query.status,
         limit: req.query.limit,
         skip: req.query.skip,
@@ -444,7 +454,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     mutationLimiter,
     async (req, res, next) => {
       try {
-        const withdrawal = await markWithdrawalProcessing(getMongo()!, {
+        const withdrawal = await markWithdrawalProcessing(req.affiliateMongo!, {
           withdrawalId: req.params.id,
           actorUid: req.affiliateAdmin!.uid,
           actorRole: req.affiliateAdmin!.role,
@@ -462,6 +472,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'info',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(withdrawal.affiliateUid);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -476,7 +487,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     mutationLimiter,
     async (req, res, next) => {
       try {
-        const withdrawal = await markWithdrawalPaid(getMongo()!, {
+        const withdrawal = await markWithdrawalPaid(req.affiliateMongo!, {
           withdrawalId: req.params.id,
           payoutReference: String(req.body?.payoutReference ?? ''),
           actorUid: req.affiliateAdmin!.uid,
@@ -495,6 +506,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(withdrawal.affiliateUid);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -510,7 +522,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     async (req, res, next) => {
       try {
         const reason = String(req.body?.reason ?? '');
-        const withdrawal = await rejectWithdrawal(getMongo()!, {
+        const withdrawal = await rejectWithdrawal(req.affiliateMongo!, {
           withdrawalId: req.params.id,
           reason,
           actorUid: req.affiliateAdmin!.uid,
@@ -528,6 +540,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(withdrawal.affiliateUid);
         res.json({ withdrawal });
       } catch (err) {
         next(err);
@@ -537,7 +550,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   adminRouter.get('/commissions', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const data = await listCommissionsForAdmin(getMongo()!.db, {
+      const data = await listCommissionsForAdmin(req.affiliateMongo!.db, {
         status: req.query.status,
         limit: req.query.limit,
         skip: req.query.skip,
@@ -556,7 +569,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     async (req, res, next) => {
       try {
         const commission = await resolveManualReviewCommission(
-          getMongo()!,
+          req.affiliateMongo!,
           req.params.id,
           req.affiliateAdmin!,
           {
@@ -576,6 +589,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(commission.affiliateUid);
         res.json({ commission });
       } catch (err) {
         next(err);
@@ -590,12 +604,13 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     mutationLimiter,
     async (req, res, next) => {
       try {
-        const settings = await updateAffiliateSettings(getMongo()!.db, req.affiliateAdmin!, {
+        const settings = await updateAffiliateSettings(req.affiliateMongo!.db, req.affiliateAdmin!, {
           minWithdrawalMinor: req.body?.minWithdrawalMinor,
           withdrawalsEnabled: req.body?.withdrawalsEnabled,
           processingScheduleText: req.body?.processingScheduleText,
           programOpen: req.body?.programOpen,
         });
+        bumpAffiliateSync();
         res.json({ settings });
       } catch (err) {
         next(err);
@@ -603,9 +618,9 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     }
   );
 
-  adminRouter.get('/admins', requireUser, requireSuperAdmin, async (_req, res, next) => {
+  adminRouter.get('/admins', requireUser, requireSuperAdmin, async (req, res, next) => {
     try {
-      const items = await listAffiliateAdmins(getMongo()!.db);
+      const items = await listAffiliateAdmins(req.affiliateMongo!.db);
       res.json({
         items,
         primarySuperAdminEmail: config.superAdminEmail.trim().toLowerCase(),
@@ -623,7 +638,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     async (req, res, next) => {
       try {
         const admin = await upsertAffiliateAdmin(
-          getMongo()!.db,
+          req.affiliateMongo!.db,
           req.affiliateAdmin!,
           config.superAdminEmail,
           {
@@ -633,6 +648,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
             active: req.body?.active,
           }
         );
+        bumpAffiliateSync();
         res.json({ admin });
       } catch (err) {
         next(err);
@@ -648,11 +664,12 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     async (req, res, next) => {
       try {
         const removed = await removeAffiliateAdmin(
-          getMongo()!.db,
+          req.affiliateMongo!.db,
           req.affiliateAdmin!,
           config.superAdminEmail,
           req.params.id
         );
+        bumpAffiliateSync();
         res.json({ removed });
       } catch (err) {
         next(err);
@@ -662,7 +679,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   adminRouter.get('/', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const data = await listAffiliatesForAdmin(getMongo()!.db, {
+      const data = await listAffiliatesForAdmin(req.affiliateMongo!.db, {
         status: req.query.status,
         limit: req.query.limit,
         skip: req.query.skip,
@@ -675,7 +692,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
 
   adminRouter.get('/:uid', requireUser, requireAnyAdmin, async (req, res, next) => {
     try {
-      const detail = await getAffiliateDetailForAdmin(getMongo()!.db, req.params.uid);
+      const detail = await getAffiliateDetailForAdmin(req.affiliateMongo!.db, req.params.uid);
       res.json(detail);
     } catch (err) {
       next(err);
@@ -690,7 +707,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
     async (req, res, next) => {
       try {
         const profile = await approveAffiliateApplication(
-          getMongo()!,
+          req.affiliateMongo!,
           req.params.uid,
           req.affiliateAdmin!
         );
@@ -703,6 +720,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(profile._id);
         res.json({ profile });
       } catch (err) {
         next(err);
@@ -719,7 +737,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
       try {
         const cleanReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
         const profile = await rejectAffiliateApplication(
-          getMongo()!,
+          req.affiliateMongo!,
           req.params.uid,
           req.affiliateAdmin!,
           req.body?.reason
@@ -735,6 +753,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(profile._id);
         res.json({ profile });
       } catch (err) {
         next(err);
@@ -757,7 +776,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           return;
         }
         const profile = await setAffiliateWithdrawalSuspension(
-          getMongo()!.db,
+          req.affiliateMongo!.db,
           req.params.uid,
           req.affiliateAdmin!,
           {
@@ -780,6 +799,7 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
           severity: 'important',
           linkTab: 'affiliate',
         }).catch(() => undefined);
+        bumpAffiliateSync(profile._id);
         res.json({ profile });
       } catch (err) {
         next(err);

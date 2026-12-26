@@ -7,6 +7,7 @@ import {
   LogOut,
   ShieldCheck,
   UserRound,
+  Users,
 } from 'lucide-react';
 import {
   type AppTabId,
@@ -397,6 +398,19 @@ export function AppHeader({
                   </span>
                 </button>
 
+                <button
+                  type="button"
+                  data-testid="popover-affiliate-button"
+                  onClick={() => {
+                    onNavigateTab('affiliate');
+                    setProfileOpen(false);
+                  }}
+                  className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl bg-[#181826] hover:bg-[#222236] text-zinc-100 border border-zinc-800 hover:border-[#8B5CF6]/45 transition-colors cursor-pointer"
+                >
+                  <Users className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                  Affiliate Program
+                </button>
+
                 {isAdmin && (
                   <button
                     type="button"
@@ -405,7 +419,7 @@ export function AppHeader({
                       onNavigateTab('admin');
                       setProfileOpen(false);
                     }}
-                    className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors"
+                    className="w-full min-h-[40px] flex items-center justify-center gap-2 px-3.5 py-2 text-xs font-medium rounded-xl bg-[#8B5CF6]/15 hover:bg-[#8B5CF6]/25 text-[#C4B5FD] border border-[#8B5CF6]/35 transition-colors cursor-pointer"
                   >
                     <ShieldCheck className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
                     Open Admin Hub

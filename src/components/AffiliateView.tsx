@@ -206,6 +206,23 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
 
   useEffect(() => {
     void loadMe(false);
+    let debounceTimer: number | null = null;
+    const onLiveAffiliate = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadMe(true);
+      }, 200);
+    };
+    window.addEventListener('phantom:sync-affiliate', onLiveAffiliate);
+    const onVisibility = () => {
+      if (!document.hidden) onLiveAffiliate();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      window.removeEventListener('phantom:sync-affiliate', onLiveAffiliate);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadMe]);
 
   const loadReferrals = useCallback(

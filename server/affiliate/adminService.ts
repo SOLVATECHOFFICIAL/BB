@@ -40,25 +40,32 @@ export async function getAdminOverview(db: Db) {
   const withdrawalsCol = db.collection<WithdrawalDoc>(AFFILIATE_COLLECTIONS.withdrawals);
 
   const [
-    totalProfiles,
-    activeProfiles,
-    pendingProfiles,
-    rejectedProfiles,
-    suspendedProfiles,
+    profileFacets,
     liabilityAgg,
-    pendingWithdrawals,
-    processingWithdrawals,
-    paidWithdrawals,
-    rejectedWithdrawals,
+    withdrawalFacets,
     manualReviewCount,
     syncState,
     settings,
   ] = await Promise.all([
-    profilesCol.countDocuments({}),
-    profilesCol.countDocuments({ status: 'active' }),
-    profilesCol.countDocuments({ status: 'pending' }),
-    profilesCol.countDocuments({ status: 'rejected' }),
-    profilesCol.countDocuments({ withdrawalSuspended: true }),
+    profilesCol
+      .aggregate<{
+        total: Array<{ n: number }>;
+        active: Array<{ n: number }>;
+        pending: Array<{ n: number }>;
+        rejected: Array<{ n: number }>;
+        suspended: Array<{ n: number }>;
+      }>([
+        {
+          $facet: {
+            total: [{ $count: 'n' }],
+            active: [{ $match: { status: 'active' } }, { $count: 'n' }],
+            pending: [{ $match: { status: 'pending' } }, { $count: 'n' }],
+            rejected: [{ $match: { status: 'rejected' } }, { $count: 'n' }],
+            suspended: [{ $match: { withdrawalSuspended: true } }, { $count: 'n' }],
+          },
+        },
+      ])
+      .toArray(),
     statsCol
       .aggregate<{
         totalEarnedMinor: number;
@@ -77,10 +84,23 @@ export async function getAdminOverview(db: Db) {
         },
       ])
       .toArray(),
-    withdrawalsCol.countDocuments({ status: 'pending' }),
-    withdrawalsCol.countDocuments({ status: 'processing' }),
-    withdrawalsCol.countDocuments({ status: 'paid' }),
-    withdrawalsCol.countDocuments({ status: 'rejected' }),
+    withdrawalsCol
+      .aggregate<{
+        pending: Array<{ n: number }>;
+        processing: Array<{ n: number }>;
+        paid: Array<{ n: number }>;
+        rejected: Array<{ n: number }>;
+      }>([
+        {
+          $facet: {
+            pending: [{ $match: { status: 'pending' } }, { $count: 'n' }],
+            processing: [{ $match: { status: 'processing' } }, { $count: 'n' }],
+            paid: [{ $match: { status: 'paid' } }, { $count: 'n' }],
+            rejected: [{ $match: { status: 'rejected' } }, { $count: 'n' }],
+          },
+        },
+      ])
+      .toArray(),
     db
       .collection<CommissionDoc>(AFFILIATE_COLLECTIONS.commissions)
       .countDocuments({ status: 'needs_manual_review' }),
@@ -90,6 +110,8 @@ export async function getAdminOverview(db: Db) {
       .findOne({ _id: 'global' }),
   ]);
 
+  const pf = profileFacets[0];
+  const wf = withdrawalFacets[0];
   const totals = liabilityAgg[0] ?? {
     totalEarnedMinor: 0,
     totalAvailableMinor: 0,
@@ -99,11 +121,11 @@ export async function getAdminOverview(db: Db) {
 
   return {
     affiliates: {
-      total: totalProfiles,
-      active: activeProfiles,
-      pending: pendingProfiles,
-      rejected: rejectedProfiles,
-      withdrawalSuspended: suspendedProfiles,
+      total: pf?.total[0]?.n ?? 0,
+      active: pf?.active[0]?.n ?? 0,
+      pending: pf?.pending[0]?.n ?? 0,
+      rejected: pf?.rejected[0]?.n ?? 0,
+      withdrawalSuspended: pf?.suspended[0]?.n ?? 0,
     },
     liability: {
       totalEarnedMinor: totals.totalEarnedMinor,
@@ -113,10 +135,10 @@ export async function getAdminOverview(db: Db) {
       outstandingMinor: totals.totalAvailableMinor + totals.totalReservedMinor,
     },
     withdrawals: {
-      pending: pendingWithdrawals,
-      processing: processingWithdrawals,
-      paid: paidWithdrawals,
-      rejected: rejectedWithdrawals,
+      pending: wf?.pending[0]?.n ?? 0,
+      processing: wf?.processing[0]?.n ?? 0,
+      paid: wf?.paid[0]?.n ?? 0,
+      rejected: wf?.rejected[0]?.n ?? 0,
     },
     manualReviewCommissions: manualReviewCount,
     syncState,

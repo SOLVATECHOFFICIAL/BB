@@ -709,25 +709,15 @@ export default function App() {
           setLicenseNotice(null);
         }
       }
-      if (subCacheKey) {
-        const versions = knownVersions ?? lastSyncVersionsRef.current;
-        writeLocalCache(subCacheKey, {
-          configVersion: versions.configVersion,
-          userVersion: versions.userVersion,
-          isAdmin: Boolean(data.isAdmin),
-          accountSuspended: Boolean(data.accountSuspended),
-          suspensionReason: data.suspensionReason ?? null,
-          subscription: data.subscription ?? null,
-          serverOffsetMs: offsetMs,
-          cachedAt: new Date().toISOString(),
-        });
+      if (knownVersions) {
+        lastSyncVersionsRef.current = knownVersions;
       }
     } catch {
       // Ignore transient failures; real access security is enforced on backend
     } finally {
       setAdminStatusChecked(true);
     }
-  }, [isSignedInSession, apiFetch, subCacheKey]);
+  }, [isSignedInSession, apiFetch]);
 
   const fetchNotifications = useCallback(async (knownVersions?: { configVersion: number; userVersion: number }) => {
     if (!isSignedInSession) return;
@@ -742,15 +732,8 @@ export default function App() {
       const unreadCount = typeof data.unreadCount === 'number' ? data.unreadCount : 0;
       setNotifications(list);
       setUnreadNotificationCount(unreadCount);
-      if (notifCacheKey) {
-        const versions = knownVersions ?? lastSyncVersionsRef.current;
-        writeLocalCache(notifCacheKey, {
-          configVersion: versions.configVersion,
-          userVersion: versions.userVersion,
-          notifications: list,
-          unreadCount,
-          cachedAt: new Date().toISOString(),
-        });
+      if (knownVersions) {
+        lastSyncVersionsRef.current = knownVersions;
       }
 
       // Fire a local device alert once per unseen unread notification when permitted
@@ -781,7 +764,7 @@ export default function App() {
     } catch {
       // Non-fatal
     }
-  }, [isSignedInSession, apiFetch, notifCacheKey]);
+  }, [isSignedInSession, apiFetch]);
 
   const handleMarkNotificationRead = useCallback(
     async (id: string) => {
@@ -790,52 +773,29 @@ export default function App() {
           method: 'POST',
         });
         if (res.ok) {
-          setNotifications((prev) => {
-            const next = prev.map((n) => (n.id === id ? { ...n, read: true } : n));
-            if (notifCacheKey) {
-              const unread = next.filter((n) => !n.read).length;
-              writeLocalCache(notifCacheKey, {
-                configVersion: lastSyncVersionsRef.current.configVersion,
-                userVersion: lastSyncVersionsRef.current.userVersion,
-                notifications: next,
-                unreadCount: unread,
-                cachedAt: new Date().toISOString(),
-              });
-            }
-            return next;
-          });
+          setNotifications((prev) =>
+            prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+          );
           setUnreadNotificationCount((c) => Math.max(0, c - 1));
         }
       } catch {
         // Ignore transient failure
       }
     },
-    [apiFetch, notifCacheKey]
+    [apiFetch]
   );
 
   const handleMarkAllNotificationsRead = useCallback(async () => {
     try {
       const res = await apiFetch('/api/notifications/read-all', { method: 'POST' });
       if (res.ok) {
-        setNotifications((prev) => {
-          const next = prev.map((n) => ({ ...n, read: true }));
-          if (notifCacheKey) {
-            writeLocalCache(notifCacheKey, {
-              configVersion: lastSyncVersionsRef.current.configVersion,
-              userVersion: lastSyncVersionsRef.current.userVersion,
-              notifications: next,
-              unreadCount: 0,
-              cachedAt: new Date().toISOString(),
-            });
-          }
-          return next;
-        });
+        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
         setUnreadNotificationCount(0);
       }
     } catch {
       // Ignore transient failure
     }
-  }, [apiFetch, notifCacheKey]);
+  }, [apiFetch]);
 
   const handleDismissNotification = useCallback(
     async (id: string) => {
@@ -847,81 +807,28 @@ export default function App() {
           : unreadNotificationCount;
       setNotifications(next);
       setUnreadNotificationCount(nextUnread);
-      if (notifCacheKey) {
-        writeLocalCache(notifCacheKey, {
-          configVersion: lastSyncVersionsRef.current.configVersion,
-          userVersion: lastSyncVersionsRef.current.userVersion,
-          notifications: next,
-          unreadCount: nextUnread,
-          cachedAt: new Date().toISOString(),
-        });
-      }
       try {
         await apiFetch(`/api/notifications/${encodeURIComponent(id)}/dismiss`, {
           method: 'POST',
         });
       } catch {
-        // Non-fatal; will reconcile on next version change
+        // Non-fatal; will reconcile on next live sync
       }
     },
-    [apiFetch, notifications, unreadNotificationCount, notifCacheKey]
+    [apiFetch, notifications, unreadNotificationCount]
   );
 
-  // Instant localStorage hydration + zero-DB-read real-time version-gated sync:
-  // Keeps subscription summary & notifications cached locally forever and ONLY
-  // re-fetches from the server when configVersion or userVersion actually changes.
+  // Instant uncached MongoDB live sync:
+  // Always loads fresh subscription & notifications on open and updates immediately
+  // whenever the server pushes a real-time WebSocket sync_event (zero stale localStorage).
   useEffect(() => {
-    if (!isSignedInSession || !subCacheKey || !notifCacheKey) return;
-
-    type CachedSub = {
-      configVersion?: number;
-      userVersion?: number;
-      isAdmin?: boolean;
-      accountSuspended?: boolean;
-      suspensionReason?: string | null;
-      subscription?: CustomerSubscription | null;
-      serverOffsetMs?: number;
-    };
-    type CachedNotif = {
-      configVersion?: number;
-      userVersion?: number;
-      notifications?: CustomerNotification[];
-      unreadCount?: number;
-    };
-
-    const cachedSub = readLocalCache<CachedSub>(subCacheKey);
-    const cachedNotif = readLocalCache<CachedNotif>(notifCacheKey);
-    if (cachedSub) {
-      if (typeof cachedSub.serverOffsetMs === 'number' && Number.isFinite(cachedSub.serverOffsetMs)) {
-        setServerOffsetMs(cachedSub.serverOffsetMs);
-        setServerTickNow(Date.now() + cachedSub.serverOffsetMs);
-      }
-      setServerIsAdmin(Boolean(cachedSub.isAdmin));
-      setAccountSuspended(Boolean(cachedSub.accountSuspended));
-      setSuspensionReason(cachedSub.suspensionReason ?? null);
-      if (cachedSub.subscription) {
-        setSubscription(cachedSub.subscription);
-        setSubscriptionStatus(cachedSub.subscription.status);
-      }
-      setAdminStatusChecked(true);
-      lastSyncVersionsRef.current = {
-        configVersion: cachedSub.configVersion ?? 0,
-        userVersion: cachedSub.userVersion ?? 0,
-      };
-    }
-    if (cachedNotif && Array.isArray(cachedNotif.notifications)) {
-      setNotifications(cachedNotif.notifications);
-      setUnreadNotificationCount(
-        typeof cachedNotif.unreadCount === 'number' ? cachedNotif.unreadCount : 0
-      );
-    }
-
-    // Always fetch fresh license from MongoDB immediately on open (MongoDB reads are unlimited & instant)
-    void fetchSubscriptionSummary();
+    if (!isSignedInSession) return;
 
     let cancelled = false;
-    const syncIfChanged = async (forceFreshSub = false) => {
-      if (document.hidden) return;
+    void Promise.all([fetchSubscriptionSummary(), fetchNotifications()]);
+
+    const syncIfChanged = async (forceRefresh = false) => {
+      if (document.hidden && !forceRefresh) return;
       try {
         const res = await apiFetch('/api/sync-version', { cache: 'no-store' });
         if (!res.ok || cancelled) return;
@@ -935,37 +842,35 @@ export default function App() {
           typeof payload.userVersion === 'number' ? payload.userVersion : 0;
         const prev = lastSyncVersionsRef.current;
         const nextVersions = { configVersion: remoteConfig, userVersion: remoteUser };
-        const needsSub =
-          forceFreshSub ||
-          !readLocalCache<CachedSub>(subCacheKey) ||
+        if (
+          forceRefresh ||
           remoteUser !== prev.userVersion ||
-          remoteConfig !== prev.configVersion;
-        const needsNotif =
-          !readLocalCache<CachedNotif>(notifCacheKey) ||
-          remoteUser !== prev.userVersion ||
-          remoteConfig !== prev.configVersion;
-
-        if (needsSub || needsNotif) {
+          remoteConfig !== prev.configVersion
+        ) {
           lastSyncVersionsRef.current = nextVersions;
-          const tasks: Promise<unknown>[] = [];
-          if (needsSub) tasks.push(fetchSubscriptionSummary(nextVersions));
-          if (needsNotif) tasks.push(fetchNotifications(nextVersions));
-          await Promise.all(tasks);
+          await Promise.all([
+            fetchSubscriptionSummary(nextVersions),
+            fetchNotifications(nextVersions),
+          ]);
         }
       } catch {
         if (!cancelled) {
-          await fetchSubscriptionSummary();
-        }
-        if (!cancelled && !readLocalCache<CachedNotif>(notifCacheKey)) {
-          await fetchNotifications();
+          await Promise.all([fetchSubscriptionSummary(), fetchNotifications()]);
         }
       }
     };
 
-    void syncIfChanged(true);
+    const onLivePush = () => {
+      void fetchSubscriptionSummary();
+      void fetchNotifications();
+    };
+    window.addEventListener('phantom:sync-user', onLivePush);
+    window.addEventListener('phantom:sync-config', onLivePush);
+
+    // Lightweight version-check safety net for clients without an open WebSocket (e.g. expired/unverified)
     const id = window.setInterval(() => {
       void syncIfChanged(false);
-    }, 20_000);
+    }, 15_000);
     const onVisibility = () => {
       if (!document.hidden) {
         void syncIfChanged(true);
@@ -975,9 +880,11 @@ export default function App() {
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      window.removeEventListener('phantom:sync-user', onLivePush);
+      window.removeEventListener('phantom:sync-config', onLivePush);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isSignedInSession, apiFetch, subCacheKey, notifCacheKey, fetchSubscriptionSummary, fetchNotifications]);
+  }, [isSignedInSession, apiFetch, fetchSubscriptionSummary, fetchNotifications]);
 
   // Admin-only RAM-backed WhatsApp broadcast progress tracker (runs across every tab)
   const fetchAdminBroadcastStatus = useCallback(async () => {
@@ -1775,6 +1682,19 @@ export default function App() {
             window.dispatchEvent(
               new CustomEvent('phantom:live-connected', { detail: parsed.payload })
             );
+            return;
+          }
+          if (parsed.type === 'sync_event') {
+            const scope = (parsed as { scope?: string }).scope;
+            if (scope === 'admin') {
+              window.dispatchEvent(new CustomEvent('phantom:sync-admin', { detail: parsed }));
+            } else if (scope === 'config') {
+              window.dispatchEvent(new CustomEvent('phantom:sync-config', { detail: parsed }));
+            } else if (scope === 'user') {
+              window.dispatchEvent(new CustomEvent('phantom:sync-user', { detail: parsed }));
+            } else if (scope === 'affiliate') {
+              window.dispatchEvent(new CustomEvent('phantom:sync-affiliate', { detail: parsed }));
+            }
             return;
           }
           if (parsed.type === 'state' && parsed.payload) {

@@ -24,6 +24,7 @@ declare global {
   namespace Express {
     interface Request {
       affiliateAdmin?: AffiliateAdminContext;
+      affiliateMongo?: import('./mongoContext.ts').AffiliateMongoContext;
     }
   }
 }
@@ -184,7 +185,7 @@ export function createRequireAffiliateAdmin(
 ) {
   const allowed = new Set<AffiliateAdminRole>(allowedRoles);
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    const db = getDb();
+    const db = req.affiliateMongo?.db ?? getDb();
     if (!db) {
       res.status(503).json({
         code: 'AFFILIATE_UNAVAILABLE',
@@ -202,7 +203,7 @@ export function createRequireAffiliateAdmin(
         db,
         toAffiliateUser(req),
         superAdminEmail,
-        getRunInTransaction?.()
+        req.affiliateMongo?.runInTransaction ?? getRunInTransaction?.()
       );
       if (!admin || !allowed.has(admin.role)) {
         res.status(403).json({

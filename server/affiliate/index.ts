@@ -1,4 +1,8 @@
-import type { InProcessAffiliateHandler } from '../affiliateEventClient.ts';
+import {
+  hashAffiliateEmail,
+  hashAffiliatePhone,
+  type InProcessAffiliateHandler,
+} from '../affiliateEventClient.ts';
 import { createNotification } from '../notificationService.ts';
 import { appendAuditLog } from './auditService.ts';
 import {
@@ -12,6 +16,7 @@ import type { AffiliateMongoContext } from './mongoContext.ts';
 import { AFFILIATE_COLLECTIONS } from './schema.ts';
 import {
   AffiliateHttpError,
+  type AffiliateAdminDoc,
   type AffiliateProfileDoc,
   type AffiliateStatsDoc,
   type CommissionDoc,
@@ -286,6 +291,87 @@ export function createInProcessAffiliateHandler(
         );
         return { ok: true };
       }
+    },
+
+    async purgeDeletedCustomer(params) {
+      let mongo = await ensureMongo();
+      if (!mongo) return { deletedTotal: 0 };
+      const uid = String(params.uid ?? '').trim();
+      const email = String(params.email ?? '').trim().toLowerCase();
+      const phone = String(params.phone ?? '').trim();
+      if (!uid) return { deletedTotal: 0 };
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const db = mongo.db;
+          const profileFilter = email
+            ? { $or: [{ _id: uid }, { email }] }
+            : { _id: uid };
+          const adminDeleteFilter =
+            email && email !== config.superAdminEmail.trim().toLowerCase()
+              ? { $or: [{ _id: uid }, { email }] }
+              : { _id: uid, email: { $ne: config.superAdminEmail.trim().toLowerCase() } };
+
+          const reservationOr: Array<Record<string, string>> = [
+            { customerUid: uid },
+            { affiliateUid: uid },
+          ];
+          if (email && config.hashSalt) {
+            const emailHash = hashAffiliateEmail(email, config.hashSalt);
+            if (emailHash) reservationOr.push({ emailHash });
+          }
+          if (phone && config.hashSalt) {
+            const phoneHash = hashAffiliatePhone(phone, config.hashSalt);
+            if (phoneHash) reservationOr.push({ phoneHash });
+          }
+
+          const results = await Promise.all([
+            db.collection<AffiliateProfileDoc>(AFFILIATE_COLLECTIONS.affiliateProfiles).deleteMany(profileFilter),
+            db.collection<AffiliateStatsDoc>(AFFILIATE_COLLECTIONS.affiliateStats).deleteMany({ _id: uid }),
+            db.collection<AffiliateAdminDoc>(AFFILIATE_COLLECTIONS.affiliateAdmins).deleteMany(adminDeleteFilter),
+            db.collection(AFFILIATE_COLLECTIONS.attributions).deleteMany({
+              $or: [{ customerUid: uid }, { affiliateUid: uid }],
+            }),
+            db.collection(AFFILIATE_COLLECTIONS.referralReservations).deleteMany({
+              $or: reservationOr,
+            }),
+            db.collection<CommissionDoc>(AFFILIATE_COLLECTIONS.commissions).deleteMany({
+              $or: [{ affiliateUid: uid }, { customerUid: uid }],
+            }),
+            db.collection(AFFILIATE_COLLECTIONS.affiliateLedger).deleteMany({ affiliateUid: uid }),
+            db.collection<WithdrawalDoc>(AFFILIATE_COLLECTIONS.withdrawals).deleteMany({ affiliateUid: uid }),
+            db.collection(AFFILIATE_COLLECTIONS.processedEvents).deleteMany({ customerUid: uid }),
+          ]);
+
+          const deletedTotal = results.reduce((sum, r) => sum + Number(r.deletedCount ?? 0), 0);
+          if (deletedTotal > 0) {
+            await appendAuditLog(db, {
+              actorUid: params.actorUid,
+              actorRole: 'phantom_admin',
+              action: 'affiliate_customer_purged',
+              targetType: 'customer',
+              targetId: uid,
+              after: { deletedTotal },
+              note: 'Purged all affiliate records during admin account deletion.',
+            }).catch(() => undefined);
+          }
+          return { deletedTotal };
+        } catch (err) {
+          if (attempt === 0 && isDisconnectedMongoError(err) && refreshMongo) {
+            const refreshed = await ensureMongo(true);
+            if (refreshed) {
+              mongo = refreshed;
+              continue;
+            }
+          }
+          console.warn(
+            '[affiliate] purgeDeletedCustomer warning:',
+            err instanceof Error ? err.message : String(err)
+          );
+          return { deletedTotal: 0 };
+        }
+      }
+      return { deletedTotal: 0 };
     },
 
     async notifyPaidLicenseRevoked(params) {

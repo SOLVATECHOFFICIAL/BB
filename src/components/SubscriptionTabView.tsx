@@ -118,36 +118,25 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
   onOpenAdminLicenses,
   onDashboardSync,
 }: SubscriptionTabViewProps) {
-  const storageKey = `phantom_billing_cache_v1:${cacheKey}`;
-  const initialCache = useMemo(
-    () => readLocalCache<BillingLocalCache>(storageKey),
-    [storageKey]
-  );
   const versionRef = useRef<{ configVersion: number; userVersion: number }>({
-    configVersion: initialCache?.configVersion ?? 0,
-    userVersion: initialCache?.userVersion ?? 0,
+    configVersion: 0,
+    userVersion: 0,
   });
 
   const season = useSeason();
-  const [loading, setLoading] = useState(() => !initialCache?.plans?.length);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [adminConfigured, setAdminConfigured] = useState(() => initialCache?.adminConfigured ?? true);
-  const [serverOffsetMs, setServerOffsetMs] = useState(() => initialCache?.serverOffsetMs ?? 0);
-  const [tickNow, setTickNow] = useState(() => Date.now() + (initialCache?.serverOffsetMs ?? 0));
+  const [adminConfigured, setAdminConfigured] = useState(true);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [tickNow, setTickNow] = useState(() => Date.now());
 
-  const [subscription, setSubscription] = useState<CustomerSubscription | null>(
-    () => initialCache?.subscription ?? null
-  );
-  const [plans, setPlans] = useState<SubscriptionPlan[]>(() => initialCache?.plans ?? []);
-  const [bankDetails, setBankDetails] = useState<BankPaymentDetails>(
-    () => initialCache?.bankDetails ?? EMPTY_BANK_DETAILS
-  );
-  const [orders, setOrders] = useState<PaymentOrder[]>(() => initialCache?.orders ?? []);
-  const [payments, setPayments] = useState<PaymentSubmission[]>(() => initialCache?.payments ?? []);
-  const [activationHistory, setActivationHistory] = useState<ActivationHistoryEntry[]>(
-    () => initialCache?.activationHistory ?? []
-  );
+  const [subscription, setSubscription] = useState<CustomerSubscription | null>(null);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
+  const [bankDetails, setBankDetails] = useState<BankPaymentDetails>(EMPTY_BANK_DETAILS);
+  const [orders, setOrders] = useState<PaymentOrder[]>([]);
+  const [payments, setPayments] = useState<PaymentSubmission[]>([]);
+  const [activationHistory, setActivationHistory] = useState<ActivationHistoryEntry[]>([]);
 
   // Active automatic transfer order — only created & shown AFTER customer taps a plan box
   const [activeOrder, setActiveOrder] = useState<PaymentOrder | null>(null);
@@ -193,8 +182,7 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
 
   const loadData = useCallback(
     async (silent = false, knownVersions?: { configVersion: number; userVersion: number }) => {
-      const hasCached = plans.length > 0 || Boolean(readLocalCache<BillingLocalCache>(storageKey));
-      if (silent || hasCached) setRefreshing(true);
+      if (silent || plans.length > 0) setRefreshing(true);
       else setLoading(true);
       setLoadError(null);
 
@@ -277,20 +265,6 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
 
         const nextVersions = knownVersions ?? versionRef.current;
         versionRef.current = nextVersions;
-        writeLocalCache<BillingLocalCache>(storageKey, {
-          configVersion: nextVersions.configVersion,
-          userVersion: nextVersions.userVersion,
-          adminConfigured: Boolean(meData.adminConfigured),
-          isAdmin: Boolean(meData.isAdmin),
-          serverOffsetMs: computedOffsetMs,
-          subscription: meData.subscription,
-          payments: nextPayments,
-          activationHistory: nextHistory,
-          orders: nextOrders,
-          plans: customerPlans,
-          bankDetails: nextBankDetails,
-          cachedAt: new Date().toISOString(),
-        });
 
         onDashboardSync?.({
           isAdmin: Boolean(meData.isAdmin),
@@ -307,52 +281,32 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
         setRefreshing(false);
       }
     },
-    [authFetch, emailVerified, onDashboardSync, plans.length, storageKey]
+    [authFetch, emailVerified, onDashboardSync, plans.length]
   );
 
-  // Instant cached view + zero-DB-read real-time version check (polls only while visible)
+  // Instant live MongoDB sync (no stale localStorage cache) + WebSocket push listener
   useEffect(() => {
     let cancelled = false;
-    const syncIfChanged = async () => {
-      if (document.hidden) return;
-      try {
-        const res = await authFetch('/api/sync-version', { cache: 'no-store' });
-        if (!res.ok || cancelled) return;
-        const payload = (await res.json()) as {
-          configVersion?: number;
-          userVersion?: number;
-        };
-        const remoteConfig =
-          typeof payload.configVersion === 'number' ? payload.configVersion : 0;
-        const remoteUser =
-          typeof payload.userVersion === 'number' ? payload.userVersion : 0;
-        const cached = readLocalCache<BillingLocalCache>(storageKey);
-        const changed =
-          !cached ||
-          !cached.plans?.length ||
-          remoteConfig !== versionRef.current.configVersion ||
-          remoteUser !== versionRef.current.userVersion;
-        if (changed && !cancelled) {
-          await loadData(Boolean(cached?.plans?.length), {
-            configVersion: remoteConfig,
-            userVersion: remoteUser,
-          });
-        }
-      } catch {
-        if (!readLocalCache<BillingLocalCache>(storageKey) && !cancelled) {
-          await loadData(false);
-        }
-      }
+    void loadData(false);
+
+    const onLivePush = () => {
+      if (!cancelled) void loadData(true);
     };
-    void syncIfChanged();
-    const id = window.setInterval(() => {
-      void syncIfChanged();
-    }, 20_000);
+    window.addEventListener('phantom:sync-user', onLivePush);
+    window.addEventListener('phantom:sync-config', onLivePush);
+
+    const onVisibility = () => {
+      if (!document.hidden && !cancelled) void loadData(true);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      window.removeEventListener('phantom:sync-user', onLivePush);
+      window.removeEventListener('phantom:sync-config', onLivePush);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [authFetch, loadData, storageKey]);
+  }, [loadData]);
 
   const activeTrialExpiryMs =
     subscription?.status === 'trial_active' &&

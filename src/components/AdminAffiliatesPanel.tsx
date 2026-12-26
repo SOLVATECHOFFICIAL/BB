@@ -249,6 +249,30 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
     if (subTab === 'settings' && (!knownRole || knownRole === 'super_admin')) void loadAdmins();
   }, [overviewReady, knownRole, subTab, affFilter, wdFilter, commFilter, loadAffiliates, loadWithdrawals, loadCommissions, loadAdmins]);
 
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const triggerLiveRefresh = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadOverview();
+        if (subTab === 'affiliates') void loadAffiliates(affFilter);
+        if (subTab === 'withdrawals') void loadWithdrawals(wdFilter);
+        if (subTab === 'commissions') void loadCommissions(commFilter);
+        if (subTab === 'settings' && (!knownRole || knownRole === 'super_admin')) void loadAdmins();
+      }, 250);
+    };
+    window.addEventListener('phantom:sync-affiliate', triggerLiveRefresh);
+    const onVisibility = () => {
+      if (!document.hidden) triggerLiveRefresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      window.removeEventListener('phantom:sync-affiliate', triggerLiveRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadOverview, loadAffiliates, loadWithdrawals, loadCommissions, loadAdmins, subTab, affFilter, wdFilter, commFilter, knownRole]);
+
   const handleRunAudit = async () => {
     setAuditing(true);
     setNotice(null);

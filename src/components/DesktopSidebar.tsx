@@ -1,7 +1,9 @@
 import {
+  Bell,
   Bot,
   CreditCard,
   FolderLock,
+  Headset,
   Home,
   PlaySquare,
   Shield,
@@ -126,6 +128,7 @@ export function DesktopSidebar({
   groupsCount,
   vaultCount,
   pendingCount,
+  unreadNotificationCount = 0,
   isAdmin = false,
   companyAttentionCount = 0,
 }: DesktopSidebarProps) {
@@ -183,15 +186,21 @@ export function DesktopSidebar({
                 data-testid={`sidebar-tab-${item.id}`}
                 aria-current={isActive ? 'page' : undefined}
                 onClick={() => onChangeTab(item.id)}
-                className={`w-full min-h-[44px] py-2 text-[13.5px] flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all ${
+                className={`relative w-full min-h-[44px] py-2 text-[13.5px] flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all cursor-pointer ${
                   isActive
-                    ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+                    ? 'bg-gradient-to-r from-[#8B5CF6]/22 to-[#8B5CF6]/10 text-white border border-[#8B5CF6]/45 shadow-[0_0_24px_-12px_rgba(139,92,246,0.75)]'
                     : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
                 }`}
               >
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-full bg-[#A78BFA] shadow-[0_0_10px_rgba(167,139,250,0.85)]"
+                  />
+                )}
                 <span className="flex items-center gap-3 min-w-0">
                   <Icon
-                    className={`w-4 h-4 shrink-0 ${
+                    className={`w-4 h-4 shrink-0 transition-colors ${
                       isActive ? 'text-[#A78BFA]' : 'text-zinc-400'
                     }`}
                     aria-hidden="true"
@@ -212,8 +221,10 @@ export function DesktopSidebar({
                   )}
                   {counter && (
                     <span
-                      className={`font-mono text-[11px] tabular-nums ${
-                        isActive ? 'text-[#C4B5FD]' : 'text-zinc-400'
+                      className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] font-semibold tabular-nums ${
+                        isActive
+                          ? 'bg-[#8B5CF6]/25 text-[#E9D5FF]'
+                          : 'bg-zinc-800/90 text-zinc-300'
                       }`}
                     >
                       {counter}
@@ -225,10 +236,52 @@ export function DesktopSidebar({
           })}
         </div>
 
+        {/* Quick Alerts Shortcut */}
+        <div className="pt-3 border-t border-zinc-800/80 space-y-1">
+          <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
+            Shortcuts
+          </p>
+          <button
+            type="button"
+            data-testid="sidebar-tab-notifications"
+            aria-current={activeTab === 'notifications' ? 'page' : undefined}
+            onClick={() => onChangeTab('notifications')}
+            className={`relative w-full min-h-[42px] py-2 text-[13px] flex items-center justify-between gap-2.5 px-3 rounded-xl font-medium transition-all cursor-pointer ${
+              activeTab === 'notifications'
+                ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45'
+                : 'text-zinc-300 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
+            }`}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <Bell
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'notifications' ? 'text-[#A78BFA]' : 'text-zinc-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate whitespace-nowrap">Alerts &amp; Sounds</span>
+            </span>
+            {unreadNotificationCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-[#8B5CF6] text-white font-mono text-[10px] font-bold leading-none tabular-nums shadow-[0_0_12px_rgba(139,92,246,0.5)]">
+                {unreadNotificationCount > 99 ? '99+' : unreadNotificationCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('phantom:open-ai-chat'))}
+            className="w-full min-h-[42px] py-2 text-[13px] flex items-center gap-3 px-3 rounded-xl font-medium text-zinc-300 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60 transition-all cursor-pointer"
+          >
+            <Headset className="w-4 h-4 shrink-0 text-[#A78BFA]" aria-hidden="true" />
+            <span className="truncate whitespace-nowrap">Live Support</span>
+          </button>
+        </div>
+
         {/* Single Unified Admin Hub Entry */}
         {isAdmin && (
-          <div className="pt-4 border-t border-zinc-800/80 space-y-1.5">
-            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-400">
+          <div className="pt-3 border-t border-zinc-800/80 space-y-1.5">
+            <p className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500">
               Admin
             </p>
             <button
@@ -236,9 +289,9 @@ export function DesktopSidebar({
               data-testid="sidebar-tab-admin"
               aria-current={isAdminHubActive ? 'page' : undefined}
               onClick={() => onChangeTab('admin')}
-              className={`w-full min-h-[44px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13.5px] font-medium transition-all ${
+              className={`w-full min-h-[44px] flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13.5px] font-medium transition-all cursor-pointer ${
                 isAdminHubActive
-                  ? 'bg-[#8B5CF6]/18 text-white border border-[#8B5CF6]/45 shadow-[0_0_20px_-10px_rgba(139,92,246,0.65)]'
+                  ? 'bg-gradient-to-r from-[#8B5CF6]/22 to-[#8B5CF6]/10 text-white border border-[#8B5CF6]/45 shadow-[0_0_24px_-12px_rgba(139,92,246,0.75)]'
                   : 'text-zinc-200 hover:text-white hover:bg-[#181826] border border-transparent hover:border-zinc-700/60'
               }`}
             >
@@ -257,6 +310,32 @@ export function DesktopSidebar({
           </div>
         )}
       </nav>
+
+      {/* Live Bot Status Footer */}
+      <div className="shrink-0 p-3 border-t border-zinc-800/80 bg-[#0A0A11]">
+        <button
+          type="button"
+          onClick={() => onChangeTab('pair')}
+          className="w-full rounded-xl bg-[#13131F] hover:bg-[#19192A] border border-zinc-800/90 px-3 py-2.5 flex items-center gap-2.5 transition-colors cursor-pointer text-left"
+        >
+          <span
+            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+              connected
+                ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.8)]'
+                : 'bg-zinc-500'
+            }`}
+            aria-hidden="true"
+          />
+          <span className="min-w-0 flex-1 leading-tight">
+            <span className="block text-[12px] font-semibold text-zinc-100 truncate">
+              {connected ? 'WhatsApp Connected' : 'WhatsApp Offline'}
+            </span>
+            <span className="block text-[10px] text-zinc-400 truncate mt-0.5">
+              {connected ? 'Real-time live sync on' : 'Tap to pair or reconnect'}
+            </span>
+          </span>
+        </button>
+      </div>
     </aside>
   );
 }

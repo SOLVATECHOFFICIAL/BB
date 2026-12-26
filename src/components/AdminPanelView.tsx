@@ -343,33 +343,14 @@ interface CachedAdminSnapshot {
   metrics: AdminMetricsSnapshot | null;
 }
 
-const adminSnapshotMemoryCache = new Map<string, CachedAdminSnapshot>();
-const ADMIN_CACHE_STORAGE_PREFIX = 'phantom_admin_cache_v1:';
-
-function readCachedAdminSnapshot(uid: string): CachedAdminSnapshot | null {
-  const mem = adminSnapshotMemoryCache.get(uid);
-  if (mem) return mem;
-  try {
-    const raw = window.localStorage.getItem(`${ADMIN_CACHE_STORAGE_PREFIX}${uid}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedAdminSnapshot;
-    if (parsed && typeof parsed.version === 'number' && parsed.counts && Array.isArray(parsed.users)) {
-      adminSnapshotMemoryCache.set(uid, parsed);
-      return parsed;
-    }
-  } catch {
-    // Ignore storage quota or parse errors
-  }
+// Live MongoDB mode: admin views always load fresh data directly from MongoDB
+// and update instantaneously via real-time WebSocket `phantom:sync-admin` events.
+function readCachedAdminSnapshot(_uid: string): CachedAdminSnapshot | null {
   return null;
 }
 
-function writeCachedAdminSnapshot(uid: string, snap: CachedAdminSnapshot): void {
-  adminSnapshotMemoryCache.set(uid, snap);
-  try {
-    window.localStorage.setItem(`${ADMIN_CACHE_STORAGE_PREFIX}${uid}`, JSON.stringify(snap));
-  } catch {
-    // Ignore storage quota errors
-  }
+function writeCachedAdminSnapshot(_uid: string, _snap: CachedAdminSnapshot): void {
+  // Intentionally uncached for MongoDB-backed admin data.
 }
 
 export const AdminPanelView = memo(function AdminPanelView({
@@ -839,13 +820,28 @@ export const AdminPanelView = memo(function AdminPanelView({
   );
 
   useEffect(() => {
-    void loadAdminData(false, { onlyIfChanged: true });
-    // Lightweight zero-Firestore-read real-time version check every 15s while Admin tab is open
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
-      void loadAdminData(true, { onlyIfChanged: true });
-    }, 15_000);
-    return () => window.clearInterval(timer);
+    void loadAdminData(false);
+    let debounceTimer: number | null = null;
+    const triggerLiveRefresh = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadAdminData(true);
+      }, 250);
+    };
+    window.addEventListener('phantom:sync-admin', triggerLiveRefresh);
+    window.addEventListener('phantom:sync-config', triggerLiveRefresh);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerLiveRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      window.removeEventListener('phantom:sync-admin', triggerLiveRefresh);
+      window.removeEventListener('phantom:sync-config', triggerLiveRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loadAdminData]);
 
   // Live preview of auto-generated Naira plan name, week/day breakdown, and description

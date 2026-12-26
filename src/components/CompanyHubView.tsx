@@ -120,22 +120,13 @@ export const CompanyHubView = memo(function CompanyHubView({
   onBroadcastStarted,
 }: CompanyHubViewProps) {
   const [subTab, setSubTab] = useState<CompanySubTab>('recovery');
-  const [hub, setHub] = useState<CompanyHubSnapshot | null>(() =>
-    readLocalCache<CompanyHubSnapshot>(HUB_CACHE_KEY)
-  );
-  const [users, setUsers] = useState<CompanyUserRow[]>(
-    () => readLocalCache<CompanyUserRow[]>(USERS_CACHE_KEY) ?? []
-  );
-  const [customTemplates, setCustomTemplates] = useState<AdminMessageTemplate[]>(
-    () => readLocalCache<AdminMessageTemplate[]>(TEMPLATES_CACHE_KEY) ?? []
-  );
-  const [loading, setLoading] = useState(!hub);
+  const [hub, setHub] = useState<CompanyHubSnapshot | null>(null);
+  const [users, setUsers] = useState<CompanyUserRow[]>([]);
+  const [customTemplates, setCustomTemplates] = useState<AdminMessageTemplate[]>([]);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [syncingAuth, setSyncingAuth] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
-  const [syncVersion, setSyncVersion] = useState<number>(
-    () => readLocalCache<number>(VERSION_CACHE_KEY) ?? 0
-  );
 
   // Recovery tab state
   const [selectedGroupId, setSelectedGroupId] = useState<RecoveryGroupId>('license_expired');
@@ -207,7 +198,6 @@ export const CompanyHubView = memo(function CompanyHubView({
         if (!res.ok) throw new Error('Could not load Company hub.');
         const data = (await res.json()) as CompanyHubSnapshot;
         setHub(data);
-        writeLocalCache(HUB_CACHE_KEY, data);
         onHubStatsChange?.(data.stats.totalAttention, data.stats.pendingQueueCount);
 
         const queueSig = Array.isArray(data.pendingQueue)
@@ -254,10 +244,9 @@ export const CompanyHubView = memo(function CompanyHubView({
         const data = (await res.json()) as { users?: CompanyUserRow[] };
         if (Array.isArray(data.users)) {
           setUsers(data.users);
-          writeLocalCache(USERS_CACHE_KEY, data.users);
         }
       } catch {
-        // Keep cached users
+        // Keep current rows on transient error
       }
     },
     [authFetch]
@@ -270,10 +259,9 @@ export const CompanyHubView = memo(function CompanyHubView({
       const data = (await res.json()) as { customTemplates?: AdminMessageTemplate[] };
       if (Array.isArray(data.customTemplates)) {
         setCustomTemplates(data.customTemplates);
-        writeLocalCache(TEMPLATES_CACHE_KEY, data.customTemplates);
       }
     } catch {
-      // Keep cached templates
+      // Keep current templates on transient error
     }
   }, [authFetch]);
 
@@ -281,34 +269,30 @@ export const CompanyHubView = memo(function CompanyHubView({
     void fetchHub(false);
     void fetchUsers(false);
     void fetchTemplates();
-    const onFreeAccessChange = () => {
-      void fetchHub(true);
-      void fetchUsers(true);
+
+    let debounceTimer: number | null = null;
+    const triggerRefresh = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void fetchHub(true);
+        void fetchUsers(true);
+        void fetchTemplates();
+      }, 250);
     };
-    window.addEventListener('phantom:free-access-update', onFreeAccessChange);
-    return () => window.removeEventListener('phantom:free-access-update', onFreeAccessChange);
+    window.addEventListener('phantom:free-access-update', triggerRefresh);
+    window.addEventListener('phantom:sync-admin', triggerRefresh);
+    const onVisibility = () => {
+      if (!document.hidden) triggerRefresh();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      window.removeEventListener('phantom:free-access-update', triggerRefresh);
+      window.removeEventListener('phantom:sync-admin', triggerRefresh);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Lightweight version poll for instant cache freshness
-  useEffect(() => {
-    const timer = window.setInterval(async () => {
-      try {
-        const res = await authFetch('/api/admin/sync-version', { cache: 'no-store' });
-        if (!res.ok) return;
-        const data = (await res.json()) as { version?: number };
-        if (typeof data.version === 'number' && data.version !== syncVersion) {
-          setSyncVersion(data.version);
-          writeLocalCache(VERSION_CACHE_KEY, data.version);
-          void fetchHub(false);
-          void fetchUsers(false);
-        }
-      } catch {
-        // Ignore transient poll error
-      }
-    }, 15_000);
-    return () => window.clearInterval(timer);
-  }, [authFetch, fetchHub, fetchUsers, syncVersion]);
 
   const activeGroup: CompanyGroupSummary | undefined = useMemo(
     () => hub?.groups.find((g) => g.meta.id === selectedGroupId) ?? hub?.groups[0],

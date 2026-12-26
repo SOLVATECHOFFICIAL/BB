@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import type { ClientSession, Collection, Db, Filter } from 'mongodb';
-import { getMongoAppDb, getSharedMongoClient, type MongoMirroredDoc } from './mongoAppStateStore.ts';
+import {
+  getLastMongoStateErrorReason,
+  getMongoAppDb,
+  getSharedMongoClient,
+  type MongoMirroredDoc,
+} from './mongoAppStateStore.ts';
 
 /**
  * Operational collections moved permanently from Firestore to MongoDB once the
@@ -392,7 +397,12 @@ async function getRequiredCollection(
 ): Promise<Collection<MongoMirroredDoc>> {
   const db = await resolveDb();
   if (!db) {
-    throw new Error('MongoDB is not reachable. Check MONGODB_URI and network access.');
+    const reason = getLastMongoStateErrorReason();
+    throw new Error(
+      reason
+        ? `MongoDB is temporarily unavailable: ${reason}`
+        : 'MongoDB is not reachable. Check MONGODB_URI and network access.'
+    );
   }
   return db.collection<MongoMirroredDoc>(mongoCollectionName);
 }

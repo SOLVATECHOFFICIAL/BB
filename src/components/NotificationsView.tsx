@@ -334,24 +334,7 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
     refreshPermission,
   } = useNotificationSupport();
 
-  const pushCacheKey = `phantom_push_status_v1:${uid || 'default'}`;
-  const prefsCacheKey = `phantom_notif_prefs_v1:${uid || 'default'}`;
-
   const loadPushStatus = useCallback(async () => {
-    const cached = readLocalCache<{
-      deviceCount: number;
-      vapidKeyConfigured: boolean;
-      fcmConfigured: boolean;
-    }>(pushCacheKey);
-    if (cached) {
-      setPushStatus({
-        loaded: true,
-        deviceCount: cached.deviceCount,
-        vapidKeyConfigured: cached.vapidKeyConfigured,
-        fcmConfigured: cached.fcmConfigured,
-      });
-      return;
-    }
     try {
       const res = await authFetch('/api/notifications/push/status', {
         cache: 'no-store',
@@ -362,28 +345,18 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         vapidKeyConfigured?: boolean;
         fcmConfigured?: boolean;
       };
-      const next = {
+      setPushStatus({
+        loaded: true,
         deviceCount: typeof data.deviceCount === 'number' ? data.deviceCount : 0,
         vapidKeyConfigured: Boolean(data.vapidKeyConfigured),
         fcmConfigured: Boolean(data.fcmConfigured),
-      };
-      writeLocalCache(pushCacheKey, next);
-      setPushStatus({
-        loaded: true,
-        ...next,
       });
     } catch {
       // Non-fatal — user can still tap Enable Notifications
     }
-  }, [authFetch, pushCacheKey]);
+  }, [authFetch]);
 
   const loadPrefs = useCallback(async () => {
-    const cached = readLocalCache<Partial<NotificationPrefsState>>(prefsCacheKey);
-    if (cached) {
-      setPrefs((prev) => ({ ...prev, ...cached }));
-      setPrefsLoaded(true);
-      return;
-    }
     try {
       const res = await authFetch('/api/notifications/preferences', {
         cache: 'no-store',
@@ -391,25 +364,29 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       if (!res.ok) return;
       const data = (await res.json()) as { preferences?: Partial<NotificationPrefsState> };
       if (data.preferences) {
-        writeLocalCache(prefsCacheKey, data.preferences);
         setPrefs((prev) => ({ ...prev, ...data.preferences }));
       }
       setPrefsLoaded(true);
     } catch {
       // Non-fatal
     }
-  }, [authFetch, prefsCacheKey]);
+  }, [authFetch]);
 
   useEffect(() => {
     void loadPushStatus();
     void loadPrefs();
+    const onLivePush = () => {
+      void loadPushStatus();
+      void loadPrefs();
+    };
+    window.addEventListener('phantom:sync-user', onLivePush);
+    return () => window.removeEventListener('phantom:sync-user', onLivePush);
   }, [loadPushStatus, loadPrefs]);
 
   const handleTogglePref = async (key: keyof NotificationPrefsState, nextVal: boolean) => {
     const prev = prefs;
     const updated = { ...prefs, [key]: nextVal };
     setPrefs(updated);
-    writeLocalCache(prefsCacheKey, updated);
     setSavingPrefKey(key);
     setPrefsError(null);
     try {
@@ -420,7 +397,6 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
       });
       if (!res.ok) {
         setPrefs(prev);
-        writeLocalCache(prefsCacheKey, prev);
         setPrefsError('Could not save notification preference.');
         return;
       }
@@ -428,15 +404,10 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
         preferences?: Partial<NotificationPrefsState>;
       };
       if (data.preferences) {
-        setPrefs((curr) => {
-          const merged = { ...curr, ...data.preferences };
-          writeLocalCache(prefsCacheKey, merged);
-          return merged;
-        });
+        setPrefs((curr) => ({ ...curr, ...data.preferences }));
       }
     } catch {
       setPrefs(prev);
-      writeLocalCache(prefsCacheKey, prev);
       setPrefsError('Network error while saving preference.');
     } finally {
       setSavingPrefKey(null);

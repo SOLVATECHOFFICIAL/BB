@@ -63,6 +63,10 @@ type Doc = { _id: string; [key: string]: any };
 
 function matchesFilter(doc: Doc, filter: Record<string, any>): boolean {
   for (const [key, cond] of Object.entries(filter)) {
+    if (key === '$or' && Array.isArray(cond)) {
+      if (!cond.some((sub) => matchesFilter(doc, sub))) return false;
+      continue;
+    }
     const val = doc[key];
     if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
       if ('$gte' in cond && !(typeof val === 'number' && val >= cond.$gte)) return false;
@@ -223,6 +227,23 @@ function createInMemoryMongoContext(dbName = 'phantom_sessions'): {
           const rows = getCol(name);
           return {
             async toArray() {
+              const facetStage = pipeline.find((s) => s && '$facet' in s)?.$facet as
+                | Record<string, Array<Record<string, any>>>
+                | undefined;
+              if (facetStage) {
+                const out: Record<string, any[]> = {};
+                for (const [key, subPipeline] of Object.entries(facetStage)) {
+                  const matchStage = subPipeline.find((s) => s && '$match' in s)?.$match as
+                    | Doc
+                    | undefined;
+                  const filtered = matchStage
+                    ? rows.filter((d) => matchesFilter(d, matchStage))
+                    : rows;
+                  const hasCount = subPipeline.some((s) => s && '$count' in s);
+                  out[key] = hasCount ? (filtered.length > 0 ? [{ n: filtered.length }] : []) : filtered;
+                }
+                return [out];
+              }
               const groupStage = pipeline.find((s) => s && '$group' in s)?.$group as
                 | Record<string, any>
                 | undefined;
@@ -294,6 +315,14 @@ function createInMemoryMongoContext(dbName = 'phantom_sessions'): {
           if (idx === -1) return { deletedCount: 0 };
           list.splice(idx, 1);
           return { deletedCount: 1 };
+        },
+        async deleteMany(filter: Doc) {
+          const list = getCol(name);
+          const before = list.length;
+          const kept = list.filter((d) => !matchesFilter(d, filter));
+          list.length = 0;
+          list.push(...kept);
+          return { deletedCount: before - kept.length };
         },
       };
     },
@@ -1878,6 +1907,104 @@ test('in-process reserveReferral refreshes stale MongoClient instead of failing 
   });
   assert.equal(reserved.ok, true);
   assert.equal(refreshCount, 1);
+});
+
+test('purgeDeletedCustomer completely wipes deleted user from all affiliate collections while keeping others and primary owner intact', async () => {
+  const { mongo } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const owner = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_owner_pg', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(owner);
+  await updateAffiliateSettings(mongo.db, owner, { programOpen: true });
+
+  const victim = {
+    uid: 'uid_victim_pg',
+    email: 'victim@example.com',
+    emailVerified: true,
+    name: 'Victim User',
+  };
+  const keeper = {
+    uid: 'uid_keeper_pg',
+    email: 'keeper@example.com',
+    emailVerified: true,
+    name: 'Keeper User',
+  };
+
+  await applyForAffiliateProgram(mongo.db, victim, { displayName: 'Victim User' });
+  await applyForAffiliateProgram(mongo.db, keeper, { displayName: 'Keeper User' });
+  await approveAffiliateApplication(mongo, keeper.uid, owner);
+  await upsertAffiliateAdmin(mongo.db, owner, TEST_CONFIG.superAdminEmail, {
+    email: victim.email,
+    uid: victim.uid,
+    role: 'affiliate_auditor',
+    active: true,
+  });
+
+  // Add victim reservation/attribution/commission/ledger/withdrawal records
+  const emailHash = hashAffiliateEmail(victim.email, TEST_CONFIG.hashSalt);
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.referralReservations).insertOne({
+    _id: 'res_victim_1',
+    customerUid: victim.uid,
+    affiliateUid: keeper.uid,
+    emailHash,
+    status: 'reserved',
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.attributions).insertOne({
+    _id: 'attr_victim_1',
+    customerUid: victim.uid,
+    affiliateUid: keeper.uid,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateStats).insertOne({
+    _id: victim.uid,
+    totalEarnedMinor: 0,
+    availableBalanceMinor: 0,
+    reservedBalanceMinor: 0,
+    totalWithdrawnMinor: 0,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.commissions).insertOne({
+    _id: 'com_victim_1',
+    affiliateUid: victim.uid,
+    customerUid: keeper.uid,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateLedger).insertOne({
+    _id: 'led_victim_1',
+    affiliateUid: victim.uid,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.withdrawals).insertOne({
+    _id: 'wd_victim_1',
+    affiliateUid: victim.uid,
+    status: 'rejected',
+  });
+
+  const handler = createInProcessAffiliateHandler(() => mongo, TEST_CONFIG);
+  const purged = await handler.purgeDeletedCustomer!({
+    uid: victim.uid,
+    email: victim.email,
+    phone: '+2348011112222',
+    actorUid: owner.uid,
+  });
+  assert.ok(purged.deletedTotal >= 8);
+
+  // Victim must be gone from EVERY affiliate collection
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateProfiles).findOne({ _id: victim.uid }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateStats).findOne({ _id: victim.uid }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateAdmins).findOne({ _id: victim.uid }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.referralReservations).findOne({ _id: 'res_victim_1' }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.attributions).findOne({ _id: 'attr_victim_1' }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.commissions).findOne({ _id: 'com_victim_1' }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateLedger).findOne({ _id: 'led_victim_1' }), null);
+  assert.equal(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.withdrawals).findOne({ _id: 'wd_victim_1' }), null);
+
+  // Keeper and primary owner remain untouched
+  assert.ok(await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateProfiles).findOne({ _id: keeper.uid }));
+  assert.ok(
+    await mongo.db
+      .collection<Doc>(AFFILIATE_COLLECTIONS.affiliateAdmins)
+      .findOne({ email: TEST_CONFIG.superAdminEmail })
+  );
 });
 
 

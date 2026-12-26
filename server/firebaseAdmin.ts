@@ -27,6 +27,7 @@ import {
   ensureCustomerAffiliateEventsAckedBeforeDelete,
   finalizeReferralWithAffiliate,
   isAffiliateDispatchAvailable,
+  purgeDeletedCustomerFromAffiliate,
   releaseReferralWithAffiliate,
   reserveReferralWithAffiliate,
 } from './affiliateEventClient.ts';
@@ -1542,8 +1543,33 @@ export async function deleteCustomerAccountByAdmin(params: {
       }
     }
   }
+  const deletedFullName =
+    userData && typeof userData.fullName === 'string' && userData.fullName.trim()
+      ? userData.fullName.trim()
+      : null;
+  if (deletedFullName) {
+    const nHash = crypto.createHash('sha256').update(normalizeFullNameKey(deletedFullName)).digest('hex');
+    const nRef = adminDb.collection('nameRegistry').doc(nHash);
+    const nSnap = await nRef.get().catch(() => null);
+    if (nSnap?.exists) {
+      const nData = nSnap.data() as Record<string, unknown>;
+      if (!nData.uid || nData.uid === cleanUid) {
+        await nRef.delete().catch(() => undefined);
+        deletedRecords += 1;
+      }
+    }
+  }
   deletedRecords += await batchDeleteQuery(adminDb, 'phoneRegistry', 'uid', cleanUid).catch(() => 0);
   deletedRecords += await batchDeleteQuery(adminDb, 'nameRegistry', 'uid', cleanUid).catch(() => 0);
+
+  // Completely purge all affiliate records for this deleted user (profile, stats, admin role, referrals, reservations, commissions, ledger, withdrawals)
+  const affiliatePurge = await purgeDeletedCustomerFromAffiliate({
+    uid: cleanUid,
+    email: deletedEmail,
+    phone: releasedPhone,
+    actorUid: params.adminUser.uid,
+  }).catch(() => ({ deletedTotal: 0 }));
+  deletedRecords += affiliatePurge.deletedTotal;
 
   // Delete every licence code associated with this customer (routes to MongoDB post-swap)
   const deletedLicenses = await batchDeleteQuery(opDb, 'licenseCodes', 'redeemedBy', cleanUid).catch(() => 0);

@@ -38,8 +38,8 @@ export interface MongoAppStateAdapter {
 }
 
 const ACCESS_CACHE_DOC_ID = 'system:paid_access_cache';
-const MONGO_STATE_COOLDOWN_MS = 20_000;
-const MONGO_STATE_FAILURES_BEFORE_COOLDOWN = 2;
+const MONGO_STATE_COOLDOWN_MS = 5_000;
+const MONGO_STATE_FAILURES_BEFORE_COOLDOWN = 5;
 
 let sharedClientPromise: Promise<MongoClient> | null = null;
 let sharedClientUri = '';
@@ -47,6 +47,18 @@ let sharedClientGeneration = 0;
 let injectedAdapter: MongoAppStateAdapter | null = null;
 let consecutiveNetworkFailures = 0;
 let networkCooldownUntilMs = 0;
+let lastMongoStateErrorReason = '';
+
+export function getLastMongoStateErrorReason(): string {
+  if (!isMongoAppStateConfigured()) {
+    return 'MONGODB_URI is not configured on the server.';
+  }
+  if (Date.now() < networkCooldownUntilMs) {
+    const secsLeft = Math.max(1, Math.ceil((networkCooldownUntilMs - Date.now()) / 1000));
+    return `MongoDB is briefly recovering after connection timeouts. Please retry in ${secsLeft}s.`;
+  }
+  return lastMongoStateErrorReason;
+}
 
 export function getSharedMongoClientGeneration(): number {
   return sharedClientGeneration;
@@ -99,17 +111,25 @@ function resetSharedClient(stalePromise?: Promise<MongoClient> | null): void {
 function handleMongoStateSuccess(): void {
   consecutiveNetworkFailures = 0;
   networkCooldownUntilMs = 0;
+  lastMongoStateErrorReason = '';
 }
 
 function handleMongoStateError(err: unknown, activePromise?: Promise<MongoClient> | null): void {
+  lastMongoStateErrorReason = err instanceof Error ? err.message : String(err);
   if (!isMongoNetworkError(err)) return;
-  resetSharedClient(activePromise);
+  const errName = err instanceof Error ? err.name : '';
+  // Wait-queue saturation means the pool is busy, NOT dead — tearing down the client makes outages worse.
+  const isWaitQueueBusy = /MongoWaitQueueTimeoutError/i.test(errName);
+  if (!isWaitQueueBusy) {
+    resetSharedClient(activePromise);
+  }
   consecutiveNetworkFailures += 1;
   if (consecutiveNetworkFailures >= MONGO_STATE_FAILURES_BEFORE_COOLDOWN) {
     networkCooldownUntilMs = Date.now() + MONGO_STATE_COOLDOWN_MS;
-    console.warn('[mongo-state] repeated network timeouts — reset pool and cooling down 20s:', {
+    console.warn('[mongo-state] repeated network timeouts — cooling down 5s:', {
       failures: consecutiveNetworkFailures,
-      error: err instanceof Error ? err.message : String(err),
+      waitQueueBusy: isWaitQueueBusy,
+      error: lastMongoStateErrorReason,
     });
   }
 }
@@ -129,13 +149,13 @@ async function getMongoCollection(): Promise<{
     resetSharedClient();
     sharedClientUri = uri;
     const client = new MongoClient(uri, {
-      maxPoolSize: 8,
+      maxPoolSize: 20,
       minPoolSize: 0,
-      maxIdleTimeMS: 45_000,
-      waitQueueTimeoutMS: 8_000,
-      serverSelectionTimeoutMS: 8_000,
-      socketTimeoutMS: 10_000,
-      connectTimeoutMS: 8_000,
+      maxIdleTimeMS: 60_000,
+      waitQueueTimeoutMS: 15_000,
+      serverSelectionTimeoutMS: 15_000,
+      socketTimeoutMS: 25_000,
+      connectTimeoutMS: 15_000,
       heartbeatFrequencyMS: 10_000,
       retryWrites: true,
       retryReads: true,
@@ -601,15 +621,23 @@ export function getMongoAppDbName(): string {
 export async function getSharedMongoClient(): Promise<MongoClient | null> {
   if (injectedAdapter || !isMongoAppStateConfigured()) return null;
   if (Date.now() < networkCooldownUntilMs) return null;
-  try {
-    const { promise } = await getMongoCollection();
-    const connected = await promise;
-    handleMongoStateSuccess();
-    return connected;
-  } catch (err) {
-    handleMongoStateError(err);
-    return null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const { promise } = await getMongoCollection();
+      const connected = await promise;
+      handleMongoStateSuccess();
+      return connected;
+    } catch (err) {
+      handleMongoStateError(err);
+      // One fast retry if the pool rotated mid-request and we aren't cooling down yet.
+      if (attempt === 0 && Date.now() >= networkCooldownUntilMs && isMongoNetworkError(err)) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+      return null;
+    }
   }
+  return null;
 }
 
 /**

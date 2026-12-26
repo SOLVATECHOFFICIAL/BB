@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Bell,
+  Check,
   CheckCircle2,
+  Copy,
   CreditCard,
   ExternalLink,
   Headset,
@@ -120,9 +122,9 @@ function createWelcomeMessage(mode: 'guest' | 'authenticated'): PhantomAiChatMes
     role: 'assistant',
     timestamp: new Date().toISOString(),
     text:
-      "Hey! I'm **PHANTOM Customer Support**.\n\n" +
-      'I stay live with your **licence & remaining time** (including admin-added days), **festive promos & Free Access**, **Video Guides**, and your **bot settings** — and I can turn features or your bot **ON/OFF** and generate your pairing code directly.\n\n' +
-      'Chats stay saved right here in **Chrome** only — never stored on our database.',
+      "Hey! I'm **PHANTOM Support**.\n\n" +
+      'I stay live with your **licence & time left**, **Affiliate Program**, **notifications**, **Video Guides**, and **bot controls** — and I can toggle features ON/OFF or grab your pairing code right here.\n\n' +
+      'Your chat stays private on this device.',
   };
 }
 
@@ -277,10 +279,21 @@ export function PhantomAiFloat({
   const [streamingText, setStreamingText] = useState('');
   const [streamStatus, setStreamStatus] = useState('Thinking...');
   const [confirmClear, setConfirmClear] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showIdleNudge, setShowIdleNudge] = useState(false);
   const idleTimerRef = useRef<number | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
   const idleDelayRef = useRef<number>(30_000);
+
+  const handleCopyMessage = useCallback((id: string, text: string) => {
+    const clean = redactAdminPhone(text).trim();
+    if (!clean) return;
+    void navigator.clipboard?.writeText(clean).catch(() => undefined);
+    setCopiedId(id);
+    window.setTimeout(() => {
+      setCopiedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  }, []);
 
   const dragRef = useRef<{
     pointerId: number;
@@ -858,21 +871,22 @@ export function PhantomAiFloat({
 
             <div className="relative z-10 w-full sm:w-[420px] h-[84dvh] sm:h-[620px] sm:max-h-[86dvh] rounded-t-2xl sm:rounded-2xl bg-[#101018] border border-zinc-800/90 shadow-[0_24px_70px_rgba(0,0,0,0.72)] flex flex-col overflow-hidden">
               {/* Header */}
-              <div className="shrink-0 px-4 py-3 bg-[#151522] border-b border-zinc-800/80 flex items-center gap-3">
+              <div className="shrink-0 px-4 py-3 bg-gradient-to-r from-[#1A1630] via-[#151524] to-[#12121D] border-b border-zinc-800/85 flex items-center gap-3">
                 <SupportAvatar size="md" />
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     <h2 className="text-sm font-semibold text-white truncate">
                       PHANTOM Support
                     </h2>
-                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
-                      Online
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+                      Live
                     </span>
                   </div>
                   <p className="text-[11px] text-zinc-400 truncate">
                     {mode === 'guest'
-                      ? 'Login, signup & email verification help'
-                      : 'Customer care, payments & full bot control'}
+                      ? 'Sign-in, affiliate & live promo help'
+                      : 'Live sync, affiliate, payments & bot control'}
                   </p>
                 </div>
 
@@ -1038,6 +1052,36 @@ export function PhantomAiFloat({
                           </div>
                         )}
                       </div>
+                      <div className={`mt-1 px-1 flex items-center gap-2 text-[10px] text-zinc-500 ${isUser ? 'justify-end' : 'justify-start'}`}>
+                        {msg.timestamp && (
+                          <span className="tabular-nums">
+                            {new Date(msg.timestamp).toLocaleTimeString(undefined, {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </span>
+                        )}
+                        {!isUser && !msg.isError && msg.id !== 'welcome' && msg.id !== 'welcome-guest' && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyMessage(msg.id, msg.text)}
+                            aria-label="Copy reply"
+                            className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-200 transition-colors cursor-pointer"
+                          >
+                            {copiedId === msg.id ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+                                <span className="text-emerald-400">Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" aria-hidden="true" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1117,9 +1161,18 @@ export function PhantomAiFloat({
                     <Send className="w-4 h-4" />
                   </button>
                 </div>
-                <p className="mt-1.5 text-[10px] text-zinc-500 text-center">
-                  Conversations are stored privately on this device.
-                </p>
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px] text-zinc-500 px-0.5">
+                  <span>Private on this device · Enter to send</span>
+                  {draft.length > MAX_AI_MESSAGE_LENGTH - 250 && (
+                    <span
+                      className={`tabular-nums ${
+                        draft.length >= MAX_AI_MESSAGE_LENGTH ? 'text-rose-400' : 'text-amber-300'
+                      }`}
+                    >
+                      {draft.length}/{MAX_AI_MESSAGE_LENGTH}
+                    </span>
+                  )}
+                </div>
               </form>
             </div>
           </div>

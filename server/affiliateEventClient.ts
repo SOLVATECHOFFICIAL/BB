@@ -86,6 +86,12 @@ export interface InProcessAffiliateHandler {
   checkCanDeleteCustomer?(
     uid: string
   ): Promise<{ ok: true } | { ok: false; reason: string }>;
+  purgeDeletedCustomer?(params: {
+    uid: string;
+    email?: string | null;
+    phone?: string | null;
+    actorUid: string;
+  }): Promise<{ deletedTotal: number }>;
   notifyPaidLicenseRevoked?(params: {
     customerUid: string;
     revokedCodeHashes: string[];
@@ -113,6 +119,18 @@ export async function checkAffiliateAllowsCustomerDeletion(
     return { ok: true };
   }
   return inProcessAffiliateHandler.checkCanDeleteCustomer(uid);
+}
+
+export async function purgeDeletedCustomerFromAffiliate(params: {
+  uid: string;
+  email?: string | null;
+  phone?: string | null;
+  actorUid: string;
+}): Promise<{ deletedTotal: number }> {
+  if (!inProcessAffiliateHandler?.purgeDeletedCustomer) {
+    return { deletedTotal: 0 };
+  }
+  return inProcessAffiliateHandler.purgeDeletedCustomer(params);
 }
 
 export async function notifyAffiliatePaidLicensesRevoked(params: {

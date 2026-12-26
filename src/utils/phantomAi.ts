@@ -478,20 +478,20 @@ export function formatActionLabel(action: PhantomAiActionResult): string {
 
 export const PHANTOM_AI_QUICK_PROMPTS: readonly string[] = [
   'Check my bot, licence & time left',
-  'Toggle Fake Typing settings',
-  'How do Broadcast & Users work?',
-  'Show all WhatsApp commands',
   'Get my pairing code',
+  'How does the Affiliate Program work?',
+  'Check my notifications & alerts',
+  'Toggle Fake Typing settings',
+  'Show all WhatsApp commands',
   'Turn on Auto-Reply',
-  'List my groups & channels',
   'Help me pay for a license',
 ];
 
 export const PHANTOM_AI_GUEST_QUICK_PROMPTS: readonly string[] = [
   'Any festive promo or free access?',
+  'How does the Affiliate Program work?',
   'Which stage am I on?',
   'Check what I filled wrong',
-  'How do I register an account?',
   'Why didn’t I get my email link?',
   'Show video guides',
   'Contact real admin',

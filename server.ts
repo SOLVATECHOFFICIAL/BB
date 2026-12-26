@@ -179,7 +179,13 @@ import {
   suspendAccountByAdmin,
   type CustomerSessionHooks,
 } from './server/paymentOrdersService.ts';
-import { bumpAdminSyncVersion } from './server/adminSyncVersion.ts';
+import {
+  bumpAdminSyncVersion,
+  subscribeAdminSyncVersion,
+  subscribeAffiliateSync,
+  subscribeConfigSyncVersion,
+  subscribeUserSyncVersion,
+} from './server/adminSyncVersion.ts';
 import {
   createGlobalNotification,
   createNotification,
@@ -1515,13 +1521,63 @@ async function bootstrap() {
     return affiliateMongoContext;
   };
 
+  let affiliateInitInFlight: Promise<AffiliateMongoContext | null> | null = null;
+  const initAffiliateModule = async (): Promise<AffiliateMongoContext | null> => {
+    if (!isMongoAppStateConfigured()) return null;
+    if (affiliateInitInFlight) return affiliateInitInFlight;
+    affiliateInitInFlight = (async () => {
+      try {
+        const ctx = await getAffiliateMongoContext();
+        if (!ctx) {
+          console.warn('[PHANTOM] Affiliate init deferred: shared MongoClient is unavailable.');
+          return null;
+        }
+        await ensureAffiliateCollectionsAndIndexes(ctx.db);
+        await seedAffiliateDefaults(ctx.db, affiliateConfig.superAdminEmail);
+        affiliateMongoContext = ctx;
+        affiliateInitialized = true;
+        registerInProcessAffiliateHandler(
+          createInProcessAffiliateHandler(
+            getFreshAffiliateMongoSync,
+            affiliateConfig,
+            refreshAffiliateMongo
+          )
+        );
+        if (affiliateConfig.reconcileEnabled && !stopAffiliateReconciler) {
+          const handle = startAffiliateReconciler(refreshAffiliateMongo, {
+            hashSalt: affiliateConfig.hashSalt,
+            getFirestoreDb: () => getAdminFirestore(),
+            intervalMs: affiliateConfig.reconcileIntervalMs,
+          });
+          stopAffiliateReconciler = handle.stop;
+        }
+        console.log(
+          `[PHANTOM] Affiliate module ready in shared db=${ctx.db.databaseName} (${Object.keys(AFFILIATE_COLLECTIONS).length} affiliate_* collections, reconciler=${affiliateConfig.reconcileEnabled ? 'on' : 'off'}).`
+        );
+        return ctx;
+      } catch (err) {
+        console.warn(
+          '[PHANTOM] Affiliate module init warning (will retry automatically on next request):',
+          err instanceof Error ? err.message : String(err)
+        );
+        return null;
+      } finally {
+        affiliateInitInFlight = null;
+      }
+    })();
+    return affiliateInitInFlight;
+  };
+
   const refreshAffiliateMongo = async (): Promise<AffiliateMongoContext | null> => {
-    if (!affiliateInitialized) return null;
+    if (!isMongoAppStateConfigured()) return null;
+    if (!affiliateInitialized) {
+      return initAffiliateModule();
+    }
     if (affiliateMongoContext && isAffiliateMongoContextFresh()) return affiliateMongoContext;
     if (affiliateRefreshInFlight) return affiliateRefreshInFlight;
     affiliateRefreshInFlight = getAffiliateMongoContext()
       .then((ctx) => {
-        affiliateMongoContext = ctx;
+        if (ctx) affiliateMongoContext = ctx;
         return ctx;
       })
       .catch(() => null)
@@ -5944,6 +6000,61 @@ async function bootstrap() {
   const unsubLiveCountWs = sessionManager.subscribeLiveCount((summary) => {
     broadcastWsJson(adminWsClients, { type: 'live_connected_count', payload: summary });
   });
+  const unsubAdminSyncWs = subscribeAdminSyncVersion((version, updatedAt) => {
+    broadcastWsJson(adminWsClients, {
+      type: 'sync_event',
+      scope: 'admin',
+      version,
+      updatedAt,
+    });
+  });
+  const unsubConfigSyncWs = subscribeConfigSyncVersion((version, updatedAt) => {
+    broadcastWsJson(allWsClients, {
+      type: 'sync_event',
+      scope: 'config',
+      version,
+      updatedAt,
+    });
+  });
+  const unsubUserSyncWs = subscribeUserSyncVersion((uid, version, updatedAt) => {
+    const clients = userWsClients.get(uid);
+    if (!clients || clients.size === 0) return;
+    broadcastWsJson(clients, {
+      type: 'sync_event',
+      scope: 'user',
+      uid,
+      version,
+      updatedAt,
+    });
+  });
+  const unsubAffiliateSyncWs = subscribeAffiliateSync((uid, version, updatedAt) => {
+    if (!uid) {
+      broadcastWsJson(allWsClients, {
+        type: 'sync_event',
+        scope: 'affiliate',
+        version,
+        updatedAt,
+      });
+      return;
+    }
+    broadcastWsJson(adminWsClients, {
+      type: 'sync_event',
+      scope: 'affiliate',
+      uid,
+      version,
+      updatedAt,
+    });
+    const clients = userWsClients.get(uid);
+    if (clients && clients.size > 0) {
+      broadcastWsJson(clients, {
+        type: 'sync_event',
+        scope: 'affiliate',
+        uid,
+        version,
+        updatedAt,
+      });
+    }
+  });
 
   // Background server-side sweeps (Firestore sweep pauses completely once one-time Swap to MongoDB finishes!)
   const sweepTimer = setInterval(() => {
@@ -6082,48 +6193,14 @@ async function bootstrap() {
   const stopMongoCleanup = startMongoCleanupScheduler();
 
   // Initialize Affiliate module inside PHANTOM's single shared MongoClient & `phantom_sessions` DB.
-  // Fails gracefully (affiliate routes return 503) without ever crashing PHANTOM.
+  // Fails gracefully and self-heals on the next request without ever crashing PHANTOM.
   if (isMongoAppStateConfigured()) {
     if (!affiliateConfig.secretsReady) {
       console.warn(
         `[PHANTOM] Affiliate referral signing secrets missing in production (${affiliateConfig.missingSecrets.join(', ')}). Public referral verify/reserve endpoints will fail closed.`
       );
     }
-    void (async () => {
-      try {
-        const ctx = await getAffiliateMongoContext();
-        if (!ctx) {
-          console.warn('[PHANTOM] Affiliate init skipped: shared MongoClient is unavailable.');
-          return;
-        }
-        await ensureAffiliateCollectionsAndIndexes(ctx.db);
-        await seedAffiliateDefaults(ctx.db, affiliateConfig.superAdminEmail);
-        affiliateMongoContext = ctx;
-        affiliateInitialized = true;
-        registerInProcessAffiliateHandler(
-          createInProcessAffiliateHandler(getFreshAffiliateMongoSync, affiliateConfig, refreshAffiliateMongo)
-        );
-        if (affiliateConfig.reconcileEnabled) {
-          const handle = startAffiliateReconciler(refreshAffiliateMongo, {
-            hashSalt: affiliateConfig.hashSalt,
-            getFirestoreDb: () => getAdminFirestore(),
-            intervalMs: affiliateConfig.reconcileIntervalMs,
-          });
-          stopAffiliateReconciler = handle.stop;
-        }
-        console.log(
-          `[PHANTOM] Affiliate module ready in shared db=${ctx.db.databaseName} (${Object.keys(AFFILIATE_COLLECTIONS).length} affiliate_* collections, reconciler=${affiliateConfig.reconcileEnabled ? 'on' : 'off'}).`
-        );
-      } catch (err) {
-        affiliateInitialized = false;
-        affiliateMongoContext = null;
-        registerInProcessAffiliateHandler(null);
-        console.warn(
-          '[PHANTOM] Affiliate module initialization failed (PHANTOM continues normally; affiliate routes return 503):',
-          err instanceof Error ? err.message : String(err)
-        );
-      }
-    })();
+    void initAffiliateModule();
   } else {
     console.warn('[PHANTOM] Affiliate module disabled: MONGODB_URI is not configured.');
   }
@@ -6163,6 +6240,10 @@ async function bootstrap() {
     unsubVideoGuidesWs();
     unsubFreeAccessWs();
     unsubLiveCountWs();
+    unsubAdminSyncWs();
+    unsubConfigSyncWs();
+    unsubUserSyncWs();
+    unsubAffiliateSyncWs();
     connectingQueue.stop();
     stopMongoCleanup();
     if (stopAffiliateReconciler) {
