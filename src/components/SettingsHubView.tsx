@@ -17,6 +17,7 @@ import type { AppTabId } from '../types/whatsapp';
 import { useNotificationSupport, usePWAInstall } from '../utils/pwa';
 import type { CustomerSubscription } from '../utils/subscription';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface SettingsHubViewProps {
   userName?: string | null;
@@ -96,6 +97,7 @@ export const SettingsHubView: React.FC<SettingsHubViewProps> = ({
               Account
             </h2>
             <PageRefChip tab="settings" refTag="settings_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="settings" />
           </div>
           <p className="text-[12.5px] sm:text-[13px] text-zinc-400 mt-0.5">
             {isAdmin

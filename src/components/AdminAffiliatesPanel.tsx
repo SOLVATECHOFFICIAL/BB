@@ -15,6 +15,7 @@ import {
 import {
   AffiliateApiError,
   approveAdminAffiliate,
+  deleteAdminAffiliate,
   fetchAdminAffiliateAdmins,
   fetchAdminAffiliateDetail,
   fetchAdminAffiliateOverview,
@@ -84,6 +85,7 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
   const [actionTargetUid, setActionTargetUid] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [suspendReason, setSuspendReason] = useState('');
+  const [deleteReason, setDeleteReason] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   // Withdrawals
@@ -386,6 +388,37 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
       }
     } catch (err) {
       setNotice({ tone: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteAffiliate = async (uid: string, displayName?: string | null) => {
+    setBusyKey(`delete:${uid}`);
+    setNotice(null);
+    try {
+      const res = await deleteAdminAffiliate(getIdToken, uid, deleteReason.trim() || undefined);
+      setAffiliates((prev) => prev.filter((item) => item._id !== uid));
+      if (selectedDetail?.profile._id === uid) {
+        setSelectedDetail(null);
+      }
+      setDeleteReason('');
+      setActionTargetUid(null);
+      setNotice({
+        tone: 'ok',
+        text: `Deleted affiliate data for ${displayName || res.deletedDisplayName || uid}${res.deletedCode ? ` (code ${res.deletedCode} invalidated)` : ''}. Removed ${res.deletedCounts.withdrawals} withdrawal(s), ${res.deletedCounts.commissions} commission(s), and ${res.deletedCounts.ledger} ledger record(s). Their PHANTOM bot account was not touched.`,
+      });
+      await Promise.all([
+        loadOverview(),
+        loadAffiliates(affFilter),
+        loadWithdrawals(wdFilter),
+        loadCommissions(commFilter),
+      ]);
+    } catch (err) {
+      setNotice({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete affiliate record.',
+      });
     } finally {
       setBusyKey(null);
     }
@@ -886,6 +919,18 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                           {aff.withdrawalSuspended ? 'Reinstate Withdrawals' : 'Suspend Withdrawals'}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        data-testid={`admin-aff-delete-btn-${aff._id}`}
+                        onClick={() => {
+                          setDeleteReason('');
+                          setActionTargetUid(actionTargetUid === `del:${aff._id}` ? null : `del:${aff._id}`);
+                        }}
+                        className="inline-flex items-center gap-1 min-h-[34px] px-3 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/35 text-xs font-medium text-rose-300"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        Delete Affiliate
+                      </button>
                     </div>
                   </div>
 
@@ -928,6 +973,42 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                       </button>
                     </div>
                   )}
+
+                  {actionTargetUid === `del:${aff._id}` && (
+                    <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-2.5">
+                      <p className="text-xs text-rose-100 leading-relaxed">
+                        Permanently delete <strong>{aff.displayName}</strong>&apos;s affiliate profile, referral code{aff.referralCode ? ` (${aff.referralCode})` : ''}, all balances, <strong>all withdrawals (including pending/processing)</strong>, commissions, referrals, and ledger history? They will have to re-apply and get a brand-new code. Their PHANTOM bot account and WhatsApp session stay untouched.
+                      </p>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={deleteReason}
+                          onChange={(e) => setDeleteReason(e.target.value)}
+                          placeholder="Reason (optional)"
+                          className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-white"
+                        />
+                        <button
+                          type="button"
+                          data-testid={`admin-aff-confirm-delete-${aff._id}`}
+                          disabled={busyKey === `delete:${aff._id}`}
+                          onClick={() => void handleDeleteAffiliate(aff._id, aff.displayName)}
+                          className="inline-flex items-center justify-center gap-1.5 min-h-[36px] px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
+                        >
+                          {busyKey === `delete:${aff._id}` && (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          )}
+                          Confirm Delete Affiliate
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActionTargetUid(null)}
+                          className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -967,14 +1048,73 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                     </p>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedDetail(null)}
-                  className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selectedDetail && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeleteReason('');
+                        setActionTargetUid(
+                          actionTargetUid === `del-detail:${selectedDetail.profile._id}`
+                            ? null
+                            : `del-detail:${selectedDetail.profile._id}`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 min-h-[32px] px-2.5 rounded-lg bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/35 text-[11px] font-medium text-rose-300"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Delete Affiliate
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDetail(null)}
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
+
+              {selectedDetail && actionTargetUid === `del-detail:${selectedDetail.profile._id}` && (
+                <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 space-y-2.5">
+                  <p className="text-xs text-rose-100 leading-relaxed">
+                    Permanently erase all affiliate records for <strong>{selectedDetail.profile.displayName}</strong> — referral code{selectedDetail.profile.referralCode ? ` (${selectedDetail.profile.referralCode})` : ''}, balances, ALL withdrawals (including pending/processing), commissions, and history. Their PHANTOM bot account is NOT deleted.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={deleteReason}
+                      onChange={(e) => setDeleteReason(e.target.value)}
+                      placeholder="Reason (optional)"
+                      className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyKey === `delete:${selectedDetail.profile._id}`}
+                      onClick={() =>
+                        void handleDeleteAffiliate(
+                          selectedDetail.profile._id,
+                          selectedDetail.profile.displayName
+                        )
+                      }
+                      className="inline-flex items-center justify-center gap-1.5 min-h-[36px] px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white disabled:opacity-50"
+                    >
+                      {busyKey === `delete:${selectedDetail.profile._id}` && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      )}
+                      Confirm Delete Affiliate
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActionTargetUid(null)}
+                      className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-xs text-zinc-300"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selectedDetail && (
                 <div className="space-y-4 text-xs">

@@ -1,18 +1,32 @@
+import crypto from 'node:crypto';
 import {
   DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS,
+  MAX_CUSTOM_VIDEO_GUIDES,
+  VALID_VIDEO_CATEGORIES,
+  VALID_VIDEO_ICONS,
+  VALID_VIDEO_PLACEMENTS,
+  VIDEO_GUIDE_CATALOG,
   VIDEO_GUIDE_IDS,
   doesAuthorMatchOfficialChannel,
   getAllEnabledGuides,
   isPortraitEmbedDimensions,
+  isValidCustomVideoGuideId,
   isYouTubeShortsUrl,
   mergeVideoGuideEntries,
   normalizeYouTubeChannelUrl,
   normalizeYouTubeUrl,
   parseYouTubeVideoId,
+  sanitizeCustomThumbnailUrl,
+  sanitizeCustomVideoGuidesMap,
   sanitizeVideoGuideChannelSettings,
   sanitizeVideoGuidesStateMap,
+  type CustomVideoGuideRecord,
+  type CustomVideoGuidesMap,
+  type VideoGuideCategory,
   type VideoGuideChannelSettings,
   type VideoGuideEntry,
+  type VideoGuideIconKey,
+  type VideoGuidePlacement,
   type VideoGuideShortDetectionSource,
   type VideoGuideVerificationResult,
   type VideoGuidesSnapshot,
@@ -30,6 +44,7 @@ const OEMBED_TIMEOUT_MS = 6_500;
 type VideoGuidesListener = (snapshot: VideoGuidesSnapshot) => void;
 
 let cachedState: VideoGuidesStateMap = {};
+let cachedCustomGuides: CustomVideoGuidesMap = {};
 let cachedChannelSettings: VideoGuideChannelSettings = {
   ...DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS,
 };
@@ -40,7 +55,7 @@ let loadPromise: Promise<void> | null = null;
 const listeners = new Set<VideoGuidesListener>();
 
 function buildPublicSnapshot(): VideoGuidesSnapshot {
-  const merged = mergeVideoGuideEntries(cachedState);
+  const merged = mergeVideoGuideEntries(cachedState, cachedCustomGuides);
   return {
     version: cachedVersion,
     updatedAt: cachedUpdatedAt,
@@ -53,7 +68,7 @@ function buildAdminSnapshot(): VideoGuidesSnapshot {
   return {
     version: cachedVersion,
     updatedAt: cachedUpdatedAt,
-    guides: mergeVideoGuideEntries(cachedState),
+    guides: mergeVideoGuideEntries(cachedState, cachedCustomGuides),
     channelSettings: { ...cachedChannelSettings },
   };
 }
@@ -79,6 +94,7 @@ export async function ensureVideoGuidesLoaded(): Promise<void> {
         const doc = await mongoGetAppStateDoc(VIDEO_GUIDES_DOC_ID);
         if (doc && typeof doc === 'object') {
           cachedState = sanitizeVideoGuidesStateMap(doc.items);
+          cachedCustomGuides = sanitizeCustomVideoGuidesMap(doc.customGuides);
           cachedChannelSettings = sanitizeVideoGuideChannelSettings(doc.channelSettings);
           cachedVersion =
             typeof doc.version === 'number' && Number.isFinite(doc.version) && doc.version >= 1
@@ -118,6 +134,7 @@ async function persistVideoGuidesToMongo(): Promise<boolean> {
     version: cachedVersion,
     updatedAt: cachedUpdatedAt,
     items: cachedState,
+    customGuides: cachedCustomGuides,
     channelSettings: cachedChannelSettings,
   });
 
@@ -420,9 +437,208 @@ export interface UpdateVideoGuidePatch {
   enabled?: boolean;
   youtubeUrl?: string;
   isShort?: boolean;
+  customThumbnailUrl?: string;
   title?: string;
+  shortTitle?: string;
   description?: string;
   durationHint?: string;
+  category?: string;
+  placements?: unknown;
+  steps?: unknown;
+}
+
+export interface CreateCustomVideoGuideInput {
+  title: string;
+  shortTitle?: string;
+  description?: string;
+  durationHint?: string;
+  category?: string;
+  placements?: unknown;
+  steps?: unknown;
+  icon?: string;
+  youtubeUrl?: string;
+  isShort?: boolean;
+  customThumbnailUrl?: string;
+  enabled?: boolean;
+}
+
+function buildCustomGuideId(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24) || 'video';
+  const rand = crypto.randomBytes(4).toString('hex');
+  return `custom_${slug}_${rand}`;
+}
+
+export async function createCustomVideoGuide(
+  input: CreateCustomVideoGuideInput
+): Promise<{
+  guide: VideoGuideEntry;
+  snapshot: VideoGuidesSnapshot;
+  persisted: boolean;
+  verification: VideoGuideVerificationResult | null;
+}> {
+  await ensureVideoGuidesLoaded();
+  if (Object.keys(cachedCustomGuides).length >= MAX_CUSTOM_VIDEO_GUIDES) {
+    throw new Error(`Maximum of ${MAX_CUSTOM_VIDEO_GUIDES} custom videos reached. Delete an unused one first.`);
+  }
+
+  const title = String(input.title ?? '').trim().slice(0, 120);
+  if (title.length < 2) {
+    throw new Error('Enter a video title (at least 2 characters).');
+  }
+
+  const shortTitle =
+    String(input.shortTitle ?? '').trim().slice(0, 48) || title.slice(0, 32);
+  const description = String(input.description ?? '').trim().slice(0, 320);
+  const durationHint = String(input.durationHint ?? '').trim().slice(0, 20) || '1:00';
+  const catSet = new Set<string>(VALID_VIDEO_CATEGORIES);
+  const category: VideoGuideCategory =
+    typeof input.category === 'string' && catSet.has(input.category)
+      ? (input.category as VideoGuideCategory)
+      : 'getting_started';
+  const iconSet = new Set<string>(VALID_VIDEO_ICONS);
+  const icon: VideoGuideIconKey =
+    typeof input.icon === 'string' && iconSet.has(input.icon)
+      ? (input.icon as VideoGuideIconKey)
+      : 'play_square';
+
+  const placementSet = new Set<string>(VALID_VIDEO_PLACEMENTS);
+  const rawPlacements = Array.isArray(input.placements) ? input.placements : [];
+  const placements = Array.from(
+    new Set(
+      rawPlacements
+        .map((p) => String(p ?? '').trim())
+        .filter((p): p is VideoGuidePlacement => placementSet.has(p))
+    )
+  );
+  if (placements.length === 0) {
+    placements.push('guides');
+  }
+
+  let steps: string[] = [];
+  if (Array.isArray(input.steps)) {
+    steps = input.steps
+      .map((s) => String(s ?? '').trim().slice(0, 240))
+      .filter((s) => s.length > 0)
+      .slice(0, 10);
+  } else if (typeof input.steps === 'string') {
+    steps = input.steps
+      .split(/\r?\n/)
+      .map((s) => s.trim().slice(0, 240))
+      .filter((s) => s.length > 0)
+      .slice(0, 10);
+  }
+  if (steps.length === 0) {
+    steps = ['Tap play above to watch this video guide.'];
+  }
+
+  let customThumbnailUrl = '';
+  if (typeof input.customThumbnailUrl === 'string' && input.customThumbnailUrl.trim()) {
+    customThumbnailUrl = sanitizeCustomThumbnailUrl(input.customThumbnailUrl);
+    if (!customThumbnailUrl) {
+      throw new Error('Invalid thumbnail image. Upload a PNG/JPG/WebP under 190 KB or paste an https:// image link.');
+    }
+  }
+
+  let youtubeUrl = '';
+  let isShort = false;
+  let verification: VideoGuideVerificationResult | null = null;
+  const rawYt = typeof input.youtubeUrl === 'string' ? input.youtubeUrl.trim() : '';
+  if (rawYt) {
+    const parsedId = parseYouTubeVideoId(rawYt);
+    if (!parsedId) {
+      throw new Error('Please paste a valid YouTube link (watch, youtu.be, Shorts, or embed).');
+    }
+    const detectedShort = isYouTubeShortsUrl(rawYt);
+    verification = await verifyYouTubeVideoUrl(rawYt);
+    if (verification.status === 'unavailable') {
+      throw new Error(verification.message);
+    }
+    if (
+      cachedChannelSettings.strictChannelOnly &&
+      verification.status === 'different_channel'
+    ) {
+      throw new Error(
+        `${verification.message} Turn off "Strictly block other channels" if you want to allow it.`
+      );
+    }
+    youtubeUrl = normalizeYouTubeUrl(rawYt);
+    isShort =
+      typeof input.isShort === 'boolean'
+        ? input.isShort
+        : Boolean(detectedShort || verification.isShort);
+  }
+
+  const maxOrder = Math.max(
+    VIDEO_GUIDE_CATALOG.length,
+    ...Object.values(cachedCustomGuides).map((g) => g.order || 0)
+  );
+  const nowIso = new Date().toISOString();
+  const id = buildCustomGuideId(title);
+
+  const record: CustomVideoGuideRecord = {
+    id,
+    order: maxOrder + 1,
+    title,
+    shortTitle,
+    description: description || 'Watch this PHANTOM tutorial video.',
+    durationHint,
+    category,
+    placements,
+    steps,
+    icon,
+    accentFrom: '#8B5CF6',
+    accentTo: '#06B6D4',
+    isCustom: true,
+    enabled: input.enabled === true,
+    youtubeUrl,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  if (customThumbnailUrl) record.customThumbnailUrl = customThumbnailUrl;
+  if (youtubeUrl && isShort) record.isShort = true;
+  if (youtubeUrl && verification) {
+    record.verifiedStatus = verification.status;
+    if (verification.title) record.verifiedTitle = verification.title;
+    if (verification.authorName) record.verifiedAuthorName = verification.authorName;
+    if (verification.authorUrl) record.verifiedAuthorUrl = verification.authorUrl;
+    record.verifiedAt = nowIso;
+  }
+
+  cachedCustomGuides = {
+    ...cachedCustomGuides,
+    [id]: record,
+  };
+
+  const persisted = await persistVideoGuidesToMongo();
+  const snapshot = buildAdminSnapshot();
+  const guide = snapshot.guides.find((g) => g.id === id)!;
+  return { guide, snapshot, persisted, verification };
+}
+
+export async function deleteCustomVideoGuide(
+  id: string
+): Promise<{
+  deletedId: string;
+  snapshot: VideoGuidesSnapshot;
+  persisted: boolean;
+}> {
+  await ensureVideoGuidesLoaded();
+  if (!isValidCustomVideoGuideId(id) || !(id in cachedCustomGuides)) {
+    throw new Error('Only custom-created video guides can be deleted.');
+  }
+  const next = { ...cachedCustomGuides };
+  delete next[id];
+  cachedCustomGuides = next;
+  const persisted = await persistVideoGuidesToMongo();
+  return {
+    deletedId: id,
+    snapshot: buildAdminSnapshot(),
+    persisted,
+  };
 }
 
 export async function updateVideoGuide(
@@ -435,38 +651,67 @@ export async function updateVideoGuide(
   verification: VideoGuideVerificationResult | null;
 }> {
   await ensureVideoGuidesLoaded();
-  if (!VIDEO_GUIDE_IDS.has(id)) {
+  const isBuiltIn = VIDEO_GUIDE_IDS.has(id);
+  const isCustom = isValidCustomVideoGuideId(id) && id in cachedCustomGuides;
+  if (!isBuiltIn && !isCustom) {
     throw new Error(`Unknown video guide ID: ${id}`);
   }
 
-  const current = cachedState[id] ?? { enabled: false, youtubeUrl: '' };
-  const next: VideoGuidesStateMap[string] = {
-    ...current,
-    updatedAt: new Date().toISOString(),
-  };
+  const nowIso = new Date().toISOString();
+  const baseTarget: {
+    enabled: boolean;
+    youtubeUrl: string;
+    isShort?: boolean;
+    customThumbnailUrl?: string;
+    verifiedStatus?: VideoGuidesStateMap[string]['verifiedStatus'];
+    verifiedTitle?: string;
+    verifiedAuthorName?: string;
+    verifiedAuthorUrl?: string;
+    verifiedAt?: string;
+    title?: string;
+    description?: string;
+    durationHint?: string;
+    updatedAt?: string;
+  } = isCustom
+    ? { ...cachedCustomGuides[id], updatedAt: nowIso }
+    : { ...(cachedState[id] ?? { enabled: false, youtubeUrl: '' }), updatedAt: nowIso };
+
   let verification: VideoGuideVerificationResult | null = null;
 
   if (typeof patch.enabled === 'boolean') {
-    next.enabled = patch.enabled;
+    baseTarget.enabled = patch.enabled;
+  }
+
+  if (typeof patch.customThumbnailUrl === 'string') {
+    const rawThumb = patch.customThumbnailUrl.trim();
+    if (!rawThumb) {
+      delete baseTarget.customThumbnailUrl;
+    } else {
+      const safeThumb = sanitizeCustomThumbnailUrl(rawThumb);
+      if (!safeThumb) {
+        throw new Error('Invalid thumbnail image. Upload a PNG/JPG/WebP under 190 KB or paste an https:// image link.');
+      }
+      baseTarget.customThumbnailUrl = safeThumb;
+    }
   }
 
   if (typeof patch.youtubeUrl === 'string') {
     const raw = patch.youtubeUrl.trim();
     if (!raw) {
-      next.youtubeUrl = '';
-      delete next.isShort;
-      delete next.verifiedStatus;
-      delete next.verifiedTitle;
-      delete next.verifiedAuthorName;
-      delete next.verifiedAuthorUrl;
-      delete next.verifiedAt;
+      baseTarget.youtubeUrl = '';
+      delete baseTarget.isShort;
+      delete baseTarget.verifiedStatus;
+      delete baseTarget.verifiedTitle;
+      delete baseTarget.verifiedAuthorName;
+      delete baseTarget.verifiedAuthorUrl;
+      delete baseTarget.verifiedAt;
     } else {
       const parsedId = parseYouTubeVideoId(raw);
       if (!parsedId) {
         throw new Error('Please paste a valid YouTube link (watch, youtu.be, Shorts, or embed).');
       }
       const detectedShort = isYouTubeShortsUrl(raw);
-      const urlChanged = normalizeYouTubeUrl(raw) !== current.youtubeUrl;
+      const urlChanged = normalizeYouTubeUrl(raw) !== baseTarget.youtubeUrl;
 
       verification = await verifyYouTubeVideoUrl(raw);
       if (verification.status === 'unavailable') {
@@ -481,51 +726,108 @@ export async function updateVideoGuide(
         );
       }
 
-      next.youtubeUrl = normalizeYouTubeUrl(raw);
+      baseTarget.youtubeUrl = normalizeYouTubeUrl(raw);
       if (typeof patch.isShort === 'boolean') {
-        next.isShort = patch.isShort;
+        baseTarget.isShort = patch.isShort;
       } else if (detectedShort || verification.isShort) {
-        next.isShort = true;
+        baseTarget.isShort = true;
       } else if (urlChanged) {
-        delete next.isShort;
+        delete baseTarget.isShort;
       }
 
-      next.verifiedStatus = verification.status;
-      if (verification.title) next.verifiedTitle = verification.title;
-      else delete next.verifiedTitle;
-      if (verification.authorName) next.verifiedAuthorName = verification.authorName;
-      else delete next.verifiedAuthorName;
-      if (verification.authorUrl) next.verifiedAuthorUrl = verification.authorUrl;
-      else delete next.verifiedAuthorUrl;
-      next.verifiedAt = new Date().toISOString();
+      baseTarget.verifiedStatus = verification.status;
+      if (verification.title) baseTarget.verifiedTitle = verification.title;
+      else delete baseTarget.verifiedTitle;
+      if (verification.authorName) baseTarget.verifiedAuthorName = verification.authorName;
+      else delete baseTarget.verifiedAuthorName;
+      if (verification.authorUrl) baseTarget.verifiedAuthorUrl = verification.authorUrl;
+      else delete baseTarget.verifiedAuthorUrl;
+      baseTarget.verifiedAt = nowIso;
     }
-  } else if (typeof patch.isShort === 'boolean' && next.youtubeUrl) {
-    if (patch.isShort) next.isShort = true;
-    else delete next.isShort;
+  } else if (typeof patch.isShort === 'boolean' && baseTarget.youtubeUrl) {
+    if (patch.isShort) baseTarget.isShort = true;
+    else delete baseTarget.isShort;
   }
 
   if (typeof patch.title === 'string') {
     const trimmed = patch.title.trim().slice(0, 120);
-    if (trimmed) next.title = trimmed;
-    else delete next.title;
+    if (trimmed) baseTarget.title = trimmed;
+    else if (!isCustom) delete baseTarget.title;
   }
 
   if (typeof patch.description === 'string') {
     const trimmed = patch.description.trim().slice(0, 320);
-    if (trimmed) next.description = trimmed;
-    else delete next.description;
+    if (trimmed) baseTarget.description = trimmed;
+    else if (!isCustom) delete baseTarget.description;
   }
 
   if (typeof patch.durationHint === 'string') {
     const trimmed = patch.durationHint.trim().slice(0, 20);
-    if (trimmed) next.durationHint = trimmed;
-    else delete next.durationHint;
+    if (trimmed) baseTarget.durationHint = trimmed;
+    else if (!isCustom) delete baseTarget.durationHint;
   }
 
-  cachedState = {
-    ...cachedState,
-    [id]: next,
-  };
+  if (isCustom) {
+    const existingCustom = cachedCustomGuides[id];
+    const nextCustom: CustomVideoGuideRecord = {
+      ...existingCustom,
+      ...baseTarget,
+      id: existingCustom.id,
+      order: existingCustom.order,
+      isCustom: true,
+      title: baseTarget.title || existingCustom.title,
+      shortTitle:
+        typeof patch.shortTitle === 'string' && patch.shortTitle.trim()
+          ? patch.shortTitle.trim().slice(0, 48)
+          : existingCustom.shortTitle,
+      description: baseTarget.description ?? existingCustom.description,
+      durationHint: baseTarget.durationHint ?? existingCustom.durationHint,
+      createdAt: existingCustom.createdAt,
+      updatedAt: nowIso,
+    };
+    const catSet = new Set<string>(VALID_VIDEO_CATEGORIES);
+    if (typeof patch.category === 'string' && catSet.has(patch.category)) {
+      nextCustom.category = patch.category as VideoGuideCategory;
+    }
+    if (Array.isArray(patch.placements)) {
+      const placementSet = new Set<string>(VALID_VIDEO_PLACEMENTS);
+      const validPlacements = Array.from(
+        new Set(
+          patch.placements
+            .map((p) => String(p ?? '').trim())
+            .filter((p): p is VideoGuidePlacement => placementSet.has(p))
+        )
+      );
+      if (validPlacements.length > 0) {
+        nextCustom.placements = validPlacements;
+      }
+    }
+    if (patch.steps !== undefined) {
+      const rawSteps = Array.isArray(patch.steps)
+        ? patch.steps
+        : typeof patch.steps === 'string'
+        ? patch.steps.split(/\r?\n/)
+        : null;
+      if (rawSteps) {
+        const cleanSteps = rawSteps
+          .map((s) => String(s ?? '').trim().slice(0, 240))
+          .filter((s) => s.length > 0)
+          .slice(0, 10);
+        if (cleanSteps.length > 0) {
+          nextCustom.steps = cleanSteps;
+        }
+      }
+    }
+    cachedCustomGuides = {
+      ...cachedCustomGuides,
+      [id]: nextCustom,
+    };
+  } else {
+    cachedState = {
+      ...cachedState,
+      [id]: baseTarget,
+    };
+  }
 
   const persisted = await persistVideoGuidesToMongo();
   const snapshot = buildAdminSnapshot();
@@ -547,7 +849,16 @@ export async function disableAllVideoGuides(): Promise<{
       updatedAt: nowIso,
     };
   }
+  const nextCustom: CustomVideoGuidesMap = {};
+  for (const [id, item] of Object.entries(cachedCustomGuides)) {
+    nextCustom[id] = {
+      ...item,
+      enabled: false,
+      updatedAt: nowIso,
+    };
+  }
   cachedState = nextMap;
+  cachedCustomGuides = nextCustom;
   const persisted = await persistVideoGuidesToMongo();
   return { snapshot: buildAdminSnapshot(), persisted };
 }

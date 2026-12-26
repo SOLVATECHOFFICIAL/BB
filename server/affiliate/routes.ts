@@ -3,6 +3,7 @@ import { bumpAffiliateSync } from '../adminSyncVersion.ts';
 import { createNotification } from '../notificationService.ts';
 import {
   approveAffiliateApplication,
+  deleteAffiliateCompletely,
   getAdminOverview,
   getAffiliateDetailForAdmin,
   listAffiliateAdmins,
@@ -801,6 +802,46 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
         }).catch(() => undefined);
         bumpAffiliateSync(profile._id);
         res.json({ profile });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  adminRouter.delete(
+    '/:uid',
+    requireUserFresh,
+    requireManager,
+    mutationLimiter,
+    async (req, res, next) => {
+      try {
+        if (req.body?.confirm !== 'DELETE_AFFILIATE') {
+          res.status(400).json({
+            code: 'CONFIRMATION_REQUIRED',
+            error: 'Explicit confirmation required to delete an affiliate record.',
+          });
+          return;
+        }
+        const cleanReason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+        const result = await deleteAffiliateCompletely(
+          req.affiliateMongo!,
+          req.params.uid,
+          req.affiliateAdmin!,
+          cleanReason || undefined
+        );
+        void createNotification({
+          recipientUid: result.deletedUid,
+          recipientRole: 'customer',
+          type: 'affiliate_deleted',
+          title: 'Affiliate Profile Removed',
+          message: cleanReason
+            ? `Your affiliate profile and referral code were removed by an administrator (${cleanReason}). Your PHANTOM bot account is unaffected. You may submit a new affiliate application anytime.`
+            : 'Your affiliate profile and referral code were removed by an administrator. Your PHANTOM bot account is unaffected. You may submit a new affiliate application anytime.',
+          severity: 'important',
+          linkTab: 'affiliate',
+        }).catch(() => undefined);
+        bumpAffiliateSync(result.deletedUid);
+        res.json({ ok: true, ...result });
       } catch (err) {
         next(err);
       }

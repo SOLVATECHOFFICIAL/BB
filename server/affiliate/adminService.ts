@@ -450,6 +450,128 @@ export async function setAffiliateWithdrawalSuspension(
   };
 }
 
+export interface DeleteAffiliateResult {
+  deletedUid: string;
+  deletedCode: string | null;
+  deletedEmail: string | null;
+  deletedDisplayName: string | null;
+  deletedCounts: {
+    profiles: number;
+    stats: number;
+    withdrawals: number;
+    ledger: number;
+    commissions: number;
+    attributions: number;
+    referralReservations: number;
+  };
+  deletedTotal: number;
+}
+
+/**
+ * Permanently erases a single user's entire affiliate marketing footprint from MongoDB:
+ * profile & referral code, stats/balances, ALL withdrawals (including pending/processing/paid/rejected),
+ * ledger entries, commissions, attributions, and referral reservations.
+ * Never touches the user's PHANTOM bot account, subscriptions, licences, WhatsApp session, or admin roles.
+ */
+export async function deleteAffiliateCompletely(
+  mongo: AffiliateMongoContext,
+  affiliateUid: string,
+  admin: AffiliateAdminContext,
+  reason?: unknown
+): Promise<DeleteAffiliateResult> {
+  const cleanUid = sanitizeMongoSafeString(affiliateUid, 128);
+  if (!cleanUid) {
+    throw new AffiliateHttpError(400, 'INVALID_AFFILIATE_UID', 'Invalid affiliate user ID.');
+  }
+  const cleanReason = sanitizeMongoSafeString(reason, 500) || null;
+
+  return mongo.runInTransaction(async (session) => {
+    const profilesCol = mongo.db.collection<AffiliateProfileDoc>(
+      AFFILIATE_COLLECTIONS.affiliateProfiles
+    );
+    const statsCol = mongo.db.collection<AffiliateStatsDoc>(AFFILIATE_COLLECTIONS.affiliateStats);
+    const withdrawalsCol = mongo.db.collection<WithdrawalDoc>(AFFILIATE_COLLECTIONS.withdrawals);
+    const ledgerCol = mongo.db.collection<AffiliateLedgerDoc>(AFFILIATE_COLLECTIONS.affiliateLedger);
+    const commissionsCol = mongo.db.collection<CommissionDoc>(AFFILIATE_COLLECTIONS.commissions);
+    const attributionsCol = mongo.db.collection(AFFILIATE_COLLECTIONS.attributions);
+    const reservationsCol = mongo.db.collection(AFFILIATE_COLLECTIONS.referralReservations);
+
+    const existing = await profilesCol.findOne({ _id: cleanUid }, { session });
+
+    const [
+      profDel,
+      statsDel,
+      withdrawalsDel,
+      ledgerDel,
+      commissionsDel,
+      attributionsDel,
+      reservationsDel,
+    ] = await Promise.all([
+      profilesCol.deleteOne({ _id: cleanUid }, { session }),
+      statsCol.deleteOne({ _id: cleanUid }, { session }),
+      withdrawalsCol.deleteMany({ affiliateUid: cleanUid }, { session }),
+      ledgerCol.deleteMany({ affiliateUid: cleanUid }, { session }),
+      commissionsCol.deleteMany({ affiliateUid: cleanUid }, { session }),
+      attributionsCol.deleteMany({ affiliateUid: cleanUid }, { session }),
+      reservationsCol.deleteMany({ affiliateUid: cleanUid }, { session }),
+    ]);
+
+    const deletedCounts = {
+      profiles: profDel.deletedCount ?? 0,
+      stats: statsDel.deletedCount ?? 0,
+      withdrawals: withdrawalsDel.deletedCount ?? 0,
+      ledger: ledgerDel.deletedCount ?? 0,
+      commissions: commissionsDel.deletedCount ?? 0,
+      attributions: attributionsDel.deletedCount ?? 0,
+      referralReservations: reservationsDel.deletedCount ?? 0,
+    };
+    const deletedTotal =
+      deletedCounts.profiles +
+      deletedCounts.stats +
+      deletedCounts.withdrawals +
+      deletedCounts.ledger +
+      deletedCounts.commissions +
+      deletedCounts.attributions +
+      deletedCounts.referralReservations;
+
+    if (deletedTotal === 0) {
+      throw new AffiliateHttpError(404, 'AFFILIATE_NOT_FOUND', 'Affiliate profile not found.');
+    }
+
+    await appendAuditLog(
+      mongo.db,
+      {
+        actorUid: admin.uid,
+        actorRole: admin.role,
+        action: 'affiliate_deleted_by_admin',
+        targetType: 'affiliate_profile',
+        targetId: cleanUid,
+        before: existing
+          ? {
+              email: existing.email,
+              displayName: existing.displayName,
+              referralCode: existing.referralCode,
+              status: existing.status,
+              withdrawalSuspended: existing.withdrawalSuspended,
+            }
+          : { uid: cleanUid },
+        after: { deleted: true, deletedCounts },
+        note: cleanReason,
+      },
+      session
+    );
+
+    return {
+      deletedUid: cleanUid,
+      deletedCode: existing?.referralCode ?? null,
+      deletedEmail: existing?.email ?? null,
+      deletedDisplayName: existing?.displayName ?? null,
+      deletedCounts,
+      deletedTotal,
+    };
+  });
+}
+
 export async function listWithdrawalsForAdmin(
   db: Db,
   query: { status?: unknown; limit?: unknown; skip?: unknown }

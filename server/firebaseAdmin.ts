@@ -23,7 +23,6 @@ import {
   mongoUpsertCollectionDoc,
 } from './mongoAppStateStore.ts';
 import {
-  checkAffiliateAllowsCustomerDeletion,
   ensureCustomerAffiliateEventsAckedBeforeDelete,
   finalizeReferralWithAffiliate,
   isAffiliateDispatchAvailable,
@@ -1517,16 +1516,6 @@ export async function deleteCustomerAccountByAdmin(params: {
   const ackCheck = await ensureCustomerAffiliateEventsAckedBeforeDelete(opDb, cleanUid);
   if (!ackCheck.ok) {
     throw new RegistrationHttpError(503, 'AFFILIATE_SYNC_PENDING', ackCheck.reason);
-  }
-
-  // Affiliate balance / payout guard: never orphan unpaid affiliate balances or pending withdrawals.
-  const affiliateDeleteCheck = await checkAffiliateAllowsCustomerDeletion(cleanUid);
-  if (!affiliateDeleteCheck.ok) {
-    throw new RegistrationHttpError(
-      409,
-      'AFFILIATE_BALANCE_OR_PAYOUT_PENDING',
-      affiliateDeleteCheck.reason
-    );
   }
 
   let deletedRecords = 0;

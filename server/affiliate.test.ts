@@ -14,6 +14,7 @@ import {
 } from './affiliate/index.ts';
 import {
   approveAffiliateApplication,
+  deleteAffiliateCompletely,
   rejectAffiliateApplication,
   removeAffiliateAdmin,
   setAffiliateWithdrawalSuspension,
@@ -2004,6 +2005,126 @@ test('purgeDeletedCustomer completely wipes deleted user from all affiliate coll
     await mongo.db
       .collection<Doc>(AFFILIATE_COLLECTIONS.affiliateAdmins)
       .findOne({ email: TEST_CONFIG.superAdminEmail })
+  );
+});
+
+test('deleteAffiliateCompletely erases affiliate code, balances, withdrawals, and history while keeping other affiliates and admin roles intact', async () => {
+  const { mongo } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const owner = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_owner_del', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(owner);
+  await updateAffiliateSettings(mongo.db, owner, { programOpen: true });
+
+  const target = {
+    uid: 'uid_aff_del',
+    email: 'affdel@example.com',
+    emailVerified: true,
+    name: 'Delete Me Affiliate',
+  };
+  const bystander = {
+    uid: 'uid_aff_keep',
+    email: 'affkeep@example.com',
+    emailVerified: true,
+    name: 'Keep Me Affiliate',
+  };
+
+  await applyForAffiliateProgram(mongo.db, target, { displayName: target.name });
+  const approvedTarget = await approveAffiliateApplication(mongo, target.uid, owner);
+  assert.ok(approvedTarget.referralCode);
+
+  await applyForAffiliateProgram(mongo.db, bystander, { displayName: bystander.name });
+  const approvedBystander = await approveAffiliateApplication(mongo, bystander.uid, owner);
+
+  // Confirm old code is initially valid
+  const beforeVerify = await verifyPublicReferralCode(
+    mongo.db,
+    TEST_CONFIG.referralTokenSecret,
+    approvedTarget.referralCode
+  );
+  assert.equal(beforeVerify.valid, true);
+
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.withdrawals).insertOne({
+    _id: 'wd_pending_del',
+    affiliateUid: target.uid,
+    status: 'pending',
+    amountMinor: 50000,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.withdrawals).insertOne({
+    _id: 'wd_processing_del',
+    affiliateUid: target.uid,
+    status: 'processing',
+    amountMinor: 25000,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.commissions).insertOne({
+    _id: 'com_del_1',
+    affiliateUid: target.uid,
+    status: 'earned',
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.affiliateLedger).insertOne({
+    _id: 'led_del_1',
+    affiliateUid: target.uid,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.attributions).insertOne({
+    _id: 'cust_referred_by_del',
+    affiliateUid: target.uid,
+    referralCode: approvedTarget.referralCode,
+  });
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.referralReservations).insertOne({
+    _id: 'res_by_del',
+    affiliateUid: target.uid,
+    referralCode: approvedTarget.referralCode,
+    status: 'reserved',
+  });
+  // Add an attribution where target was REFERRED by bystander — must stay untouched
+  await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.attributions).insertOne({
+    _id: target.uid,
+    affiliateUid: bystander.uid,
+    referralCode: approvedBystander.referralCode,
+  });
+
+  const result = await deleteAffiliateCompletely(mongo, target.uid, owner, 'Reset affiliate account');
+  assert.equal(result.deletedUid, target.uid);
+  assert.equal(result.deletedCode, approvedTarget.referralCode);
+  assert.equal(result.deletedCounts.profiles, 1);
+  assert.equal(result.deletedCounts.stats, 1);
+  assert.equal(result.deletedCounts.withdrawals, 2);
+  assert.equal(result.deletedCounts.commissions, 1);
+  assert.equal(result.deletedCounts.ledger, 1);
+  assert.equal(result.deletedCounts.attributions, 1);
+  assert.equal(result.deletedCounts.referralReservations, 1);
+
+  // Old code must immediately return invalid
+  const afterVerify = await verifyPublicReferralCode(
+    mongo.db,
+    TEST_CONFIG.referralTokenSecret,
+    approvedTarget.referralCode
+  );
+  assert.equal(afterVerify.valid, false);
+
+  // Customer can re-apply fresh with zero balance and no profile
+  const meAfter = await getAffiliateMe(mongo.db, target);
+  assert.equal(meAfter.profile, null);
+  assert.equal(meAfter.stats.availableBalanceMinor, 0);
+  assert.equal(meAfter.stats.totalEarnedMinor, 0);
+
+  // Audit log recorded
+  const auditEntry = await mongo.db
+    .collection<Doc>(AFFILIATE_COLLECTIONS.auditLogs)
+    .findOne({ action: 'affiliate_deleted_by_admin', targetId: target.uid });
+  assert.ok(auditEntry);
+
+  // Bystander and bystander's attribution of target remain intact
+  assert.ok(
+    await mongo.db
+      .collection<Doc>(AFFILIATE_COLLECTIONS.affiliateProfiles)
+      .findOne({ _id: bystander.uid })
+  );
+  assert.ok(
+    await mongo.db.collection<Doc>(AFFILIATE_COLLECTIONS.attributions).findOne({ _id: target.uid })
   );
 });
 

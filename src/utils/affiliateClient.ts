@@ -615,6 +615,42 @@ export function setAdminAffiliateSuspension(
   );
 }
 
+export interface DeleteAdminAffiliateResponse {
+  ok: boolean;
+  deletedUid: string;
+  deletedCode: string | null;
+  deletedEmail: string | null;
+  deletedDisplayName: string | null;
+  deletedCounts: {
+    profiles: number;
+    stats: number;
+    withdrawals: number;
+    ledger: number;
+    commissions: number;
+    attributions: number;
+    referralReservations: number;
+  };
+  deletedTotal: number;
+}
+
+export function deleteAdminAffiliate(
+  getIdToken: GetIdTokenFn,
+  uid: string,
+  reason?: string
+) {
+  return affiliateFetchJson<DeleteAdminAffiliateResponse>(
+    `/api/admin/affiliates/${encodeURIComponent(uid)}`,
+    {
+      method: 'DELETE',
+      getIdToken,
+      body: {
+        confirm: 'DELETE_AFFILIATE',
+        ...(reason?.trim() ? { reason: reason.trim() } : {}),
+      },
+    }
+  );
+}
+
 export function fetchAdminWithdrawals(
   getIdToken: GetIdTokenFn,
   params: { status?: string; limit?: number; skip?: number } = {}

@@ -116,6 +116,8 @@ import {
   subscribeSeasonUpdates,
 } from './server/seasonUpdateService.ts';
 import {
+  createCustomVideoGuide,
+  deleteCustomVideoGuide,
   disableAllVideoGuides,
   getAllAdminVideoGuides,
   getPublicVideoGuides,
@@ -181,6 +183,7 @@ import {
 } from './server/paymentOrdersService.ts';
 import {
   bumpAdminSyncVersion,
+  bumpAffiliateSync,
   subscribeAdminSyncVersion,
   subscribeAffiliateSync,
   subscribeConfigSyncVersion,
@@ -444,8 +447,18 @@ async function bootstrap() {
     },
   });
   const vaultJsonParser = express.json({ limit: '15mb' });
+  const videoGuideJsonParser = express.json({ limit: '512kb' });
   app.use((req, res, next) => {
     if (req.method === 'POST' && req.path === '/api/whatsapp/session-vault/import') {
+      next();
+      return;
+    }
+    if (
+      (req.method === 'POST' && req.path === '/api/admin/video-guides') ||
+      (req.method === 'PUT' &&
+        req.path.startsWith('/api/admin/video-guides/') &&
+        req.path !== '/api/admin/video-guides/channel')
+    ) {
       next();
       return;
     }
@@ -2153,7 +2166,43 @@ async function bootstrap() {
     }
   });
 
-  app.put('/api/admin/video-guides/:id', requireAdminUser, async (req, res) => {
+  app.post('/api/admin/video-guides', requireAdminUser, videoGuideJsonParser, async (req, res) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const result = await createCustomVideoGuide({
+        title: typeof body.title === 'string' ? body.title : '',
+        shortTitle: typeof body.shortTitle === 'string' ? body.shortTitle : undefined,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        durationHint: typeof body.durationHint === 'string' ? body.durationHint : undefined,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        placements: body.placements,
+        steps: body.steps,
+        icon: typeof body.icon === 'string' ? body.icon : undefined,
+        youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl : undefined,
+        isShort: typeof body.isShort === 'boolean' ? body.isShort : undefined,
+        customThumbnailUrl:
+          typeof body.customThumbnailUrl === 'string' ? body.customThumbnailUrl : undefined,
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to create video guide.';
+      res.status(400).json({ error: message, code: 'VIDEO_GUIDE_CREATE_ERROR' });
+    }
+  });
+
+  app.delete('/api/admin/video-guides/:id', requireAdminUser, async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const result = await deleteCustomVideoGuide(id);
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to delete video guide.';
+      res.status(400).json({ error: message, code: 'VIDEO_GUIDE_DELETE_ERROR' });
+    }
+  });
+
+  app.put('/api/admin/video-guides/:id', requireAdminUser, videoGuideJsonParser, async (req, res) => {
     try {
       const id = String(req.params.id || '').trim();
       const body = (req.body || {}) as Record<string, unknown>;
@@ -2162,8 +2211,14 @@ async function bootstrap() {
         youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl : undefined,
         isShort: typeof body.isShort === 'boolean' ? body.isShort : undefined,
         title: typeof body.title === 'string' ? body.title : undefined,
+        shortTitle: typeof body.shortTitle === 'string' ? body.shortTitle : undefined,
         description: typeof body.description === 'string' ? body.description : undefined,
         durationHint: typeof body.durationHint === 'string' ? body.durationHint : undefined,
+        customThumbnailUrl:
+          typeof body.customThumbnailUrl === 'string' ? body.customThumbnailUrl : undefined,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        placements: body.placements,
+        steps: body.steps,
       });
       res.json(result);
     } catch (err) {
@@ -3090,6 +3145,7 @@ async function bootstrap() {
       invalidateAdminPaymentOrdersCache({ hard: true });
       connectingQueueRef?.removeUser(req.params.uid);
       bumpAdminSyncVersion();
+      bumpAffiliateSync(req.params.uid);
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to delete customer account.', 'DELETE_USER_ERROR');

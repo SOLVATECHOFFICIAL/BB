@@ -21,6 +21,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { AdminAffiliatesPanel } from './AdminAffiliatesPanel';
+import { VideoGuideChip } from './VideoGuideChip';
 import {
   AffiliateApiError,
   applyAffiliate,
@@ -175,6 +176,11 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
       setBankCode(bank.bankCode);
       setAccountNumber(bank.accountNumber);
       setAccountName(bank.accountName);
+    } else {
+      setBankName('');
+      setBankCode('');
+      setAccountNumber('');
+      setAccountName('');
     }
   }, []);
 
@@ -187,6 +193,22 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
         const data = await fetchAffiliateMe(getIdToken);
         setMe(data);
         syncBankForm(data);
+        if (!data.profile) {
+          setReferrals([]);
+          setReferralsLoaded(false);
+          setReferralsHasMore(false);
+          setCommissions([]);
+          setCommissionsLoaded(false);
+          setCommissionsHasMore(false);
+          setLedger([]);
+          setLedgerLoaded(false);
+          setLedgerHasMore(false);
+          setWithdrawals([]);
+          setWithdrawalsLoaded(false);
+          setWithdrawalsHasMore(false);
+          setWithdrawAmountMajor('');
+          setSubTab('overview');
+        }
         return data;
       } catch (err) {
         const apiErr = err instanceof AffiliateApiError ? err : null;
@@ -556,9 +578,12 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
             </button>
           )}
           <div className="min-w-0">
-            <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight">
-              Affiliate Program
-            </h1>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-lg sm:text-2xl font-bold text-white tracking-tight">
+                Affiliate Program
+              </h1>
+              <VideoGuideChip placement="affiliate" />
+            </div>
             <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
               Earn {commissionLabel} on eligible paid purchases from customers you refer.
             </p>

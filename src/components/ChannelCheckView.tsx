@@ -20,6 +20,7 @@ import {
   type ChannelCheckResult,
 } from '../utils/channelCheck';
 import { PageRefChip } from './PageRefChip';
+import { VideoGuideChip } from './VideoGuideChip';
 
 interface ChannelCheckViewProps {
   authFetch: (path: string, init?: RequestInit) => Promise<Response>;
@@ -115,6 +116,7 @@ export const ChannelCheckView: React.FC<ChannelCheckViewProps> = ({
               Channel Check
             </h2>
             <PageRefChip tab="channel_check" refTag="channel_check_page" label="Link" className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]" />
+            <VideoGuideChip placement="channel_check" />
           </div>
           <p className="text-xs sm:text-[13px] text-zinc-400">
             Paste any WhatsApp Channel link to inspect its live info, follower count, verification,

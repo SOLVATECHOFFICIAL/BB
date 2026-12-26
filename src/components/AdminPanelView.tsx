@@ -1289,7 +1289,7 @@ export const AdminPanelView = memo(function AdminPanelView({
       } else {
         setNotice({
           tone: 'ok',
-          text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), and removed ${data.deletedLicenses ?? 0} licence(s)${data.authDeleted ? ' (including account login)' : ''}.`,
+          text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), removed ${data.deletedLicenses ?? 0} licence(s), and erased all affiliate data/withdrawals${data.authDeleted ? ' (including account login)' : ''}.`,
         });
       }
       void loadAdminData(true);
@@ -3116,7 +3116,7 @@ export const AdminPanelView = memo(function AdminPanelView({
                     {deleteUserUid === u.uid && !isProtectedAdmin && (
                       <div className="pt-3 border-t border-rose-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <p className="text-xs text-rose-200 leading-relaxed">
-                          Permanently delete <strong>{u.fullName || u.email}</strong>, release their phone number, remove <strong>all licences &amp; history</strong>, wipe their WhatsApp session, and delete their account login?
+                          Permanently delete <strong>{u.fullName || u.email}</strong>, release their phone number, remove <strong>all licences, affiliate records, code, balance &amp; withdrawals</strong>, wipe their WhatsApp session, and delete their account login?
                         </p>
                         <div className="flex items-center gap-2 shrink-0">
                           <button

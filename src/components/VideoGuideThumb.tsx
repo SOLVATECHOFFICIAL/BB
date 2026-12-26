@@ -1,20 +1,26 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BellRing,
   CalendarClock,
   CreditCard,
   Eye,
+  Globe,
   KeyRound,
   Link2,
+  Lock,
   MailCheck,
   Megaphone,
   MessageSquareReply,
   Play,
+  PlaySquare,
+  Radio,
+  Settings,
   ShieldCheck,
   Sparkles,
   Sticker,
   Terminal,
   UserPlus,
+  Users,
   Volume2,
 } from 'lucide-react';
 import {
@@ -59,6 +65,18 @@ function GuideTopicIcon({
       return <ShieldCheck className={className} />;
     case 'reply':
       return <MessageSquareReply className={className} />;
+    case 'globe':
+      return <Globe className={className} />;
+    case 'users':
+      return <Users className={className} />;
+    case 'radio':
+      return <Radio className={className} />;
+    case 'settings':
+      return <Settings className={className} />;
+    case 'lock':
+      return <Lock className={className} />;
+    case 'play_square':
+      return <PlaySquare className={className} />;
     case 'volume':
     default:
       return <Volume2 className={className} />;
@@ -80,20 +98,39 @@ export const VideoGuideThumb: React.FC<VideoGuideThumbProps> = ({
   aspectClassName = 'aspect-video',
   className = '',
 }) => {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [customImgFailed, setCustomImgFailed] = useState(false);
+  const [ytImgFailed, setYtImgFailed] = useState(false);
+  const customThumb = guide.customThumbnailUrl ? guide.customThumbnailUrl.trim() : null;
   const ytThumb = guide.youtubeId ? buildYouTubeThumbnailUrl(guide.youtubeId) : null;
-  const hasRealThumb = Boolean(ytThumb && !imgFailed);
+
+  useEffect(() => {
+    setCustomImgFailed(false);
+  }, [customThumb]);
+
+  useEffect(() => {
+    setYtImgFailed(false);
+  }, [ytThumb]);
+
+  const activeThumb =
+    customThumb && !customImgFailed
+      ? { src: customThumb, isCustom: true }
+      : ytThumb && !ytImgFailed
+      ? { src: ytThumb, isCustom: false }
+      : null;
 
   return (
     <div
       className={`relative ${aspectClassName} w-full overflow-hidden bg-[#0D0D16] ${className}`}
     >
-      {hasRealThumb ? (
+      {activeThumb ? (
         <img
-          src={ytThumb!}
+          src={activeThumb.src}
           alt={guide.title}
           loading="lazy"
-          onError={() => setImgFailed(true)}
+          onError={() => {
+            if (activeThumb.isCustom) setCustomImgFailed(true);
+            else setYtImgFailed(true);
+          }}
           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
         />
       ) : (
@@ -165,9 +202,16 @@ export const VideoGuideThumb: React.FC<VideoGuideThumbProps> = ({
       />
 
       {/* Top-left slot number */}
-      <span className="absolute top-2 left-2 rounded-md bg-black/65 border border-white/10 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-200 backdrop-blur-sm">
-        #{String(guide.order).padStart(2, '0')}
-      </span>
+      <div className="absolute top-2 left-2 flex items-center gap-1">
+        <span className="rounded-md bg-black/65 border border-white/10 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-200 backdrop-blur-sm">
+          #{String(guide.order).padStart(2, '0')}
+        </span>
+        {guide.isCustom && (
+          <span className="rounded-md bg-[#06B6D4]/25 border border-[#22D3EE]/40 px-1.5 py-0.5 text-[9px] font-mono font-semibold uppercase text-cyan-100 backdrop-blur-sm">
+            Custom
+          </span>
+        )}
+      </div>
 
       {/* Top-right status badge */}
       {!guide.youtubeId ? (

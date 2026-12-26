@@ -5,26 +5,36 @@ import {
   CheckCircle2,
   ChevronDown,
   Eye,
+  ImagePlus,
   Loader2,
   PlaySquare,
+  Plus,
   PowerOff,
   RefreshCw,
   Save,
   ShieldCheck,
   Smartphone,
   Sparkles,
+  Trash2,
+  X,
   XCircle,
   Youtube,
 } from 'lucide-react';
 import {
   DEFAULT_VIDEO_GUIDE_CHANNEL_SETTINGS,
+  MAX_CUSTOM_THUMBNAIL_LEN,
+  VALID_VIDEO_CATEGORIES,
+  VALID_VIDEO_PLACEMENTS,
   VIDEO_CATEGORY_LABELS,
   VIDEO_PLACEMENT_LABELS,
   buildYouTubeSubscribeUrl,
   isYouTubeShortsUrl,
   parseYouTubeVideoId,
+  sanitizeCustomThumbnailUrl,
+  type VideoGuideCategory,
   type VideoGuideChannelSettings,
   type VideoGuideEntry,
+  type VideoGuidePlacement,
   type VideoGuideVerificationResult,
   type VideoGuideVerificationStatus,
   type VideoGuidesSnapshot,
@@ -41,7 +51,90 @@ interface DraftValues {
   youtubeUrl: string;
   isShort: boolean;
   title: string;
+  description: string;
   durationHint: string;
+  customThumbnailUrl: string;
+}
+
+interface CreateDraftValues {
+  title: string;
+  shortTitle: string;
+  description: string;
+  durationHint: string;
+  category: VideoGuideCategory;
+  placements: VideoGuidePlacement[];
+  youtubeUrl: string;
+  isShort: boolean;
+  customThumbnailUrl: string;
+  stepsText: string;
+  enabled: boolean;
+}
+
+const DEFAULT_CREATE_DRAFT: CreateDraftValues = {
+  title: '',
+  shortTitle: '',
+  description: '',
+  durationHint: '1:00',
+  category: 'getting_started',
+  placements: ['guides'],
+  youtubeUrl: '',
+  isShort: false,
+  customThumbnailUrl: '',
+  stepsText: '',
+  enabled: false,
+};
+
+const MAX_THUMB_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_THUMB_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp']);
+
+async function compressImageFileToDataUrl(file: File): Promise<string> {
+  if (!ALLOWED_THUMB_MIME.has((file.type || '').toLowerCase())) {
+    throw new Error('Choose a PNG, JPG, or WebP image file.');
+  }
+  if (file.size > MAX_THUMB_UPLOAD_FILE_BYTES) {
+    throw new Error('Image file is too large (max 10 MB before compression).');
+  }
+
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Could not decode image file.'));
+    el.src = rawDataUrl;
+  });
+
+  const maxW = 640;
+  const maxH = 360;
+  const scale = Math.min(1, maxW / (img.naturalWidth || maxW), maxH / (img.naturalHeight || maxH));
+  const width = Math.max(1, Math.round((img.naturalWidth || maxW) * scale));
+  const height = Math.max(1, Math.round((img.naturalHeight || maxH) * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Image compression is unavailable in this browser.');
+  ctx.fillStyle = '#0D0D16';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+
+  let encoded = canvas.toDataURL('image/jpeg', 0.82);
+  if (encoded.length > MAX_CUSTOM_THUMBNAIL_LEN) {
+    encoded = canvas.toDataURL('image/jpeg', 0.65);
+  }
+  if (encoded.length > MAX_CUSTOM_THUMBNAIL_LEN) {
+    encoded = canvas.toDataURL('image/jpeg', 0.48);
+  }
+  if (encoded.length > MAX_CUSTOM_THUMBNAIL_LEN) {
+    throw new Error('Image is still too large after compression. Try a smaller thumbnail.');
+  }
+  return encoded;
 }
 
 function renderStatusPill(status: VideoGuideVerificationStatus, authorName: string | null) {
@@ -101,8 +194,19 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [savingId, setSavingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [disablingAll, setDisablingAll] = useState(false);
+  const [thumbBusyId, setThumbBusyId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+
+  // Create custom video form
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createDraft, setCreateDraft] = useState<CreateDraftValues>({ ...DEFAULT_CREATE_DRAFT });
+  const [createManualShort, setCreateManualShort] = useState(false);
+  const [createVerify, setCreateVerify] = useState<VideoGuideVerificationResult | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [verifyingCreate, setVerifyingCreate] = useState(false);
 
   const hydrateFromSnapshot = useCallback((snapshot: VideoGuidesSnapshot) => {
     const list = Array.isArray(snapshot.guides) ? snapshot.guides : [];
@@ -117,7 +221,9 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
           youtubeUrl: g.youtubeUrl || '',
           isShort: Boolean(g.isShort),
           title: g.title || '',
+          description: g.description || '',
           durationHint: g.durationHint || '',
+          customThumbnailUrl: g.customThumbnailUrl || '',
         };
       }
       return next;
@@ -180,6 +286,201 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
     }
   };
 
+  const handleVerifyCreateUrl = async () => {
+    const url = createDraft.youtubeUrl.trim();
+    if (!url) return;
+    setVerifyingCreate(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/admin/video-guides/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ youtubeUrl: url }),
+      });
+      const data = (await res.json()) as VideoGuideVerificationResult & { error?: string };
+      if (!res.ok && !data.status) {
+        throw new Error(data.error || 'Could not verify YouTube link.');
+      }
+      setCreateVerify(data);
+      if (data.isShort) {
+        setCreateDraft((prev) => ({ ...prev, isShort: true }));
+      }
+      if (!createDraft.title.trim() && data.title) {
+        setCreateDraft((prev) => ({
+          ...prev,
+          title: data.title!.slice(0, 120),
+          shortTitle: prev.shortTitle || data.title!.slice(0, 32),
+        }));
+      }
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to verify YouTube link.',
+      });
+    } finally {
+      setVerifyingCreate(false);
+    }
+  };
+
+  const handleCreateThumbnailFile = async (file: File | null) => {
+    if (!file) return;
+    setThumbBusyId('__create__');
+    setFeedback(null);
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file);
+      setCreateDraft((prev) => ({ ...prev, customThumbnailUrl: dataUrl }));
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Could not process thumbnail image.',
+      });
+    } finally {
+      setThumbBusyId(null);
+    }
+  };
+
+  const handleCardThumbnailFile = async (guide: VideoGuideEntry, file: File | null) => {
+    if (!file) return;
+    setThumbBusyId(guide.id);
+    setFeedback(null);
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file);
+      setDrafts((prev) => ({
+        ...prev,
+        [guide.id]: {
+          ...(prev[guide.id] ?? {
+            youtubeUrl: guide.youtubeUrl,
+            isShort: guide.isShort,
+            title: guide.title,
+            description: guide.description,
+            durationHint: guide.durationHint,
+            customThumbnailUrl: guide.customThumbnailUrl || '',
+          }),
+          customThumbnailUrl: dataUrl,
+        },
+      }));
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Could not process thumbnail image.',
+      });
+    } finally {
+      setThumbBusyId(null);
+    }
+  };
+
+  const toggleCreatePlacement = (placement: VideoGuidePlacement) => {
+    setCreateDraft((prev) => {
+      const exists = prev.placements.includes(placement);
+      const next = exists
+        ? prev.placements.filter((p) => p !== placement)
+        : [...prev.placements, placement];
+      return { ...prev, placements: next.length > 0 ? next : ['guides'] };
+    });
+  };
+
+  const handleCreateVideo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = createDraft.title.trim();
+    if (title.length < 2) {
+      setFeedback({ tone: 'error', text: 'Enter a video title (at least 2 characters).' });
+      return;
+    }
+    if (createDraft.youtubeUrl.trim() && !parseYouTubeVideoId(createDraft.youtubeUrl)) {
+      setFeedback({
+        tone: 'error',
+        text: 'Please paste a valid YouTube URL (watch, youtu.be, Shorts, or embed).',
+      });
+      return;
+    }
+    if (
+      createDraft.customThumbnailUrl.trim() &&
+      !sanitizeCustomThumbnailUrl(createDraft.customThumbnailUrl)
+    ) {
+      setFeedback({
+        tone: 'error',
+        text: 'Thumbnail must be an uploaded PNG/JPG/WebP image or a valid https:// image link.',
+      });
+      return;
+    }
+
+    setCreating(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/admin/video-guides', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title,
+          shortTitle: createDraft.shortTitle.trim() || undefined,
+          description: createDraft.description.trim() || undefined,
+          durationHint: createDraft.durationHint.trim() || '1:00',
+          category: createDraft.category,
+          placements: createDraft.placements,
+          youtubeUrl: createDraft.youtubeUrl.trim(),
+          ...(createManualShort ? { isShort: createDraft.isShort } : {}),
+          customThumbnailUrl: createDraft.customThumbnailUrl.trim(),
+          steps: createDraft.stepsText.trim() || undefined,
+          enabled: createDraft.enabled,
+        }),
+      });
+      const data = (await res.json()) as {
+        guide?: VideoGuideEntry;
+        snapshot?: VideoGuidesSnapshot;
+        error?: string;
+      };
+      if (!res.ok || !data.snapshot) {
+        throw new Error(data.error || 'Could not create custom video guide.');
+      }
+      hydrateFromSnapshot(data.snapshot);
+      setCreateDraft({ ...DEFAULT_CREATE_DRAFT });
+      setCreateManualShort(false);
+      setCreateVerify(null);
+      setCreateOpen(false);
+      setFeedback({
+        tone: 'ok',
+        text: `Created custom video "${data.guide?.shortTitle || title}" and synced live to all users.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to create video guide.',
+      });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDeleteCustomVideo = async (guide: VideoGuideEntry) => {
+    setDeletingId(guide.id);
+    setFeedback(null);
+    try {
+      const res = await authFetch(`/api/admin/video-guides/${encodeURIComponent(guide.id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as {
+        snapshot?: VideoGuidesSnapshot;
+        error?: string;
+      };
+      if (!res.ok || !data.snapshot) {
+        throw new Error(data.error || 'Could not delete video guide.');
+      }
+      hydrateFromSnapshot(data.snapshot);
+      setConfirmDeleteId(null);
+      setFeedback({
+        tone: 'ok',
+        text: `Deleted custom video "${guide.shortTitle}" everywhere.`,
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete video guide.',
+      });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleVerifyUrl = async (guide: VideoGuideEntry) => {
     const draft = drafts[guide.id];
     const url = (draft?.youtubeUrl || '').trim();
@@ -206,7 +507,9 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
               youtubeUrl: guide.youtubeUrl,
               isShort: guide.isShort,
               title: guide.title,
+              description: guide.description,
               durationHint: guide.durationHint,
+              customThumbnailUrl: guide.customThumbnailUrl || '',
             }),
             isShort: true,
           },
@@ -260,13 +563,25 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
       youtubeUrl: guide.youtubeUrl,
       isShort: guide.isShort,
       title: guide.title,
+      description: guide.description,
       durationHint: guide.durationHint,
+      customThumbnailUrl: guide.customThumbnailUrl || '',
     };
 
     if (draft.youtubeUrl.trim() && !parseYouTubeVideoId(draft.youtubeUrl)) {
       setFeedback({
         tone: 'error',
         text: 'Please paste a valid YouTube URL (youtube.com/watch, youtu.be, Shorts, or embed).',
+      });
+      return;
+    }
+    if (
+      draft.customThumbnailUrl.trim() &&
+      !sanitizeCustomThumbnailUrl(draft.customThumbnailUrl)
+    ) {
+      setFeedback({
+        tone: 'error',
+        text: 'Thumbnail must be an uploaded PNG/JPG/WebP image or a valid https:// image link.',
       });
       return;
     }
@@ -284,7 +599,9 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
           youtubeUrl: draft.youtubeUrl.trim(),
           ...(shouldSendExplicitShort ? { isShort: draft.isShort } : {}),
           title: draft.title.trim(),
+          description: draft.description.trim(),
           durationHint: draft.durationHint.trim(),
+          customThumbnailUrl: draft.customThumbnailUrl.trim(),
         }),
       });
       const data = (await res.json()) as {
@@ -307,11 +624,12 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
       }));
       setFeedback({
         tone: 'ok',
-        text: data.verification?.status === 'different_channel'
-          ? `Saved "${guide.shortTitle}" (warning: video belongs to ${data.verification.authorName || 'another channel'}).`
-          : data.verification?.isShort && urlChanged
-          ? `Saved "${guide.shortTitle}" — auto-detected as 9:16 Short and synced live.`
-          : `Saved "${guide.shortTitle}" and synced live to all connected users.`,
+        text:
+          data.verification?.status === 'different_channel'
+            ? `Saved "${guide.shortTitle}" (warning: video belongs to ${data.verification.authorName || 'another channel'}).`
+            : data.verification?.isShort && urlChanged
+            ? `Saved "${guide.shortTitle}" — auto-detected as 9:16 Short and synced live.`
+            : `Saved "${guide.shortTitle}" and synced live to all connected users.`,
       });
     } catch (err) {
       setFeedback({
@@ -340,7 +658,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
       hydrateFromSnapshot(data.snapshot);
       setFeedback({
         tone: 'ok',
-        text: 'All 15 video guides are now switched OFF and hidden everywhere.',
+        text: `All ${data.snapshot.guides.length} video guides are now switched OFF and hidden everywhere.`,
       });
     } catch (err) {
       setFeedback({
@@ -354,11 +672,42 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
 
   const enabledCount = guides.filter((g) => g.enabled).length;
   const linkedCount = guides.filter((g) => Boolean(g.youtubeId)).length;
+  const customCount = guides.filter((g) => g.isCustom).length;
   const channelDirty =
     channelDraft.channelUrl !== channelSettings.channelUrl ||
     channelDraft.channelName !== channelSettings.channelName ||
     channelDraft.strictChannelOnly !== channelSettings.strictChannelOnly;
   const previewSubscribeUrl = buildYouTubeSubscribeUrl(channelDraft.channelUrl);
+
+  const createPreviewEntry: VideoGuideEntry = {
+    id: 'custom_preview',
+    order: guides.length + 1,
+    title: createDraft.title.trim() || 'New Video Guide',
+    shortTitle: createDraft.shortTitle.trim() || createDraft.title.trim() || 'New Video',
+    description: createDraft.description.trim() || 'Preview how this video card will appear to users.',
+    durationHint: createDraft.durationHint.trim() || '1:00',
+    category: createDraft.category,
+    placements: createDraft.placements,
+    steps: createDraft.stepsText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    icon: 'play_square',
+    accentFrom: '#8B5CF6',
+    accentTo: '#06B6D4',
+    isCustom: true,
+    enabled: true,
+    youtubeUrl: createDraft.youtubeUrl.trim(),
+    youtubeId: parseYouTubeVideoId(createDraft.youtubeUrl),
+    isShort: createDraft.isShort,
+    customThumbnailUrl: sanitizeCustomThumbnailUrl(createDraft.customThumbnailUrl) || null,
+    verifiedStatus: createVerify?.status ?? 'unverified',
+    verifiedTitle: createVerify?.title ?? null,
+    verifiedAuthorName: createVerify?.authorName ?? null,
+    verifiedAuthorUrl: createVerify?.authorUrl ?? null,
+    verifiedAt: null,
+    updatedAt: null,
+  };
 
   return (
     <div className="space-y-4">
@@ -370,14 +719,24 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
             Video Guides Manager (Real-Time)
           </div>
           <p className="text-sm font-semibold text-white">
-            {enabledCount} of {guides.length || 15} switched ON · {linkedCount} with YouTube links
+            {enabledCount} of {guides.length} switched ON · {linkedCount} with YouTube links
+            {customCount > 0 ? ` · ${customCount} custom` : ''}
           </p>
           <p className="text-xs text-zinc-400">
-            Every video starts OFF and stays completely invisible everywhere (not even &quot;No video yet&quot;) until you turn its switch ON.
+            Every built-in video starts OFF and stays completely invisible until turned ON. You can also upload custom thumbnails and create brand-new video slots anytime.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="admin-video-open-create"
+            onClick={() => setCreateOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] px-3 py-2 text-xs font-semibold text-white transition cursor-pointer"
+          >
+            {createOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+            {createOpen ? 'Close Creator' : 'Create New Video'}
+          </button>
           <button
             type="button"
             onClick={() => void loadGuides()}
@@ -402,6 +761,323 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Create New Custom Video Guide */}
+      {createOpen && (
+        <form
+          onSubmit={(e) => void handleCreateVideo(e)}
+          data-testid="admin-video-create-form"
+          className="rounded-2xl border border-[#22D3EE]/35 bg-[#10141F] p-4 sm:p-5 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Plus className="w-4 h-4 text-[#22D3EE]" />
+                Create New Video Guide
+              </h3>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                Add a new video slot with your own thumbnail image, YouTube link, and page placement — no code edits needed.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openVideoGuide(createPreviewEntry)}
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#181826] hover:bg-[#232336] px-3 py-1.5 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#A78BFA]" />
+              Preview Card
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4">
+            {/* Live thumbnail preview & uploader */}
+            <div className="space-y-2.5">
+              <div className="rounded-xl overflow-hidden border border-zinc-800">
+                <VideoGuideThumb guide={createPreviewEntry} compact showPlayOverlay={false} />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-medium text-zinc-400">
+                  Custom Thumbnail Picture (optional)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <label className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#22D3EE]/35 bg-[#22D3EE]/10 hover:bg-[#22D3EE]/20 px-2.5 py-1.5 text-[11px] font-medium text-cyan-100 transition cursor-pointer">
+                    {thumbBusyId === '__create__' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ImagePlus className="w-3.5 h-3.5" />
+                    )}
+                    Upload Image
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="sr-only"
+                      disabled={thumbBusyId === '__create__'}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0] ?? null;
+                        void handleCreateThumbnailFile(file);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  {createDraft.customThumbnailUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setCreateDraft((p) => ({ ...p, customThumbnailUrl: '' }))}
+                      className="rounded-lg border border-zinc-700 bg-[#181826] hover:bg-zinc-800 px-2.5 py-1.5 text-[11px] text-zinc-300 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="url"
+                  value={
+                    createDraft.customThumbnailUrl.startsWith('data:')
+                      ? ''
+                      : createDraft.customThumbnailUrl
+                  }
+                  onChange={(e) =>
+                    setCreateDraft((p) => ({ ...p, customThumbnailUrl: e.target.value }))
+                  }
+                  placeholder={
+                    createDraft.customThumbnailUrl.startsWith('data:')
+                      ? 'Uploaded image ready (or paste https:// URL)'
+                      : 'Or paste https:// image URL'
+                  }
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-1.5 text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60"
+                />
+                <p className="text-[10px] text-zinc-500">
+                  Leave empty to use the YouTube video thumbnail automatically.
+                </p>
+              </div>
+            </div>
+
+            {/* Fields */}
+            <div className="space-y-3 min-w-0">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                    Video Title *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={createDraft.title}
+                    onChange={(e) => setCreateDraft((p) => ({ ...p, title: e.target.value }))}
+                    placeholder="e.g. Welcome to PHANTOM — Full Tour"
+                    className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60"
+                  />
+                </div>
+                <div className="grid grid-cols-[1fr_80px] gap-2">
+                  <div>
+                    <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                      Short Label
+                    </label>
+                    <input
+                      type="text"
+                      value={createDraft.shortTitle}
+                      onChange={(e) =>
+                        setCreateDraft((p) => ({ ...p, shortTitle: e.target.value }))
+                      }
+                      placeholder="e.g. Site Tour"
+                      className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                      Duration
+                    </label>
+                    <input
+                      type="text"
+                      value={createDraft.durationHint}
+                      onChange={(e) =>
+                        setCreateDraft((p) => ({ ...p, durationHint: e.target.value }))
+                      }
+                      placeholder="1:30"
+                      className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2 py-2 text-xs font-mono text-center text-zinc-100 focus:outline-none focus:border-[#22D3EE]/60"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                  Description
+                </label>
+                <textarea
+                  rows={2}
+                  value={createDraft.description}
+                  onChange={(e) => setCreateDraft((p) => ({ ...p, description: e.target.value }))}
+                  placeholder="Briefly explain what viewers will learn from this video."
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60 resize-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                  YouTube Link (watch / youtu.be / Shorts / embed)
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={createDraft.youtubeUrl}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      setCreateVerify(null);
+                      setCreateManualShort(false);
+                      setCreateDraft((p) => ({
+                        ...p,
+                        youtubeUrl: nextUrl,
+                        isShort: isYouTubeShortsUrl(nextUrl),
+                      }));
+                    }}
+                    placeholder="https://www.youtube.com/watch?v=... (optional for now)"
+                    className="flex-1 min-w-0 rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60"
+                  />
+                  <button
+                    type="button"
+                    disabled={verifyingCreate || !createDraft.youtubeUrl.trim()}
+                    onClick={() => void handleVerifyCreateUrl()}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-[#181826] hover:bg-[#232336] disabled:opacity-45 px-2.5 py-2 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+                  >
+                    {verifyingCreate ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3 h-3 text-[#A78BFA]" />
+                    )}
+                    Verify
+                  </button>
+                </div>
+                {createVerify && (
+                  <div className="mt-1.5 space-y-1">
+                    {renderStatusPill(createVerify.status, createVerify.authorName)}
+                    {createVerify.message && (
+                      <p className="text-[10px] text-zinc-400">{createVerify.message}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                    Category
+                  </label>
+                  <select
+                    value={createDraft.category}
+                    onChange={(e) =>
+                      setCreateDraft((p) => ({
+                        ...p,
+                        category: e.target.value as VideoGuideCategory,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 focus:outline-none focus:border-[#22D3EE]/60"
+                  >
+                    {VALID_VIDEO_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {VIDEO_CATEGORY_LABELS[cat]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-end">
+                  <div className="w-full flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-1.5">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
+                      <Smartphone className="w-3.5 h-3.5 text-[#A78BFA]" />
+                      9:16 Short frame
+                    </span>
+                    <ToggleSwitch
+                      checked={createDraft.isShort}
+                      label="Vertical 9:16 Short frame for new video"
+                      size="sm"
+                      onChange={(next) => {
+                        setCreateManualShort(true);
+                        setCreateDraft((p) => ({ ...p, isShort: next }));
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-medium text-zinc-400 mb-1.5">
+                  Where should this video appear?
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {VALID_VIDEO_PLACEMENTS.map((pl) => {
+                    const selected = createDraft.placements.includes(pl);
+                    return (
+                      <button
+                        key={pl}
+                        type="button"
+                        onClick={() => toggleCreatePlacement(pl)}
+                        className={`rounded-md border px-2 py-1 text-[10px] font-medium transition cursor-pointer ${
+                          selected
+                            ? 'border-[#22D3EE]/55 bg-[#22D3EE]/15 text-cyan-100'
+                            : 'border-zinc-800 bg-[#0A0A12] text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {VIDEO_PLACEMENT_LABELS[pl]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-medium text-zinc-400 mb-1">
+                  Quick Steps (optional, one step per line)
+                </label>
+                <textarea
+                  rows={2}
+                  value={createDraft.stepsText}
+                  onChange={(e) => setCreateDraft((p) => ({ ...p, stepsText: e.target.value }))}
+                  placeholder={'Open the page.\nTap play above to watch the walkthrough.'}
+                  className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60 resize-none"
+                />
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1 border-t border-zinc-800/80">
+                <div className="flex items-center gap-2.5">
+                  <ToggleSwitch
+                    checked={createDraft.enabled}
+                    label="Turn ON immediately after creating"
+                    size="sm"
+                    onChange={(next) => setCreateDraft((p) => ({ ...p, enabled: next }))}
+                  />
+                  <span className="text-[11px] text-zinc-300">
+                    Turn ON immediately after creating
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCreateOpen(false)}
+                    className="rounded-lg border border-zinc-700 bg-[#181826] hover:bg-[#232336] px-3 py-2 text-xs font-medium text-zinc-300 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={creating}
+                    data-testid="admin-video-create-submit"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white transition cursor-pointer"
+                  >
+                    {creating ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
+                    Create Video Live
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </form>
+      )}
 
       {/* Official YouTube Channel Settings & Verification Policy */}
       <div className="rounded-2xl border border-[#8B5CF6]/30 bg-[#12111D] p-4 sm:p-5 space-y-4">
@@ -547,7 +1223,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                 <strong>9:16 Vertical Shorts auto-detect automatically</strong> via 3 checks (URL, YouTube frame size, and Shorts redirect check). Use the toggle on a card only if a video ever looks sideways or cropped.
               </li>
               <li>
-                <strong>Duration (e.g. 0:45):</strong> YouTube&apos;s free check doesn&apos;t return exact seconds, so edit the tiny time box if you want an exact match.
+                <strong>Custom thumbnails</strong> override YouTube&apos;s default picture. Clear it anytime to fall back to YouTube&apos;s thumbnail.
               </li>
             </ul>
           </div>
@@ -571,7 +1247,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
 
       {loading ? (
         <div className="rounded-2xl border border-zinc-800 bg-[#11111A] py-12 text-center text-sm text-zinc-400">
-          Loading all 15 tutorial slots...
+          Loading video guide slots...
         </div>
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -580,7 +1256,9 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
               youtubeUrl: guide.youtubeUrl,
               isShort: guide.isShort,
               title: guide.title,
+              description: guide.description,
               durationHint: guide.durationHint,
+              customThumbnailUrl: guide.customThumbnailUrl || '',
             };
             const previewId = parseYouTubeVideoId(draft.youtubeUrl);
             const liveVerify = verifyResults[guide.id] ?? null;
@@ -599,21 +1277,26 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
             const previewEntry: VideoGuideEntry = {
               ...guide,
               title: draft.title || guide.title,
+              description: draft.description || guide.description,
               durationHint: draft.durationHint || guide.durationHint,
               youtubeUrl: draft.youtubeUrl,
               youtubeId: previewId,
               isShort: draft.isShort,
+              customThumbnailUrl: sanitizeCustomThumbnailUrl(draft.customThumbnailUrl) || null,
               verifiedStatus: effectiveStatus,
               verifiedAuthorName: effectiveAuthor,
               verifiedTitle: effectiveYtTitle,
             };
             const isSaving = savingId === guide.id;
             const isVerifying = verifyingId === guide.id;
+            const isDeleting = deletingId === guide.id;
             const isDirty =
               draft.youtubeUrl !== (guide.youtubeUrl || '') ||
               draft.isShort !== Boolean(guide.isShort) ||
               draft.title !== guide.title ||
-              draft.durationHint !== guide.durationHint;
+              draft.description !== guide.description ||
+              draft.durationHint !== guide.durationHint ||
+              draft.customThumbnailUrl !== (guide.customThumbnailUrl || '');
 
             return (
               <div
@@ -637,6 +1320,7 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                       <div className="min-w-0">
                         <p className="text-[10px] font-mono uppercase tracking-[0.12em] text-zinc-400">
                           #{String(guide.order).padStart(2, '0')} · {VIDEO_CATEGORY_LABELS[guide.category]}
+                          {guide.isCustom ? ' · CUSTOM' : ''}
                         </p>
                         <p className="text-xs font-semibold text-white truncate">
                           {guide.shortTitle}
@@ -710,7 +1394,6 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                           </button>
                         </div>
 
-                        {/* Live verification status & auto-fill title */}
                         {(effectiveStatus !== 'unverified' || liveVerify) && (
                           <div className="mt-1.5 space-y-1">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -776,6 +1459,78 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                         />
                       </div>
 
+                      <textarea
+                        rows={2}
+                        value={draft.description}
+                        onChange={(e) =>
+                          setDrafts((prev) => ({
+                            ...prev,
+                            [guide.id]: { ...draft, description: e.target.value },
+                          }))
+                        }
+                        aria-label="Guide description"
+                        placeholder="Short description shown under the video title"
+                        className="w-full rounded-lg border border-zinc-800 bg-[#0A0A12] px-2.5 py-1.5 text-[11px] text-zinc-300 placeholder:text-zinc-600 focus:outline-none focus:border-[#8B5CF6]/60 resize-none"
+                      />
+
+                      {/* Custom thumbnail controls */}
+                      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-800/80 bg-[#0D0D16] px-2.5 py-1.5">
+                        <label className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[#22D3EE]/35 bg-[#22D3EE]/10 hover:bg-[#22D3EE]/20 px-2 py-1 text-[10px] font-medium text-cyan-100 cursor-pointer">
+                          {thumbBusyId === guide.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ImagePlus className="w-3 h-3" />
+                          )}
+                          Thumbnail
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="sr-only"
+                            disabled={thumbBusyId === guide.id}
+                            onChange={(e) => {
+                              const file = e.target.files?.[0] ?? null;
+                              void handleCardThumbnailFile(guide, file);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                        <input
+                          type="url"
+                          value={
+                            draft.customThumbnailUrl.startsWith('data:')
+                              ? ''
+                              : draft.customThumbnailUrl
+                          }
+                          onChange={(e) =>
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [guide.id]: { ...draft, customThumbnailUrl: e.target.value },
+                            }))
+                          }
+                          placeholder={
+                            draft.customThumbnailUrl.startsWith('data:')
+                              ? 'Custom image uploaded (Save Live)'
+                              : 'Or https:// image URL'
+                          }
+                          aria-label="Custom thumbnail URL"
+                          className="flex-1 min-w-[120px] rounded-md border border-zinc-800 bg-[#0A0A12] px-2 py-1 text-[10px] text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-[#22D3EE]/60"
+                        />
+                        {draft.customThumbnailUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDrafts((prev) => ({
+                                ...prev,
+                                [guide.id]: { ...draft, customThumbnailUrl: '' },
+                              }))
+                            }
+                            className="shrink-0 rounded-md border border-zinc-700 bg-[#181826] hover:bg-zinc-800 px-2 py-1 text-[10px] text-zinc-300 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+
                       {/* Vertical 9:16 Short framing toggle */}
                       <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-[#0D0D16] px-2.5 py-1.5">
                         <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
@@ -800,14 +1555,50 @@ export const AdminVideoGuidesPanel: React.FC<AdminVideoGuidesPanelProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => openVideoGuide({ ...previewEntry, enabled: true })}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#181826] hover:bg-[#242438] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5 text-[#A78BFA]" />
-                        Preview
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openVideoGuide({ ...previewEntry, enabled: true })}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#181826] hover:bg-[#242438] px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-[#A78BFA]" />
+                          Preview
+                        </button>
+                        {guide.isCustom &&
+                          (confirmDeleteId === guide.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteCustomVideo(guide)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-500 px-2.5 py-1.5 text-[11px] font-semibold text-white cursor-pointer disabled:opacity-50"
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3 h-3" />
+                                )}
+                                Confirm Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded-lg border border-zinc-700 bg-[#181826] px-2 py-1.5 text-[11px] text-zinc-300 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(guide.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 transition cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Delete
+                            </button>
+                          ))}
+                      </div>
 
                       <button
                         type="button"
