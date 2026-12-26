@@ -1891,23 +1891,27 @@ export async function revokeLicenseCodeByAdmin(
             'Your PHANTOM licence was revoked by an administrator. Purchase or redeem a new licence to resume bot access.',
         });
         if (hooks) {
-          await hooks.updateCustomerLicenseIfLoaded(outcome.affectedUid, {
-            source: 'firebase',
-            active: false,
-            planName: null,
-            expiresAt: null,
-            isLifetime: false,
-          });
-          await hooks.disconnectCustomerNonDestructive(outcome.affectedUid);
           hooks.onAccessChanged?.(outcome.affectedUid);
           hooks.onLicenseExpired?.(
             outcome.affectedUid,
             'Your PHANTOM licence was revoked by an administrator.'
           );
+          void Promise.resolve()
+            .then(async () => {
+              await hooks.updateCustomerLicenseIfLoaded(outcome.affectedUid!, {
+                source: 'firebase',
+                active: false,
+                planName: null,
+                expiresAt: null,
+                isLifetime: false,
+              });
+              await hooks.disconnectCustomerNonDestructive(outcome.affectedUid!);
+            })
+            .catch(() => undefined);
         }
         invalidateCustomerDashboardCache(outcome.affectedUid);
         invalidateAdminOverviewCache({ hard: true });
-        await createNotification({
+        void createNotification({
           recipientUid: outcome.affectedUid,
           recipientRole: 'customer',
           type: 'licence_expired',
@@ -1916,17 +1920,17 @@ export async function revokeLicenseCodeByAdmin(
             'An administrator revoked your redeemed PHANTOM licence code. Purchase or redeem a new licence to resume bot access.',
           severity: 'important',
           linkTab: 'subscription',
-        });
+        }).catch(() => undefined);
       }
     }
   }
 
-  await appendAuditLog(db, {
+  void appendAuditLog(db, {
     action: 'license_revoked',
     uid: outcome.affectedUid || undefined,
     actorUid: adminUser.uid,
     note: `Revoked ${outcome.previousStatus} licence ${codeHash.slice(0, 8)}...${resetSubscription ? ' (active subscription cleared)' : ''}`,
-  });
+  }).catch(() => undefined);
 
   return {
     previousStatus: outcome.previousStatus,
@@ -2417,16 +2421,16 @@ export async function grantTimeToUserByAdmin(params: {
     };
   });
 
-  await appendAuditLog(db, {
+  void appendAuditLog(db, {
     action: 'approved',
     uid: cleanUid,
     actorUid: params.adminUser.uid,
     note: outcome.isLifetime
       ? `Admin granted Unlimited (Lifetime) access${params.note ? `: ${params.note}` : '.'}`
       : `Admin added +${days} day(s)${outcome.expiresAtIso ? ` (new expiry ${outcome.expiresAtIso})` : ''}${params.note ? ` — ${params.note}` : '.'}`,
-  });
+  }).catch(() => undefined);
 
-  await createNotification({
+  void createNotification({
     recipientUid: cleanUid,
     recipientRole: 'customer',
     type: 'licence_extended',
@@ -2436,9 +2440,8 @@ export async function grantTimeToUserByAdmin(params: {
       : `An administrator added +${days} day${days === 1 ? '' : 's'} to your PHANTOM licence.`,
     severity: 'important',
     linkTab: 'subscription',
-  });
+  }).catch(() => undefined);
 
-  let reconnected = false;
   if (outcome.status === 'active') {
     const grantedExpiresAtMs = outcome.expiresAtIso ? Date.parse(outcome.expiresAtIso) : null;
     setCachedPaidAccess(cleanUid, {
@@ -2450,6 +2453,7 @@ export async function grantTimeToUserByAdmin(params: {
       code: 'OK',
       error: '',
     });
+    invalidateCustomerDashboardCache(cleanUid);
     invalidateAdminOverviewCache({ hard: true });
     params.hooks.onAccessChanged?.(cleanUid);
     const licensePayload = {
@@ -2459,17 +2463,24 @@ export async function grantTimeToUserByAdmin(params: {
       expiresAt: outcome.expiresAtIso,
       isLifetime: outcome.isLifetime,
     };
-    await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, licensePayload);
-    reconnected = params.hooks.ensureCustomerReconnected
-      ? await params.hooks.ensureCustomerReconnected(cleanUid, licensePayload)
-      : await params.hooks.reconnectCustomerIfLoaded(cleanUid);
+    void Promise.resolve()
+      .then(async () => {
+        await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, licensePayload);
+        if (params.hooks.ensureCustomerReconnected) {
+          await params.hooks.ensureCustomerReconnected(cleanUid, licensePayload);
+        } else {
+          await params.hooks.reconnectCustomerIfLoaded(cleanUid);
+        }
+      })
+      .catch(() => undefined);
   } else {
     invalidatePaidAccessCache(cleanUid);
+    invalidateCustomerDashboardCache(cleanUid);
     invalidateAdminOverviewCache({ hard: true });
     params.hooks.onAccessChanged?.(cleanUid);
   }
 
-  return { ...outcome, reconnected };
+  return { ...outcome, reconnected: false };
 }
 
 /**
@@ -2580,35 +2591,7 @@ export async function revokeAllLicensesForUserByAdmin(params: {
     }).catch(() => undefined);
   }
 
-  await appendAuditLog(db, {
-    action: 'license_revoked',
-    uid: cleanUid,
-    actorUid: params.adminUser.uid,
-    note: `Admin removed all licences (reset to zero; previous: ${previousPlan || 'none'}, codes revoked: ${revokedCodes})${params.note ? ` — ${params.note}` : '.'}`,
-  });
-
-  await createNotification({
-    recipientUid: cleanUid,
-    recipientRole: 'customer',
-    type: 'licence_expired',
-    title: 'Licence Removed',
-    message:
-      'An administrator removed your active PHANTOM licence. Purchase or redeem a new licence to resume bot access.',
-    severity: 'important',
-    linkTab: 'subscription',
-  });
-
-  recordFirestoreWrite(1 + revokedCodes);
-
-  await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
-    source: 'firebase',
-    active: false,
-    planName: null,
-    expiresAt: null,
-    isLifetime: false,
-  });
-  await params.hooks.disconnectCustomerNonDestructive(cleanUid);
-
+  // Immediately lock paid access cache BEFORE responding so live queue/guards update on the spot
   setCachedPaidAccess(cleanUid, {
     allowed: false,
     isAdmin: false,
@@ -2618,7 +2601,45 @@ export async function revokeAllLicensesForUserByAdmin(params: {
     code: 'SUBSCRIPTION_REQUIRED',
     error: 'Your PHANTOM licence was removed. Purchase or redeem a new licence to resume bot access.',
   });
+  invalidateCustomerDashboardCache(cleanUid);
+  invalidateAdminOverviewCache({ hard: true });
   params.hooks.onAccessChanged?.(cleanUid);
+
+  recordFirestoreWrite(1 + revokedCodes);
+
+  // Run slow cloud backup, socket pause, audit log, and notification in the background
+  // so the admin UI bounces back with the result immediately instead of waiting.
+  void Promise.resolve()
+    .then(async () => {
+      await params.hooks.updateCustomerLicenseIfLoaded(cleanUid, {
+        source: 'firebase',
+        active: false,
+        planName: null,
+        expiresAt: null,
+        isLifetime: false,
+      });
+      await params.hooks.disconnectCustomerNonDestructive(cleanUid);
+    })
+    .catch(() => undefined);
+
+  void appendAuditLog(db, {
+    action: 'license_revoked',
+    uid: cleanUid,
+    actorUid: params.adminUser.uid,
+    note: `Admin removed all licences (reset to zero; previous: ${previousPlan || 'none'}, codes revoked: ${revokedCodes})${params.note ? ` — ${params.note}` : '.'}`,
+  }).catch(() => undefined);
+
+  void createNotification({
+    recipientUid: cleanUid,
+    recipientRole: 'customer',
+    type: 'licence_expired',
+    title: 'Licence Removed',
+    message:
+      'An administrator removed your active PHANTOM licence. Purchase or redeem a new licence to resume bot access.',
+    severity: 'important',
+    linkTab: 'subscription',
+  }).catch(() => undefined);
+
   return { revokedCodes, previousPlan };
 }
 

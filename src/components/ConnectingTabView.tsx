@@ -22,6 +22,7 @@ interface ConnectingApiResponse extends ConnectingQueueSnapshot {
   running?: boolean;
   freeAccessActive?: boolean;
   freeAccessTitle?: string | null;
+  syncedAt?: string;
 }
 
 interface ConnectingTabViewProps {
@@ -119,6 +120,8 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKey>('all');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncPulse, setSyncPulse] = useState(false);
   const [diagLoadingUid, setDiagLoadingUid] = useState<string | null>(null);
   const [diagByUid, setDiagByUid] = useState<
     Record<
@@ -217,12 +220,18 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
         setLoading((prev) => prev);
       }
       try {
-        const res = await authFetch('/api/admin/connecting-status', {
+        const res = await authFetch(`/api/admin/connecting-status?t=${Date.now()}`, {
           cache: 'no-store',
+          headers: {
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+            Pragma: 'no-cache',
+          },
         });
         if (!res.ok) throw new Error('Could not load connecting queue.');
         const json = (await res.json()) as ConnectingApiResponse;
         applySnapshotIfChanged(json);
+        setLastSyncedAt(json.syncedAt || new Date().toISOString());
+        setSyncPulse((p) => !p);
       } catch (err) {
         if (!silent) {
           setError(err instanceof Error ? err.message : 'Failed to load queue status.');
@@ -237,6 +246,7 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
     // Purge any legacy cached queue snapshot immediately
     try {
       sessionStorage.removeItem('phantom_admin_connecting_queue_v1');
+      localStorage.removeItem('phantom_admin_connecting_queue_v1');
     } catch {
       // Ignore storage access errors
     }
@@ -373,6 +383,14 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
               <h3 className="text-[16px] font-semibold text-zinc-100">
                 Reconnect Queue
               </h3>
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-mono font-semibold text-emerald-300 shrink-0">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full bg-emerald-400 transition-opacity duration-300 ${
+                    syncPulse ? 'opacity-100' : 'opacity-30'
+                  }`}
+                />
+                LIVE 1s
+              </span>
             </div>
             <p className="text-[12.5px] text-zinc-400 mt-1">{phaseLabel}</p>
           </div>
@@ -563,9 +581,9 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
           <h4 className="text-[13px] font-semibold text-zinc-200">
             Users ({filteredUsers.length})
           </h4>
-          {data?.updatedAt && (
-            <span className="text-[11px] text-zinc-500 font-mono">
-              Updated {new Date(data.updatedAt).toLocaleTimeString()}
+          {(lastSyncedAt || data?.updatedAt) && (
+            <span className="text-[11px] text-zinc-400 font-mono">
+              Live sync {new Date(lastSyncedAt || data!.updatedAt).toLocaleTimeString()}
             </span>
           )}
         </div>

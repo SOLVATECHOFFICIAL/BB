@@ -310,6 +310,25 @@ export class ConnectingQueueService {
   }
 
   /**
+   * Immediately removes a deleted customer from the live queue pool and notifies listeners.
+   */
+  public removeUser(uid: string): void {
+    this.clearDelayedRetry(uid);
+    this.cancelledUidsForPairing.delete(uid);
+    const snap = this.snapshot;
+    if (!snap) return;
+    const prevLen = snap.users.length;
+    snap.users = snap.users.filter((item) => item.uid !== uid);
+    snap.activeUids = snap.activeUids.filter((id) => id !== uid);
+    if (snap.users.length !== prevLen) {
+      snap.currentUid = snap.activeUids[0] ?? null;
+      snap.totalUsers = snap.users.length;
+      this.refreshCounters();
+      this.schedulePersist();
+    }
+  }
+
+  /**
    * Marks a user as solved/connected immediately (e.g. after pairing a new code or
    * manual reconnect) so both the Connecting tab and Company Hub update instantly.
    */
@@ -410,13 +429,76 @@ export class ConnectingQueueService {
       }
     >;
     freeAccessActive?: boolean;
+    liveUsers?: ConnectingCandidateInput[];
+    authoritativeUserSet?: boolean;
   }): string[] {
-    const snap = this.snapshot;
-    if (!snap) return [];
+    const snap = this.ensureSnapshot();
 
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     let changed = false;
     const promotedForReconnect: string[] = [];
+
+    // Reconcile the live pool roster: add newly registered/redeemed users immediately
+    // and remove deleted users when an authoritative roster is supplied.
+    if (Array.isArray(params.liveUsers) && params.liveUsers.length > 0) {
+      const liveIds = new Set<string>();
+      const existingByUid = new Map(snap.users.map((u) => [u.uid, u]));
+      for (const c of params.liveUsers) {
+        if (!c?.uid) continue;
+        liveIds.add(c.uid);
+        const existing = existingByUid.get(c.uid);
+        if (!existing) {
+          const classified = classifyUserForConnectingQueue(c, nowMs);
+          snap.users.push({
+            uid: c.uid,
+            name: (c.fullName || '').trim() || (c.email || '').split('@')[0] || c.uid.slice(0, 8),
+            email: (c.email || '').trim(),
+            phone: (c.phoneNumberNormalized || '').trim(),
+            status: classified,
+            attemptsInPass: 0,
+            totalAttempts: 0,
+            lastError: null,
+            updatedAt: nowIso,
+            connectedAt: classified === 'connected' ? nowIso : null,
+            notifiedLoggedOut: false,
+            notifiedNeedsAttention: false,
+            priority: false,
+            priorityRequestedAt: null,
+            providerMismatch: c.providerMismatch?.trim() || null,
+          });
+          changed = true;
+          if (classified === 'waiting' && c.hasSavedSession && !c.sessionRevoked) {
+            promotedForReconnect.push(c.uid);
+          }
+        } else {
+          const nextName = (c.fullName || '').trim() || existing.name;
+          const nextEmail = (c.email || '').trim() || existing.email;
+          const nextPhone = (c.phoneNumberNormalized || '').trim() || existing.phone;
+          if (
+            nextName !== existing.name ||
+            nextEmail !== existing.email ||
+            nextPhone !== existing.phone
+          ) {
+            existing.name = nextName;
+            existing.email = nextEmail;
+            existing.phone = nextPhone;
+            changed = true;
+          }
+        }
+      }
+      if (params.authoritativeUserSet) {
+        const beforeCount = snap.users.length;
+        snap.users = snap.users.filter((u) => liveIds.has(u.uid));
+        snap.activeUids = snap.activeUids.filter((id) => liveIds.has(id));
+        if (snap.users.length !== beforeCount) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        snap.totalUsers = snap.users.length;
+      }
+    }
 
     for (const u of snap.users) {
       const worker = params.workersByUid.get(u.uid);

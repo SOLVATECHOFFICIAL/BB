@@ -39,7 +39,7 @@ export const defaultAffiliateTokenVerifier: AffiliateTokenVerifier = async (
   return {
     uid: verified.uid,
     email: typeof verified.email === 'string' ? verified.email.trim().toLowerCase() : '',
-    emailVerified: Boolean(verified.emailVerified),
+    emailVerified: Boolean(verified.email_verified),
     name: typeof verified.name === 'string' ? verified.name.trim() : '',
   };
 };

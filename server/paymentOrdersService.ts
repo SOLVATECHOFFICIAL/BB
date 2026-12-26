@@ -963,15 +963,18 @@ export async function suspendAccountByAdmin(params: {
   });
   await batch.commit();
 
-  await db.collection('paymentAuditLogs').add({
+  invalidateSuspensionCache(params.targetUid);
+  invalidatePaidAccessCache(params.targetUid);
+
+  void db.collection('paymentAuditLogs').add({
     action: 'suspended',
     uid: params.targetUid,
     actorUid: params.adminUser.uid,
     note: reasonText,
     createdAt: FieldValue.serverTimestamp(),
-  });
+  }).catch(() => undefined);
 
-  await createNotification({
+  void createNotification({
     recipientUid: params.targetUid,
     recipientRole: 'customer',
     type: 'account_suspended',
@@ -979,16 +982,18 @@ export async function suspendAccountByAdmin(params: {
     message: `Your PHANTOM account has been suspended. Reason: ${reasonText}`,
     severity: 'important',
     linkTab: 'dashboard',
-  });
+  }).catch(() => undefined);
 
-  invalidateSuspensionCache(params.targetUid);
-  invalidatePaidAccessCache(params.targetUid);
-  // Non-destructive disconnect: preserves customer credentials & encrypted R2 session backups
-  await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
-    source: 'firebase',
-    active: false,
-  });
-  await params.hooks.disconnectCustomerNonDestructive(params.targetUid);
+  // Non-destructive disconnect runs in the background so the admin action returns instantly
+  void Promise.resolve()
+    .then(async () => {
+      await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
+        source: 'firebase',
+        active: false,
+      });
+      await params.hooks.disconnectCustomerNonDestructive(params.targetUid);
+    })
+    .catch(() => undefined);
 }
 
 export async function reinstateAccountByAdmin(params: {
@@ -1055,16 +1060,19 @@ export async function reinstateAccountByAdmin(params: {
     return realStatus;
   });
 
-  await db.collection('paymentAuditLogs').add({
+  const hasActiveLicence = restoredStatus === 'active' || restoredStatus === 'trial_active';
+  invalidateSuspensionCache(params.targetUid);
+  invalidatePaidAccessCache(params.targetUid);
+
+  void db.collection('paymentAuditLogs').add({
     action: 'reinstated',
     uid: params.targetUid,
     actorUid: params.adminUser.uid,
     note: `${noteText} (restored licence status: ${restoredStatus})`,
     createdAt: FieldValue.serverTimestamp(),
-  });
+  }).catch(() => undefined);
 
-  const hasActiveLicence = restoredStatus === 'active' || restoredStatus === 'trial_active';
-  await createNotification({
+  void createNotification({
     recipientUid: params.targetUid,
     recipientRole: 'customer',
     type: 'account_reinstated',
@@ -1074,20 +1082,21 @@ export async function reinstateAccountByAdmin(params: {
       : 'Your PHANTOM account has been reinstated. Your previous licence has expired — renew to resume bot features.',
     severity: 'important',
     linkTab: hasActiveLicence ? 'dashboard' : 'subscription',
-  });
+  }).catch(() => undefined);
 
-  invalidateSuspensionCache(params.targetUid);
-  invalidatePaidAccessCache(params.targetUid);
-  let reconnected = false;
   if (hasActiveLicence) {
-    await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
-      source: 'firebase',
-      active: true,
-    });
-    reconnected = await params.hooks.reconnectCustomerIfLoaded(params.targetUid);
+    void Promise.resolve()
+      .then(async () => {
+        await params.hooks.updateCustomerLicenseIfLoaded(params.targetUid, {
+          source: 'firebase',
+          active: true,
+        });
+        await params.hooks.reconnectCustomerIfLoaded(params.targetUid);
+      })
+      .catch(() => undefined);
   }
 
-  return { restoredStatus, reconnected };
+  return { restoredStatus, reconnected: false };
 }
 
 type AdminPaymentOrdersOverviewResult = {

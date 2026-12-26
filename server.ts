@@ -2421,6 +2421,7 @@ async function bootstrap() {
       invalidateAdminOverviewCache({ hard: true });
       invalidateAdminPaymentOrdersCache({ hard: true });
       connectingQueueRef?.markUserSuspended(req.params.uid, reason || 'Suspended by administrator.');
+      bumpAdminSyncVersion();
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to suspend account.', 'SUSPENSION_ERROR');
@@ -2442,6 +2443,7 @@ async function bootstrap() {
         accountStatus: 'active',
         subscriptionStatus: result.restoredStatus,
       });
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to reinstate account.', 'REINSTATE_ERROR');
@@ -2958,6 +2960,7 @@ async function bootstrap() {
         expiresAt: result.expiresAtIso ?? null,
         accountStatus: 'active',
       });
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to add time to user account.', 'ADD_TIME_ERROR');
@@ -2975,7 +2978,8 @@ async function bootstrap() {
         rawPhone,
         countryDialCode,
       });
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminPaymentOrdersCache({ hard: true });
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to update customer phone number.', 'PHONE_UPDATE_ERROR');
@@ -2994,6 +2998,7 @@ async function bootstrap() {
       invalidateAdminOverviewCache({ hard: true });
       invalidateAdminPaymentOrdersCache({ hard: true });
       connectingQueueRef?.markUserNoLicense(req.params.uid, 'All licences revoked by administrator.');
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to remove customer licences.', 'LICENSE_REVOKE_ERROR');
@@ -3009,14 +3014,26 @@ async function bootstrap() {
       return;
     }
     try {
-      await sessionManager.deleteCustomerData(req.params.uid, req.authUser!.uid).catch(() => undefined);
+      const deleteDataTask = sessionManager
+        .deleteCustomerData(req.params.uid, req.authUser!.uid)
+        .catch(() => undefined);
       const result = await deleteCustomerAccountByAdmin({
         adminUser: req.authUser!,
         targetUid: req.params.uid,
       });
+      // Don't hang the admin UI if remote cloud session deletion is slow; let it finish cleanly.
+      await Promise.race([
+        deleteDataTask,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          if (typeof t.unref === 'function') t.unref();
+        }),
+      ]);
       invalidatePaidAccessCache(req.params.uid);
-      invalidateAdminOverviewCache();
-      invalidateAdminPaymentOrdersCache();
+      invalidateAdminOverviewCache({ hard: true });
+      invalidateAdminPaymentOrdersCache({ hard: true });
+      connectingQueueRef?.removeUser(req.params.uid);
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...result });
     } catch (err) {
       sendKnownError(res, err, 'Failed to delete customer account.', 'DELETE_USER_ERROR');
@@ -3061,6 +3078,7 @@ async function bootstrap() {
       if (outcome.affectedUid && outcome.resetSubscription) {
         connectingQueueRef?.markUserNoLicense(outcome.affectedUid, 'Licence key revoked by administrator.');
       }
+      bumpAdminSyncVersion();
       res.json({ ok: true, ...outcome });
     } catch (err) {
       sendKnownError(res, err, 'Failed to revoke licence code.', 'SUBSCRIPTION_ERROR');
@@ -3070,7 +3088,8 @@ async function bootstrap() {
   app.delete('/api/admin/licenses/:codeHash', async (req, res) => {
     try {
       await deleteLicenseCodeByAdmin(req.authUser!, req.params.codeHash);
-      invalidateAdminOverviewCache();
+      invalidateAdminOverviewCache({ hard: true });
+      bumpAdminSyncVersion();
       res.json({ ok: true });
     } catch (err) {
       sendKnownError(res, err, 'Failed to delete licence code.', 'SUBSCRIPTION_ERROR');
@@ -3166,7 +3185,11 @@ async function bootstrap() {
 
   app.get('/api/admin/connecting-status', async (_req, res) => {
     try {
-      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.setHeader('Surrogate-Control', 'no-store');
+      const nowMs = Date.now();
       const freeStateNow = await getFreeAccessState();
       const workersOverview = sessionManager.getAdminWorkersOverview();
       const workersByUid = new Map(
@@ -3182,29 +3205,92 @@ async function bootstrap() {
           },
         ])
       );
+      const cachedCustomers = getCachedAdminCustomers();
       const snapshotBefore = await connectingQueue.getSnapshot();
+      const allUids = new Set<string>();
+      for (const u of snapshotBefore.users) allUids.add(u.uid);
+      for (const c of cachedCustomers) allUids.add(c.uid);
+      for (const w of workersOverview.workers) allUids.add(w.uid);
+
       const accessByUid = new Map<
         string,
         { allowed: boolean; isAdmin?: boolean; suspended?: boolean; reason?: string | null }
       >();
-      for (const u of snapshotBefore.users) {
-        const cached = getCachedPaidAccessSummary(u.uid);
-        if (!cached) continue;
-        const expired =
-          !cached.isAdmin &&
-          cached.expiresAtMs !== null &&
-          Date.now() >= cached.expiresAtMs;
-        accessByUid.set(u.uid, {
-          allowed: Boolean(cached.allowed && !expired),
-          isAdmin: cached.isAdmin,
-          suspended: cached.suspended,
-          reason: cached.suspensionReason || cached.error || null,
-        });
+      const customersByUid = new Map(cachedCustomers.map((c) => [c.uid, c]));
+
+      for (const uid of allUids) {
+        const cached = getCachedPaidAccessSummary(uid);
+        if (cached) {
+          const expired =
+            !cached.isAdmin &&
+            cached.expiresAtMs !== null &&
+            nowMs >= cached.expiresAtMs;
+          accessByUid.set(uid, {
+            allowed: Boolean(cached.allowed && !expired),
+            isAdmin: cached.isAdmin,
+            suspended: cached.suspended,
+            reason: cached.suspensionReason || cached.error || null,
+          });
+          continue;
+        }
+        const cust = customersByUid.get(uid);
+        if (cust) {
+          const isAdmin = cust.role === 'admin';
+          const suspended = cust.accountStatus === 'suspended';
+          const expiryRaw =
+            cust.subscriptionStatus === 'trial_active'
+              ? cust.trialExpiresAt || cust.expiresAt
+              : cust.expiresAt;
+          const expiryMs = expiryRaw ? Date.parse(expiryRaw) : null;
+          const subActive =
+            isAdmin ||
+            (!suspended &&
+              (cust.isLifetime ||
+                ((cust.subscriptionStatus === 'active' || cust.subscriptionStatus === 'trial_active') &&
+                  (expiryMs === null || (Number.isFinite(expiryMs) && expiryMs > nowMs)))));
+          accessByUid.set(uid, {
+            allowed: subActive,
+            isAdmin,
+            suspended,
+            reason: suspended
+              ? cust.suspensionReason || 'Account suspended.'
+              : subActive
+                ? null
+                : 'No active licence.',
+          });
+        }
       }
+
+      const liveUsers = cachedCustomers.map((c) => {
+        const worker = workersByUid.get(c.uid);
+        const access = accessByUid.get(c.uid);
+        return {
+          uid: c.uid,
+          fullName: c.fullName,
+          email: c.email,
+          phoneNumberNormalized: c.phoneNumberNormalized,
+          role: c.role,
+          accountStatus: access?.suspended ? 'suspended' : c.accountStatus,
+          subscriptionStatus: access
+            ? access.allowed
+              ? 'active'
+              : 'expired'
+            : c.subscriptionStatus,
+          isLifetime: c.isLifetime,
+          expiresAt: c.expiresAt,
+          trialExpiresAt: c.trialExpiresAt,
+          hasSavedSession: Boolean(c.hasSavedSession || worker?.hasSavedSession),
+          sessionRevoked: Boolean(c.sessionRevoked || worker?.removedFromPhone),
+          isAlreadyConnected: Boolean(worker && (worker.socketLive || worker.status === 'connected')),
+          freeAccessActive: freeStateNow.active,
+        };
+      });
+
       const promoted = connectingQueue.syncLiveWorkerStates({
         workersByUid,
         accessByUid,
         freeAccessActive: freeStateNow.active,
+        liveUsers: liveUsers.length > 0 ? liveUsers : undefined,
       });
       for (const uid of promoted) {
         triggerSingleUserLiveReconnect(uid, {
@@ -3220,6 +3306,7 @@ async function bootstrap() {
         freeAccessTitle: freeStateNow.active
           ? freeStateNow.currentEvent?.title ?? 'Free Access'
           : null,
+        syncedAt: new Date().toISOString(),
       });
     } catch (err) {
       sendKnownError(res, err, 'Failed to load connecting queue status.', 'CONNECTING_STATUS_ERROR');

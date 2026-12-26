@@ -139,10 +139,18 @@ service cloud.firestore {
       allow list, write: if false;
     }
 
-    // --- Phase 3: Authoritative Customer Subscriptions (Backend Writes Only) ---
+    // --- Other App Config Docs (Admin Reads Only; Backend Writes Only) ---
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- Phase 3: Authoritative Customer Subscriptions (Owner & Admin Reads; Backend Writes Only) ---
     match /subscriptions/{uid} {
       allow get: if isValidId(uid) && isEmailVerified() && (isOwner(uid) || isAdmin());
-      allow list, write: if false;
+      allow list: if isAdmin();
+      allow write: if false;
     }
 
     // --- Phase 3: Customer Payment Submissions (Owner & Admin Reads; Backend Writes Only) ---
@@ -219,9 +227,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // --- Shared Group Permissions, Toggles & Persistent Warnings (Backend Writes Only) ---
+    // --- Shared Group Permissions, Toggles & Persistent Warnings (Admin Reads; Backend Writes Only) ---
     match /groupSharedConfigs/{groupDocId} {
-      allow read, write: if false;
+      allow get: if isValidId(groupDocId) && isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
     }
 
     // --- Atomic Random Multi-Admin Action Claims (Server-Only) ---
@@ -229,9 +239,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // --- Per-User Persistent Bot Toggles (Backend Writes Only) ---
+    // --- Per-User Persistent Bot Toggles (Admin Reads; Backend Writes Only) ---
     match /userBotConfigs/{uid} {
-      allow read, write: if false;
+      allow get: if isValidId(uid) && isAdmin();
+      allow list: if isAdmin();
+      allow write: if false;
     }
 
     // --- FCM Web Push Device Tokens (Backend Admin SDK Only; Never Client-Readable) ---

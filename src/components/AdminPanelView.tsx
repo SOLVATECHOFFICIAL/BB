@@ -1075,6 +1075,19 @@ export const AdminPanelView = memo(function AdminPanelView({
       }
       setCustomTimeUid(null);
       setCustomNoteInput('');
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                subscriptionStatus: data.status || 'active',
+                isLifetime: Boolean(data.isLifetime ?? opts.lifetime),
+                expiresAt: data.expiresAtIso ?? u.expiresAt,
+                planName: data.planName ?? u.planName,
+              }
+            : u
+        )
+      );
       setNotice({
         tone: 'ok',
         text: opts.lifetime
@@ -1083,7 +1096,7 @@ export const AdminPanelView = memo(function AdminPanelView({
               data.expiresAtIso ?? null
             )}.`,
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while updating user licence.' });
     } finally {
@@ -1095,10 +1108,11 @@ export const AdminPanelView = memo(function AdminPanelView({
     setBusyUserUid(uid);
     setNotice(null);
     try {
+      const reason = suspendReasonInput.trim();
       const res = await authFetch(`/api/admin/users/${encodeURIComponent(uid)}/suspend`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: suspendReasonInput.trim(), reason: suspendReasonInput.trim() }),
+        body: JSON.stringify({ note: reason, reason }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1107,11 +1121,23 @@ export const AdminPanelView = memo(function AdminPanelView({
       }
       setSuspendTargetUid(null);
       setSuspendReasonInput('');
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                accountStatus: 'suspended',
+                suspensionReason: reason || u.suspensionReason,
+                botStatus: u.botStatus === 'connected' ? 'offline' : u.botStatus,
+              }
+            : u
+        )
+      );
       setNotice({
         tone: 'ok',
         text: 'Account suspended and bot socket paused (credentials preserved).',
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while suspending account.' });
     } finally {
@@ -1133,8 +1159,20 @@ export const AdminPanelView = memo(function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || 'Could not reinstate account.' });
         return;
       }
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                accountStatus: 'active',
+                suspensionReason: null,
+                subscriptionStatus: data.restoredStatus || u.subscriptionStatus,
+              }
+            : u
+        )
+      );
       setNotice({ tone: 'ok', text: 'Account reinstated successfully.' });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while reinstating account.' });
     } finally {
@@ -1170,11 +1208,18 @@ export const AdminPanelView = memo(function AdminPanelView({
       }
       setEditPhoneUid(null);
       setEditPhoneInput('');
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? { ...u, phoneNumberNormalized: data.phoneNumberNormalized || u.phoneNumberNormalized }
+            : u
+        )
+      );
       setNotice({
         tone: 'ok',
         text: `Phone number updated to ${data.phoneNumberNormalized}.`,
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while updating phone number.' });
     } finally {
@@ -1200,11 +1245,26 @@ export const AdminPanelView = memo(function AdminPanelView({
         return;
       }
       setRevokeLicenseUid(null);
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                subscriptionStatus: 'none',
+                planName: null,
+                isLifetime: false,
+                expiresAt: null,
+                trialExpiresAt: null,
+                botStatus: u.botStatus === 'connected' ? 'offline' : u.botStatus,
+              }
+            : u
+        )
+      );
       setNotice({
         tone: 'ok',
         text: `All licences removed (reset to zero). Codes revoked: ${data.revokedCodes ?? 0}.`,
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while removing licences.' });
     } finally {
@@ -1227,6 +1287,7 @@ export const AdminPanelView = memo(function AdminPanelView({
         return;
       }
       setDeleteUserUid(null);
+      setUsers((prev) => prev.filter((u) => u.uid !== uid));
       if (data.authDeleteWarning) {
         setNotice({ tone: 'error', text: data.authDeleteWarning });
       } else {
@@ -1235,7 +1296,7 @@ export const AdminPanelView = memo(function AdminPanelView({
           text: `Deleted profile, released phone (${data.releasedPhone || 'none'}), and removed ${data.deletedLicenses ?? 0} licence(s)${data.authDeleted ? ' (including account login)' : ''}.`,
         });
       }
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while deleting account.' });
     } finally {
@@ -1261,6 +1322,11 @@ export const AdminPanelView = memo(function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || `Failed to ${decision} order.` });
         return;
       }
+      setPaymentOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, status: decision === 'approve' ? 'approved' : 'rejected' } : o
+        )
+      );
       setNotice({
         tone: 'ok',
         text:
@@ -1270,7 +1336,7 @@ export const AdminPanelView = memo(function AdminPanelView({
               : `Order approved — licence active until ${formatDateTime(data.expiresAtIso)}.`
             : 'Order marked as rejected.',
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while reviewing order.' });
     } finally {
@@ -1298,6 +1364,11 @@ export const AdminPanelView = memo(function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || `Failed to ${decision} payment.` });
         return;
       }
+      setPayments((prev) =>
+        prev.map((p) =>
+          p.id === paymentId ? { ...p, status: decision === 'approve' ? 'approved' : 'rejected' } : p
+        )
+      );
       setNotice({
         tone: 'ok',
         text:
@@ -1305,7 +1376,7 @@ export const AdminPanelView = memo(function AdminPanelView({
             ? `Payment approved — active until ${formatDateTime(data.expiresAtIso)}.`
             : 'Payment marked as rejected.',
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while updating payment.' });
     } finally {
@@ -1602,13 +1673,16 @@ export const AdminPanelView = memo(function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || 'Could not revoke licence code.' });
         return;
       }
+      setLicenses((prev) =>
+        prev.map((l) => (l.id === codeHash ? { ...l, status: 'revoked' } : l))
+      );
       setNotice({
         tone: 'ok',
         text: data.resetSubscription
           ? 'Licence revoked and user access reset.'
           : 'Licence code revoked.',
       });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while revoking licence code.' });
     }
@@ -1626,8 +1700,9 @@ export const AdminPanelView = memo(function AdminPanelView({
         setNotice({ tone: 'error', text: data.error || 'Could not delete licence code.' });
         return;
       }
+      setLicenses((prev) => prev.filter((l) => l.id !== codeHash));
       setNotice({ tone: 'ok', text: 'Licence record deleted.' });
-      await loadAdminData(true);
+      void loadAdminData(true);
     } catch {
       setNotice({ tone: 'error', text: 'Network error while deleting licence code.' });
     }

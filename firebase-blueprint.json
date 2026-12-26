@@ -405,7 +405,7 @@
     "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Central subscription plans readable by verified users; writable only by trusted admin backend." },
     "/appConfig/paymentDetails": { "schema": { "$ref": "#/entities/PaymentDetailsConfig" }, "description": "Central manual bank transfer details readable by verified users; writable only by trusted admin backend." },
     "/appConfig/pricingRuler": { "schema": { "$ref": "#/entities/PricingRulerConfig" }, "description": "Global pricing multiplier step readable by verified users; writable only by trusted admin backend." },
-    "/subscriptions/{uid}": { "schema": { "$ref": "#/entities/CustomerSubscription" }, "description": "Customer subscription state readable by owner/admin; writable only by trusted backend." },
+    "/subscriptions/{uid}": { "schema": { "$ref": "#/entities/CustomerSubscription" }, "description": "Customer subscription state readable by owner/admin (admin may list); writable only by trusted backend." },
     "/paymentSubmissions/{paymentId}": { "schema": { "$ref": "#/entities/PaymentSubmission" }, "description": "Legacy manual bank transfer submissions readable by owner/admin; writable only by trusted backend." },
     "/paymentOrders/{orderId}": { "schema": { "$ref": "#/entities/PaymentOrder" }, "description": "OPay transfer payment orders with 5-minute windows readable by owner/admin; writable only by trusted backend." },
     "/paymentReferences/{referenceHash}": { "schema": { "$ref": "#/entities/PaymentReferenceLock" }, "description": "Server-only duplicate transaction reference locks." },
@@ -416,9 +416,9 @@
     "/suspensionHistory/{entryId}": { "schema": { "$ref": "#/entities/SuspensionHistoryEntry" }, "description": "Immutable suspension and reinstatement history readable by owner/admin; writable only by trusted backend." },
     "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/NotificationRecord" }, "description": "Persistent customer, admin, and global broadcast notifications readable by recipient/admin; writable only by trusted backend." },
     "/notificationStates/{uid}": { "schema": { "$ref": "#/entities/NotificationState" }, "description": "Server-only per-user read/dismiss state for global broadcast notifications." },
-    "/groupSharedConfigs/{groupDocId}": { "schema": { "$ref": "#/entities/GroupSharedConfig" }, "description": "Server-only shared WhatsApp group settings and persistent member warnings." },
+    "/groupSharedConfigs/{groupDocId}": { "schema": { "$ref": "#/entities/GroupSharedConfig" }, "description": "Shared WhatsApp group settings and persistent member warnings (admin read-only; writable only by trusted backend)." },
     "/groupEventClaims/{claimId}": { "schema": { "$ref": "#/entities/GroupEventClaim" }, "description": "Server-only atomic claims for random single-admin group action execution." },
-    "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Server-only persistent per-user bot configuration toggles." },
+    "/userBotConfigs/{uid}": { "schema": { "$ref": "#/entities/UserBotConfig" }, "description": "Persistent per-user bot configuration toggles (admin read-only; writable only by trusted backend)." },
     "/pushSubscriptions/{subscriptionId}": { "schema": { "$ref": "#/entities/PushSubscription" }, "description": "Server-only FCM Web Push device token registrations." }
   }
 }
