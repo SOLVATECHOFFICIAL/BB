@@ -10,6 +10,7 @@ import {
 } from '@whiskeysockets/baileys';
 import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
 import {
+  extractAffiliateReferralCode,
   parsePageFromLocation,
   resolvePageMetaForRoute,
   type PageMetaKey,
@@ -552,7 +553,9 @@ export async function buildLinkPreviewForText(
         route.key === 'hud' && route.hudCode
           ? await getPublicHudMetaSummary(route.hudCode).catch(() => null)
           : null;
-      const meta = resolvePageMetaForRoute(route, hudSummary);
+      const referralCode =
+        route.key === 'home' ? extractAffiliateReferralCode(parsed.search) : null;
+      const meta = resolvePageMetaForRoute(route, hudSummary, { referralCode });
       const localOg = await readLocalOgJpegs(meta.key);
 
       const urlInfo: WAUrlInfo = {

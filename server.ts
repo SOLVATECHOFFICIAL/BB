@@ -74,7 +74,9 @@ import {
   setUserAutoReplyHudVisibility,
 } from './server/autoReplyHudService.ts';
 import {
+  extractAffiliateReferralCode,
   parsePageFromLocation,
+  PUBLIC_SITEMAP_META_LIST,
   resolvePageMetaForRoute,
   type PageMetaEntry,
 } from './src/utils/pageMeta.ts';
@@ -310,11 +312,15 @@ async function resolveRouteSeoForRequest(req: express.Request): Promise<{
   if (parsed.key === 'hud' && parsed.hudCode) {
     hudPreview = await getPublicHudMetaSummary(parsed.hudCode).catch(() => null);
   }
-  const meta = resolvePageMetaForRoute(parsed, hudPreview);
+  const referralCode =
+    parsed.key === 'home' ? extractAffiliateReferralCode(search) : null;
+  const meta = resolvePageMetaForRoute(parsed, hudPreview, { referralCode });
   const canonicalPath =
     parsed.key === 'hud' && parsed.hudCode
       ? `/h/${encodeURIComponent(parsed.hudCode)}`
-      : meta.shortPath;
+      : parsed.key === 'home' && referralCode
+        ? `/?ref=${encodeURIComponent(referralCode)}`
+        : meta.shortPath;
   return {
     origin,
     canonicalUrl: `${origin}${canonicalPath}`,
@@ -835,11 +841,31 @@ async function bootstrap() {
   });
 
   app.get('/sitemap.xml', (req, res) => {
-    const origin = escapeHtmlAttr(resolvePublicSiteUrl(req));
+    const origin = escapeHtmlAttr(resolvePublicSiteUrl(req).replace(/\/+$/, ''));
+    const urlsXml = PUBLIC_SITEMAP_META_LIST.map((entry) => {
+      const priority =
+        entry.key === 'home'
+          ? '1.0'
+          : entry.key === 'dashboard' ||
+              entry.key === 'pair' ||
+              entry.key === 'groups' ||
+              entry.key === 'autoreply' ||
+              entry.key === 'subscription' ||
+              entry.key === 'affiliate' ||
+              entry.key === 'guides'
+            ? '0.9'
+            : entry.key === 'automation' ||
+                entry.key === 'security' ||
+                entry.key === 'vault' ||
+                entry.key === 'broadcast'
+              ? '0.8'
+              : '0.7';
+      return `  <url>\n    <loc>${origin}${escapeHtmlAttr(entry.shortPath)}</loc>\n    <changefreq>weekly</changefreq>\n    <priority>${priority}</priority>\n  </url>`;
+    }).join('\n');
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(
-      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${origin}/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlsXml}\n</urlset>\n`
     );
   });
 

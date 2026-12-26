@@ -6,7 +6,9 @@ import {
   ALL_PAGE_META_LIST,
   buildShortHudPath,
   buildShortPageUrl,
+  extractAffiliateReferralCode,
   parsePageFromLocation,
+  PUBLIC_SITEMAP_META_LIST,
   resolvePageMetaForRoute,
 } from './pageMeta.ts';
 import {
@@ -80,6 +82,26 @@ describe('Short links & unique per-page OpenGraph metadata', () => {
     assert.ok(meta.title.includes('AB12CD34'));
     assert.ok(meta.description.includes('7 rules'));
     assert.equal(meta.ogImage, '/og/hud.png');
+  });
+
+  it('serves affiliate preview metadata for /?ref=PHM-... links and lists all public routes in sitemap', () => {
+    assert.equal(extractAffiliateReferralCode('?ref=phm-ab12cd'), 'PHM-AB12CD');
+    assert.equal(extractAffiliateReferralCode('?ref=admin_broadcast'), null);
+
+    const parsed = parsePageFromLocation('/', '?ref=PHM-AB12CD');
+    const meta = resolvePageMetaForRoute(parsed, null, {
+      referralCode: extractAffiliateReferralCode('?ref=PHM-AB12CD'),
+    });
+    assert.equal(meta.ogImage, '/og/affiliate.png');
+    assert.ok(meta.title.includes('PHM-AB12CD'));
+    assert.ok(meta.description.includes('PHM-AB12CD'));
+
+    const sitemapPaths = new Set(PUBLIC_SITEMAP_META_LIST.map((entry) => entry.shortPath));
+    for (const required of ['/', '/d', '/p', '/g', '/u', '/a', '/sec', '/v', '/broadcast', '/users', '/c', '/s', '/aff', '/set', '/n', '/guides']) {
+      assert.ok(sitemapPaths.has(required), `Missing sitemap route: ${required}`);
+    }
+    assert.equal(sitemapPaths.has('/adm'), false);
+    assert.equal(sitemapPaths.has('/co'), false);
   });
 });
 

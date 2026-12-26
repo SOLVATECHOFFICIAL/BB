@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Search, Users } from 'lucide-react';
+import { PageRefChip } from './PageRefChip';
 import {
   BROADCAST_AVATAR_BATCH_SIZE,
   BROADCAST_CHAT_PAGE_SIZE,
@@ -157,6 +158,12 @@ export function UsersTabView({ connected, authFetch }: UsersTabViewProps) {
               <h2 className="text-base sm:text-lg font-semibold text-white">
                 Users
               </h2>
+              <PageRefChip
+                tab="users"
+                refTag="users_page"
+                label="Link"
+                className="!min-h-[24px] !py-0.5 !px-2 !text-[10px]"
+              />
               <span className="text-xs font-medium text-zinc-400">
                 ({total.toLocaleString()})
               </span>

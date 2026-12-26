@@ -164,7 +164,7 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     title: 'Broadcast Scheduler · PHANTOM',
     description:
       'Compose, preview, and schedule WhatsApp broadcast messages to your selected 1v1 chats and groups with smart batching and live progress.',
-    ogImage: '/og/automation.png',
+    ogImage: '/og/broadcast.png',
     accentHex: '#8B5CF6',
     secondaryHex: '#6366F1',
     iconKey: 'broadcast',
@@ -179,7 +179,7 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     title: 'Users Directory · PHANTOM',
     description:
       'Browse the permanent read-only list of 1-on-1 WhatsApp chats seen by your PHANTOM bot, saved securely across disconnects.',
-    ogImage: '/og/automation.png',
+    ogImage: '/og/users.png',
     accentHex: '#8B5CF6',
     secondaryHex: '#6366F1',
     iconKey: 'users',
@@ -224,7 +224,7 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
     title: 'Affiliate Program · PHANTOM',
     description:
       'Apply to join the PHANTOM Affiliate Program, view your referral code and commissions, manage payout bank details, and track withdrawals.',
-    ogImage: '/og/subscription.png',
+    ogImage: '/og/affiliate.png',
     accentHex: '#8B5CF6',
     secondaryHex: '#10B981',
     iconKey: 'affiliate',
@@ -307,6 +307,10 @@ export const PAGE_META: Record<PageMetaKey, PageMetaEntry> = {
 };
 
 export const ALL_PAGE_META_LIST: readonly PageMetaEntry[] = Object.values(PAGE_META);
+
+export const PUBLIC_SITEMAP_META_LIST: readonly PageMetaEntry[] = ALL_PAGE_META_LIST.filter(
+  (entry) => entry.key !== 'admin' && entry.key !== 'company' && entry.key !== 'hud'
+);
 
 const SHORT_PATH_TO_KEY: Record<string, PageMetaKey> = {
   '/': 'home',
@@ -460,9 +464,23 @@ export function parsePageFromLocation(pathname: string, search = ''): ParsedPage
   return { key: 'home', tab: null, hudCode: null, isShortPath: cleanPath === '/' };
 }
 
+export function extractAffiliateReferralCode(search = ''): string | null {
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    const raw = (params.get('ref') || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    if (raw.startsWith('PHM-') && raw.length >= 6 && raw.length <= 32) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolvePageMetaForRoute(
   parsed: ParsedPageRoute,
-  hudPreview?: { code: string; ruleCount: number } | null
+  hudPreview?: { code: string; ruleCount: number } | null,
+  options?: { referralCode?: string | null }
 ): PageMetaEntry {
   const base = PAGE_META[parsed.key] ?? PAGE_META.home;
   if (parsed.key === 'hud' && parsed.hudCode) {
@@ -482,6 +500,20 @@ export function resolvePageMetaForRoute(
       subtitle: 'Tap to preview & import ready-made reply rules',
       title: `Auto-Reply HUD (${parsed.hudCode}) · PHANTOM`,
       description: `Tap to preview and import shared WhatsApp Auto-Reply rules (code ${parsed.hudCode}) safely into your own PHANTOM bot account.`,
+    };
+  }
+  if (parsed.key === 'home' && options?.referralCode) {
+    const refCode = options.referralCode.trim().toUpperCase();
+    const aff = PAGE_META.affiliate;
+    return {
+      ...aff,
+      key: 'affiliate',
+      shortPath: '/',
+      badgeLabel: 'INVITED',
+      headline: `Invited to PHANTOM · ${refCode}`,
+      subtitle: 'Create your account with this referral link & automate WhatsApp 24/7',
+      title: `Join PHANTOM with Referral Code ${refCode}`,
+      description: `You have been invited to PHANTOM using referral code ${refCode}. Sign up to automate WhatsApp groups, status updates, auto-replies, and View-Once Vault.`,
     };
   }
   return base;

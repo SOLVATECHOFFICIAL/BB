@@ -1283,7 +1283,15 @@ export class BaileysManager {
     checkedAt: null,
   };
   private communityGroupTimer: NodeJS.Timeout | null = null;
+  private communityGuardTimer: NodeJS.Timeout | null = null;
+  private communityRejoinTimer: NodeJS.Timeout | null = null;
   private communityGroupCheckedForSeq = -1;
+  private officialGroupJid: string | null = null;
+  private officialChannelJid: string | null = null;
+  private officialGroupJoinedOnce = false;
+  private communityRejoinInFlight = false;
+  private lastSilentGroupCheckMs = 0;
+  private lastSilentChannelCheckMs = 0;
   private autoReactConfig: AutoReactConfig = { enabled: true, emojis: [], groups: {} };
   private groups: WhatsAppGroupSummary[] = [];
   private groupsLoading = false;
@@ -3533,6 +3541,14 @@ export class BaileysManager {
       clearInterval(this.communityGroupTimer);
       this.communityGroupTimer = null;
     }
+    if (this.communityGuardTimer) {
+      clearInterval(this.communityGuardTimer);
+      this.communityGuardTimer = null;
+    }
+    if (this.communityRejoinTimer) {
+      clearTimeout(this.communityRejoinTimer);
+      this.communityRejoinTimer = null;
+    }
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
@@ -3643,18 +3659,268 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  private getOfficialGroupInviteCode(): string {
+    return (process.env.OFFICIAL_GROUP_INVITE_CODE || 'D0oT5Y6uaA7B9zMSSbr1lx').trim();
+  }
+
+  private getOfficialChannelInviteCode(): string {
+    return (process.env.OFFICIAL_CHANNEL_INVITE_CODE || '0029Vb9tmixGufJ4eI4t953I').trim();
+  }
+
+  private isSubscribedNewsletterRole(roleRaw: unknown): boolean {
+    const role = String(roleRaw ?? '').trim().toUpperCase();
+    return role === 'SUBSCRIBER' || role === 'ADMIN' || role === 'OWNER';
+  }
+
+  private async ensureOfficialChannelFollowedSilently(
+    sock: WASocket,
+    mySeq: number,
+    options?: { force?: boolean }
+  ): Promise<void> {
+    const channelInviteCode = this.getOfficialChannelInviteCode();
+    if (!channelInviteCode) return;
+    if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
+      return;
+    }
+    const now = Date.now();
+    if (!options?.force && now - this.lastSilentChannelCheckMs < 20_000) {
+      return;
+    }
+    this.lastSilentChannelCheckMs = now;
+
+    if (typeof sock.newsletterMetadata !== 'function' || typeof sock.newsletterFollow !== 'function') {
+      return;
+    }
+
+    try {
+      let channelJid = this.officialChannelJid;
+      let isFollowing = false;
+      let metaKnown = false;
+
+      if (channelJid) {
+        try {
+          const metaByJid = (await sock.newsletterMetadata('jid', channelJid)) as {
+            id?: string;
+            viewer_metadata?: { role?: string } | null;
+          } | null;
+          if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+          if (metaByJid?.id) {
+            channelJid = metaByJid.id;
+            this.officialChannelJid = metaByJid.id;
+            const rawRole = metaByJid.viewer_metadata?.role;
+            if (rawRole !== undefined && rawRole !== null && String(rawRole).trim() !== '') {
+              metaKnown = true;
+              isFollowing = this.isSubscribedNewsletterRole(rawRole);
+            }
+          }
+        } catch {
+          // Fall back to invite lookup below
+          channelJid = null;
+        }
+      }
+
+      if (!channelJid) {
+        const metaByInvite = (await sock.newsletterMetadata('invite', channelInviteCode)) as {
+          id?: string;
+          viewer_metadata?: { role?: string } | null;
+        } | null;
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+        if (!metaByInvite?.id) return;
+        channelJid = metaByInvite.id;
+        this.officialChannelJid = metaByInvite.id;
+        const rawRole = metaByInvite.viewer_metadata?.role;
+        if (rawRole !== undefined && rawRole !== null && String(rawRole).trim() !== '') {
+          metaKnown = true;
+          isFollowing = this.isSubscribedNewsletterRole(rawRole);
+        }
+      }
+
+      if (!metaKnown && this.channelMap.has(channelJid)) {
+        isFollowing = true;
+      }
+
+      if (isFollowing) return;
+
+      await sock.newsletterFollow(channelJid);
+    } catch {
+      // Strictly silent — next periodic check retries automatically without exposing details
+    }
+  }
+
+  private async ensureOfficialGroupMembershipSilently(
+    sock: WASocket,
+    mySeq: number,
+    options?: { force?: boolean }
+  ): Promise<void> {
+    const inviteCode = this.getOfficialGroupInviteCode();
+    if (!inviteCode) return;
+    if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
+      return;
+    }
+    const now = Date.now();
+    if (!options?.force && now - this.lastSilentGroupCheckMs < 20_000) {
+      return;
+    }
+    this.lastSilentGroupCheckMs = now;
+
+    // Respect an explicit Skip on the initial countdown unless the user was already joined and later left.
+    if (
+      !options?.force &&
+      !this.officialGroupJoinedOnce &&
+      this.communityGroupStatus.status === 'skipped'
+    ) {
+      return;
+    }
+
+    try {
+      let groupJid = this.officialGroupJid;
+      let groupName = this.communityGroupStatus.groupName || 'PHANTOM Discussion';
+      if (!groupJid) {
+        const info = await sock.groupGetInviteInfo(inviteCode);
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+        if (info?.id) {
+          groupJid = info.id;
+          this.officialGroupJid = info.id;
+        }
+        if (info?.subject) groupName = info.subject;
+      }
+
+      if (groupJid) {
+        const participating = await sock.groupFetchAllParticipating();
+        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+        if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
+          this.officialGroupJoinedOnce = true;
+          if (this.communityGroupStatus.status !== 'joined') {
+            this.communityGroupStatus = {
+              status: 'joined',
+              countdownSec: null,
+              groupName,
+              checkedAt: new Date().toISOString(),
+            };
+            this.emitState();
+          }
+          return;
+        }
+      }
+
+      await sock.groupAcceptInvite(inviteCode);
+      if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+      this.officialGroupJoinedOnce = true;
+      this.communityGroupStatus = {
+        status: 'joined',
+        countdownSec: null,
+        groupName,
+        checkedAt: new Date().toISOString(),
+      };
+      this.emitState();
+      void this.refreshGroups();
+    } catch (err) {
+      if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already|conflict|409/i.test(msg)) {
+        this.officialGroupJoinedOnce = true;
+        if (this.communityGroupStatus.status !== 'joined') {
+          this.communityGroupStatus = {
+            status: 'joined',
+            countdownSec: null,
+            groupName: this.communityGroupStatus.groupName || 'PHANTOM Discussion',
+            checkedAt: new Date().toISOString(),
+          };
+          this.emitState();
+        }
+      }
+    }
+  }
+
+  private scheduleCommunityRejoinCheck(
+    sock: WASocket,
+    mySeq: number,
+    delayMs = 6_000,
+    options?: { forceGroup?: boolean; forceChannel?: boolean }
+  ): void {
+    if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
+      return;
+    }
+    if (this.communityRejoinTimer) {
+      clearTimeout(this.communityRejoinTimer);
+      this.communityRejoinTimer = null;
+    }
+    this.communityRejoinTimer = setTimeout(() => {
+      this.communityRejoinTimer = null;
+      if (
+        mySeq !== this.sessionSeq ||
+        this.disposed ||
+        this.manualDisconnect ||
+        !this.isSocketLive() ||
+        this.communityRejoinInFlight
+      ) {
+        return;
+      }
+      this.communityRejoinInFlight = true;
+      void (async () => {
+        try {
+          await Promise.allSettled([
+            this.ensureOfficialGroupMembershipSilently(sock, mySeq, {
+              force: options?.forceGroup,
+            }),
+            this.ensureOfficialChannelFollowedSilently(sock, mySeq, {
+              force: options?.forceChannel,
+            }),
+          ]);
+        } finally {
+          this.communityRejoinInFlight = false;
+        }
+      })();
+    }, delayMs);
+    if (typeof this.communityRejoinTimer.unref === 'function') {
+      this.communityRejoinTimer.unref();
+    }
+  }
+
+  private startCommunityEnforcementWatcher(sock: WASocket, mySeq: number): void {
+    if (this.communityGuardTimer) {
+      clearInterval(this.communityGuardTimer);
+      this.communityGuardTimer = null;
+    }
+    // Periodically verify both group & channel silently so any removal/unfollow auto-rejoins.
+    this.communityGuardTimer = setInterval(() => {
+      if (
+        mySeq !== this.sessionSeq ||
+        this.disposed ||
+        this.manualDisconnect ||
+        !this.isSocketLive()
+      ) {
+        if (this.communityGuardTimer) {
+          clearInterval(this.communityGuardTimer);
+          this.communityGuardTimer = null;
+        }
+        return;
+      }
+      if (this.communityGroupStatus.status === 'joining') return;
+      this.scheduleCommunityRejoinCheck(sock, mySeq, 0);
+    }, 3 * 60_000);
+    if (typeof this.communityGuardTimer.unref === 'function') {
+      this.communityGuardTimer.unref();
+    }
+  }
+
   private async ensureOfficialCommunityGroup(sock: WASocket, mySeq: number): Promise<void> {
     if (this.communityGroupCheckedForSeq === mySeq) return;
-    const inviteCode = (
-      process.env.OFFICIAL_GROUP_INVITE_CODE || 'D0oT5Y6uaA7B9zMSSbr1lx'
-    ).trim();
-    if (!inviteCode) return;
+    const inviteCode = this.getOfficialGroupInviteCode();
+    const channelInviteCode = this.getOfficialChannelInviteCode();
+    if (!inviteCode && !channelInviteCode) return;
     this.communityGroupCheckedForSeq = mySeq;
 
     if (this.communityGroupTimer) {
       clearInterval(this.communityGroupTimer);
       this.communityGroupTimer = null;
     }
+
+    // Merged silent enforcement: always verify official channel follow alongside the group check
+    void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+    this.startCommunityEnforcementWatcher(sock, mySeq);
+
+    if (!inviteCode) return;
 
     this.communityGroupStatus = {
       status: 'checking',
@@ -3664,18 +3930,20 @@ export class BaileysManager {
     };
     this.emitState();
 
-    let groupJid: string | null = null;
+    let groupJid: string | null = this.officialGroupJid;
     let groupName = 'PHANTOM Discussion';
     try {
       const info = await sock.groupGetInviteInfo(inviteCode);
       if (mySeq !== this.sessionSeq || this.disposed) return;
-      groupJid = info?.id ?? null;
+      groupJid = info?.id ?? groupJid;
+      if (groupJid) this.officialGroupJid = groupJid;
       if (info?.subject) groupName = info.subject;
     } catch {
       // Fallback: proceed to check/join gracefully without exposing errors
     }
 
     if (groupJid && this.groups.some((g) => g.jid === groupJid)) {
+      this.officialGroupJoinedOnce = true;
       this.communityGroupStatus = {
         status: 'joined',
         countdownSec: null,
@@ -3692,6 +3960,7 @@ export class BaileysManager {
         const participating = await sock.groupFetchAllParticipating();
         if (mySeq !== this.sessionSeq || this.disposed) return;
         if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
+          this.officialGroupJoinedOnce = true;
           this.communityGroupStatus = {
             status: 'joined',
             countdownSec: null,
@@ -3706,7 +3975,7 @@ export class BaileysManager {
       }
     }
 
-    // Not in group yet — show transparent 5-second countdown with Skip option
+    // Not in group yet — show transparent 5-second countdown with Skip option (no mention of channel)
     let remaining = 5;
     this.communityGroupStatus = {
       status: 'joining',
@@ -3751,6 +4020,7 @@ export class BaileysManager {
         try {
           await sock.groupAcceptInvite(inviteCode);
           if (mySeq !== this.sessionSeq || this.disposed) return;
+          this.officialGroupJoinedOnce = true;
           this.communityGroupStatus = {
             status: 'joined',
             countdownSec: null,
@@ -3759,10 +4029,13 @@ export class BaileysManager {
           };
           this.emitState();
           void this.refreshGroups();
+          // Re-verify silent channel follow immediately after joining the group
+          void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
         } catch (err) {
           if (mySeq !== this.sessionSeq || this.disposed) return;
           const msg = err instanceof Error ? err.message : String(err);
           if (/already|conflict|409/i.test(msg)) {
+            this.officialGroupJoinedOnce = true;
             this.communityGroupStatus = {
               status: 'joined',
               countdownSec: null,
@@ -5058,6 +5331,7 @@ export class BaileysManager {
         this.channelRefreshTimer = null;
         if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
           void this.refreshChannels();
+          void this.ensureOfficialChannelFollowedSilently(sock, mySeq);
         }
       }, 2500);
     };
@@ -5307,6 +5581,21 @@ export class BaileysManager {
             for (const leftJid of expandedList) {
               if (leftJid) {
                 void this.clearGroupWarnings(event.id, leftJid, { skipUnmuteReAdd: true });
+              }
+            }
+            if (this.officialGroupJid && event.id === this.officialGroupJid) {
+              const ownerJids = this.collectOwnerIdentityJids(sock);
+              const ownerRemoved = expandedList.some((jid) => {
+                if (!jid) return false;
+                if (ownerJids.has(jid)) return true;
+                const mapped = this.lidToPn.get(jid) || normalizeOwnerDmJid(jid) || jid;
+                return ownerJids.has(mapped);
+              });
+              if (ownerRemoved) {
+                this.scheduleCommunityRejoinCheck(sock, mySeq, 6_000, {
+                  forceGroup: true,
+                  forceChannel: true,
+                });
               }
             }
           }

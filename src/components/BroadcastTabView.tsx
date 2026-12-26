@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { ModalPortal } from './ModalPortal';
+import { PageRefChip } from './PageRefChip';
 import { VideoGuideChip } from './VideoGuideChip';
 import type { WhatsAppGroupSummary } from '../utils/autoReact';
 import {
@@ -2367,6 +2368,12 @@ export const BroadcastTabView = memo(function BroadcastTabView({
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-lg font-semibold tracking-tight text-zinc-100">Broadcast</h2>
               <VideoGuideChip placement="broadcast" />
+              <PageRefChip
+                tab="broadcast"
+                refTag="broadcast_page"
+                label="Link"
+                className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]"
+              />
             </div>
             <p className="text-xs text-zinc-400">
               Schedule messages to your 1-on-1 chats &amp; groups — up to {BROADCAST_MAX_RECIPIENTS}{' '}

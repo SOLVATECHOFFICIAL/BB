@@ -21,6 +21,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { AdminAffiliatesPanel } from './AdminAffiliatesPanel';
+import { PageRefChip } from './PageRefChip';
 import { VideoGuideChip } from './VideoGuideChip';
 import {
   AffiliateApiError,
@@ -653,6 +654,12 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
                 Affiliate Program
               </h1>
               <VideoGuideChip placement="affiliate" />
+              <PageRefChip
+                tab="affiliate"
+                refTag="affiliate_page"
+                label="Link"
+                className="!min-h-[26px] !py-0.5 !px-2 !text-[10px]"
+              />
             </div>
             <p className="text-xs sm:text-sm text-zinc-400 mt-0.5">
               Earn {commissionLabel} on eligible paid purchases from customers you refer.

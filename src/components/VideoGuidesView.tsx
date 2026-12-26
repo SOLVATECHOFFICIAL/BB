@@ -6,6 +6,7 @@ import {
   type VideoGuideCategory,
 } from '../utils/videoGuides';
 import { openVideoGuide, useVideoGuides } from '../utils/videoGuidesClient';
+import { PageRefChip } from './PageRefChip';
 import { VideoGuideThumb } from './VideoGuideThumb';
 
 const CATEGORIES: Array<'all' | VideoGuideCategory> = [
@@ -62,6 +63,12 @@ export const VideoGuidesView: React.FC = () => {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <PageRefChip
+              tab="guides"
+              refTag="guides_page"
+              label="Link"
+              className="!min-h-[34px] !px-3"
+            />
             {subscribeUrl && (
               <a
                 href={subscribeUrl}
