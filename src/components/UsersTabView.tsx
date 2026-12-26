@@ -5,6 +5,7 @@ import {
   BROADCAST_AVATAR_BATCH_SIZE,
   BROADCAST_CHAT_PAGE_SIZE,
   getBroadcastInitials,
+  getDirectUserKey,
   type BroadcastAudienceDirect,
   type BroadcastAvatarsResponse,
   type BroadcastDirectChatsPage,
@@ -106,18 +107,35 @@ export function UsersTabView({ connected, authFetch }: UsersTabViewProps) {
         const nextRows = Array.isArray(data.directChats) ? data.directChats : [];
         setTotal(typeof data.total === 'number' ? data.total : nextRows.length);
         setHasMore(Boolean(data.hasMore));
-        setUsers((prev) => {
-          if (!opts.append) return nextRows;
-          const seen = new Set(prev.map((u) => u.jid));
-          const merged = [...prev];
-          for (const row of nextRows) {
-            if (!seen.has(row.jid)) {
-              seen.add(row.jid);
-              merged.push(row);
+        const dedupeList = (rows: BroadcastAudienceDirect[]): BroadcastAudienceDirect[] => {
+          const map = new Map<string, BroadcastAudienceDirect>();
+          for (const row of rows) {
+            const key = getDirectUserKey(row.jid, row.phone);
+            if (!key) continue;
+            const prev = map.get(key);
+            if (!prev) {
+              map.set(key, row);
+              continue;
             }
+            const preferNext =
+              (row.jid.endsWith('@s.whatsapp.net') && !prev.jid.endsWith('@s.whatsapp.net')) ||
+              (row.lastChatAt || 0) > (prev.lastChatAt || 0);
+            map.set(key, {
+              ...(preferNext ? row : prev),
+              name:
+                row.name && row.name !== row.phone
+                  ? row.name
+                  : prev.name || row.phone || row.jid,
+              phone: row.phone || prev.phone,
+              lastChatAt: Math.max(prev.lastChatAt || 0, row.lastChatAt || 0) || undefined,
+              avatarUrl: row.avatarUrl || prev.avatarUrl || (row.avatarUrl === null || prev.avatarUrl === null ? null : undefined),
+            });
           }
-          return merged;
-        });
+          return Array.from(map.values());
+        };
+        setUsers((prev) =>
+          opts.append ? dedupeList([...prev, ...nextRows]) : dedupeList(nextRows)
+        );
         void fetchAvatarsInBatches(nextRows);
       } catch (err) {
         if (reqId !== requestIdRef.current) return;
@@ -246,7 +264,7 @@ export function UsersTabView({ connected, authFetch }: UsersTabViewProps) {
 
               return (
                 <li
-                  key={user.jid}
+                  key={getDirectUserKey(user.jid, user.phone) || user.jid}
                   className="flex items-center gap-3 px-4 py-3 select-text"
                 >
                   <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-full border border-zinc-700/80 bg-[#1b1b29] flex items-center justify-center text-xs font-semibold text-zinc-200">

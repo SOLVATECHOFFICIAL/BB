@@ -240,6 +240,8 @@ interface AutomationTabViewProps {
   onCancelScheduledStatus: (id: string) => Promise<void>;
   onDeleteScheduledStatus: (id: string) => Promise<void>;
   onOpenAutoReplyTab?: () => void;
+  vaultCount?: number;
+  onOpenVaultTab?: () => void;
   apiFetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   pendingHudCode?: string | null;
   onClearPendingHudCode?: () => void;
@@ -366,6 +368,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   onCancelScheduledStatus,
   onDeleteScheduledStatus,
   onOpenAutoReplyTab,
+  vaultCount = 0,
+  onOpenVaultTab,
   apiFetch,
   pendingHudCode,
   onClearPendingHudCode,
@@ -1115,14 +1119,26 @@ export const AutomationTabView = memo(function AutomationTabView({
         </div>
 
         {section !== 'autoreply' && (
-          <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#12121A] border border-white/[0.08] sm:w-auto">
+          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#12121A] border border-white/[0.08] sm:w-auto">
             {(
               [
-                { id: 'controls', label: 'Controls' },
-                { id: 'protections', label: 'Protections' },
+                { id: 'controls', label: 'Controls', onClick: () => setSubTab('controls'), active: subTab === 'controls' },
+                { id: 'protections', label: 'Security', onClick: () => setSubTab('protections'), active: subTab === 'protections' },
+                ...(onOpenVaultTab
+                  ? [
+                      {
+                        id: 'vault' as const,
+                        label: `Vault${vaultCount > 0 ? ` (${vaultCount})` : ''}`,
+                        onClick: onOpenVaultTab,
+                        active: false,
+                      },
+                    ]
+                  : []),
                 {
                   id: 'logs',
                   label: `Logs${totalLogsCount > 0 ? ` (${totalLogsCount})` : ''}`,
+                  onClick: () => setSubTab('logs'),
+                  active: subTab === 'logs',
                 },
               ] as const
             ).map((item) => (
@@ -1130,9 +1146,9 @@ export const AutomationTabView = memo(function AutomationTabView({
                 key={item.id}
                 type="button"
                 data-testid={`automation-subtab-${item.id}`}
-                onClick={() => setSubTab(item.id)}
-                className={`min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg transition-colors truncate tabular-nums ${
-                  subTab === item.id
+                onClick={item.onClick}
+                className={`min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg transition-colors truncate tabular-nums cursor-pointer ${
+                  item.active
                     ? 'bg-[#8B5CF6] text-white font-semibold'
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}

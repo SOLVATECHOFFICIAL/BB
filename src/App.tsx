@@ -3850,14 +3850,20 @@ export default function App() {
                 role="tablist"
                 aria-label="Bot tools"
                 data-testid="bot-hub-tabs"
-                className="mb-3 flex items-center gap-1.5 overflow-x-auto no-scrollbar rounded-xl border border-zinc-800/85 bg-[#101018] p-1"
+                className="mb-3 grid grid-cols-4 gap-1.5 rounded-xl border border-zinc-800/85 bg-[#101018] p-1"
               >
                 {(
                   [
                     {
                       id: 'status',
                       label: 'Status & Auto',
-                      active: activeTab === 'automation' && controlsSubTab !== 'logs',
+                      active:
+                        activeTab === 'automation' ||
+                        activeTab === 'security' ||
+                        activeTab === 'vault',
+                      activeClass: 'bg-[#8B5CF6] text-white shadow-[0_0_16px_-4px_rgba(139,92,246,0.65)]',
+                      inactiveClass: 'text-violet-300/80 hover:text-violet-200 hover:bg-violet-500/10',
+                      dotClass: 'bg-violet-400',
                       onClick: () => {
                         handleControlsSubTabChange('controls');
                         handleNavigateTab('automation');
@@ -3867,43 +3873,28 @@ export default function App() {
                       id: 'autoreply',
                       label: 'Auto-Reply',
                       active: activeTab === 'autoreply',
+                      activeClass: 'bg-sky-500 text-zinc-950 shadow-[0_0_16px_-4px_rgba(14,165,233,0.65)]',
+                      inactiveClass: 'text-sky-300/80 hover:text-sky-200 hover:bg-sky-500/10',
+                      dotClass: 'bg-sky-400',
                       onClick: () => handleNavigateTab('autoreply'),
                     },
                     {
                       id: 'broadcast',
                       label: 'Broadcast',
                       active: activeTab === 'broadcast',
+                      activeClass: 'bg-amber-500 text-zinc-950 shadow-[0_0_16px_-4px_rgba(245,158,11,0.65)]',
+                      inactiveClass: 'text-amber-300/80 hover:text-amber-200 hover:bg-amber-500/10',
+                      dotClass: 'bg-amber-400',
                       onClick: () => handleNavigateTab('broadcast'),
                     },
                     {
                       id: 'users',
                       label: 'Users',
                       active: activeTab === 'users',
+                      activeClass: 'bg-emerald-500 text-zinc-950 shadow-[0_0_16px_-4px_rgba(16,185,129,0.65)]',
+                      inactiveClass: 'text-emerald-300/80 hover:text-emerald-200 hover:bg-emerald-500/10',
+                      dotClass: 'bg-emerald-400',
                       onClick: () => handleNavigateTab('users'),
-                    },
-                    {
-                      id: 'security',
-                      label: 'Security',
-                      active: activeTab === 'security',
-                      onClick: () => handleNavigateTab('security'),
-                    },
-                    {
-                      id: 'vault',
-                      label:
-                        whatsappState.decryptedMedia.length > 0
-                          ? `Vault (${whatsappState.decryptedMedia.length})`
-                          : 'Vault',
-                      active: activeTab === 'vault',
-                      onClick: () => handleNavigateTab('vault'),
-                    },
-                    {
-                      id: 'logs',
-                      label: 'Logs',
-                      active: activeTab === 'automation' && controlsSubTab === 'logs',
-                      onClick: () => {
-                        handleControlsSubTabChange('logs');
-                        handleNavigateTab('automation');
-                      },
                     },
                   ] as const
                 ).map((item) => (
@@ -3914,13 +3905,17 @@ export default function App() {
                     aria-selected={item.active}
                     data-testid={`bot-hub-tab-${item.id}`}
                     onClick={item.onClick}
-                    className={`shrink-0 min-h-[36px] px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                      item.active
-                        ? 'bg-[#8B5CF6] text-white'
-                        : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#191926]'
+                    className={`min-h-[38px] min-w-0 px-2 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold transition-all whitespace-nowrap truncate flex items-center justify-center gap-1.5 cursor-pointer ${
+                      item.active ? item.activeClass : item.inactiveClass
                     }`}
                   >
-                    {item.label}
+                    {!item.active && (
+                      <span
+                        aria-hidden="true"
+                        className={`hidden sm:inline-block w-1.5 h-1.5 rounded-full shrink-0 ${item.dotClass}`}
+                      />
+                    )}
+                    <span className="truncate">{item.label}</span>
                   </button>
                 ))}
               </div>
@@ -4034,6 +4029,8 @@ export default function App() {
               onCancelScheduledStatus={handleCancelScheduledStatus}
               onDeleteScheduledStatus={handleDeleteScheduledStatus}
               onOpenAutoReplyTab={() => handleNavigateTab('autoreply')}
+              vaultCount={whatsappState.decryptedMedia.length}
+              onOpenVaultTab={() => handleNavigateTab('vault')}
               apiFetch={apiFetch}
               pendingHudCode={pendingHudCode}
               onClearPendingHudCode={handleClearPendingHudCode}
@@ -4070,13 +4067,69 @@ export default function App() {
             (!emailVerified ? (
               <VerifyEmailBanner variant="card" featureLabel="View-Once Vault" />
             ) : (
-            <VaultTabView
-              connected={isReallyConnected}
-              decryptedMedia={whatsappState.decryptedMedia}
-              vivLogs={whatsappState.vivLogs}
-              onDeleteMedia={handleDeleteMedia}
-              authFetch={apiFetch}
-            />
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2 pb-2 border-b border-white/[0.06]">
+                <div className="min-w-0">
+                  <h1 className="text-xl font-semibold tracking-tight text-zinc-100">
+                    Vault
+                  </h1>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Saved View-Once media and decryption logs inside Status &amp; Auto.
+                  </p>
+                </div>
+                <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#12121A] border border-white/[0.08] sm:w-auto">
+                  <button
+                    type="button"
+                    data-testid="automation-subtab-controls"
+                    onClick={() => {
+                      handleControlsSubTabChange('controls');
+                      handleNavigateTab('automation');
+                    }}
+                    className="min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors truncate cursor-pointer"
+                  >
+                    Controls
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="automation-subtab-protections"
+                    onClick={() => {
+                      handleControlsSubTabChange('protections');
+                      handleNavigateTab('automation');
+                    }}
+                    className="min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors truncate cursor-pointer"
+                  >
+                    Security
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="automation-subtab-vault"
+                    className="min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-semibold rounded-lg bg-[#8B5CF6] text-white transition-colors truncate tabular-nums cursor-pointer"
+                  >
+                    {whatsappState.decryptedMedia.length > 0
+                      ? `Vault (${whatsappState.decryptedMedia.length})`
+                      : 'Vault'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="automation-subtab-logs"
+                    onClick={() => {
+                      handleControlsSubTabChange('logs');
+                      handleNavigateTab('automation');
+                    }}
+                    className="min-h-[34px] min-w-0 px-1.5 sm:px-3 py-1 text-[11px] sm:text-xs font-medium rounded-lg text-zinc-400 hover:text-zinc-200 transition-colors truncate cursor-pointer"
+                  >
+                    Logs
+                  </button>
+                </div>
+              </div>
+              <VaultTabView
+                connected={isReallyConnected}
+                decryptedMedia={whatsappState.decryptedMedia}
+                vivLogs={whatsappState.vivLogs}
+                onDeleteMedia={handleDeleteMedia}
+                authFetch={apiFetch}
+              />
+            </div>
             ))}
 
           {activeTab === 'broadcast' &&

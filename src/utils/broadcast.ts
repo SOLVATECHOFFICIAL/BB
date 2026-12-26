@@ -280,9 +280,16 @@ export function mergePermanentDirectUser(
     existing.firstSeenAt > 0
       ? Math.min(existing.firstSeenAt, nowFallback)
       : nowFallback;
+  // Always upgrade an @lid key to canonical phone digits once known so duplicates collapse cleanly.
+  const upgradedKey =
+    key && !key.includes('@')
+      ? key
+      : existing.key && !existing.key.includes('@')
+      ? existing.key
+      : key || existing.key;
 
   return {
-    key: existing.key || key,
+    key: upgradedKey,
     jid: preferIncomingJid ? normJid : existing.jid,
     ...(nextName ? { name: nextName } : {}),
     ...(nextUsername ? { username: nextUsername } : {}),
