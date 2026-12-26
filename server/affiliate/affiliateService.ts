@@ -2,6 +2,10 @@ import type { Db } from 'mongodb';
 import { appendAuditLog } from './auditService.ts';
 import { COMMISSION_RATE_BPS, DEFAULT_MIN_WITHDRAWAL_MINOR } from './config.ts';
 import { isMongoDuplicateKeyError, sanitizeMongoSafeString } from './crypto.ts';
+import {
+  findAllowedPayoutBank,
+  validateAndFormatPayoutAccountName,
+} from '../../src/utils/payoutBank.ts';
 import { AFFILIATE_COLLECTIONS } from './schema.ts';
 import {
   AffiliateHttpError,
@@ -145,26 +149,45 @@ export async function updatePayoutBank(
     bankCode?: unknown;
     accountNumber?: unknown;
     accountName?: unknown;
+    firstName?: unknown;
+    secondName?: unknown;
+    thirdName?: unknown;
   }
 ): Promise<PayoutBankDetails> {
-  const bankName = sanitizeMongoSafeString(input.bankName, 100);
-  const bankCode = sanitizeMongoSafeString(input.bankCode ?? '', 20);
-  const accountNumber = String(input.accountNumber ?? '').replace(/\D/g, '');
-  const accountName = sanitizeMongoSafeString(input.accountName, 120);
-
-  if (bankName.length < 2) {
-    throw new AffiliateHttpError(400, 'INVALID_BANK_NAME', 'Enter a valid bank name.');
+  const allowedBank = findAllowedPayoutBank({
+    bankName: input.bankName,
+    bankCode: input.bankCode,
+  });
+  if (!allowedBank) {
+    throw new AffiliateHttpError(
+      400,
+      'INVALID_BANK_NAME',
+      'Only Moniepoint, OPay, and PalmPay are accepted payout banks.'
+    );
   }
+  const bankName = allowedBank.bankName;
+  const bankCode = allowedBank.bankCode;
+  const accountNumber = String(input.accountNumber ?? '').replace(/\D/g, '');
+
   if (!/^\d{10}$/.test(accountNumber)) {
     throw new AffiliateHttpError(
       400,
       'INVALID_ACCOUNT_NUMBER',
-      'Enter a valid 10-digit NUBAN account number.'
+      'Enter a valid 10-digit account number.'
     );
   }
-  if (accountName.length < 2) {
-    throw new AffiliateHttpError(400, 'INVALID_ACCOUNT_NAME', 'Enter the account holder name.');
+
+  const nameValidation = validateAndFormatPayoutAccountName({
+    firstName: input.firstName,
+    secondName: input.secondName,
+    thirdName: input.thirdName,
+    accountName: input.accountName,
+  });
+  if (!nameValidation.ok) {
+    throw new AffiliateHttpError(400, 'INVALID_ACCOUNT_NAME', nameValidation.error);
   }
+
+  const { firstName, secondName, thirdName, accountName } = nameValidation;
 
   const col = db.collection<AffiliateProfileDoc>(AFFILIATE_COLLECTIONS.affiliateProfiles);
   const profile = await col.findOne({ _id: user.uid });
@@ -178,6 +201,9 @@ export async function updatePayoutBank(
     bankCode,
     accountNumber,
     accountName,
+    firstName,
+    secondName,
+    thirdName,
     updatedAt: now,
   };
   const isReplacingExistingBank = Boolean(

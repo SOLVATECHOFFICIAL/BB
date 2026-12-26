@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -43,6 +43,14 @@ import {
   type AffiliateWithdrawalItem,
   type GetIdTokenFn,
 } from '../utils/affiliateClient';
+import {
+  ALLOWED_PAYOUT_BANKS,
+  findAllowedPayoutBank,
+  normalizeUppercaseNamePart,
+  splitAccountNameToParts,
+  validateAndFormatPayoutAccountName,
+  type AllowedPayoutBank,
+} from '../utils/payoutBank';
 
 interface AffiliateViewProps {
   getIdToken: GetIdTokenFn;
@@ -141,14 +149,15 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
   const [withdrawAmountMajor, setWithdrawAmountMajor] = useState('');
   const [submittingWithdrawal, setSubmittingWithdrawal] = useState(false);
 
-  // Bank form
-  const [bankName, setBankName] = useState('');
-  const [bankCode, setBankCode] = useState('');
+  // Bank form — strictly pre-fed banks (Moniepoint, OPay, PalmPay) + 10-digit account + UPPERCASE names
+  const [selectedBankKey, setSelectedBankKey] = useState<AllowedPayoutBank['key'] | ''>('');
   const [accountNumber, setAccountNumber] = useState('');
-  const [accountName, setAccountName] = useState('');
+  const [firstName, setFirstName] = useState('');
+  const [secondName, setSecondName] = useState('');
+  const [thirdName, setThirdName] = useState('');
   const [savingBank, setSavingBank] = useState(false);
 
-  // Lazy-loaded lists (no background polling)
+  // Lazy-loaded lists (live-synced automatically whenever affiliate events fire)
   const [referrals, setReferrals] = useState<AffiliateReferralItem[]>([]);
   const [referralsLoaded, setReferralsLoaded] = useState(false);
   const [referralsHasMore, setReferralsHasMore] = useState(false);
@@ -169,18 +178,44 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
   const [withdrawalsHasMore, setWithdrawalsHasMore] = useState(false);
   const [withdrawalsLoading, setWithdrawalsLoading] = useState(false);
 
+  const liveLoadedRef = useRef({
+    referralsLoaded: false,
+    commissionsLoaded: false,
+    ledgerLoaded: false,
+    withdrawalsLoaded: false,
+  });
+  liveLoadedRef.current = {
+    referralsLoaded,
+    commissionsLoaded,
+    ledgerLoaded,
+    withdrawalsLoaded,
+  };
+
   const syncBankForm = useCallback((data: AffiliateMeResponse) => {
     const bank = data.profile?.payoutBank;
     if (bank) {
-      setBankName(bank.bankName);
-      setBankCode(bank.bankCode);
+      const matched = findAllowedPayoutBank({
+        bankName: bank.bankName,
+        bankCode: bank.bankCode,
+      });
+      setSelectedBankKey(matched?.key ?? '');
       setAccountNumber(bank.accountNumber);
-      setAccountName(bank.accountName);
+      if (bank.firstName && bank.secondName) {
+        setFirstName(normalizeUppercaseNamePart(bank.firstName));
+        setSecondName(normalizeUppercaseNamePart(bank.secondName));
+        setThirdName(bank.thirdName ? normalizeUppercaseNamePart(bank.thirdName) : '');
+      } else {
+        const parts = splitAccountNameToParts(bank.accountName);
+        setFirstName(parts.firstName);
+        setSecondName(parts.secondName);
+        setThirdName(parts.thirdName);
+      }
     } else {
-      setBankName('');
-      setBankCode('');
+      setSelectedBankKey('');
       setAccountNumber('');
-      setAccountName('');
+      setFirstName('');
+      setSecondName('');
+      setThirdName('');
     }
   }, []);
 
@@ -228,23 +263,7 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
 
   useEffect(() => {
     void loadMe(false);
-    let debounceTimer: number | null = null;
-    const onLiveAffiliate = () => {
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(() => {
-        void loadMe(true);
-      }, 200);
-    };
-    window.addEventListener('phantom:sync-affiliate', onLiveAffiliate);
-    const onVisibility = () => {
-      if (!document.hidden) onLiveAffiliate();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      window.removeEventListener('phantom:sync-affiliate', onLiveAffiliate);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
+    return undefined;
   }, [loadMe]);
 
   const loadReferrals = useCallback(
@@ -327,6 +346,35 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
     [getIdToken]
   );
 
+  // Real-time live sync: immediately refreshes profile, bank details, balances,
+  // AND any already-loaded withdrawals/ledger/commissions/referrals when changes happen.
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const onLiveAffiliate = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadMe(true).then((fresh) => {
+          if (fresh?.profile?.status !== 'active') return;
+          const loaded = liveLoadedRef.current;
+          if (loaded.withdrawalsLoaded) void loadWithdrawals(0);
+          if (loaded.ledgerLoaded) void loadLedger(0);
+          if (loaded.commissionsLoaded) void loadCommissions(0);
+          if (loaded.referralsLoaded) void loadReferrals(0);
+        });
+      }, 200);
+    };
+    window.addEventListener('phantom:sync-affiliate', onLiveAffiliate);
+    const onVisibility = () => {
+      if (!document.hidden) onLiveAffiliate();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      window.removeEventListener('phantom:sync-affiliate', onLiveAffiliate);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadMe, loadWithdrawals, loadLedger, loadCommissions, loadReferrals]);
+
   // Lazy-fetch active sub-tab only once per mount/manual refresh
   useEffect(() => {
     if (!me?.profile || me.profile.status !== 'active') return;
@@ -387,27 +435,49 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
   const handleSaveBank = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
-    if (
-      bankName.trim().length < 2 ||
-      bankCode.trim().length < 2 ||
-      !/^\d{10}$/.test(accountNumber.trim()) ||
-      accountName.trim().length < 2
-    ) {
+    const bank = ALLOWED_PAYOUT_BANKS.find((b) => b.key === selectedBankKey) ?? null;
+    if (!bank) {
       setNotice({
         tone: 'error',
-        text: 'Enter bank name, bank code, a 10-digit account number, and account name.',
+        text: 'Select a bank first (Moniepoint, OPay, or PalmPay).',
+      });
+      return;
+    }
+    const cleanAccountNumber = accountNumber.replace(/\D/g, '');
+    if (!/^\d{10}$/.test(cleanAccountNumber)) {
+      setNotice({
+        tone: 'error',
+        text: 'Enter a valid 10-digit account number.',
+      });
+      return;
+    }
+    const nameCheck = validateAndFormatPayoutAccountName({
+      firstName,
+      secondName,
+      thirdName,
+    });
+    if (!nameCheck.ok) {
+      setNotice({
+        tone: 'error',
+        text: nameCheck.error,
       });
       return;
     }
     setSavingBank(true);
     try {
       await updateAffiliatePayoutBank(getIdToken, {
-        bankName: bankName.trim(),
-        bankCode: bankCode.trim(),
-        accountNumber: accountNumber.trim(),
-        accountName: accountName.trim(),
+        bankName: bank.bankName,
+        bankCode: bank.bankCode,
+        accountNumber: cleanAccountNumber,
+        accountName: nameCheck.accountName,
+        firstName: nameCheck.firstName,
+        secondName: nameCheck.secondName,
+        thirdName: nameCheck.thirdName,
       });
-      setNotice({ tone: 'ok', text: 'Payout bank details saved successfully.' });
+      setNotice({
+        tone: 'ok',
+        text: `Payout bank details saved: ${bank.bankName} · ${cleanAccountNumber} (${nameCheck.accountName}).`,
+      });
       await loadMe(true);
     } catch (err) {
       setNotice({
@@ -1201,11 +1271,16 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
                       {w.payoutReference && (
                         <p className="text-emerald-300 font-mono">Payout Ref: {w.payoutReference}</p>
                       )}
-                      {w.adminNote && (
-                        <p className={w.status === 'rejected' ? 'text-rose-200' : 'text-zinc-300'}>
-                          {w.status === 'rejected' ? 'Rejection Reason: ' : 'Note: '}
-                          {w.adminNote}
-                        </p>
+                      {w.adminNote && w.status === 'rejected' && (
+                        <div className="rounded-lg bg-rose-500/10 border border-rose-500/35 px-3 py-2 text-rose-200 space-y-0.5">
+                          <p className="font-semibold text-rose-100">
+                            Rejected — funds returned to your available balance
+                          </p>
+                          <p>Rejection Reason: {w.adminNote}</p>
+                        </div>
+                      )}
+                      {w.adminNote && w.status !== 'rejected' && (
+                        <p className="text-zinc-300">Note: {w.adminNote}</p>
                       )}
                     </div>
                   ))}
@@ -1226,38 +1301,52 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
 
           {/* Payout Bank Tab */}
           {subTab === 'bank' && (
-            <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-4">
+            <section className="rounded-2xl bg-[#12121A] border border-zinc-800/85 p-5 space-y-5">
               <div>
-                <h2 className="text-base font-semibold text-white">Payout Bank Details</h2>
+                <h2 className="text-base font-semibold text-white">Payout Bank Settings</h2>
                 <p className="text-xs text-zinc-400 mt-0.5">
-                  Saved bank details are snapshotted onto each withdrawal request at the time you submit it.
+                  Choose your bank, enter your 10-digit account number, and enter your account name in capital letters. Updates sync live.
                 </p>
               </div>
-              <form onSubmit={(e) => void handleSaveBank(e)} className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 max-w-2xl">
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Bank Name</span>
-                  <input
-                    type="text"
-                    required
-                    value={bankName}
-                    onChange={(e) => setBankName(e.target.value)}
-                    placeholder="e.g. OPay, GTBank, Access Bank"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white"
-                  />
-                </label>
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Bank Code</span>
-                  <input
-                    type="text"
-                    required
-                    value={bankCode}
-                    onChange={(e) => setBankCode(e.target.value)}
-                    placeholder="e.g. 058 or 999992"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm font-mono text-white"
-                  />
-                </label>
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Account Number (10 digits)</span>
+              <form onSubmit={(e) => void handleSaveBank(e)} className="space-y-5 max-w-2xl">
+                {/* Step 1: Pre-fed Bank Selection */}
+                <div className="space-y-2">
+                  <span className="text-xs font-medium text-zinc-300 block">
+                    1. Select Bank <span className="text-zinc-500">(Only accepted banks)</span>
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {ALLOWED_PAYOUT_BANKS.map((bank) => {
+                      const active = selectedBankKey === bank.key;
+                      return (
+                        <button
+                          key={bank.key}
+                          type="button"
+                          onClick={() => setSelectedBankKey(bank.key)}
+                          aria-pressed={active}
+                          className={`min-h-[58px] px-4 py-3 rounded-xl border text-left transition-all flex items-center justify-between gap-2 ${
+                            active
+                              ? 'bg-[#8B5CF6]/20 border-[#8B5CF6] text-white shadow-sm'
+                              : 'bg-[#0D0D14] border-zinc-800 hover:border-zinc-600 text-zinc-200'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold truncate">{bank.bankName}</p>
+                            <p className="text-[11px] text-zinc-400 truncate">{bank.subtitle}</p>
+                          </div>
+                          {active && (
+                            <CheckCircle2 className="w-4 h-4 text-[#C4B5FD] shrink-0" aria-hidden="true" />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Step 2: Account Number */}
+                <label className="space-y-1.5 block max-w-sm">
+                  <span className="text-xs font-medium text-zinc-300">
+                    2. Account Number (10 digits)
+                  </span>
                   <input
                     type="text"
                     inputMode="numeric"
@@ -1266,28 +1355,66 @@ export const AffiliateView: React.FC<AffiliateViewProps> = ({
                     value={accountNumber}
                     onChange={(e) => setAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
                     placeholder="0123456789"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm font-mono text-white tabular-nums"
+                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm font-mono text-white tabular-nums tracking-wider"
                   />
                 </label>
-                <label className="space-y-1.5 block">
-                  <span className="text-xs font-medium text-zinc-300">Account Name</span>
-                  <input
-                    type="text"
-                    required
-                    value={accountName}
-                    onChange={(e) => setAccountName(e.target.value)}
-                    placeholder="Exact name on bank account"
-                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm text-white"
-                  />
-                </label>
-                <div className="sm:col-span-2">
+
+                {/* Step 3: Account Name (Strictly CAPITAL LETTERS) */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-zinc-300">
+                      3. Account Name <span className="text-[#C4B5FD]">(CAPITAL LETTERS ONLY)</span>
+                    </span>
+                    {(firstName || secondName || thirdName) && (
+                      <span className="text-[11px] font-mono font-semibold text-emerald-300">
+                        {[firstName, secondName, thirdName].filter(Boolean).join(' ')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] text-zinc-400">First Name *</span>
+                      <input
+                        type="text"
+                        required
+                        value={firstName}
+                        onChange={(e) => setFirstName(normalizeUppercaseNamePart(e.target.value))}
+                        placeholder="FIRST NAME"
+                        className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm uppercase tracking-wide text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] text-zinc-400">Second Name *</span>
+                      <input
+                        type="text"
+                        required
+                        value={secondName}
+                        onChange={(e) => setSecondName(normalizeUppercaseNamePart(e.target.value))}
+                        placeholder="SECOND NAME"
+                        className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm uppercase tracking-wide text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 block">
+                      <span className="text-[11px] text-zinc-400">Third Name (Optional)</span>
+                      <input
+                        type="text"
+                        value={thirdName}
+                        onChange={(e) => setThirdName(normalizeUppercaseNamePart(e.target.value))}
+                        placeholder="THIRD NAME"
+                        className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#0D0D14] border border-zinc-800 focus:border-[#8B5CF6] focus:outline-none text-sm uppercase tracking-wide text-white"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <div>
                   <button
                     type="submit"
-                    disabled={savingBank}
+                    disabled={savingBank || !selectedBankKey}
                     className="min-h-[42px] px-5 rounded-xl bg-[#8B5CF6] hover:bg-[#7C3AED] disabled:opacity-60 text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors"
                   >
                     {savingBank && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-                    Save Payout Bank Details
+                    {profile.payoutBank ? 'Update Bank Details' : 'Save Bank Details'}
                   </button>
                 </div>
               </form>

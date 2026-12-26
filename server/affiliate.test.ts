@@ -607,10 +607,11 @@ test('in-process lifecycle: programOpen gate, reserve/finalize/release, commissi
 
     // Total earned so far: 150,000 + 300,000 + 75,000 = 525,000 kobo (₦5,250)
     await updatePayoutBank(mongo.db, affUser, {
-      bankName: 'GTBank',
-      bankCode: '058',
+      bankName: 'Moniepoint',
+      bankCode: '50515',
       accountNumber: '0123456789',
-      accountName: 'Partner One',
+      firstName: 'PARTNER',
+      secondName: 'ONE',
     });
 
     // Concurrent withdrawals: only one ₦5,000 request may succeed
@@ -982,10 +983,11 @@ test('Phase K: programOpen only controls new affiliate applications and leaves e
 
     // 6. Existing affiliate can update payout bank and request withdrawals while programOpen = false
     await updatePayoutBank(mongo.db, existingAffiliateUser, {
-      bankName: 'Access Bank',
-      bankCode: '044',
+      bankName: 'OPay',
+      bankCode: '999992',
       accountNumber: '0987654321',
-      accountName: 'Existing Partner',
+      firstName: 'EXISTING',
+      secondName: 'PARTNER',
     });
 
     const wPay = await requestWithdrawal(mongo, {
@@ -1102,10 +1104,11 @@ test('Phase K: withdrawal suspension is independent of programOpen and preserves
     });
 
     await updatePayoutBank(mongo.db, affUser, {
-      bankName: 'Zenith Bank',
-      bankCode: '057',
+      bankName: 'PalmPay',
+      bankCode: '999991',
       accountNumber: '1122334455',
-      accountName: 'Suspended Partner',
+      firstName: 'SUSPENDED',
+      secondName: 'PARTNER',
     });
 
     // Create two pre-existing pending withdrawals BEFORE suspension
@@ -1410,21 +1413,57 @@ test('Deep-scan fixes: currency guard, unique paidConversionsCount, Gmail alias 
     await assert.rejects(
       () =>
         updatePayoutBank(mongo.db, affUser, {
-          bankName: 'GTBank',
-          bankCode: '058',
+          bankName: 'Moniepoint',
+          bankCode: '50515',
           accountNumber: '12345678',
-          accountName: 'Partner One',
+          firstName: 'PARTNER',
+          secondName: 'ONE',
         }),
       (err: unknown) => err instanceof AffiliateHttpError && err.code === 'INVALID_ACCOUNT_NUMBER'
     );
 
-    // Initial bank setup allows immediate withdrawals
-    await updatePayoutBank(mongo.db, affUser, {
-      bankName: 'GTBank',
-      bankCode: '058',
+    // Unsupported bank rejected strictly
+    await assert.rejects(
+      () =>
+        updatePayoutBank(mongo.db, affUser, {
+          bankName: 'GTBank',
+          bankCode: '058',
+          accountNumber: '0123456789',
+          firstName: 'PARTNER',
+          secondName: 'ONE',
+        }),
+      (err: unknown) => err instanceof AffiliateHttpError && err.code === 'INVALID_BANK_NAME'
+    );
+
+    // Missing second name rejected strictly
+    await assert.rejects(
+      () =>
+        updatePayoutBank(mongo.db, affUser, {
+          bankName: 'Moniepoint',
+          bankCode: '50515',
+          accountNumber: '0123456789',
+          firstName: 'PARTNER',
+          secondName: '',
+        }),
+      (err: unknown) => err instanceof AffiliateHttpError && err.code === 'INVALID_ACCOUNT_NAME'
+    );
+
+    // Initial bank setup allows immediate withdrawals & forces strict UPPERCASE
+    const savedInitial = await updatePayoutBank(mongo.db, affUser, {
+      bankName: 'Moniepoint',
+      bankCode: '999999', // server overrides with canonical 50515
       accountNumber: '0123456789',
-      accountName: 'Partner One',
+      firstName: 'partner',
+      secondName: 'one',
+      thirdName: 'junior',
     });
+    assert.equal(savedInitial.bankName, 'Moniepoint');
+    assert.equal(savedInitial.bankCode, '50515');
+    assert.equal(savedInitial.accountName, 'PARTNER ONE JUNIOR');
+    assert.equal(savedInitial.firstName, 'PARTNER');
+    assert.equal(savedInitial.secondName, 'ONE');
+    assert.equal(savedInitial.thirdName, 'JUNIOR');
+
     const w1 = await requestWithdrawal(mongo, { affiliateUid: affUser.uid, amountMinor: 500_000 });
     const w2 = await requestWithdrawal(mongo, { affiliateUid: affUser.uid, amountMinor: 500_000 });
 
@@ -1449,10 +1488,11 @@ test('Deep-scan fixes: currency guard, unique paidConversionsCount, Gmail alias 
 
     // 12. Replacing existing bank triggers 24h withdrawal cooldown
     await updatePayoutBank(mongo.db, affUser, {
-      bankName: 'Access Bank',
-      bankCode: '044',
+      bankName: 'OPay',
+      bankCode: '999992',
       accountNumber: '9876543210',
-      accountName: 'Partner One',
+      firstName: 'PARTNER',
+      secondName: 'ONE',
     });
     await assert.rejects(
       () => requestWithdrawal(mongo, { affiliateUid: affUser.uid, amountMinor: 500_000 }),
@@ -1721,10 +1761,11 @@ test('multiple pending affiliate applications and pending withdrawals never coll
   // Approve first affiliate, credit balance, and submit two pending withdrawals back-to-back
   await approveAffiliateApplication(mongo, users[0].uid, superAdmin);
   await updatePayoutBank(mongo.db, users[0], {
-    bankName: 'GTBank',
-    bankCode: '058',
+    bankName: 'PalmPay',
+    bankCode: '999991',
     accountNumber: '0123456789',
-    accountName: 'External One',
+    firstName: 'EXTERNAL',
+    secondName: 'ONE',
   });
   await mongo.db
     .collection<{ _id: string; totalEarnedMinor: number; availableBalanceMinor: number }>(

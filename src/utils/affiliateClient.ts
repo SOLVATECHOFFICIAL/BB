@@ -14,6 +14,9 @@ export interface PayoutBankDetails {
   bankCode: string;
   accountNumber: string;
   accountName: string;
+  firstName?: string;
+  secondName?: string;
+  thirdName?: string | null;
   updatedAt: string;
 }
 
@@ -515,7 +518,15 @@ export function applyAffiliate(getIdToken: GetIdTokenFn, displayName: string) {
 
 export function updateAffiliatePayoutBank(
   getIdToken: GetIdTokenFn,
-  input: { bankName: string; bankCode: string; accountNumber: string; accountName: string }
+  input: {
+    bankName: string;
+    bankCode: string;
+    accountNumber: string;
+    accountName?: string;
+    firstName: string;
+    secondName: string;
+    thirdName?: string | null;
+  }
 ) {
   return affiliateFetchJson<{ payoutBank: PayoutBankDetails }>('/api/affiliate/payout-bank', {
     method: 'PATCH',

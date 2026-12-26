@@ -1251,7 +1251,12 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                       {w.payoutReference && (
                         <p className="text-emerald-300 font-mono">Payout Ref: {w.payoutReference}</p>
                       )}
-                      {w.adminNote && <p className="text-zinc-300">Note: {w.adminNote}</p>}
+                      {w.adminNote && (
+                        <p className={w.status === 'rejected' ? 'text-rose-200 font-medium' : 'text-zinc-300'}>
+                          {w.status === 'rejected' ? 'Rejection Reason: ' : 'Note: '}
+                          {w.adminNote}
+                        </p>
+                      )}
                     </div>
 
                     {(w.status === 'pending' || w.status === 'processing') && (
@@ -1285,49 +1290,59 @@ export const AdminAffiliatesPanel: React.FC<AdminAffiliatesPanelProps> = ({ getI
                   </div>
 
                   {wdActionId === `paid:${w._id}` && (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-zinc-800">
-                      <input
-                        type="text"
-                        value={wdPayoutRef}
-                        onChange={(e) => setWdPayoutRef(e.target.value)}
-                        placeholder="Bank payout reference (required)"
-                        className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white font-mono"
-                      />
-                      <input
-                        type="text"
-                        value={wdNote}
-                        onChange={(e) => setWdNote(e.target.value)}
-                        placeholder="Optional note"
-                        className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white"
-                      />
-                      <button
-                        type="button"
-                        disabled={busyKey === `wd-paid:${w._id}`}
-                        onClick={() => void handleMarkPaid(w._id)}
-                        className="min-h-[36px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50"
-                      >
-                        Confirm Paid
-                      </button>
+                    <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={wdPayoutRef}
+                          onChange={(e) => setWdPayoutRef(e.target.value)}
+                          placeholder="Bank payout reference (required)"
+                          className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white font-mono"
+                        />
+                        <input
+                          type="text"
+                          value={wdNote}
+                          onChange={(e) => setWdNote(e.target.value)}
+                          placeholder="Optional note"
+                          className="min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyKey === `wd-paid:${w._id}`}
+                          onClick={() => void handleMarkPaid(w._id)}
+                          className="min-h-[36px] px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold disabled:opacity-50"
+                        >
+                          Confirm Paid
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-emerald-300/80">
+                        Amount was already deducted from available balance while pending; confirming paid finalizes it without deducting again.
+                      </p>
                     </div>
                   )}
 
                   {wdActionId === `rej:${w._id}` && (
-                    <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-zinc-800">
-                      <input
-                        type="text"
-                        value={wdRejectReason}
-                        onChange={(e) => setWdRejectReason(e.target.value)}
-                        placeholder="Rejection reason (required)"
-                        className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white"
-                      />
-                      <button
-                        type="button"
-                        disabled={busyKey === `wd-rej:${w._id}`}
-                        onClick={() => void handleRejectWithdrawal(w._id)}
-                        className="min-h-[36px] px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold disabled:opacity-50"
-                      >
-                        Confirm Reject
-                      </button>
+                    <div className="space-y-1.5 pt-2 border-t border-zinc-800">
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={wdRejectReason}
+                          onChange={(e) => setWdRejectReason(e.target.value)}
+                          placeholder="Rejection reason (required — shown to affiliate)"
+                          className="flex-1 min-h-[36px] px-3 rounded-lg bg-[#0D0D14] border border-zinc-700 text-white"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyKey === `wd-rej:${w._id}`}
+                          onClick={() => void handleRejectWithdrawal(w._id)}
+                          className="min-h-[36px] px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold disabled:opacity-50"
+                        >
+                          Confirm Reject
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-rose-300/80">
+                        Rejecting immediately returns the reserved funds back to the affiliate&apos;s available balance with this reason.
+                      </p>
                     </div>
                   )}
                 </div>

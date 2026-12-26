@@ -330,6 +330,9 @@ export function mountAffiliateRoutes(app: Express, deps: MountAffiliateRoutesDep
         bankCode: req.body?.bankCode,
         accountNumber: req.body?.accountNumber,
         accountName: req.body?.accountName,
+        firstName: req.body?.firstName,
+        secondName: req.body?.secondName,
+        thirdName: req.body?.thirdName,
       });
       bumpAffiliateSync(req.authUser!.uid);
       res.json({ payoutBank });

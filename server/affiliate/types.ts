@@ -25,6 +25,9 @@ export interface PayoutBankDetails {
   bankCode: string;
   accountNumber: string;
   accountName: string;
+  firstName?: string;
+  secondName?: string;
+  thirdName?: string | null;
   updatedAt: Date;
 }
 
