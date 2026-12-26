@@ -83,7 +83,8 @@ function handleAffiliateError(
     errName.includes('MongoNetwork') ||
     errName.includes('MongoServerSelection') ||
     errName.includes('MongoNotConnected') ||
-    /topology is closed|connection timed out|pool is closed/i.test(message)
+    errName.includes('MongoClientClosed') ||
+    /client must be connected|topology is closed|connection timed out|pool is closed/i.test(message)
   ) {
     console.error('[affiliate-routes] database unavailable:', errName, message);
     res.status(503).json({

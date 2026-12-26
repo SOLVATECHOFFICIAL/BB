@@ -62,11 +62,11 @@ export function isMongoNetworkError(err: unknown): boolean {
   const code = String(e.code || '');
   const msg = String(e.message || '');
   return (
-    /MongoNetworkTimeoutError|MongoNetworkError|MongoServerSelectionError|MongoWaitQueueTimeoutError|MongoPoolClearedError/i.test(
+    /MongoNetworkTimeoutError|MongoNetworkError|MongoServerSelectionError|MongoWaitQueueTimeoutError|MongoPoolClearedError|MongoNotConnectedError|MongoClientClosedError/i.test(
       name
     ) ||
     /^(ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|MONGODB_TIMEOUT)$/i.test(code) ||
-    /MongoNetworkTimeoutError|MongoServerSelectionError|socket timed out|connection \d+ to .+ timed out|server selection timed out/i.test(
+    /MongoNetworkTimeoutError|MongoServerSelectionError|socket timed out|connection \d+ to .+ timed out|server selection timed out|client must be connected|topology is closed|pool is closed/i.test(
       msg
     )
   );

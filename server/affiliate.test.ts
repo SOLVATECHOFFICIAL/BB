@@ -1816,6 +1816,70 @@ test('primary owner can remove affiliate_auditor, affiliate_manager, and seconda
   );
 });
 
+test('in-process reserveReferral refreshes stale MongoClient instead of failing with Client must be connected', async () => {
+  const { mongo } = createInMemoryMongoContext('phantom_sessions');
+  await seedAffiliateDefaults(mongo.db, TEST_CONFIG.superAdminEmail);
+  const owner = await resolveAffiliateAdmin(
+    mongo.db,
+    { uid: 'uid_owner_disc', email: TEST_CONFIG.superAdminEmail, emailVerified: true, name: 'Owner' },
+    TEST_CONFIG.superAdminEmail
+  );
+  assert.ok(owner);
+  await updateAffiliateSettings(mongo.db, owner, { programOpen: true });
+
+  const affUser = {
+    uid: 'uid_aff_disc',
+    email: 'aff-disc@example.com',
+    emailVerified: true,
+    name: 'Disc Affiliate',
+  };
+  await applyForAffiliateProgram(mongo.db, affUser, { displayName: 'Disc Affiliate' });
+  const approved = await approveAffiliateApplication(mongo, affUser.uid, owner);
+  assert.ok(approved.referralCode);
+
+  const verified = await verifyPublicReferralCode(
+    mongo.db,
+    TEST_CONFIG.referralTokenSecret,
+    approved.referralCode
+  );
+  assert.equal(verified.valid, true);
+  assert.ok(verified.confirmationToken);
+
+  let refreshCount = 0;
+  const makeClosedErr = () => {
+    const err = new Error('Client must be connected before running operations');
+    err.name = 'MongoNotConnectedError';
+    return err;
+  };
+  const staleMongo: AffiliateMongoContext = {
+    db: {
+      collection() {
+        throw makeClosedErr();
+      },
+    } as unknown as Db,
+    async runInTransaction() {
+      throw makeClosedErr();
+    },
+  };
+
+  const handler = createInProcessAffiliateHandler(
+    () => staleMongo,
+    TEST_CONFIG,
+    async () => {
+      refreshCount += 1;
+      return mongo;
+    }
+  );
+
+  const reserved = await handler.reserveReferral({
+    confirmationToken: verified.confirmationToken,
+    email: 'new-signup@example.com',
+    phone: '+2348012345678',
+  });
+  assert.equal(reserved.ok, true);
+  assert.equal(refreshCount, 1);
+});
+
 
 
 

@@ -6101,7 +6101,7 @@ async function bootstrap() {
         affiliateMongoContext = ctx;
         affiliateInitialized = true;
         registerInProcessAffiliateHandler(
-          createInProcessAffiliateHandler(() => getFreshAffiliateMongoSync() ?? affiliateMongoContext, affiliateConfig)
+          createInProcessAffiliateHandler(getFreshAffiliateMongoSync, affiliateConfig, refreshAffiliateMongo)
         );
         if (affiliateConfig.reconcileEnabled) {
           const handle = startAffiliateReconciler(refreshAffiliateMongo, {
