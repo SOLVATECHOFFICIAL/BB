@@ -1,3 +1,5 @@
+export const FAKE_ONLINE_KEEPALIVE_MS = 20_000;
+export const FAKE_ONLINE_THROTTLE_MS = 8_000;
 export const FAKE_TYPING_MIN_MS = 10_000;
 export const FAKE_TYPING_MAX_MS = 15_000;
 export const FAKE_TYPING_BREAK_MS = 30;
@@ -7,7 +9,9 @@ export const FAKE_TYPING_RESET_GAP_MS = 5_000;
 export const FAKE_TYPING_MAX_BURST_QUEUE = 3;
 
 export interface FakeTypingConfig {
-  /** Master ON/OFF switch (ON by default for old and new users). */
+  /** Parent Fake Online switch (ON by default for old and new users). Turning OFF locks Fake Typing OFF. */
+  onlineEnabled: boolean;
+  /** Child Fake Typing switch (ON by default for old and new users; can be OFF while Fake Online stays ON). */
   enabled: boolean;
   /** 1-on-1 chats (uses 5s per-person reset gap between queued pulses). */
   directEnabled: boolean;
@@ -22,6 +26,7 @@ export interface FakeTypingConfig {
 }
 
 export const DEFAULT_FAKE_TYPING_CONFIG: FakeTypingConfig = {
+  onlineEnabled: true,
   enabled: true,
   directEnabled: true,
   groupEveryone: false,
@@ -32,7 +37,8 @@ export const DEFAULT_FAKE_TYPING_CONFIG: FakeTypingConfig = {
 
 /**
  * Safely merges saved or incoming config while preserving default-ON behavior
- * for old users who don't have fakeTypingConfig saved yet, and enforcing mutual exclusion.
+ * for old users who don't have fakeTypingConfig or onlineEnabled saved yet,
+ * enforcing the Fake Online -> Fake Typing parent lock, and enforcing group mutual exclusion.
  */
 export function sanitizeFakeTypingConfig(
   raw?: Partial<FakeTypingConfig> | null
@@ -40,7 +46,14 @@ export function sanitizeFakeTypingConfig(
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_FAKE_TYPING_CONFIG };
   }
-  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_FAKE_TYPING_CONFIG.enabled;
+  const onlineEnabled =
+    typeof raw.onlineEnabled === 'boolean'
+      ? raw.onlineEnabled
+      : DEFAULT_FAKE_TYPING_CONFIG.onlineEnabled;
+  const rawEnabled =
+    typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_FAKE_TYPING_CONFIG.enabled;
+  // Fake Typing can never be ON when Fake Online is OFF.
+  const enabled = onlineEnabled ? rawEnabled : false;
   const directEnabled =
     typeof raw.directEnabled === 'boolean'
       ? raw.directEnabled
@@ -64,6 +77,7 @@ export function sanitizeFakeTypingConfig(
 
   if (rawEveryone) {
     return {
+      onlineEnabled,
       enabled,
       directEnabled,
       groupEveryone: true,
@@ -73,6 +87,7 @@ export function sanitizeFakeTypingConfig(
     };
   }
   return {
+    onlineEnabled,
     enabled,
     directEnabled,
     groupEveryone: false,
@@ -83,7 +98,10 @@ export function sanitizeFakeTypingConfig(
 }
 
 /**
- * Applies a partial toggle patch with strict mutual exclusion:
+ * Applies a partial toggle patch with strict parent-child & mutual exclusion rules:
+ * - Turning onlineEnabled OFF automatically turns enabled (Fake Typing) OFF.
+ * - Turning enabled ON while onlineEnabled is OFF is blocked (stays OFF).
+ * - Turning onlineEnabled ON does NOT force enabled ON (you can stay Online with Fake Typing OFF).
  * - Turning groupEveryone ON automatically turns OFF groupReplyTo, groupTagAll, and groupMention.
  * - Turning ANY of groupReplyTo, groupTagAll, or groupMention ON automatically turns OFF groupEveryone.
  */
@@ -92,8 +110,16 @@ export function applyFakeTypingPatch(
   patch: Partial<FakeTypingConfig>
 ): FakeTypingConfig {
   const base = sanitizeFakeTypingConfig(current);
+  const nextOnline =
+    typeof patch.onlineEnabled === 'boolean' ? patch.onlineEnabled : base.onlineEnabled;
+  let nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled;
+  if (!nextOnline) {
+    nextEnabled = false;
+  }
+
   const next: FakeTypingConfig = {
-    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
+    onlineEnabled: nextOnline,
+    enabled: nextEnabled,
     directEnabled:
       typeof patch.directEnabled === 'boolean' ? patch.directEnabled : base.directEnabled,
     groupEveryone:
@@ -111,7 +137,7 @@ export function applyFakeTypingPatch(
     next.groupReplyTo = false;
     next.groupTagAll = false;
     next.groupMention = false;
-    return next;
+    return sanitizeFakeTypingConfig(next);
   }
 
   if (
@@ -221,6 +247,7 @@ export function classifyFakeTypingTrigger(params: {
   };
 
   if (
+    !params.config.onlineEnabled ||
     !params.config.enabled ||
     !params.isLiveNotify ||
     params.fromMe ||
@@ -277,7 +304,8 @@ export function classifyFakeTypingTrigger(params: {
 }
 
 export function formatFakeTypingSummary(config: FakeTypingConfig): string {
-  if (!config.enabled) return 'OFF';
+  if (!config.onlineEnabled) return 'Offline · Typing locked';
+  if (!config.enabled) return 'Online only · Typing OFF';
   const parts: string[] = [];
   if (config.directEnabled) parts.push('1v1');
   if (config.groupEveryone) {
@@ -289,12 +317,33 @@ export function formatFakeTypingSummary(config: FakeTypingConfig): string {
     if (config.groupMention) groupParts.push('Mention');
     if (groupParts.length > 0) parts.push(`Groups: ${groupParts.join(', ')}`);
   }
-  return parts.length > 0 ? parts.join(' · ') : 'No targets selected';
+  return parts.length > 0 ? `Online · Typing: ${parts.join(' · ')}` : 'Online · Typing: No targets';
+}
+
+export function formatFakeOnlineStatusReply(config: FakeTypingConfig): string {
+  const lines = [
+    `🟢 *Fake Online:* *${config.onlineEnabled ? 'ON (Always Online)' : 'OFF'}*`,
+    `⌨️ *Fake Typing:* *${config.onlineEnabled && config.enabled ? 'ON' : 'OFF'}*${
+      !config.onlineEnabled ? ' _(locked while Fake Online is OFF)_' : ''
+    }`,
+    '',
+    config.onlineEnabled
+      ? '_Your account stays Online continuously until you turn Fake Online off. You can still turn Fake Typing off alone with *.typing off*._'
+      : '_Turn Fake Online back on with *.fake online on* to stay Online and unlock Fake Typing._',
+    '_Note: Phone notifications may pause while Fake Online is ON, and your WhatsApp Last Seen / Online privacy setting still applies._',
+    '',
+    '_Commands: *.fake online on|off|status* (alias *.fakeonline*) · *.typing on|off|status*._',
+  ];
+  return lines.join('\n');
 }
 
 export function formatFakeTypingStatusReply(config: FakeTypingConfig): string {
+  const typingActive = config.onlineEnabled && config.enabled;
   const lines = [
-    `⌨️ *Fake Typing:* *${config.enabled ? 'ON' : 'OFF'}* (10–15s random pulse, 30ms midpoint break)`,
+    `🟢 *Fake Online:* *${config.onlineEnabled ? 'ON' : 'OFF'}*${
+      !config.onlineEnabled ? ' _(turn ON with *.fake online on* to unlock Fake Typing)_' : ''
+    }`,
+    `⌨️ *Fake Typing:* *${typingActive ? 'ON' : 'OFF'}* (10–15s random pulse, 30ms midpoint break)`,
     `• 1-on-1 Chats: *${config.directEnabled ? 'ON' : 'OFF'}* (5s gap)`,
   ];
   if (config.groupEveryone) {
@@ -306,6 +355,6 @@ export function formatFakeTypingStatusReply(config: FakeTypingConfig): string {
       `• Groups Mention: *${config.groupMention ? 'ON' : 'OFF'}* (instant)`
     );
   }
-  lines.push('', '_Use *.typing on* or *.typing off* to toggle._');
+  lines.push('', '_Use *.fake online on|off* or *.typing on|off* to toggle._');
   return lines.join('\n');
 }

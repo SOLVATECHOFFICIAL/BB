@@ -465,15 +465,32 @@ async function bootstrap() {
   addAllowedOrigin(process.env.ALLOWED_ORIGINS);
   addAllowedOrigin(process.env.PUBLIC_SITE_URL);
   addAllowedOrigin(process.env.APP_URL);
+  addAllowedOrigin(DEFAULT_PUBLIC_SITE_URL);
 
-  const isAllowedOrigin = (originHeader: string | undefined, hostHeader: string | undefined): boolean => {
+  const isAllowedOrigin = (
+    originHeader: string | undefined,
+    hostHeader: string | undefined,
+    forwardedHostHeader?: string | string[] | undefined
+  ): boolean => {
     if (!originHeader) return true;
     const normalized = originHeader.trim().replace(/\/+$/, '');
     if (!normalized) return true;
     try {
       const parsedOrigin = new URL(normalized);
-      if (hostHeader && parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) {
+      const originHost = parsedOrigin.host.toLowerCase();
+      if (hostHeader && originHost === hostHeader.toLowerCase()) {
         return true;
+      }
+      if (forwardedHostHeader) {
+        const rawFwd = Array.isArray(forwardedHostHeader)
+          ? forwardedHostHeader.join(',')
+          : forwardedHostHeader;
+        for (const candidate of rawFwd.split(',')) {
+          const clean = candidate.trim().toLowerCase();
+          if (clean && originHost === clean) {
+            return true;
+          }
+        }
       }
       if (allowedCorsOrigins.has(parsedOrigin.origin)) {
         return true;
@@ -491,12 +508,21 @@ async function bootstrap() {
 
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
     if (reqOrigin && allowedCorsOrigins.size > 0) {
-      res.setHeader('Vary', 'Origin');
-      if (isAllowedOrigin(reqOrigin, req.headers.host)) {
+      res.append('Vary', 'Origin');
+      const allowed = isAllowedOrigin(
+        reqOrigin,
+        req.headers.host,
+        req.headers['x-forwarded-host']
+      );
+      if (allowed) {
         res.setHeader('Access-Control-Allow-Origin', reqOrigin);
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Authorization, Content-Type, X-Requested-With, Cache-Control'
+          'Authorization, Content-Type, X-Requested-With, Cache-Control, Pragma, Expires, If-None-Match'
+        );
+        res.setHeader(
+          'Access-Control-Expose-Headers',
+          'Content-Length, Content-Disposition, ETag'
         );
         res.setHeader(
           'Access-Control-Allow-Methods',
@@ -505,7 +531,7 @@ async function bootstrap() {
         res.setHeader('Access-Control-Max-Age', '86400');
       }
       if (req.method === 'OPTIONS') {
-        res.status(isAllowedOrigin(reqOrigin, req.headers.host) ? 204 : 403).end();
+        res.status(allowed ? 204 : 403).end();
         return;
       }
     }
@@ -557,7 +583,7 @@ async function bootstrap() {
         return origSend(body);
       }
       res.setHeader('Content-Encoding', 'gzip');
-      res.setHeader('Vary', 'Accept-Encoding');
+      res.append('Vary', 'Accept-Encoding');
       res.removeHeader('Content-Length');
       res.setHeader('Content-Length', String(compressed.length));
       return origSend(compressed);
@@ -4676,6 +4702,7 @@ async function bootstrap() {
 
   app.put('/api/whatsapp/fake-typing', async (req, res) => {
     const patch: {
+      onlineEnabled?: boolean;
       enabled?: boolean;
       directEnabled?: boolean;
       groupEveryone?: boolean;
@@ -4683,6 +4710,7 @@ async function bootstrap() {
       groupTagAll?: boolean;
       groupMention?: boolean;
     } = {};
+    if (typeof req.body?.onlineEnabled === 'boolean') patch.onlineEnabled = req.body.onlineEnabled;
     if (typeof req.body?.enabled === 'boolean') patch.enabled = req.body.enabled;
     if (typeof req.body?.directEnabled === 'boolean') patch.directEnabled = req.body.directEnabled;
     if (typeof req.body?.groupEveryone === 'boolean') patch.groupEveryone = req.body.groupEveryone;
@@ -5805,7 +5833,7 @@ async function bootstrap() {
         }
         res.setHeader('Content-Type', contentType);
         res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
+        res.append('Vary', 'Accept-Encoding');
         const readStream = fs.createReadStream(fullPath);
         const gzipStream = zlib.createGzip({ level: 4 });
         readStream.on('error', () => {
@@ -5919,7 +5947,11 @@ async function bootstrap() {
         done(true);
         return;
       }
-      const allowed = isAllowedOrigin(originHeader, info.req.headers.host);
+      const allowed = isAllowedOrigin(
+        originHeader,
+        info.req.headers.host,
+        info.req.headers['x-forwarded-host']
+      );
       done(allowed, allowed ? undefined : 403, allowed ? undefined : 'Origin not allowed');
     },
   });

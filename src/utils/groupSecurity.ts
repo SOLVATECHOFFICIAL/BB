@@ -1180,9 +1180,11 @@ export type ParsedUtilityCommand =
         | 'statuslike'
         | 'autoviewonce'
         | 'greetings'
+        | 'fakeonline'
         | 'typing';
       enabled: boolean;
     }
+  | { kind: 'fakeonline_status' }
   | { kind: 'typing_status' }
   | { kind: 'schedules' }
   | { kind: 'cancel_schedule'; target: string };
@@ -1440,6 +1442,28 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       const arg = rest.toLowerCase();
       if (arg === 'on' || arg === 'off') {
         return { kind: 'toggle_setting', setting: 'greetings', enabled: arg === 'on' };
+      }
+      return null;
+    }
+    case '.fakeonline': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'fakeonline', enabled: arg === 'on' };
+      }
+      if (!arg || arg === 'status') {
+        return { kind: 'fakeonline_status' };
+      }
+      return null;
+    }
+    case '.fake': {
+      const subParts = rest.toLowerCase().split(/\s+/).filter(Boolean);
+      if (subParts[0] === 'online') {
+        if (subParts[1] === 'on' || subParts[1] === 'off') {
+          return { kind: 'toggle_setting', setting: 'fakeonline', enabled: subParts[1] === 'on' };
+        }
+        if (!subParts[1] || subParts[1] === 'status') {
+          return { kind: 'fakeonline_status' };
+        }
       }
       return null;
     }

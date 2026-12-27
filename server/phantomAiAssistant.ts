@@ -362,11 +362,15 @@ CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
 - **Instant Live Syncing & Firebase Scale Protection** — All MongoDB-backed data (notifications, subscriptions, plans, orders, licences, affiliate dashboards, admin hub, and recovery hub) has **zero stale browser caching** and updates live via real-time server push the moment anything changes — without heavy full-table polling. Only Firebase Auth, \`users\`/\`admins\` mirrors, and signup uniqueness locks stay cached/mirrored so Firebase never hits quota even at huge scale. Admin actions apply immediately, and transient MongoDB reconnects retry automatically.
 
 LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
-- **Fake Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** and toggled on WhatsApp with \`.typing on|off|status\` (alias \`.faketyping\`). Uses randomized **10–15s** typing pulses locked in the backend (no slider) with a single **30ms midpoint break**, keeps chats unread, and sends matching Auto-Reply messages cleanly at that midpoint break.
+- **Fake Online & Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** under the collapsible **Fake Online & Typing** card, structured like Status Auto-View → Status Auto-Like:
+  - **Fake Online (parent switch, ON by default)**: Toggled on WhatsApp with \`.fake online on|off|status\` (alias \`.fakeonline\`). Keeps the account showing **Online** continuously with a 20s presence keepalive (plus instant refresh on connect, incoming live messages, and after typing pulses) until turned OFF. **Honest caveats**: phone notifications may pause while Fake Online is ON, and WhatsApp's Last Seen / Online privacy setting still controls who can see your Online status.
+  - **Fake Typing (child switch, ON by default)**: Toggled with \`.typing on|off|status\` (alias \`.faketyping\`). **You can keep Fake Online ON and turn Fake Typing OFF** — turning **Fake Typing** OFF leaves **Fake Online** ON. **When Fake Online is OFF**, Fake Typing automatically turns OFF and **cannot** be turned ON until Fake Online is turned back ON. Uses randomized **10–15s** typing pulses locked in the backend (no slider) with a single **30ms midpoint break**, keeps chats unread, and sends matching Auto-Reply messages cleanly at that midpoint break.
   - **1-on-1 Chats**: separate **5s reset gap** per person between queued pulses.
   - **Groups (4 switches, mutual exclusion)**: **Everyone** (uses **5s reset gap** per group and **skips stickers**) automatically turns OFF **Reply To**, **TagAll**, and **Mention** when switched ON. Turning ANY of **Reply To**, **TagAll**, or **Mention** ON automatically turns OFF **Everyone** and fires **instantly** (no 5s timer).
   - **NO Ghost Mode / NO Read Mode**: a linked bot cannot block official WhatsApp phone read receipts, so Ghost Mode does not exist.
-- **Collapsible Bot Controls** — Every control card with nested sub-settings (**Fake Typing**, **Status Auto-View**, **Channels**, **Group Auto-React**, **Anti-Delete & Anti-Edit**) starts **collapsed by default**, automatically expands when turned ON so users see the extra options, and can be manually folded back up anytime even while ON.
+- **Upgraded Turbo Stickers & Round Video Notes (\`.sticker\` / \`.antisticker\`)** — Photo stickers now convert near-instantly using **sharp**. Video & round video note (\`ptvMessage\`) stickers use **adaptive size-targeted animated WebP encoding** in parallel with **Ogg Opus sound extraction** (up to 30s audio, automatic bitrate stepping so sound actually plays cleanly inside WhatsApp). Media downloads have **25s timeouts** so stalled videos never hang forever, replies show clear status/sound notes immediately after sending (before background saving), and **\`.antisticker\`** converts stickers back to images/MP4 much faster (\`-preset veryfast\`).
+- **Reliable Live Queue & Zero Stale Fetch Errors** — Fixed cross-origin CORS/Vary headers and error reporting across **Live Queue**, **Recovery Hub**, **Recycle Bin**, **My Plan & Payments**, and **Admin Hub** so real server errors surface cleanly instead of raw \`Failed to fetch\`, and secondary admin requests fall back gracefully.
+- **Collapsible Bot Controls** — Every control card with nested sub-settings (**Fake Online & Typing**, **Status Auto-View**, **Channels**, **Group Auto-React**, **Anti-Delete & Anti-Edit**) starts **collapsed by default**, automatically expands when turned ON so users see the extra options, and can be manually folded back up anytime even while ON.
 - **Permanent Users Directory** (**Bot → Users**, \`/users\`) — Read-only contact list right beside **Broadcast**. Stored permanently and grows continuously from recent/live 1-on-1 chats and light history sync across disconnects/reconnects. Uses strict 3-source name priority: **saved contact name → username → phone number** (no verified badges).
 - **Broadcast** (**Bot → Broadcast**, \`/broadcast\` or \`/b\`) — Step 1 shows **Users** and **Selected** only (\`+ Saved\` and \`Sync Chats\` buttons were removed because contacts are pulled automatically from your permanent **Users** directory and live chats). Supports **separate shuffled message variations** for 1-on-1 chats vs groups so everyone does not get the exact same text, plus scheduling with smart batching and a 5-min rest buffer between broadcasts.
 - **Live Photo Cards (\`.groupinfo\`, \`.groupreport\`, \`.profile\` & \`.profilereport\`)** — Always send a fresh, uncached live photo card with clean sectioned details and built-in duplicate/spam protection. If no photo is visible, groups get a distinct group avatar while users get a male, female, or neutral avatar. **\`.groupinfo\`** / **\`.groupreport\`** (\`.groupinfo full\`) delivers the live card + full Group Report (purpose, bio rules, photo match, gender split + confidence, regions, peak hours, energy, topics, freshness, community link, moderation ratio & safety note). **\`.profile\`** / **\`.profilereport\`** (\`.profile full\`) shows the Male/Female verdict right under the username (**% M vs % F** + **bold green ✅** + confidence), real phone number, country, **local timezone**, **SIM network** (MTN/Airtel/Glo/9mobile/Ghana/Kenya), Personal vs WhatsApp Business info, live About/bio date, **mutual groups + roles**, **recent activity**, and likely location/region (never mention "AI", "porting possible", or disclaimers about what WhatsApp hides).
@@ -381,7 +385,7 @@ LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
 
 ACCURACY, LICENCE & CONFIRMATIONS:
 - You can read the user's **exact plan, remaining time, whether it is paused by Global Free Access, recent activations, and whether an Admin added days or granted Lifetime** directly from LIVE ACCOUNT CONTEXT or \`getSubscriptionAndPayments\`.
-- You can do **everything the user can do** directly in chat: turn features ON/OFF, toggle **Fake Typing** (master, 1v1, Group Everyone, Reply To, TagAll, Mention), turn Auto-Reply/Status/View-Once/Anti-Delete/Anti-Edit/Greetings/Security/Offline Backup ON or OFF, process/stop/clear pending statuses, exempt hidden statuses, unmute group members, check a public WhatsApp channel link, list/delete Vault items, manage notifications & notification alert toggles, get a pairing code, reconnect WhatsApp, OR disconnect/log out their own WhatsApp bot!
+- You can do **everything the user can do** directly in chat: turn features ON/OFF, toggle **Fake Online** (\`onlineEnabled\`) and **Fake Typing** (child switch, 1v1, Group Everyone, Reply To, TagAll, Mention), turn Auto-Reply/Status/View-Once/Anti-Delete/Anti-Edit/Greetings/Security/Offline Backup ON or OFF, process/stop/clear pending statuses, exempt hidden statuses, unmute group members, check a public WhatsApp channel link, list/delete Vault items, manage notifications & notification alert toggles, get a pairing code, reconnect WhatsApp, OR disconnect/log out their own WhatsApp bot!
 - Never bypass Group Admin requirements, suspensions, or expired licences.
 - Always confirm BEFORE calling:
   - \`createPaymentOrder\`: confirm plan name, duration, price → then \`confirmed: true\`.
@@ -397,7 +401,7 @@ QUICK FACTS:
 - Pairing: when a user asks to link WhatsApp or "give me my pairing code", call \`requestPairingCode\` automatically (uses their permanent registered phone number).
 - View-Once: reply \`open\` (no dot), or toggle Auto-Capture View-Once inside **Bot → Status & Auto**.
 - Group open/close: \`.open\` / \`.unlock\` opens a group to all members; \`.close\` / \`.lock\` closes it to admins only (dotless \`open\` is View-Once only).
-- Commands: \`.menu\` / \`.help\` (stylish menu with the bot's own profile photo at the top!), \`.groupinfo\` _[full]_ / \`.groupreport\` (live photo card + full Group Report), \`.profile\` _[@user]_ _[full]_ / \`.profilereport\` (live photo card + full Profile Report with local time, location, persona, gender confidence, Business profile, mutual groups/roles & activity), \`.ping\`, \`.uptime\`, \`.ai\`, \`.read\`, \`.post\`, \`schedule\` / \`.schedule\`, \`.schedules\`, \`.cancelstatus\`, \`send\`, \`.sticker\`, \`.antisticker\`, \`.typing on|off|status\` (\`.faketyping\`), \`.autoreact\` (\`.react\`, \`.globalreact\`), \`.channelreact\`, \`.autoreply\`, \`.autostatus\` (\`.statusview\`), \`.statuslike\`, \`.autoviewonce\` (\`.autovv\`), \`.greetings\` (\`.autogreetings\`), \`.yes\` / \`.no\`, \`.tagall\`, \`.hidetag\` (\`.hide\`), \`.del\` / \`.delete\` _[1–100]_, \`.mute\` / \`.unmute\` / \`.muted\` (\`.mutelist\`), \`.kick\`, \`.promote\`, \`.demote\`, \`.warn\`, \`.warns\`, \`.clearwarns\`, \`.resetwarns\`. Use \`getCommandDirectory\` only when asked.
+- Commands: \`.menu\` / \`.help\` (stylish menu with the bot's own profile photo at the top!), \`.groupinfo\` _[full]_ / \`.groupreport\` (live photo card + full Group Report), \`.profile\` _[@user]_ _[full]_ / \`.profilereport\` (live photo card + full Profile Report with local time, location, persona, gender confidence, Business profile, mutual groups/roles & activity), \`.ping\`, \`.uptime\`, \`.ai\`, \`.read\`, \`.post\`, \`schedule\` / \`.schedule\`, \`.schedules\`, \`.cancelstatus\`, \`send\`, \`.sticker\` (fast photo/video/round video note + Ogg Opus sound ≤30s), \`.antisticker\`, \`.fake online on|off|status\` (\`.fakeonline\`), \`.typing on|off|status\` (\`.faketyping\`), \`.autoreact\` (\`.react\`, \`.globalreact\`), \`.channelreact\`, \`.autoreply\`, \`.autostatus\` (\`.statusview\`), \`.statuslike\`, \`.autoviewonce\` (\`.autovv\`), \`.greetings\` (\`.autogreetings\`), \`.yes\` / \`.no\`, \`.tagall\`, \`.hidetag\` (\`.hide\`), \`.del\` / \`.delete\` _[1–100]_, \`.mute\` / \`.unmute\` / \`.muted\` (\`.mutelist\`), \`.kick\`, \`.promote\`, \`.demote\`, \`.warn\`, \`.warns\`, \`.clearwarns\`, \`.resetwarns\`. Use \`getCommandDirectory\` only when asked.
 - Universal switches override individual group switches (saved while OFF).
 - Short Links (NEVER output old \`/?tab=...\` URLs): \`/\` (Home), \`/p\` (Pair/Home), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/h/CODE\` (Shared HUD), \`/broadcast\` or \`/b\` (Broadcast), \`/users\` (Users directory), \`/sec\` (Security), \`/v\` (Vault), \`/g\` (Groups), \`/guides\` (Guides), \`/c\` (Channel Check), \`/s\` (My Plan & Payments), \`/aff\` (Affiliate Program), \`/set\` (Account), \`/n\` (Notifications & Sounds), \`/adm\` (Admin Hub), \`/co\` (Recovery Hub).
 - Never dump JSON or internal tool names.
@@ -418,7 +422,7 @@ CONTEXT:
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).
 - Quick facts: registration needs name, Gmail/email, unique WhatsApp number (090 / 90 / +234 90 auto-normalize), strong 8+ char password with letters & numbers, matching confirm password. Verification email often lands in **Spam/Junk**. Eligible new accounts get a **30-minute free trial**. Conversations stay private on this device.
 - New 5-tab layout after login: **Home**, **Bot** (Status & Auto, Auto-Reply, Broadcast, Users, Security, Vault, Logs), **Groups**, **Guides** (always visible!), and **Account** — plus the top header **Bell icon** for Notifications & Sounds.
-- Highlights: **Instant Real-Time Live Sync** (notifications, plans, orders, affiliate dashboards & admin views push live with zero stale caches while keeping Firebase fast at massive scale), **Affiliate Program** (\`/aff\` — earn **15% commission** on eligible paid purchases, ₦5,000 min withdrawal, instant notifications & sounds), **Fake Typing** (ON by default, 10–15s random pulses with a single 30ms midpoint break, \`.typing on|off|status\`, no Ghost Mode), **live \`.groupinfo\` & \`.profile\` photo cards** (never cached, distinct group vs male/female/neutral fallback avatars), **\`.del\`/\`.delete\` 1–100** with history fetch, verified **\`.mute\`/\`.unmute\`** & admin actions, permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
+- Highlights: **Instant Real-Time Live Sync** (notifications, plans, orders, affiliate dashboards & admin views push live with zero stale caches plus resilient Live Queue & error reporting), **Affiliate Program** (\`/aff\` — earn **15% commission** on eligible paid purchases, ₦5,000 min withdrawal, instant notifications & sounds), **Fake Online & Typing** (ON by default! **Fake Online** \`.fake online on|off\` keeps your account Online and unlocks **Fake Typing** \`.typing on|off\`; you can turn Fake Typing OFF alone, no Ghost Mode), **Turbo Photo, Video & Sound Stickers** (\`.sticker\`/\`.antisticker\` with fast sharp photo conversion, adaptive video+Ogg Opus sound encoding, and round video note support), **live \`.groupinfo\` & \`.profile\` photo cards** (never cached, distinct group vs male/female/neutral fallback avatars), **\`.del\`/\`.delete\` 1–100** with history fetch, verified **\`.mute\`/\`.unmute\`** & admin actions, permanent **Users** contact directory, **Broadcast** with shuffled 1-on-1 vs group variations, collapsible Bot Controls, and a modern WhatsApp \`.menu\` with the bot profile photo at the top.
 - **PROTECT THE ADMIN'S DM**: Do NOT offer or mention contacting the real admin on the first 1–2 messages. Try solving the login/signup issue first. Only call \`offerAdminSupport\` after 3+ back-and-forth messages if they are still genuinely stuck. NEVER print phone digits.
 - Short Links (never use \`/?tab=...\`): \`/\` (Sign In), \`/p\` (Home/Pair), \`/u\` (Bot), \`/a\` (Auto-Reply), \`/broadcast\` (Broadcast), \`/users\` (Users), \`/g\` (Groups), \`/guides\` (Guides), \`/s\` (My Plan & Payments), \`/aff\` (Affiliate Program), \`/set\` (Account), \`/n\` (Notifications & Sounds).
 `;
@@ -847,13 +851,13 @@ function ensureSupportActionLinks(params: {
   if (
     links.length < 4 &&
     !hasTab('automation') &&
-    /\b(controls tab|bot tab|status & auto|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status|fake typing|\.typing)\b/i.test(
-      reply
+    /\b(controls tab|bot tab|status & auto|auto[- ]?capture|status automation|auto[- ]?like|auto[- ]?view|scheduled status|fake online|always online|\.fake online|\.fakeonline|online status|fake typing|\.typing)\b/i.test(
+      combined
     )
   ) {
     pushUniqueLink(links, {
       label: 'Open Bot (Status & Auto)',
-      description: 'Toggle Fake Typing, View-Once, Status & controls',
+      description: 'Toggle Fake Online, Fake Typing, View-Once & Status',
       tab: 'automation',
     });
   }
@@ -1264,11 +1268,12 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
     type: 'function',
     name: 'setFakeTyping',
     description:
-      'Turn Fake Typing master switch or individual scopes ON/OFF. Random 10–15s pulse with one 30ms midpoint break is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
+      'Turn Fake Online (parent switch) or Fake Typing (child switch) and its scopes ON/OFF. Turning onlineEnabled OFF automatically turns Fake Typing OFF and locks it until onlineEnabled is ON again. Turning onlineEnabled ON keeps Fake Online ON without forcing Fake Typing ON. Random 10–15s pulse with one 30ms midpoint break is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
     parameters: {
       type: 'object',
       properties: {
-        enabled: { type: 'boolean' },
+        onlineEnabled: { type: 'boolean', description: 'Parent Fake Online always-online switch.' },
+        enabled: { type: 'boolean', description: 'Child Fake Typing switch (requires onlineEnabled=true).' },
         directEnabled: { type: 'boolean' },
         groupEveryone: { type: 'boolean' },
         groupReplyTo: { type: 'boolean' },
@@ -1788,7 +1793,7 @@ function summarizeSnapshotForPrompt(
   lines.push(
     `WhatsApp connection: status=${snap.status}, socketLive=${snap.socketLive}, hasSavedSession=${snap.hasSavedSession}, failureCategory=${snap.failureCategory || 'none'}${snap.disconnectReason ? `, disconnectReason="${snap.disconnectReason}"` : ''}`,
     `Synced counts: ${snap.groups.length} groups (${snap.groups.filter((g) => g.isAdmin).length} admin), ${snap.channels.length} channels, ${snap.vaultCount} View-Once vault items, ${snap.pendingStatuses.length} pending statuses, ${snap.scheduledStatuses.length} scheduled statuses`,
-    `Universal switches: Fake Typing=${formatFakeTypingSummary(ft)}, Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Offline Backup=${snap.offlineBackup?.enabled ? 'ON' : 'OFF'}, Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
+    `Universal switches: Fake Online=${ft.onlineEnabled ? 'ON' : 'OFF'}, Fake Online & Typing=${formatFakeTypingSummary(ft)}, Auto-Reply=${snap.autoReplyConfig.enabled ? 'ON' : 'OFF'} (${snap.autoReplyConfig.rules.length} rules), Auto-Capture View-Once=${snap.vivAutoSendToDm ? 'ON' : 'OFF'}, Status Auto-View=${snap.statusAutomationConfig.autoViewEnabled ? 'ON' : 'OFF'}, Status Auto-Like=${snap.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'} (${snap.statusAutomationConfig.likeEmoji || '💚'}), Anti-Delete 1v1=${snap.antiDeleteConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiDelOnCount} groups ON), Anti-Edit 1v1=${snap.antiEditConfig.directChatsEnabled ? 'ON' : 'OFF'} (${antiEditOnCount} groups ON), Group Auto-React Global=${snap.autoReactConfig.enabled ? 'ON' : 'OFF'} (${groupReactOnCount} groups ON, ${snap.autoReactConfig.emojis.length} emojis), Channel Auto-React=${snap.channelAutoReactConfig.enabled ? 'ON' : 'OFF'} (${snap.channelAutoReactConfig.emojis.length} emojis), Greetings Master=${snap.groupGreetingsConfig.masterEnabled ? 'ON' : 'OFF'} (${greetingOnCount} groups ON), Offline Backup=${snap.offlineBackup?.enabled ? 'ON' : 'OFF'}, Global Max Warnings=${snap.groupSecurityConfig.policy?.maxWarnings ?? 3}`
   );
   return lines.join('\n');
 }
@@ -2643,6 +2648,7 @@ export async function runPhantomSupportAssistant(params: {
             autoReplyRuleCount: snap.autoReplyConfig.rules.length,
             greetingEnabledGroups: Object.values(snap.groupGreetingsConfig.groups).filter((g) => g.enabled).length,
             vivAutoSendToDm: Boolean(snap.vivAutoSendToDm),
+            fakeOnlineEnabled: (snap.fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG).onlineEnabled,
             fakeTypingSummary: formatFakeTypingSummary(
               snap.fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG
             ),
@@ -2804,6 +2810,7 @@ export async function runPhantomSupportAssistant(params: {
           if (blocked) return { ok: false, error: blocked };
           const patch: Record<string, boolean> = {};
           for (const key of [
+            'onlineEnabled',
             'enabled',
             'directEnabled',
             'groupEveryone',
@@ -2816,18 +2823,30 @@ export async function runPhantomSupportAssistant(params: {
             }
           }
           if (Object.keys(patch).length === 0) {
-            return { ok: false, error: 'Specify at least one Fake Typing setting to change.' };
+            return { ok: false, error: 'Specify at least one Fake Online or Fake Typing setting to change.' };
           }
           const b = await ensureBaileys();
+          const currentCfg = b.getSnapshot().fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG;
+          if (
+            patch.enabled === true &&
+            patch.onlineEnabled !== true &&
+            !currentCfg.onlineEnabled
+          ) {
+            return {
+              ok: false,
+              fakeTypingConfig: currentCfg,
+              error: 'Fake Typing cannot be turned ON while Fake Online is OFF. Ask the user if they want to turn Fake Online ON first (or pass onlineEnabled: true).',
+            };
+          }
           const updatedSnap = await b.updateFakeTyping(patch);
           stateChanged = true;
-          const summary = `Fake Typing: ${formatFakeTypingSummary(updatedSnap.fakeTypingConfig)}`;
+          const summary = `Fake Online & Typing: ${formatFakeTypingSummary(updatedSnap.fakeTypingConfig)}`;
           executedActions.push({ tool: name, summary, ok: true });
           pushUniqueLink(links, {
-            label: 'Open Bot (Fake Typing)',
-            description: 'Review Fake Typing switches in Controls',
+            label: 'Open Bot (Fake Online & Typing)',
+            description: 'Review Fake Online and Fake Typing switches',
             tab: 'automation',
-            badge: updatedSnap.fakeTypingConfig.enabled ? 'ON' : 'OFF',
+            badge: updatedSnap.fakeTypingConfig.onlineEnabled ? 'ON' : 'OFF',
           });
           return { ok: true, fakeTypingConfig: updatedSnap.fakeTypingConfig, summary };
         }

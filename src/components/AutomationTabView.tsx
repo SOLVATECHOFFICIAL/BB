@@ -28,6 +28,7 @@ import {
   Trash2,
   Undo2,
   UserPlus,
+  Wifi,
   Zap,
 } from 'lucide-react';
 import {
@@ -63,8 +64,8 @@ import {
   type StatusAutomationLogEntry,
 } from '../utils/statusAutomation';
 import {
-  DEFAULT_FAKE_TYPING_CONFIG,
   formatFakeTypingSummary,
+  sanitizeFakeTypingConfig,
   type FakeTypingConfig,
 } from '../utils/fakeTyping';
 import {
@@ -264,7 +265,8 @@ const COMMANDS = [
   { cmd: 'send [text]', desc: 'Reply to status/msg → send to DM (no dot)' },
   { cmd: '.sticker / .antisticker', desc: 'Convert media ↔ stickers' },
   { cmd: 'open', desc: 'Reveal View-Once privately (no dot)' },
-  { cmd: '.typing / .faketyping on|off|status', desc: 'Toggle Fake Typing & check scopes' },
+  { cmd: '.fake online / .fakeonline on|off|status', desc: 'Fake Online parent switch (stays Online)' },
+  { cmd: '.typing / .faketyping on|off|status', desc: 'Toggle Fake Typing (requires Fake Online)' },
   { cmd: '.autoreact / .react on|off', desc: 'Group auto-react (global: .globalreact)' },
   { cmd: '.channelreact on|off', desc: 'Toggle Channel Auto-React' },
   { cmd: '.autoreply on|off', desc: 'Toggle Keyword Auto-Reply' },
@@ -415,7 +417,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   ) => {
     setExpandedCards((prev) => ({ ...prev, [key]: !prev[key] }));
   };
-  const effectiveFakeTyping = fakeTypingConfig ?? DEFAULT_FAKE_TYPING_CONFIG;
+  const effectiveFakeTyping = sanitizeFakeTypingConfig(fakeTypingConfig);
+  const fakeTypingActive = effectiveFakeTyping.onlineEnabled && effectiveFakeTyping.enabled;
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
   const [hiddenModalOpen, setHiddenModalOpen] = useState(false);
@@ -2000,7 +2003,7 @@ export const AutomationTabView = memo(function AutomationTabView({
               </div>
             </section>
 
-            {/* Fake Typing (Universal, ON by default for old & new users, collapsible) */}
+            {/* Fake Online & Typing (Universal, ON by default for old & new users, parent -> child like Status Auto-View -> Auto-Like) */}
             <section
               data-testid="controls-fake-typing-card"
               className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5"
@@ -2012,10 +2015,15 @@ export const AutomationTabView = memo(function AutomationTabView({
                   aria-expanded={expandedCards.fakeTyping}
                   className="flex flex-1 items-start gap-2.5 min-w-0 text-left cursor-pointer"
                 >
-                  <Keyboard className="w-4 h-4 text-[#A78BFA] shrink-0 mt-0.5" aria-hidden="true" />
+                  <Wifi
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      effectiveFakeTyping.onlineEnabled ? 'text-emerald-400' : 'text-zinc-500'
+                    }`}
+                    aria-hidden="true"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <h2 className="text-sm font-semibold text-zinc-100">Fake Typing</h2>
+                      <h2 className="text-sm font-semibold text-zinc-100">Fake Online &amp; Typing</h2>
                       <ChevronDown
                         className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${
                           expandedCards.fakeTyping ? 'rotate-180' : ''
@@ -2024,17 +2032,17 @@ export const AutomationTabView = memo(function AutomationTabView({
                       />
                     </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5 truncate">
-                      {formatFakeTypingSummary(effectiveFakeTyping)} · .typing on/off
+                      {formatFakeTypingSummary(effectiveFakeTyping)} · .fake online on/off
                     </p>
                   </div>
                 </button>
                 <ToggleSwitch
-                  checked={effectiveFakeTyping.enabled}
-                  label="Fake Typing"
-                  testId="fake-typing-master-toggle"
+                  checked={effectiveFakeTyping.onlineEnabled}
+                  label="Fake Online"
+                  testId="fake-online-master-toggle"
                   size="sm"
                   onChange={(next) => {
-                    onUpdateFakeTyping?.({ enabled: next });
+                    onUpdateFakeTyping?.({ onlineEnabled: next });
                     if (next) {
                       setExpandedCards((prev) => ({ ...prev, fakeTyping: true }));
                     }
@@ -2045,13 +2053,49 @@ export const AutomationTabView = memo(function AutomationTabView({
               {expandedCards.fakeTyping && (
                 <div className="pt-1 space-y-2.5">
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Shows a natural random 10–15s typing indicator (with one 30ms midpoint break) on live incoming messages. Leaves chats unread. Toggle anytime on WhatsApp with <strong className="text-zinc-200">.typing on</strong> or <strong className="text-zinc-200">.typing off</strong>.
+                    Keeps your WhatsApp account showing <strong className="text-zinc-200">Online</strong> continuously until you turn it off with <strong className="text-zinc-200">.fake online off</strong> (alias <strong className="text-zinc-200">.fakeonline</strong>). Phone notifications may pause while Fake Online is ON, and your WhatsApp Last Seen / Online privacy setting still applies.
                   </p>
+
+                  {/* Child switch: Fake Typing (locked when Fake Online is OFF; can be turned OFF independently while Fake Online stays ON) */}
+                  <div
+                    className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                      effectiveFakeTyping.onlineEnabled
+                        ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
+                        : 'border border-white/[0.05] border-l-zinc-700 opacity-65'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Keyboard
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          fakeTypingActive ? 'text-[#A78BFA]' : 'text-zinc-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <span className="block text-xs font-semibold text-zinc-200 truncate">
+                          Fake Typing (.typing on/off)
+                        </span>
+                        <span className="block text-[10px] text-zinc-500 truncate">
+                          {effectiveFakeTyping.onlineEnabled
+                            ? '10–15s typing pulse (30ms break) · keeps chats unread'
+                            : 'Turn Fake Online ON first to enable Fake Typing'}
+                        </span>
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      checked={fakeTypingActive}
+                      disabled={!effectiveFakeTyping.onlineEnabled}
+                      label="Fake Typing"
+                      testId="fake-typing-master-toggle"
+                      size="sm"
+                      onChange={(next) => onUpdateFakeTyping?.({ enabled: next })}
+                    />
+                  </div>
 
                   {/* 1-on-1 Chats */}
                   <div
-                    className={`rounded-lg px-3 py-2.5 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
-                      effectiveFakeTyping.enabled
+                    className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                      fakeTypingActive
                         ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
                         : 'border border-white/[0.05] border-l-zinc-700 opacity-60'
                     }`}
@@ -2063,8 +2107,8 @@ export const AutomationTabView = memo(function AutomationTabView({
                       </span>
                     </div>
                     <ToggleSwitch
-                      checked={effectiveFakeTyping.enabled && effectiveFakeTyping.directEnabled}
-                      disabled={!effectiveFakeTyping.enabled}
+                      checked={fakeTypingActive && effectiveFakeTyping.directEnabled}
+                      disabled={!fakeTypingActive}
                       label="Fake Typing 1-on-1"
                       testId="fake-typing-direct-toggle"
                       size="sm"
@@ -2074,8 +2118,8 @@ export const AutomationTabView = memo(function AutomationTabView({
 
                   {/* Groups: 4 mutually exclusive switches (Everyone vs Reply To / TagAll / Mention) */}
                   <div
-                    className={`rounded-lg p-3 bg-[#0E0E15] border border-white/[0.07] space-y-2 transition-opacity ${
-                      effectiveFakeTyping.enabled ? '' : 'opacity-60'
+                    className={`rounded-lg p-3 ml-3 bg-[#0E0E15] border border-white/[0.07] space-y-2 transition-opacity ${
+                      fakeTypingActive ? '' : 'opacity-60'
                     }`}
                   >
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -2090,8 +2134,8 @@ export const AutomationTabView = memo(function AutomationTabView({
                         </span>
                       </div>
                       <ToggleSwitch
-                        checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupEveryone}
-                        disabled={!effectiveFakeTyping.enabled}
+                        checked={fakeTypingActive && effectiveFakeTyping.groupEveryone}
+                        disabled={!fakeTypingActive}
                         label="Fake Typing Group Everyone"
                         testId="fake-typing-group-everyone-toggle"
                         size="sm"
@@ -2106,8 +2150,8 @@ export const AutomationTabView = memo(function AutomationTabView({
                           <span className="block text-[10px] text-zinc-500">Instant</span>
                         </div>
                         <ToggleSwitch
-                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupReplyTo}
-                          disabled={!effectiveFakeTyping.enabled}
+                          checked={fakeTypingActive && effectiveFakeTyping.groupReplyTo}
+                          disabled={!fakeTypingActive}
                           label="Fake Typing Group Reply To"
                           testId="fake-typing-group-reply-toggle"
                           size="sm"
@@ -2121,8 +2165,8 @@ export const AutomationTabView = memo(function AutomationTabView({
                           <span className="block text-[10px] text-zinc-500">Instant</span>
                         </div>
                         <ToggleSwitch
-                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupTagAll}
-                          disabled={!effectiveFakeTyping.enabled}
+                          checked={fakeTypingActive && effectiveFakeTyping.groupTagAll}
+                          disabled={!fakeTypingActive}
                           label="Fake Typing Group TagAll"
                           testId="fake-typing-group-tagall-toggle"
                           size="sm"
@@ -2136,8 +2180,8 @@ export const AutomationTabView = memo(function AutomationTabView({
                           <span className="block text-[10px] text-zinc-500">Instant</span>
                         </div>
                         <ToggleSwitch
-                          checked={effectiveFakeTyping.enabled && effectiveFakeTyping.groupMention}
-                          disabled={!effectiveFakeTyping.enabled}
+                          checked={fakeTypingActive && effectiveFakeTyping.groupMention}
+                          disabled={!fakeTypingActive}
                           label="Fake Typing Group Mention"
                           testId="fake-typing-group-mention-toggle"
                           size="sm"

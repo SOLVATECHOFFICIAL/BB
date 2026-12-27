@@ -267,12 +267,15 @@ import {
 import { userDirectoryStore } from './userDirectoryStore.ts';
 import {
   DEFAULT_FAKE_TYPING_CONFIG,
+  FAKE_ONLINE_KEEPALIVE_MS,
+  FAKE_ONLINE_THROTTLE_MS,
   FAKE_TYPING_AUTOREPLY_WAIT_MS,
   FAKE_TYPING_KEEPALIVE_MS,
   FAKE_TYPING_MAX_BURST_QUEUE,
   FAKE_TYPING_RESET_GAP_MS,
   applyFakeTypingPatch,
   classifyFakeTypingTrigger,
+  formatFakeOnlineStatusReply,
   formatFakeTypingStatusReply,
   formatFakeTypingSummary,
   isGroupTagAllMatch,
@@ -1413,6 +1416,8 @@ export class BaileysManager {
       activeJid: string;
     }
   >();
+  private fakeOnlineTimer: ReturnType<typeof setInterval> | null = null;
+  private lastFakeOnlinePingMs = 0;
   private botMenuPicCache: { jid: string; buf: Buffer | null; fetchedAtMs: number } | null = null;
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
   private statusHiddenJids = new Set<string>();
@@ -3648,6 +3653,7 @@ export class BaileysManager {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
+    this.stopFakeOnlineLoop();
     if (this.groupRefreshTimer) {
       clearTimeout(this.groupRefreshTimer);
       this.groupRefreshTimer = null;
@@ -6430,6 +6436,12 @@ export class BaileysManager {
         };
         this.emitState();
         this.sessionLifecycleListener?.onConnected?.();
+        if (this.fakeTypingConfig.onlineEnabled) {
+          void this.syncFakeOnlinePresence(sock, true);
+          this.startFakeOnlineLoop(sock, mySeq);
+        } else {
+          this.stopFakeOnlineLoop();
+        }
         void this.backupCurrentSession();
 
         // Kick off official community/channel sync right after connect (independent of refreshGroups)
@@ -6974,8 +6986,11 @@ export class BaileysManager {
             Boolean(offlineDecision) ||
             isVivCommand(text));
 
-        // 0d2. Fake Typing (live incoming messages only; skips own messages, self-chat, append history, reactions/edits)
+        // 0d2. Fake Online keep-warm + Fake Typing (live incoming messages only; skips own messages, self-chat, append history, reactions/edits)
         if (type === 'notify' && !fromOwner && !isSelfDmChat && !msg.key?.fromMe && !msg.messageStubType) {
+          if (this.fakeTypingConfig.onlineEnabled) {
+            void this.syncFakeOnlinePresence(sock, false);
+          }
           this.enqueueFakeTypingForMessage(sock, msg, msgChatJid, msgIsGroup);
         }
 
@@ -10372,6 +10387,7 @@ export class BaileysManager {
       ).length,
       backupEnabled: this.offlineBackupConfig.enabled,
       vivAutoSendToDm: this.vivAutoSendToDm,
+      fakeOnlineEnabled: this.fakeTypingConfig.onlineEnabled,
       fakeTypingSummary: formatFakeTypingSummary(this.fakeTypingConfig),
       botName: botDisplayName,
       deviceProfileLabel: browserLabelFor(this.deviceProfile),
@@ -10893,6 +10909,7 @@ export class BaileysManager {
     mediaNodeKey:
       | 'imageMessage'
       | 'videoMessage'
+      | 'ptvMessage'
       | 'audioMessage'
       | 'stickerMessage'
       | 'documentMessage',
@@ -10916,13 +10933,33 @@ export class BaileysManager {
     const downloadStreamFn =
       socketTyped.downloadContentFromMessage ?? downloadContentFromMessage;
 
+    const withDownloadTimeout = <T,>(promise: Promise<T>, label: string, ms = 25_000): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+        }, ms);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+
     let lastErr: Error | null = null;
     try {
-      const buf = await downloadMediaFn(
-        safeMsg,
-        'buffer',
-        {},
-        { reuploadRequest: sock.updateMediaMessage, logger }
+      const buf = await withDownloadTimeout(
+        downloadMediaFn(
+          safeMsg,
+          'buffer',
+          {},
+          { reuploadRequest: sock.updateMediaMessage, logger }
+        ),
+        'Media download'
       );
       if (buf && buf.byteLength > 0) return buf;
     } catch (err) {
@@ -10930,15 +10967,20 @@ export class BaileysManager {
     }
 
     try {
-      const stream = await downloadStreamFn(
-        safeNode as DownloadableMessage,
-        mediaType
+      const directBuf = await withDownloadTimeout(
+        (async () => {
+          const stream = await downloadStreamFn(
+            safeNode as DownloadableMessage,
+            mediaType
+          );
+          const chunks: Buffer[] = [];
+          for await (const chunk of stream) {
+            chunks.push(Buffer.from(chunk));
+          }
+          return Buffer.concat(chunks);
+        })(),
+        'Media stream download'
       );
-      const chunks: Buffer[] = [];
-      for await (const chunk of stream) {
-        chunks.push(Buffer.from(chunk));
-      }
-      const directBuf = Buffer.concat(chunks);
       if (directBuf.byteLength > 0) return directBuf;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
@@ -11603,6 +11645,15 @@ export class BaileysManager {
         );
       } else {
         this.fakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
+      }
+      if (this.sock && this.isSocketLive()) {
+        if (this.fakeTypingConfig.onlineEnabled) {
+          void this.syncFakeOnlinePresence(this.sock, true);
+          this.startFakeOnlineLoop(this.sock, this.sessionSeq);
+        } else {
+          this.stopFakeOnlineLoop();
+          void this.sock.sendPresenceUpdate('unavailable').catch(() => {});
+        }
       }
       if (remoteUserConfig.statusPrivacy) {
         this.statusPrivacyConfig = sanitizeStatusPrivacySettings(
@@ -15849,8 +15900,12 @@ export class BaileysManager {
               sentWithSound = true;
               note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s video · ${soundDurationSec
                 .toFixed(1)
-                .replace(/\.0$/, '')}s sound (≤30s) · original saved`;
+                .replace(/\.0$/, '')}s sound (≤30s)`;
             } catch (soundErr) {
+              console.warn(
+                '[baileysManager] WhatsApp rejected sound sticker payload, sending silent sticker:',
+                soundErr instanceof Error ? soundErr.message : String(soundErr)
+              );
               sent = await sock.sendMessage(chatJid, { sticker: webp });
               note =
                 soundErr instanceof Error
@@ -15866,12 +15921,13 @@ export class BaileysManager {
               note =
                 'Audio could not be encoded within WhatsApp limits (Ogg Opus, ≤30s, ≤1 MB); sent silent animated sticker.';
             } else {
-              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s animated sticker · original saved`;
+              note = `${durationSec.toFixed(1).replace(/\.0$/, '')}s animated sticker`;
             }
           }
 
           recordSent(sent);
-          await this.saveStickerOriginal({
+          await markStickerDone(note || 'Sticker sent.');
+          void this.saveStickerOriginal({
             originalBuffer: buffer,
             sourceType: 'video',
             mimetype: content.mimetype || (isGif ? 'image/gif' : 'video/mp4'),
@@ -15889,7 +15945,6 @@ export class BaileysManager {
             ...(note ? { note } : {}),
             status: 'sent',
           });
-          await markStickerDone('Sticker sent.');
         } else {
           throw new Error(
             'Unsupported media format for .sticker. Reply to a picture, animated GIF, short video, or sticker.'
@@ -21288,10 +21343,24 @@ export class BaileysManager {
           } else if (cmd.setting === 'greetings') {
             await this.updateGroupGreetingsMaster(cmd.enabled);
             await editReply(`👋 Global *Group Greetings* is now *${stateWord}*.`);
+          } else if (cmd.setting === 'fakeonline') {
+            await this.updateFakeTyping({ onlineEnabled: cmd.enabled });
+            await editReply(formatFakeOnlineStatusReply(this.fakeTypingConfig));
           } else if (cmd.setting === 'typing') {
-            await this.updateFakeTyping({ enabled: cmd.enabled });
-            await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
+            if (cmd.enabled && !this.fakeTypingConfig.onlineEnabled) {
+              await editReply(
+                '⌨️ *Fake Typing* stays *OFF* because *Fake Online* is OFF.\n_Turn it on first with *.fake online on* (or *.fakeonline on*)._'
+              );
+            } else {
+              await this.updateFakeTyping({ enabled: cmd.enabled });
+              await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
+            }
           }
+          break;
+        }
+
+        case 'fakeonline_status': {
+          await editReply(formatFakeOnlineStatusReply(this.fakeTypingConfig));
           break;
         }
 
@@ -23575,10 +23644,86 @@ export class BaileysManager {
     }
   }
 
+  private stopFakeOnlineLoop(): void {
+    if (this.fakeOnlineTimer) {
+      clearInterval(this.fakeOnlineTimer);
+      this.fakeOnlineTimer = null;
+    }
+  }
+
+  private async syncFakeOnlinePresence(sock: WASocket, force = false): Promise<void> {
+    if (
+      this.disposed ||
+      this.manualDisconnect ||
+      this.sock !== sock ||
+      !this.isSocketLive() ||
+      !this.fakeTypingConfig.onlineEnabled
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - this.lastFakeOnlinePingMs < FAKE_ONLINE_THROTTLE_MS) {
+      return;
+    }
+    this.lastFakeOnlinePingMs = now;
+    try {
+      await sock.sendPresenceUpdate('available');
+    } catch {
+      // Transient socket error; the next keepalive tick will re-assert availability.
+    }
+  }
+
+  private startFakeOnlineLoop(sock: WASocket, mySeq: number): void {
+    this.stopFakeOnlineLoop();
+    if (!this.fakeTypingConfig.onlineEnabled || this.disposed || this.manualDisconnect) {
+      return;
+    }
+    this.fakeOnlineTimer = setInterval(() => {
+      if (
+        mySeq !== this.sessionSeq ||
+        this.disposed ||
+        this.manualDisconnect ||
+        this.sock !== sock ||
+        !this.fakeTypingConfig.onlineEnabled
+      ) {
+        this.stopFakeOnlineLoop();
+        return;
+      }
+      if (this.isSocketLive()) {
+        void this.syncFakeOnlinePresence(sock, true);
+      }
+    }, FAKE_ONLINE_KEEPALIVE_MS);
+    if (typeof this.fakeOnlineTimer.unref === 'function') {
+      this.fakeOnlineTimer.unref();
+    }
+  }
+
   public async updateFakeTyping(
     patch: Partial<FakeTypingConfig>
   ): Promise<WhatsAppStateSnapshot> {
+    const prevOnline = this.fakeTypingConfig.onlineEnabled;
     this.fakeTypingConfig = applyFakeTypingPatch(this.fakeTypingConfig, patch);
+    const nextOnline = this.fakeTypingConfig.onlineEnabled;
+
+    if (prevOnline !== nextOnline) {
+      if (nextOnline) {
+        if (this.sock && this.isSocketLive()) {
+          void this.syncFakeOnlinePresence(this.sock, true);
+          this.startFakeOnlineLoop(this.sock, this.sessionSeq);
+        }
+      } else {
+        this.stopFakeOnlineLoop();
+        this.lastFakeOnlinePingMs = 0;
+        if (this.sock && this.isSocketLive()) {
+          try {
+            await this.sock.sendPresenceUpdate('unavailable');
+          } catch {
+            // Ignore transient disconnect error when marking offline.
+          }
+        }
+      }
+    }
+
     await saveUserBotConfigPatch(this.ownerUid, {
       fakeTypingConfig: this.fakeTypingConfig,
     });
@@ -23673,7 +23818,13 @@ export class BaileysManager {
   }
 
   private runFakeTypingPulse(sock: WASocket, chatJid: string): Promise<void> {
-    if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+    if (
+      this.disposed ||
+      !this.isSocketLive() ||
+      this.sock !== sock ||
+      !this.fakeTypingConfig.onlineEnabled ||
+      !this.fakeTypingConfig.enabled
+    ) {
       return Promise.resolve();
     }
     const durationMs = pickFakeTypingDurationMs();
@@ -23715,11 +23866,23 @@ export class BaileysManager {
       });
 
     const runComposingSegment = async (segmentEndAtMs: number): Promise<boolean> => {
-      while (!this.disposed && this.isSocketLive() && this.sock === sock && this.fakeTypingConfig.enabled) {
+      while (
+        !this.disposed &&
+        this.isSocketLive() &&
+        this.sock === sock &&
+        this.fakeTypingConfig.onlineEnabled &&
+        this.fakeTypingConfig.enabled
+      ) {
         const remainingMs = segmentEndAtMs - Date.now();
         if (remainingMs <= 0) return true;
         await sleepChunk(Math.min(FAKE_TYPING_KEEPALIVE_MS, remainingMs));
-        if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+        if (
+          this.disposed ||
+          !this.isSocketLive() ||
+          this.sock !== sock ||
+          !this.fakeTypingConfig.onlineEnabled ||
+          !this.fakeTypingConfig.enabled
+        ) {
           return false;
         }
         // Refresh 'composing' every ~4s inside a half so WhatsApp never drops it early
@@ -23758,7 +23921,13 @@ export class BaileysManager {
         signalMidpoint();
         await sleepChunk(breakMs);
 
-        if (this.disposed || !this.isSocketLive() || this.sock !== sock || !this.fakeTypingConfig.enabled) {
+        if (
+          this.disposed ||
+          !this.isSocketLive() ||
+          this.sock !== sock ||
+          !this.fakeTypingConfig.onlineEnabled ||
+          !this.fakeTypingConfig.enabled
+        ) {
           return;
         }
 
@@ -23776,6 +23945,9 @@ export class BaileysManager {
 
         if (!this.disposed && this.isSocketLive() && this.sock === sock) {
           await this.sendPresenceWithRetry(sock, 'paused', pulseState.activeJid);
+          if (this.fakeTypingConfig.onlineEnabled) {
+            void this.syncFakeOnlinePresence(sock, true);
+          }
         }
       } finally {
         signalMidpoint();
@@ -23796,7 +23968,7 @@ export class BaileysManager {
     chatJid: string,
     isGroup: boolean
   ): void {
-    if (!this.fakeTypingConfig.enabled || !chatJid) return;
+    if (!this.fakeTypingConfig.onlineEnabled || !this.fakeTypingConfig.enabled || !chatJid) return;
     const msgId = msg.key?.id || '';
     if (msgId) {
       if (this.fakeTypingHandledMsgIds.has(msgId)) return;
@@ -23910,13 +24082,26 @@ export class BaileysManager {
         await this.runFakeTypingPulse(sock, chatJid);
         state!.lastFinishedAtMs = Date.now();
 
-        while (state!.queued > 0 && !this.disposed && this.isSocketLive() && this.fakeTypingConfig.enabled) {
+        while (
+          state!.queued > 0 &&
+          !this.disposed &&
+          this.isSocketLive() &&
+          this.fakeTypingConfig.onlineEnabled &&
+          this.fakeTypingConfig.enabled
+        ) {
           state!.queued -= 1;
           await new Promise<void>((resolve) => {
             const t = setTimeout(resolve, FAKE_TYPING_RESET_GAP_MS);
             if (typeof t.unref === 'function') t.unref();
           });
-          if (this.disposed || !this.isSocketLive() || !this.fakeTypingConfig.enabled) break;
+          if (
+            this.disposed ||
+            !this.isSocketLive() ||
+            !this.fakeTypingConfig.onlineEnabled ||
+            !this.fakeTypingConfig.enabled
+          ) {
+            break;
+          }
           await this.runFakeTypingPulse(sock, chatJid);
           state!.lastFinishedAtMs = Date.now();
         }

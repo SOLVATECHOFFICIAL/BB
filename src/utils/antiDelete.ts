@@ -59,6 +59,7 @@ export interface ExtractedDeletedContent {
   mediaNodeKey?:
     | 'imageMessage'
     | 'videoMessage'
+    | 'ptvMessage'
     | 'audioMessage'
     | 'stickerMessage'
     | 'documentMessage';
@@ -199,6 +200,18 @@ export function extractDeletedContent(
       downloadableType: 'video',
       mediaNodeKey: 'videoMessage',
       mediaNode: vid,
+    };
+  }
+
+  const ptv = current.ptvMessage as Record<string, unknown> | undefined;
+  if (ptv && typeof ptv === 'object') {
+    return {
+      messageType: 'video',
+      caption: typeof ptv.caption === 'string' && ptv.caption.trim() ? ptv.caption : undefined,
+      mimetype: typeof ptv.mimetype === 'string' ? ptv.mimetype : 'video/mp4',
+      downloadableType: 'video',
+      mediaNodeKey: 'ptvMessage',
+      mediaNode: ptv,
     };
   }
 
@@ -369,6 +382,7 @@ export function buildBotMenuText(params: {
   greetingEnabledGroups?: number;
   backupEnabled?: boolean;
   vivAutoSendToDm?: boolean;
+  fakeOnlineEnabled?: boolean;
   fakeTypingSummary?: string;
   botName?: string;
   deviceProfileLabel?: string;
@@ -413,6 +427,7 @@ export function buildBotMenuText(params: {
     '┃ `open` — _Reveal View-Once privately (no dot)_',
     '',
     '▸ *AUTOMATION & TOGGLES*',
+    '┃ `.fake online` `on|off|status` — _Fake Online (`.fakeonline`)_',
     '┃ `.typing` `on|off|status` — _Fake Typing (`.faketyping`)_',
     '┃ `.autoreact` `on|off` — _Group react (`.react`)_',
     '┃ `.autoreact global` `on|off` — _Global react (`.globalreact`)_',
@@ -494,6 +509,7 @@ export function buildBotMenuText(params: {
 
   if (isAdmin) {
     lines.push(
+      `• *Fake Online:* _${params.fakeOnlineEnabled === false ? 'OFF' : 'ON (Always Online)'}_`,
       `• *Fake Typing:* _${typingText}_`,
       `• *View-Once:* _${params.vivAutoSendToDm ? 'ON (Auto-Deliver)' : 'OFF (Manual open)'}_`,
       `• *Auto-React:* _${params.autoReactEmojiCount} emojis · ${params.autoReactEnabledGroups}/${params.totalGroups} groups_`,
@@ -506,6 +522,7 @@ export function buildBotMenuText(params: {
     );
   } else {
     lines.push(
+      `• *Fake Online:* _${params.fakeOnlineEnabled === false ? 'OFF' : 'ON (Always Online)'}_`,
       `• *Fake Typing:* _${typingText}_`,
       `• *View-Once:* _${params.vivAutoSendToDm ? 'ON' : 'OFF'}_`,
       `• *Anti-Delete:* _1v1 ${params.antiDeleteDirectEnabled ? 'ON' : 'OFF'} · ${params.antiDeleteEnabledGroups}/${params.totalGroups} groups_`,

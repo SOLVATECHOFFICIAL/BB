@@ -242,21 +242,51 @@ export async function convertImageToFullSticker(
   if (!inputBuffer || inputBuffer.byteLength === 0) {
     throw new Error('Image data is empty or unreadable.');
   }
+
+  // Full square 512x512 edge-to-edge sticker matching WhatsApp's sticker spec.
+  // Step down quality if needed so static stickers reliably fit within 100 KB.
+  const qualityLadder = [82, 70, 58, 46, 36, 26];
+  let best: Buffer = Buffer.alloc(0);
+
+  // Primary: in-process sharp (20–60ms, zero subprocess overhead, respects EXIF rotation)
+  const sharp = await getSharp();
+  if (sharp) {
+    try {
+      for (const q of qualityLadder) {
+        const candidate = await sharp(inputBuffer, { failOn: 'none' })
+          .rotate()
+          .resize(512, 512, { fit: 'cover', position: 'centre' })
+          .webp({ quality: q, effort: 3 })
+          .toBuffer();
+        if (candidate.byteLength === 0) continue;
+        if (best.byteLength === 0 || candidate.byteLength < best.byteLength) {
+          best = candidate;
+        }
+        if (candidate.byteLength <= MAX_STATIC_STICKER_BYTES) {
+          return candidate;
+        }
+      }
+      if (best.byteLength > 0 && best.byteLength <= MAX_ANIMATED_STICKER_BYTES) {
+        return best;
+      }
+    } catch {
+      // Fall through to ffmpeg for exotic/corrupt inputs
+    }
+  }
+
   const dir = await makeTempDir('cb-stk-img-');
   const safeExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
   const inputPath = path.join(dir, `in.${safeExt}`);
   const outputPath = path.join(dir, 'out.webp');
   try {
     await fs.writeFile(inputPath, inputBuffer);
-    // Full square 512x512 edge-to-edge sticker matching WhatsApp's sticker spec.
-    // Step down quality if needed so static stickers reliably fit within 100 KB.
-    const qualityLadder = [84, 72, 60, 48, 36];
-    let best: Buffer = Buffer.alloc(0);
-    let ffmpegFailed = false;
     for (const q of qualityLadder) {
       try {
         await runFfmpeg([
           '-y',
+          '-nostdin',
+          '-threads',
+          '2',
           '-i',
           inputPath,
           '-vf',
@@ -266,18 +296,15 @@ export async function convertImageToFullSticker(
           '-lossless',
           '0',
           '-compression_level',
-          '6',
+          '3',
           '-q:v',
           String(q),
           '-preset',
           'picture',
           '-an',
-          '-vsync',
-          '0',
           outputPath,
         ]);
       } catch {
-        ffmpegFailed = true;
         break;
       }
       const candidate = await fs.readFile(outputPath);
@@ -287,25 +314,6 @@ export async function convertImageToFullSticker(
       }
       if (candidate.byteLength <= MAX_STATIC_STICKER_BYTES) {
         return candidate;
-      }
-    }
-
-    if (ffmpegFailed && best.byteLength === 0) {
-      const sharp = await getSharp();
-      if (sharp) {
-        for (const q of qualityLadder) {
-          const candidate = await sharp(inputBuffer)
-            .resize(512, 512, { fit: 'cover', position: 'centre' })
-            .webp({ quality: q, effort: 6 })
-            .toBuffer();
-          if (candidate.byteLength === 0) continue;
-          if (best.byteLength === 0 || candidate.byteLength < best.byteLength) {
-            best = candidate;
-          }
-          if (candidate.byteLength <= MAX_STATIC_STICKER_BYTES) {
-            return candidate;
-          }
-        }
       }
     }
 
@@ -364,17 +372,32 @@ async function extractOggOpusSound(
   durationSec: number
 ): Promise<Buffer | undefined> {
   // Leave 0.5s headroom under 30s so Opus packet framing never pushes a 30s clip past Baileys' strict <= 30s limit
-  const safeDuration = Math.min(MAX_STICKER_SOUND_SECONDS - 0.5, Math.max(0.1, durationSec));
-  const encodeAt = async (bitrate: string) => {
+  const safeDuration = Math.min(MAX_STICKER_SOUND_SECONDS - 0.5, Math.max(0.2, durationSec));
+  const encodeAt = async (bitrate: string, application: 'audio' | 'voip' = 'audio') => {
     await runFfmpeg([
       '-y',
+      '-nostdin',
+      '-threads',
+      '2',
+      '-fflags',
+      '+genpts+discardcorrupt',
       '-i',
       inputPath,
+      '-map',
+      '0:a:0?',
       '-vn',
+      '-sn',
+      '-dn',
+      '-map_metadata',
+      '-1',
       '-t',
       safeDuration.toFixed(3),
+      '-avoid_negative_ts',
+      'make_zero',
       '-c:a',
       'libopus',
+      '-application',
+      application,
       '-b:a',
       bitrate,
       '-vbr',
@@ -383,26 +406,41 @@ async function extractOggOpusSound(
       '1',
       '-ar',
       '48000',
+      '-page_duration',
+      '20000',
+      '-f',
+      'ogg',
       outputPath,
     ]);
     return fs.readFile(outputPath);
   };
 
   try {
-    let audio = await encodeAt('48k');
+    let audio = await encodeAt('48k', 'audio');
     // Baileys / WA Web limit is 1,000,000 bytes for sticker audio
     if (audio.byteLength > 950_000) {
-      audio = await encodeAt('32k');
+      audio = await encodeAt('32k', 'audio');
     }
     if (audio.byteLength > 950_000) {
-      audio = await encodeAt('24k');
+      audio = await encodeAt('24k', 'voip');
+    }
+    if (audio.byteLength > 950_000) {
+      audio = await encodeAt('16k', 'voip');
     }
     const formatCheck = isSupportedStickerAudioBuffer(audio);
     if (!formatCheck.supported || audio.byteLength > 995_000 || audio.byteLength === 0) {
+      console.warn('[mediaConverter] extracted sticker sound failed validation:', {
+        supported: formatCheck.supported,
+        bytes: audio.byteLength,
+      });
       return undefined;
     }
     return audio;
-  } catch {
+  } catch (err) {
+    console.warn(
+      '[mediaConverter] sticker sound extraction failed:',
+      err instanceof Error ? err.message : String(err)
+    );
     return undefined;
   }
 }
@@ -444,9 +482,24 @@ export async function convertVideoToAnimatedSticker(
       ? Math.min(MAX_STICKER_SOUND_SECONDS, sourceDurationSec)
       : MAX_STICKER_SOUND_SECONDS;
 
-    const runPass = async (durationSec: number, fps: number, quality: number) => {
+    // Kick off audio extraction IN PARALLEL with WebP video encoding
+    const soundPromise = hadAudio
+      ? extractOggOpusSound(inputPath, soundPath, maxSoundDur)
+      : Promise.resolve(undefined);
+
+    const runPass = async (
+      durationSec: number,
+      fps: number,
+      quality: number,
+      compressionLevel: number
+    ) => {
       await runFfmpeg([
         '-y',
+        '-nostdin',
+        '-threads',
+        '2',
+        '-fflags',
+        '+genpts+discardcorrupt',
         '-i',
         inputPath,
         '-t',
@@ -458,7 +511,7 @@ export async function convertVideoToAnimatedSticker(
         '-lossless',
         '0',
         '-compression_level',
-        '6',
+        String(compressionLevel),
         '-q:v',
         String(quality),
         '-loop',
@@ -466,55 +519,95 @@ export async function convertVideoToAnimatedSticker(
         '-preset',
         'default',
         '-an',
-        '-vsync',
-        '0',
         outputPath,
       ]);
       return fs.readFile(outputPath);
     };
 
-    // Duration-first ladder: preserve full clip (up to 10s) by tuning fps/quality before shortening
-    const attempts: Array<{ dur: number; fps: number; q: number }> = [
-      { dur: maxStickerDur, fps: 12, q: 58 },
-      { dur: maxStickerDur, fps: 10, q: 48 },
-      { dur: maxStickerDur, fps: 10, q: 32 },
-      { dur: maxStickerDur, fps: 8, q: 24 },
-      { dur: maxStickerDur, fps: 7, q: 16 },
-      { dur: maxStickerDur, fps: 6, q: 12 },
-      ...(maxStickerDur > 8 ? [{ dur: 8, fps: 8, q: 22 }] : []),
-      ...(maxStickerDur > 6 ? [{ dur: 6, fps: 8, q: 20 }] : []),
-      ...(maxStickerDur > 5 ? [{ dur: 5, fps: 6, q: 16 }] : []),
-      ...(maxStickerDur > 3 ? [{ dur: 3, fps: 6, q: 14 }] : []),
+    // Fast, adaptive size-targeted ladder (most clips finish in 1–3 passes instead of 10).
+    const candidates: Array<{ dur: number; fps: number; q: number; cl: number }> = [
+      maxStickerDur <= 4
+        ? { dur: maxStickerDur, fps: 10, q: 50, cl: 2 }
+        : maxStickerDur <= 7
+          ? { dur: maxStickerDur, fps: 10, q: 44, cl: 2 }
+          : { dur: maxStickerDur, fps: 8, q: 40, cl: 2 },
+      { dur: maxStickerDur, fps: 8, q: 26, cl: 2 },
+      { dur: maxStickerDur, fps: 6, q: 16, cl: 2 },
+      ...(maxStickerDur > 7 ? [{ dur: 7, fps: 7, q: 20, cl: 2 }] : []),
+      ...(maxStickerDur > 5 ? [{ dur: 5, fps: 6, q: 16, cl: 2 }] : []),
+      ...(maxStickerDur > 3.5 ? [{ dur: 3.5, fps: 6, q: 12, cl: 1 }] : []),
+      ...(maxStickerDur > 2.5 ? [{ dur: 2.5, fps: 5, q: 8, cl: 1 }] : []),
+      { dur: Math.min(maxStickerDur, 2), fps: 4, q: 6, cl: 1 },
     ];
 
-    let durationSec = maxStickerDur;
-    let webp: Buffer = Buffer.alloc(0);
-    for (const attempt of attempts) {
+    const estimateSize = (
+      prev: { dur: number; fps: number; q: number },
+      prevBytes: number,
+      next: { dur: number; fps: number; q: number }
+    ) => {
+      const durRatio = next.dur / Math.max(0.1, prev.dur);
+      const fpsRatio = next.fps / Math.max(1, prev.fps);
+      const qRatio = (next.q + 18) / (prev.q + 18);
+      return prevBytes * durRatio * Math.pow(fpsRatio, 0.85) * qRatio;
+    };
+
+    let durationSec = candidates[0].dur;
+    let bestWebp: Buffer = Buffer.alloc(0);
+    let bestDur = durationSec;
+    let lastAttempt: { dur: number; fps: number; q: number } | null = null;
+    let lastBytes = 0;
+    let passesRun = 0;
+    const MAX_PASSES = 4;
+
+    for (let i = 0; i < candidates.length && passesRun < MAX_PASSES; i++) {
+      const attempt = candidates[i];
+      const isLastCandidate = i === candidates.length - 1;
+      // Skip intermediate passes whose estimated size is still well over budget
+      if (
+        lastAttempt &&
+        lastBytes > MAX_ANIMATED_STICKER_BYTES &&
+        !isLastCandidate &&
+        passesRun < MAX_PASSES - 1
+      ) {
+        const est = estimateSize(lastAttempt, lastBytes, attempt);
+        if (est > MAX_ANIMATED_STICKER_BYTES * 1.12) {
+          continue;
+        }
+      }
+
+      passesRun += 1;
       durationSec = attempt.dur;
-      webp = await runPass(attempt.dur, attempt.fps, attempt.q);
+      const webp = await runPass(attempt.dur, attempt.fps, attempt.q, attempt.cl);
+      lastAttempt = attempt;
+      lastBytes = webp.byteLength;
+
+      if (webp.byteLength > 0 && (bestWebp.byteLength === 0 || webp.byteLength < bestWebp.byteLength)) {
+        bestWebp = webp;
+        bestDur = attempt.dur;
+      }
       if (webp.byteLength > 0 && webp.byteLength <= MAX_ANIMATED_STICKER_BYTES) {
+        bestWebp = webp;
+        bestDur = attempt.dur;
         break;
       }
     }
 
-    if (webp.byteLength === 0) {
+    const soundOgg = await soundPromise;
+
+    if (bestWebp.byteLength === 0) {
       throw new Error('Could not encode this video/GIF into an animated WhatsApp sticker.');
     }
-    if (webp.byteLength > 500 * 1024) {
+    if (bestWebp.byteLength > 500 * 1024) {
       throw new Error(
         'Clip could not be compressed under WhatsApp’s 500 KB animated sticker limit. Try a shorter clip.'
       );
     }
 
-    const soundOgg = hadAudio
-      ? await extractOggOpusSound(inputPath, soundPath, maxSoundDur)
-      : undefined;
-
     return {
-      webp,
+      webp: bestWebp,
       hadAudio,
       soundOgg,
-      durationSec,
+      durationSec: bestDur,
       soundDurationSec: soundOgg ? maxSoundDur : 0,
       sourceDurationSec,
     };
@@ -1062,7 +1155,9 @@ export async function convertStickerToMedia(
             '-crf',
             '20',
             '-preset',
-            'medium',
+            'veryfast',
+            '-threads',
+            '2',
             '-pix_fmt',
             'yuv420p',
             '-c:a',
@@ -1081,6 +1176,7 @@ export async function convertStickerToMedia(
           ]
         : [
             '-y',
+            '-nostdin',
             '-f',
             'concat',
             '-safe',
@@ -1098,7 +1194,9 @@ export async function convertStickerToMedia(
             '-crf',
             '20',
             '-preset',
-            'medium',
+            'veryfast',
+            '-threads',
+            '2',
             '-pix_fmt',
             'yuv420p',
             '-movflags',
@@ -1120,6 +1218,7 @@ export async function convertStickerToMedia(
     const directArgs = hasSoundInput
       ? [
           '-y',
+          '-nostdin',
           '-stream_loop',
           '-1',
           '-i',
@@ -1136,6 +1235,10 @@ export async function convertStickerToMedia(
           '4.0',
           '-crf',
           '20',
+          '-preset',
+          'veryfast',
+          '-threads',
+          '2',
           '-pix_fmt',
           'yuv420p',
           '-c:a',
@@ -1154,6 +1257,7 @@ export async function convertStickerToMedia(
         ]
       : [
           '-y',
+          '-nostdin',
           '-i',
           inputPath,
           '-vf',
@@ -1166,6 +1270,10 @@ export async function convertStickerToMedia(
           '4.0',
           '-crf',
           '20',
+          '-preset',
+          'veryfast',
+          '-threads',
+          '2',
           '-pix_fmt',
           'yuv420p',
           '-movflags',

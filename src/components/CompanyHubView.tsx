@@ -195,7 +195,10 @@ export const CompanyHubView = memo(function CompanyHubView({
         const res = await authFetch(`/api/admin/company/hub${force ? '?force=1' : ''}`, {
           cache: 'no-store',
         });
-        if (!res.ok) throw new Error('Could not load Company hub.');
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Could not load Company hub.');
+        }
         const data = (await res.json()) as CompanyHubSnapshot;
         setHub(data);
         onHubStatsChange?.(data.stats.totalAttention, data.stats.pendingQueueCount);

@@ -199,7 +199,9 @@ export const SubscriptionTabView = memo(function SubscriptionTabView({
         ]);
 
         if (!meRes.ok || !plansRes.ok || (emailVerified && bankRes && !bankRes.ok)) {
-          throw new Error('Unable to load subscription details from server.');
+          const failedRes = !meRes.ok ? meRes : !plansRes.ok ? plansRes : bankRes;
+          const errBody = (await failedRes?.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody?.error || 'Unable to load subscription details from server.');
         }
 
         const meData = (await meRes.json()) as {

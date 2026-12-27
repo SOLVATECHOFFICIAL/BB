@@ -724,9 +724,9 @@ export const AdminPanelView = memo(function AdminPanelView({
           authFetch(silent ? '/api/admin/overview?force=1' : '/api/admin/overview', {
             cache: 'no-store',
           }),
-          authFetch('/api/admin/plans', { cache: 'no-store' }),
-          authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }),
-          authFetch('/api/licenses/can-generate', { cache: 'no-store' }),
+          authFetch('/api/admin/plans', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/subscriptions/payment-details', { cache: 'no-store' }).catch(() => null),
+          authFetch('/api/licenses/can-generate', { cache: 'no-store' }).catch(() => null),
           authFetch(silent ? '/api/admin/payment-orders?force=1' : '/api/admin/payment-orders', {
             cache: 'no-store',
           }).catch(() => null),
@@ -750,12 +750,14 @@ export const AdminPanelView = memo(function AdminPanelView({
           licenses: LicenseCodeRecord[];
           auditLogs: PaymentAuditEntry[];
         };
-        const plansData = plansRes.ok
-          ? ((await plansRes.json()) as { plans: SubscriptionPlan[]; rulerStep?: number })
-          : { plans: [] };
-        const bankData = bankRes.ok
-          ? ((await bankRes.json()) as { details: BankPaymentDetails })
-          : { details: EMPTY_BANK_DETAILS };
+        const plansData =
+          plansRes && plansRes.ok
+            ? ((await plansRes.json()) as { plans: SubscriptionPlan[]; rulerStep?: number })
+            : { plans: cached?.plans ?? [] };
+        const bankData =
+          bankRes && bankRes.ok
+            ? ((await bankRes.json()) as { details: BankPaymentDetails })
+            : { details: cached?.bankDetails ?? EMPTY_BANK_DETAILS };
         const ordersData =
           ordersRes && ordersRes.ok
             ? ((await ordersRes.json()) as {
@@ -767,7 +769,7 @@ export const AdminPanelView = memo(function AdminPanelView({
           usersRes && usersRes.ok ? ((await usersRes.json()) as { users?: AdminUserRow[] }) : {};
 
         let nextCodeGenStatus = cached?.codeGenStatus ?? null;
-        if (codeGenRes.ok) {
+        if (codeGenRes && codeGenRes.ok) {
           nextCodeGenStatus = (await codeGenRes.json()) as {
             allowed: boolean;
             reason: string | null;

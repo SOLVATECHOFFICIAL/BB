@@ -50,7 +50,10 @@ export const MongoRecycleBinCard: React.FC<MongoRecycleBinCardProps> = ({ authFe
     setError(null);
     try {
       const res = await authFetch('/api/admin/mongo-recycle-bin/preview', { cache: 'no-store' });
-      if (!res.ok) throw new Error('Could not scan database storage.');
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || 'Could not scan database storage.');
+      }
       setPreview((await res.json()) as RecycleBinPreview);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not scan database storage.');

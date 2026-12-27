@@ -222,19 +222,22 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
       try {
         const res = await authFetch(`/api/admin/connecting-status?t=${Date.now()}`, {
           cache: 'no-store',
-          headers: {
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-            Pragma: 'no-cache',
-          },
         });
-        if (!res.ok) throw new Error('Could not load connecting queue.');
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Could not load connecting queue.');
+        }
         const json = (await res.json()) as ConnectingApiResponse;
         applySnapshotIfChanged(json);
         setLastSyncedAt(json.syncedAt || new Date().toISOString());
         setSyncPulse((p) => !p);
       } catch (err) {
         if (!silent) {
-          setError(err instanceof Error ? err.message : 'Failed to load queue status.');
+          const raw = err instanceof Error ? err.message : 'Failed to load queue status.';
+          const friendly = /failed to fetch|load failed|networkerror/i.test(raw)
+            ? 'Unable to reach the server right now. Check your connection and tap Refresh.'
+            : raw;
+          setError(friendly);
         }
         setLoading(false);
       }
@@ -291,11 +294,19 @@ export const ConnectingTabView: React.FC<ConnectingTabViewProps> = ({ authFetch 
       const res = await authFetch('/api/admin/connecting-queue/restart', {
         method: 'POST',
       });
-      if (!res.ok) throw new Error('Could not restart queue.');
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Could not restart queue.');
+      }
       const json = (await res.json()) as ConnectingApiResponse;
       applySnapshotIfChanged(json);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to restart queue.');
+      const raw = err instanceof Error ? err.message : 'Failed to restart queue.';
+      setError(
+        /failed to fetch|load failed|networkerror/i.test(raw)
+          ? 'Unable to reach the server right now. Check your connection and try again.'
+          : raw
+      );
     } finally {
       setRestarting(false);
     }
