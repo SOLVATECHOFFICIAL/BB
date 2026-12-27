@@ -1,3 +1,5 @@
+import { getApiBaseUrl } from './apiUrl';
+
 export type AffiliateProfileStatus = 'pending' | 'active' | 'rejected';
 export type WithdrawalStatus = 'pending' | 'processing' | 'paid' | 'rejected';
 export type CommissionStatus = 'earned' | 'needs_manual_review';
@@ -289,8 +291,10 @@ export function getAffiliateApiBaseUrl(): string {
       ? (import.meta.env.VITE_AFFILIATE_API_BASE_URL as string | undefined)
       : undefined;
   const raw = (viteEnv ?? '').trim();
-  if (!raw || !/^https?:\/\//i.test(raw)) return '';
-  return raw.replace(/\/+$/, '');
+  if (raw && /^https?:\/\//i.test(raw)) {
+    return raw.replace(/\/+$/, '');
+  }
+  return getApiBaseUrl();
 }
 
 export function isAffiliateApiBaseConfigured(): boolean {
@@ -460,10 +464,19 @@ async function affiliateFetchJson<T>(
   }
 
   let res = await execute(token);
-  let data = (await res.json().catch(() => ({}))) as {
-    code?: string;
-    error?: string;
+  const parseResponseJson = async (response: Response) => {
+    const rawText = await response.text().catch(() => '');
+    if (!rawText) return { parsed: {} as { code?: string; error?: string }, validJson: true };
+    try {
+      return {
+        parsed: JSON.parse(rawText) as { code?: string; error?: string },
+        validJson: true,
+      };
+    } catch {
+      return { parsed: {} as { code?: string; error?: string }, validJson: false };
+    }
   };
+  let { parsed: data, validJson } = await parseResponseJson(res);
 
   // Retry once with a fresh Firebase ID token when the cached token is expired (401)
   // or still carries a stale email_verified=false claim (403 EMAIL_NOT_VERIFIED).
@@ -477,10 +490,7 @@ async function affiliateFetchJson<T>(
     const refreshed = await options.getIdToken(true);
     if (refreshed) {
       res = await execute(refreshed);
-      data = (await res.json().catch(() => ({}))) as {
-        code?: string;
-        error?: string;
-      };
+      ({ parsed: data, validJson } = await parseResponseJson(res));
     }
   }
 
@@ -490,6 +500,15 @@ async function affiliateFetchJson<T>(
       code: data.code || `HTTP_${res.status}`,
       message: data.error || `Affiliate request failed (HTTP ${res.status}).`,
       isUnavailable: res.status >= 502 && res.status <= 504,
+    });
+  }
+
+  if (!validJson) {
+    throw new AffiliateApiError({
+      status: 502,
+      code: 'AFFILIATE_API_INVALID_RESPONSE',
+      message: 'The Affiliate service returned an unexpected response. Please retry.',
+      isUnavailable: true,
     });
   }
 
