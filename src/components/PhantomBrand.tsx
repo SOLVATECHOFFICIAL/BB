@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Shield } from 'lucide-react';
 
-export const PHANTOM_LOGO_SRC = '/src/assets/images/phantom_logo_1797759963306.jpg';
+export const PHANTOM_LOGO_SRC = '/src/assets/images/phantom_logo.jpg';
 
 interface PhantomLogoProps {
   size?: 'sm' | 'md' | 'lg';
