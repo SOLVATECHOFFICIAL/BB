@@ -2053,140 +2053,118 @@ export const AutomationTabView = memo(function AutomationTabView({
               {expandedCards.fakeTyping && (
                 <div className="pt-1 space-y-2.5">
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Keeps your WhatsApp account showing <strong className="text-zinc-200">Online</strong> continuously until you turn it off with <strong className="text-zinc-200">.fake online off</strong> (alias <strong className="text-zinc-200">.fakeonline</strong>). Phone notifications may pause while Fake Online is ON, and your WhatsApp Last Seen / Online privacy setting still applies.
+                    Keeps your WhatsApp account showing <strong className="text-zinc-200">Online</strong> everywhere continuously (aggressive 8s presence heartbeat + instant reconnect &amp; offline counter-refresh) until you turn it off with <strong className="text-zinc-200">.fake online off</strong> (alias <strong className="text-zinc-200">.fakeonline</strong>). Phone notifications may pause while Fake Online is ON.
                   </p>
 
-                  {/* Child switch: Fake Typing (locked when Fake Online is OFF; can be turned OFF independently while Fake Online stays ON) */}
+                  {/* Child panel: Fake Typing (locked when Fake Online is OFF; can be turned OFF independently while Fake Online stays ON) */}
                   <div
-                    className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
+                    className={`rounded-lg p-3 ml-3 bg-[#0E0E15] border-l-2 space-y-2.5 transition-opacity ${
                       effectiveFakeTyping.onlineEnabled
                         ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
                         : 'border border-white/[0.05] border-l-zinc-700 opacity-65'
                     }`}
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Keyboard
-                        className={`w-3.5 h-3.5 shrink-0 ${
-                          fakeTypingActive ? 'text-[#A78BFA]' : 'text-zinc-500'
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0">
-                        <span className="block text-xs font-semibold text-zinc-200 truncate">
-                          Fake Typing (.typing on/off)
-                        </span>
-                        <span className="block text-[10px] text-zinc-500 truncate">
-                          {effectiveFakeTyping.onlineEnabled
-                            ? '10–15s typing pulse (30ms break) · keeps chats unread'
-                            : 'Turn Fake Online ON first to enable Fake Typing'}
-                        </span>
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={fakeTypingActive}
-                      disabled={!effectiveFakeTyping.onlineEnabled}
-                      label="Fake Typing"
-                      testId="fake-typing-master-toggle"
-                      size="sm"
-                      onChange={(next) => onUpdateFakeTyping?.({ enabled: next })}
-                    />
-                  </div>
-
-                  {/* 1-on-1 Chats */}
-                  <div
-                    className={`rounded-lg px-3 py-2.5 ml-3 flex items-center justify-between gap-3 bg-[#0E0E15] border-l-2 transition-opacity ${
-                      fakeTypingActive
-                        ? 'border border-white/[0.07] border-l-[#8B5CF6]/70'
-                        : 'border border-white/[0.05] border-l-zinc-700 opacity-60'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <span className="block text-xs font-semibold text-zinc-200">1-on-1 Chats</span>
-                      <span className="block text-[10px] text-zinc-500">
-                        Separate 5s reset gap per person
-                      </span>
-                    </div>
-                    <ToggleSwitch
-                      checked={fakeTypingActive && effectiveFakeTyping.directEnabled}
-                      disabled={!fakeTypingActive}
-                      label="Fake Typing 1-on-1"
-                      testId="fake-typing-direct-toggle"
-                      size="sm"
-                      onChange={(next) => onUpdateFakeTyping?.({ directEnabled: next })}
-                    />
-                  </div>
-
-                  {/* Groups: 4 mutually exclusive switches (Everyone vs Reply To / TagAll / Mention) */}
-                  <div
-                    className={`rounded-lg p-3 ml-3 bg-[#0E0E15] border border-white/[0.07] space-y-2 transition-opacity ${
-                      fakeTypingActive ? '' : 'opacity-60'
-                    }`}
-                  >
-                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-                      Groups
-                    </p>
-
-                    <div className="flex items-center justify-between gap-3 rounded-lg bg-[#14141F] border border-white/[0.06] px-3 py-2">
-                      <div className="min-w-0">
-                        <span className="block text-xs font-semibold text-zinc-200">Everyone</span>
-                        <span className="block text-[10px] text-zinc-500">
-                          5s gap per group · skips stickers · turns off the 3 below
-                        </span>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Keyboard
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            fakeTypingActive ? 'text-[#A78BFA]' : 'text-zinc-500'
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <div className="min-w-0">
+                          <span className="block text-xs font-semibold text-zinc-200 truncate">
+                            Fake Typing (.typing on/off)
+                          </span>
+                          <span className="block text-[10px] text-zinc-500 truncate">
+                            {effectiveFakeTyping.onlineEnabled
+                              ? '10–15s typing pulse (30ms break) · 1-on-1 runs automatically in background'
+                              : 'Turn Fake Online ON first to enable Fake Typing'}
+                          </span>
+                        </div>
                       </div>
                       <ToggleSwitch
-                        checked={fakeTypingActive && effectiveFakeTyping.groupEveryone}
-                        disabled={!fakeTypingActive}
-                        label="Fake Typing Group Everyone"
-                        testId="fake-typing-group-everyone-toggle"
+                        checked={fakeTypingActive}
+                        disabled={!effectiveFakeTyping.onlineEnabled}
+                        label="Fake Typing"
+                        testId="fake-typing-master-toggle"
                         size="sm"
-                        onChange={(next) => onUpdateFakeTyping?.({ groupEveryone: next })}
+                        onChange={(next) => onUpdateFakeTyping?.({ enabled: next })}
                       />
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                    {/* Sub-menu strictly under Fake Typing: Groups (4 mutually exclusive switches) */}
+                    <div
+                      className={`pt-2.5 border-t border-white/[0.06] pl-2.5 border-l border-l-white/[0.08] space-y-2 transition-opacity ${
+                        fakeTypingActive ? '' : 'opacity-55'
+                      }`}
+                    >
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Fake Typing · Groups
+                      </p>
+
+                      <div className="flex items-center justify-between gap-3 rounded-lg bg-[#14141F] border border-white/[0.06] px-3 py-2">
                         <div className="min-w-0">
-                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">Reply To</span>
-                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                          <span className="block text-xs font-semibold text-zinc-200">Everyone</span>
+                          <span className="block text-[10px] text-zinc-500">
+                            5s gap per group · skips stickers · turns off the 3 below
+                          </span>
                         </div>
                         <ToggleSwitch
-                          checked={fakeTypingActive && effectiveFakeTyping.groupReplyTo}
+                          checked={fakeTypingActive && effectiveFakeTyping.groupEveryone}
                           disabled={!fakeTypingActive}
-                          label="Fake Typing Group Reply To"
-                          testId="fake-typing-group-reply-toggle"
+                          label="Fake Typing Group Everyone"
+                          testId="fake-typing-group-everyone-toggle"
                           size="sm"
-                          onChange={(next) => onUpdateFakeTyping?.({ groupReplyTo: next })}
+                          onChange={(next) => onUpdateFakeTyping?.({ groupEveryone: next })}
                         />
                       </div>
 
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
-                        <div className="min-w-0">
-                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">TagAll</span>
-                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                          <div className="min-w-0">
+                            <span className="block text-[11px] font-semibold text-zinc-200 truncate">Reply To</span>
+                            <span className="block text-[10px] text-zinc-500">Instant</span>
+                          </div>
+                          <ToggleSwitch
+                            checked={fakeTypingActive && effectiveFakeTyping.groupReplyTo}
+                            disabled={!fakeTypingActive}
+                            label="Fake Typing Group Reply To"
+                            testId="fake-typing-group-reply-toggle"
+                            size="sm"
+                            onChange={(next) => onUpdateFakeTyping?.({ groupReplyTo: next })}
+                          />
                         </div>
-                        <ToggleSwitch
-                          checked={fakeTypingActive && effectiveFakeTyping.groupTagAll}
-                          disabled={!fakeTypingActive}
-                          label="Fake Typing Group TagAll"
-                          testId="fake-typing-group-tagall-toggle"
-                          size="sm"
-                          onChange={(next) => onUpdateFakeTyping?.({ groupTagAll: next })}
-                        />
-                      </div>
 
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
-                        <div className="min-w-0">
-                          <span className="block text-[11px] font-semibold text-zinc-200 truncate">Mention</span>
-                          <span className="block text-[10px] text-zinc-500">Instant</span>
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                          <div className="min-w-0">
+                            <span className="block text-[11px] font-semibold text-zinc-200 truncate">TagAll</span>
+                            <span className="block text-[10px] text-zinc-500">Instant</span>
+                          </div>
+                          <ToggleSwitch
+                            checked={fakeTypingActive && effectiveFakeTyping.groupTagAll}
+                            disabled={!fakeTypingActive}
+                            label="Fake Typing Group TagAll"
+                            testId="fake-typing-group-tagall-toggle"
+                            size="sm"
+                            onChange={(next) => onUpdateFakeTyping?.({ groupTagAll: next })}
+                          />
                         </div>
-                        <ToggleSwitch
-                          checked={fakeTypingActive && effectiveFakeTyping.groupMention}
-                          disabled={!fakeTypingActive}
-                          label="Fake Typing Group Mention"
-                          testId="fake-typing-group-mention-toggle"
-                          size="sm"
-                          onChange={(next) => onUpdateFakeTyping?.({ groupMention: next })}
-                        />
+
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-[#14141F] border border-white/[0.06] px-2.5 py-2">
+                          <div className="min-w-0">
+                            <span className="block text-[11px] font-semibold text-zinc-200 truncate">Mention</span>
+                            <span className="block text-[10px] text-zinc-500">Instant</span>
+                          </div>
+                          <ToggleSwitch
+                            checked={fakeTypingActive && effectiveFakeTyping.groupMention}
+                            disabled={!fakeTypingActive}
+                            label="Fake Typing Group Mention"
+                            testId="fake-typing-group-mention-toggle"
+                            size="sm"
+                            onChange={(next) => onUpdateFakeTyping?.({ groupMention: next })}
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>

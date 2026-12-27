@@ -23,7 +23,7 @@ import { parseExtendedCommand } from './groupSecurity.ts';
 import { buildBotMenuText } from './antiDelete.ts';
 
 test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with Fake Online + 1v1 + Reply/TagAll/Mention', () => {
-  assert.equal(FAKE_ONLINE_KEEPALIVE_MS, 20_000);
+  assert.equal(FAKE_ONLINE_KEEPALIVE_MS, 8_000);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.onlineEnabled, true);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.enabled, true);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.directEnabled, true);
@@ -33,6 +33,12 @@ test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with Fake Online 
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.groupMention, true);
   assert.deepEqual(sanitizeFakeTypingConfig(undefined), DEFAULT_FAKE_TYPING_CONFIG);
   assert.deepEqual(sanitizeFakeTypingConfig({}), DEFAULT_FAKE_TYPING_CONFIG);
+  // 1-on-1 Fake Typing (calm 5s gap) is always locked ON in the background
+  assert.equal(sanitizeFakeTypingConfig({ directEnabled: false }).directEnabled, true);
+  assert.equal(
+    applyFakeTypingPatch(DEFAULT_FAKE_TYPING_CONFIG, { directEnabled: false }).directEnabled,
+    true
+  );
   // Legacy config missing onlineEnabled still defaults Fake Online ON
   assert.equal(sanitizeFakeTypingConfig({ enabled: false }).onlineEnabled, true);
   assert.equal(sanitizeFakeTypingConfig({ enabled: false }).enabled, false);

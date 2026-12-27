@@ -363,10 +363,10 @@ CURRENT WEBSITE LAYOUT (USE THESE EXACT NAMES):
 
 LATEST BOT FEATURES (ALWAYS GIVE ACCURATE, UP-TO-DATE ANSWERS):
 - **Fake Online & Typing (ON by default for old & new users)** — Located in **Bot → Status & Auto** under the collapsible **Fake Online & Typing** card, structured like Status Auto-View → Status Auto-Like:
-  - **Fake Online (parent switch, ON by default)**: Toggled on WhatsApp with \`.fake online on|off|status\` (alias \`.fakeonline\`). Keeps the account showing **Online** continuously with a 20s presence keepalive (plus instant refresh on connect, incoming live messages, and after typing pulses) until turned OFF. **Honest caveats**: phone notifications may pause while Fake Online is ON, and WhatsApp's Last Seen / Online privacy setting still controls who can see your Online status.
+  - **Fake Online (parent switch, ON by default)**: Toggled on WhatsApp with \`.fake online on|off|status\` (alias \`.fakeonline\`). Keeps the account showing **Online** everywhere using \`markOnlineOnConnect\`, an immediate post-connect burst (+1.5s, +4s), a lightweight **8s** raw presence heartbeat (without spamming \`sendUnifiedSession\`), refreshes on incoming/outgoing messages and after typing pulses, and automatically counter-refreshes if WhatsApp flips the session to \`unavailable\`. **Note**: phone notifications may pause while Fake Online is ON.
   - **Fake Typing (child switch, ON by default)**: Toggled with \`.typing on|off|status\` (alias \`.faketyping\`). **You can keep Fake Online ON and turn Fake Typing OFF** — turning **Fake Typing** OFF leaves **Fake Online** ON. **When Fake Online is OFF**, Fake Typing automatically turns OFF and **cannot** be turned ON until Fake Online is turned back ON. Uses randomized **10–15s** typing pulses locked in the backend (no slider) with a single **30ms midpoint break**, keeps chats unread, and sends matching Auto-Reply messages cleanly at that midpoint break.
-  - **1-on-1 Chats**: separate **5s reset gap** per person between queued pulses.
-  - **Groups (4 switches, mutual exclusion)**: **Everyone** (uses **5s reset gap** per group and **skips stickers**) automatically turns OFF **Reply To**, **TagAll**, and **Mention** when switched ON. Turning ANY of **Reply To**, **TagAll**, or **Mention** ON automatically turns OFF **Everyone** and fires **instantly** (no 5s timer).
+  - **1-on-1 Chats (always ON in the background)**: No separate switch — whenever Fake Typing is ON, 1-on-1 Fake Typing runs automatically with a calm **5s reset gap** per person between queued pulses.
+  - **Groups sub-menu directly under Fake Typing (4 switches, mutual exclusion)**: **Everyone** (uses **5s reset gap** per group and **skips stickers**) automatically turns OFF **Reply To**, **TagAll**, and **Mention** when switched ON. Turning ANY of **Reply To**, **TagAll**, or **Mention** ON automatically turns OFF **Everyone** and fires **instantly** (no 5s timer).
   - **NO Ghost Mode / NO Read Mode**: a linked bot cannot block official WhatsApp phone read receipts, so Ghost Mode does not exist.
 - **Upgraded Turbo Stickers & Round Video Notes (\`.sticker\` / \`.antisticker\`)** — Photo stickers now convert near-instantly using **sharp**. Video & round video note (\`ptvMessage\`) stickers use **adaptive size-targeted animated WebP encoding** in parallel with **Ogg Opus sound extraction** (up to 30s audio, automatic bitrate stepping so sound actually plays cleanly inside WhatsApp). Media downloads have **25s timeouts** so stalled videos never hang forever, replies show clear status/sound notes immediately after sending (before background saving), and **\`.antisticker\`** converts stickers back to images/MP4 much faster (\`-preset veryfast\`).
 - **Reliable Live Queue & Zero Stale Fetch Errors** — Fixed cross-origin CORS/Vary headers and error reporting across **Live Queue**, **Recovery Hub**, **Recycle Bin**, **My Plan & Payments**, and **Admin Hub** so real server errors surface cleanly instead of raw \`Failed to fetch\`, and secondary admin requests fall back gracefully.
@@ -1268,13 +1268,12 @@ const PHANTOM_AI_TOOLS: FunctionToolDef[] = [
     type: 'function',
     name: 'setFakeTyping',
     description:
-      'Turn Fake Online (parent switch) or Fake Typing (child switch) and its scopes ON/OFF. Turning onlineEnabled OFF automatically turns Fake Typing OFF and locks it until onlineEnabled is ON again. Turning onlineEnabled ON keeps Fake Online ON without forcing Fake Typing ON. Random 10–15s pulse with one 30ms midpoint break is locked in backend. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
+      'Turn Fake Online (parent switch) or Fake Typing (child switch) and its Group sub-menu scopes ON/OFF. 1-on-1 Fake Typing (calm 5s gap per person) is always ON in the background whenever Fake Typing is ON. Turning onlineEnabled OFF automatically turns Fake Typing OFF and locks it until onlineEnabled is ON again. Turning onlineEnabled ON keeps Fake Online ON without forcing Fake Typing ON. Enabling groupEveryone turns OFF groupReplyTo/groupTagAll/groupMention; enabling any of those 3 turns OFF groupEveryone.',
     parameters: {
       type: 'object',
       properties: {
         onlineEnabled: { type: 'boolean', description: 'Parent Fake Online always-online switch.' },
         enabled: { type: 'boolean', description: 'Child Fake Typing switch (requires onlineEnabled=true).' },
-        directEnabled: { type: 'boolean' },
         groupEveryone: { type: 'boolean' },
         groupReplyTo: { type: 'boolean' },
         groupTagAll: { type: 'boolean' },

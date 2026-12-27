@@ -1,5 +1,6 @@
-export const FAKE_ONLINE_KEEPALIVE_MS = 20_000;
-export const FAKE_ONLINE_THROTTLE_MS = 8_000;
+export const FAKE_ONLINE_KEEPALIVE_MS = 8_000;
+export const FAKE_ONLINE_THROTTLE_MS = 3_000;
+export const FAKE_ONLINE_COUNTER_COOLDOWN_MS = 2_000;
 export const FAKE_TYPING_MIN_MS = 10_000;
 export const FAKE_TYPING_MAX_MS = 15_000;
 export const FAKE_TYPING_BREAK_MS = 30;
@@ -54,10 +55,8 @@ export function sanitizeFakeTypingConfig(
     typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_FAKE_TYPING_CONFIG.enabled;
   // Fake Typing can never be ON when Fake Online is OFF.
   const enabled = onlineEnabled ? rawEnabled : false;
-  const directEnabled =
-    typeof raw.directEnabled === 'boolean'
-      ? raw.directEnabled
-      : DEFAULT_FAKE_TYPING_CONFIG.directEnabled;
+  // 1-on-1 Fake Typing (calm 5s reset gap per person) is always ON in the background whenever Fake Typing is ON.
+  const directEnabled = true;
   const rawEveryone =
     typeof raw.groupEveryone === 'boolean'
       ? raw.groupEveryone
@@ -102,6 +101,7 @@ export function sanitizeFakeTypingConfig(
  * - Turning onlineEnabled OFF automatically turns enabled (Fake Typing) OFF.
  * - Turning enabled ON while onlineEnabled is OFF is blocked (stays OFF).
  * - Turning onlineEnabled ON does NOT force enabled ON (you can stay Online with Fake Typing OFF).
+ * - directEnabled (1-on-1 chats with 5s gap) is always kept ON in the background whenever Fake Typing is ON.
  * - Turning groupEveryone ON automatically turns OFF groupReplyTo, groupTagAll, and groupMention.
  * - Turning ANY of groupReplyTo, groupTagAll, or groupMention ON automatically turns OFF groupEveryone.
  */
@@ -120,8 +120,7 @@ export function applyFakeTypingPatch(
   const next: FakeTypingConfig = {
     onlineEnabled: nextOnline,
     enabled: nextEnabled,
-    directEnabled:
-      typeof patch.directEnabled === 'boolean' ? patch.directEnabled : base.directEnabled,
+    directEnabled: true,
     groupEveryone:
       typeof patch.groupEveryone === 'boolean' ? patch.groupEveryone : base.groupEveryone,
     groupReplyTo:
@@ -344,7 +343,7 @@ export function formatFakeTypingStatusReply(config: FakeTypingConfig): string {
       !config.onlineEnabled ? ' _(turn ON with *.fake online on* to unlock Fake Typing)_' : ''
     }`,
     `⌨️ *Fake Typing:* *${typingActive ? 'ON' : 'OFF'}* (10–15s random pulse, 30ms midpoint break)`,
-    `• 1-on-1 Chats: *${config.directEnabled ? 'ON' : 'OFF'}* (5s gap)`,
+    '• 1-on-1 Chats: *Always ON in background* (calm 5s gap per person)',
   ];
   if (config.groupEveryone) {
     lines.push('• Groups: *Everyone ON* (5s gap, skips stickers)');

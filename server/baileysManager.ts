@@ -267,6 +267,7 @@ import {
 import { userDirectoryStore } from './userDirectoryStore.ts';
 import {
   DEFAULT_FAKE_TYPING_CONFIG,
+  FAKE_ONLINE_COUNTER_COOLDOWN_MS,
   FAKE_ONLINE_KEEPALIVE_MS,
   FAKE_ONLINE_THROTTLE_MS,
   FAKE_TYPING_AUTOREPLY_WAIT_MS,
@@ -1417,7 +1418,10 @@ export class BaileysManager {
     }
   >();
   private fakeOnlineTimer: ReturnType<typeof setInterval> | null = null;
+  private fakeOnlineBurstTimers: ReturnType<typeof setTimeout>[] = [];
   private lastFakeOnlinePingMs = 0;
+  private lastFakeOnlineWarnMs = 0;
+  private lastFakeOnlineCounterMs = 0;
   private botMenuPicCache: { jid: string; buf: Buffer | null; fetchedAtMs: number } | null = null;
   private statusAutomationLogs: StatusAutomationLogEntry[] = [];
   private statusHiddenJids = new Set<string>();
@@ -5579,7 +5583,7 @@ export class BaileysManager {
         this.deviceProfile
       ),
       printQRInTerminal: false,
-      markOnlineOnConnect: false,
+      markOnlineOnConnect: this.fakeTypingConfig.onlineEnabled,
       syncFullHistory: true,
       shouldSyncHistoryMessage: () => true,
       emitOwnEvents: true,
@@ -5636,10 +5640,44 @@ export class BaileysManager {
           }
         }
       }
-      return rawSendMessage(jid, content, options);
+      const sent = await rawSendMessage(jid, content, options);
+      if (this.fakeTypingConfig.onlineEnabled) {
+        void this.syncFakeOnlinePresence(sock, false, false);
+      }
+      return sent;
     }) as WASocket['sendMessage'];
 
     this.sock = sock;
+
+    // Counter-punch if WhatsApp/main phone flips our own account to 'unavailable' while Fake Online is ON
+    sock.ev.on('presence.update', ({ id, presences }) => {
+      if (
+        mySeq !== this.sessionSeq ||
+        this.disposed ||
+        this.manualDisconnect ||
+        !this.fakeTypingConfig.onlineEnabled ||
+        !presences
+      ) {
+        return;
+      }
+      const ownerJids = this.collectOwnerIdentityJids(sock);
+      if (ownerJids.size === 0) return;
+      const now = Date.now();
+      if (now - this.lastFakeOnlineCounterMs < FAKE_ONLINE_COUNTER_COOLDOWN_MS) return;
+      for (const [jidKey, info] of Object.entries(presences)) {
+        if (info?.lastKnownPresence !== 'unavailable') continue;
+        const normKey = normalizeParticipantId(normalizeOwnerDmJid(jidKey) || jidKey);
+        const normId = normalizeParticipantId(normalizeOwnerDmJid(id) || id);
+        if (
+          (normKey && ownerJids.has(normKey)) ||
+          (!jidKey && normId && ownerJids.has(normId))
+        ) {
+          this.lastFakeOnlineCounterMs = now;
+          void this.syncFakeOnlinePresence(sock, true, false);
+          break;
+        }
+      }
+    });
 
     // Intercept raw `view_once_unavailable_fanout` stanzas stock Baileys ignores
     attachViewOnceFanoutHook(sock, {
@@ -6312,7 +6350,10 @@ export class BaileysManager {
 
     sock.ev.on('connection.update', async (update) => {
       if (mySeq !== this.sessionSeq) return;
-      const { connection, lastDisconnect, qr } = update;
+      const { connection, lastDisconnect, qr, receivedPendingNotifications } = update;
+      if (receivedPendingNotifications && this.fakeTypingConfig.onlineEnabled) {
+        void this.syncFakeOnlinePresence(sock, true, false);
+      }
 
       if (qr) {
         if (options.mode === 'pairing' && this.pendingPairingPhone && !state.creds.registered) {
@@ -6437,8 +6478,7 @@ export class BaileysManager {
         this.emitState();
         this.sessionLifecycleListener?.onConnected?.();
         if (this.fakeTypingConfig.onlineEnabled) {
-          void this.syncFakeOnlinePresence(sock, true);
-          this.startFakeOnlineLoop(sock, mySeq);
+          this.startFakeOnlineLoop(sock, mySeq, true);
         } else {
           this.stopFakeOnlineLoop();
         }
@@ -6989,7 +7029,7 @@ export class BaileysManager {
         // 0d2. Fake Online keep-warm + Fake Typing (live incoming messages only; skips own messages, self-chat, append history, reactions/edits)
         if (type === 'notify' && !fromOwner && !isSelfDmChat && !msg.key?.fromMe && !msg.messageStubType) {
           if (this.fakeTypingConfig.onlineEnabled) {
-            void this.syncFakeOnlinePresence(sock, false);
+            void this.syncFakeOnlinePresence(sock, false, false);
           }
           this.enqueueFakeTypingForMessage(sock, msg, msgChatJid, msgIsGroup);
         }
@@ -11646,10 +11686,9 @@ export class BaileysManager {
       } else {
         this.fakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
       }
-      if (this.sock && this.isSocketLive()) {
+      if (this.sock && (this.sock as { ws?: { isOpen?: boolean } }).ws?.isOpen) {
         if (this.fakeTypingConfig.onlineEnabled) {
-          void this.syncFakeOnlinePresence(this.sock, true);
-          this.startFakeOnlineLoop(this.sock, this.sessionSeq);
+          this.startFakeOnlineLoop(this.sock, this.sessionSeq, true);
         } else {
           this.stopFakeOnlineLoop();
           void this.sock.sendPresenceUpdate('unavailable').catch(() => {});
@@ -23649,14 +23688,25 @@ export class BaileysManager {
       clearInterval(this.fakeOnlineTimer);
       this.fakeOnlineTimer = null;
     }
+    if (this.fakeOnlineBurstTimers.length > 0) {
+      for (const t of this.fakeOnlineBurstTimers) {
+        clearTimeout(t);
+      }
+      this.fakeOnlineBurstTimers = [];
+    }
   }
 
-  private async syncFakeOnlinePresence(sock: WASocket, force = false): Promise<void> {
+  private async syncFakeOnlinePresence(
+    sock: WASocket,
+    force = false,
+    fullSession = false
+  ): Promise<void> {
+    const wsOpen = Boolean((sock as { ws?: { isOpen?: boolean } }).ws?.isOpen);
     if (
       this.disposed ||
       this.manualDisconnect ||
       this.sock !== sock ||
-      !this.isSocketLive() ||
+      !wsOpen ||
       !this.fakeTypingConfig.onlineEnabled
     ) {
       return;
@@ -23667,17 +23717,58 @@ export class BaileysManager {
     }
     this.lastFakeOnlinePingMs = now;
     try {
-      await sock.sendPresenceUpdate('available');
-    } catch {
-      // Transient socket error; the next keepalive tick will re-assert availability.
+      const rawSendNode = (sock as unknown as {
+        sendNode?: (frame: { tag: string; attrs: Record<string, string> }) => Promise<void>;
+      }).sendNode;
+      if (!fullSession && typeof rawSendNode === 'function') {
+        // Lightweight presence heartbeat: sends <presence type="available"/> WITHOUT re-firing sendUnifiedSession()
+        const attrs: Record<string, string> = { type: 'available' };
+        const pushName = sock.user?.name?.replace(/@/g, '');
+        if (pushName) {
+          attrs.name = pushName;
+        }
+        await rawSendNode({ tag: 'presence', attrs });
+      } else {
+        await sock.sendPresenceUpdate('available');
+      }
+    } catch (err) {
+      if (now - this.lastFakeOnlineWarnMs > 30_000) {
+        this.lastFakeOnlineWarnMs = now;
+        console.warn('[PHANTOM][fake-online] presence push failed:', {
+          uid: this.ownerUid,
+          fullSession,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
-  private startFakeOnlineLoop(sock: WASocket, mySeq: number): void {
+  private startFakeOnlineLoop(sock: WASocket, mySeq: number, fullConnectPulse = false): void {
     this.stopFakeOnlineLoop();
     if (!this.fakeTypingConfig.onlineEnabled || this.disposed || this.manualDisconnect) {
       return;
     }
+    // Immediate assertion + short burst (1.5s, 4s) to beat any post-connect/phone 'unavailable' race
+    void this.syncFakeOnlinePresence(sock, true, fullConnectPulse);
+    for (const delayMs of [1_500, 4_000]) {
+      const burstTimer = setTimeout(() => {
+        if (
+          mySeq !== this.sessionSeq ||
+          this.disposed ||
+          this.manualDisconnect ||
+          this.sock !== sock ||
+          !this.fakeTypingConfig.onlineEnabled
+        ) {
+          return;
+        }
+        void this.syncFakeOnlinePresence(sock, true, false);
+      }, delayMs);
+      if (typeof burstTimer.unref === 'function') {
+        burstTimer.unref();
+      }
+      this.fakeOnlineBurstTimers.push(burstTimer);
+    }
+
     this.fakeOnlineTimer = setInterval(() => {
       if (
         mySeq !== this.sessionSeq ||
@@ -23689,9 +23780,7 @@ export class BaileysManager {
         this.stopFakeOnlineLoop();
         return;
       }
-      if (this.isSocketLive()) {
-        void this.syncFakeOnlinePresence(sock, true);
-      }
+      void this.syncFakeOnlinePresence(sock, true, false);
     }, FAKE_ONLINE_KEEPALIVE_MS);
     if (typeof this.fakeOnlineTimer.unref === 'function') {
       this.fakeOnlineTimer.unref();
@@ -23707,18 +23796,20 @@ export class BaileysManager {
 
     if (prevOnline !== nextOnline) {
       if (nextOnline) {
-        if (this.sock && this.isSocketLive()) {
-          void this.syncFakeOnlinePresence(this.sock, true);
-          this.startFakeOnlineLoop(this.sock, this.sessionSeq);
+        if (this.sock && (this.sock as { ws?: { isOpen?: boolean } }).ws?.isOpen) {
+          this.startFakeOnlineLoop(this.sock, this.sessionSeq, true);
         }
       } else {
         this.stopFakeOnlineLoop();
         this.lastFakeOnlinePingMs = 0;
-        if (this.sock && this.isSocketLive()) {
+        if (this.sock && (this.sock as { ws?: { isOpen?: boolean } }).ws?.isOpen) {
           try {
             await this.sock.sendPresenceUpdate('unavailable');
-          } catch {
-            // Ignore transient disconnect error when marking offline.
+          } catch (err) {
+            console.warn('[PHANTOM][fake-online] unavailable push failed:', {
+              uid: this.ownerUid,
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
         }
       }
@@ -23946,7 +24037,7 @@ export class BaileysManager {
         if (!this.disposed && this.isSocketLive() && this.sock === sock) {
           await this.sendPresenceWithRetry(sock, 'paused', pulseState.activeJid);
           if (this.fakeTypingConfig.onlineEnabled) {
-            void this.syncFakeOnlinePresence(sock, true);
+            void this.syncFakeOnlinePresence(sock, true, false);
           }
         }
       } finally {
