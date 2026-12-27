@@ -32,3 +32,30 @@ export function formatBrowserProfileLabel(profile: 'android' | 'ubuntu'): string
     ? `Android · ${PHANTOM_BRAND.productName}`
     : `Chrome · ${PHANTOM_BRAND.productName}`;
 }
+
+export function isHiddenRailwayOrigin(raw: string | null | undefined): boolean {
+  const clean = String(raw ?? '').trim();
+  if (!clean) return false;
+  try {
+    const host = new URL(clean).hostname.toLowerCase();
+    return host === 'up.railway.app' || host.endsWith('.up.railway.app');
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizePublicSiteUrl(raw: string | null | undefined): string {
+  const clean = String(raw ?? '').trim().replace(/\/+$/, '');
+  if (clean && /^https?:\/\//i.test(clean) && !isHiddenRailwayOrigin(clean)) {
+    return clean;
+  }
+  return DEFAULT_PUBLIC_SITE_URL;
+}
+
+const HIDDEN_RAILWAY_URL_RE = /https?:\/\/(?:[a-z0-9-]+\.)*up\.railway\.app(?::\d{1,5})?/gi;
+
+export function replaceHiddenRailwayUrlsInText(text: string): string {
+  if (!text) return '';
+  return text.replace(HIDDEN_RAILWAY_URL_RE, DEFAULT_PUBLIC_SITE_URL);
+}
+

@@ -4,7 +4,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { DEFAULT_PUBLIC_SITE_URL, PHANTOM_BRAND } from './branding.ts';
+import {
+  DEFAULT_PUBLIC_SITE_URL,
+  PHANTOM_BRAND,
+  isHiddenRailwayOrigin,
+  replaceHiddenRailwayUrlsInText,
+  sanitizePublicSiteUrl,
+} from './branding.ts';
 import {
   getAuthHealth,
   parseServiceAccountEnv,
@@ -16,6 +22,7 @@ import {
   hashPushSubscriptionId,
   isInvalidFcmErrorCode,
   sanitizePushToken,
+  shouldIncludeGlobalBroadcastForUser,
 } from '../../server/notificationService.ts';
 import {
   detectDeviceEnvironment,
@@ -64,12 +71,51 @@ describe('PHANTOM permanent production URL & SEO metadata', () => {
 
       process.env.PUBLIC_SITE_URL = 'https://custom-host.example.com/';
       assert.equal(buildPushClickUrl('admin'), 'https://custom-host.example.com/adm');
+
+      // Hidden Railway backend origins must never leak into push notification URLs
+      process.env.PUBLIC_SITE_URL = 'https://phantom-x.up.railway.app';
+      assert.equal(buildPushClickUrl('subscription'), `${EXPECTED_URL}/s`);
+      assert.equal(isHiddenRailwayOrigin('https://phantom-x.up.railway.app'), true);
+      assert.equal(isHiddenRailwayOrigin(EXPECTED_URL), false);
+      assert.equal(sanitizePublicSiteUrl('https://phantom-x.up.railway.app/'), EXPECTED_URL);
+      assert.equal(
+        replaceHiddenRailwayUrlsInText('Renew at https://phantom-x.up.railway.app/s now'),
+        `Renew at ${EXPECTED_URL}/s now`
+      );
     } finally {
       if (prevApp === undefined) delete process.env.APP_URL;
       else process.env.APP_URL = prevApp;
       if (prevPublic === undefined) delete process.env.PUBLIC_SITE_URL;
       else process.env.PUBLIC_SITE_URL = prevPublic;
     }
+  });
+
+  it('excludes pre-signup global broadcasts for new users while keeping post-signup and admin history', () => {
+    const signupMs = Date.parse('2026-12-27T12:00:00.000Z');
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser('2026-12-27T11:59:59.000Z', signupMs, false),
+      false
+    );
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser('2026-12-27T12:00:00.000Z', signupMs, false),
+      true
+    );
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser('2026-12-27T12:05:00.000Z', signupMs, false),
+      true
+    );
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser(null, signupMs, false),
+      false
+    );
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser('2026-12-27T12:05:00.000Z', null, false),
+      false
+    );
+    assert.equal(
+      shouldIncludeGlobalBroadcastForUser('2026-01-01T00:00:00.000Z', signupMs, true),
+      true
+    );
   });
 
   it('keeps canonical, OG, Twitter, JSON-LD, robots.txt, and sitemap.xml aligned to production URL', () => {

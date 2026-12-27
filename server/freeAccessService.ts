@@ -30,7 +30,7 @@ import {
   type FreeAccessScheduleInput,
   type FreeAccessScheduleItem,
 } from '../src/utils/freeAccessSchedule.ts';
-import { DEFAULT_PUBLIC_SITE_URL, PHANTOM_BRAND } from '../src/utils/branding.ts';
+import { PHANTOM_BRAND, sanitizePublicSiteUrl } from '../src/utils/branding.ts';
 import {
   FAST_CHAT_MODELS,
   buildFastGenerationConfig,
@@ -73,11 +73,7 @@ export function subscribeFreeAccessUpdates(
 }
 
 function resolvePublicSiteUrl(): string {
-  const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
-    .trim()
-    .replace(/\/+$/, '');
-  if (configured && /^https?:\/\//i.test(configured)) return configured;
-  return DEFAULT_PUBLIC_SITE_URL;
+  return sanitizePublicSiteUrl(process.env.APP_URL || process.env.PUBLIC_SITE_URL);
 }
 
 function sanitizeDailyMessages(raw: unknown): FreeAccessDailyMessage[] {

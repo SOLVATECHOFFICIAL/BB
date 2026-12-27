@@ -4,6 +4,7 @@ import {
   SUPER_ADMIN_EMAIL,
   getAdminFirestore,
   getAdminMessaging,
+  getUserAuthCreatedAtMs,
 } from './firebaseAdmin.ts';
 import { loadUserBotConfig, saveUserBotConfigPatch } from './groupSharedStateService.ts';
 import {
@@ -13,7 +14,7 @@ import {
 } from './adminSyncVersion.ts';
 import { isFirebaseToMongoSwapCompleted } from './firebaseToMongoSwapService.ts';
 import type { AppTabId } from '../src/types/whatsapp.ts';
-import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
+import { sanitizePublicSiteUrl } from '../src/utils/branding.ts';
 import { resolveShortPagePath } from '../src/utils/pageMeta.ts';
 import type { CustomerNotification, NotificationSeverity } from '../src/utils/subscription.ts';
 
@@ -153,11 +154,7 @@ export async function dispatchPushMulticast(params: {
 }
 
 function resolveSiteBaseUrl(): string {
-  const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
-    .trim()
-    .replace(/\/+$/, '');
-  if (configured && /^https?:\/\//i.test(configured)) return configured;
-  return DEFAULT_PUBLIC_SITE_URL;
+  return sanitizePublicSiteUrl(process.env.APP_URL || process.env.PUBLIC_SITE_URL);
 }
 
 export function buildPushClickUrl(linkTab?: AppTabId | null): string {
@@ -719,8 +716,11 @@ const GLOBAL_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
 const ADMIN_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
 const USER_NOTIF_CACHE_TTL_MS = 24 * 60 * 60_000;
 const USER_NOTIF_CACHE_MAX_ENTRIES = 500;
+const USER_CREATED_AT_CACHE_MAX_ENTRIES = 2000;
+const USER_CREATED_AT_NEGATIVE_TTL_MS = 60_000;
 
 let globalBroadcastCache: { items: CustomerNotification[]; cachedAt: number } | null = null;
+const userCreatedAtCache = new Map<string, { createdAtMs: number | null; cachedAt: number }>();
 const userNotifCache = new Map<
   string,
   {
@@ -728,6 +728,76 @@ const userNotifCache = new Map<
     cachedAt: number;
   }
 >();
+
+function parseTimestampMs(value: unknown): number | null {
+  if (!value) return null;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  const iso = toIso(value);
+  if (!iso) return null;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Global broadcasts should never stack inside a brand-new user's inbox from
+ * before they created their account. Admins keep full announcement history.
+ */
+export function shouldIncludeGlobalBroadcastForUser(
+  itemCreatedAt: string | null | undefined,
+  accountCreatedAtMs: number | null,
+  isAdmin: boolean
+): boolean {
+  if (isAdmin) return true;
+  if (accountCreatedAtMs === null || !Number.isFinite(accountCreatedAtMs)) {
+    return false;
+  }
+  if (!itemCreatedAt) return false;
+  const itemMs = Date.parse(itemCreatedAt);
+  if (!Number.isFinite(itemMs)) return false;
+  return itemMs >= accountCreatedAtMs;
+}
+
+async function getUserCreatedAtMs(uid: string): Promise<number | null> {
+  const cleanUid = String(uid ?? '').trim();
+  if (!cleanUid) return null;
+
+  const cached = userCreatedAtCache.get(cleanUid);
+  if (cached) {
+    if (cached.createdAtMs !== null) {
+      return cached.createdAtMs;
+    }
+    if (Date.now() - cached.cachedAt < USER_CREATED_AT_NEGATIVE_TTL_MS) {
+      return null;
+    }
+  }
+
+  let createdAtMs: number | null = null;
+  const db = getAdminFirestore();
+  if (db) {
+    try {
+      const snap = await db.collection('users').doc(cleanUid).get();
+      if (snap.exists) {
+        const data = snap.data() as Record<string, unknown> | undefined;
+        createdAtMs = parseTimestampMs(data?.createdAt);
+      }
+    } catch {
+      // Fall through to Firebase Auth creation timestamp
+    }
+  }
+
+  if (createdAtMs === null) {
+    createdAtMs = await getUserAuthCreatedAtMs(cleanUid);
+  }
+
+  if (userCreatedAtCache.size >= USER_CREATED_AT_CACHE_MAX_ENTRIES) {
+    const oldest = userCreatedAtCache.keys().next().value;
+    if (oldest) userCreatedAtCache.delete(oldest);
+  }
+  userCreatedAtCache.set(cleanUid, { createdAtMs, cachedAt: Date.now() });
+  return createdAtMs;
+}
 
 function invalidateUserNotificationCache(uid?: string): void {
   if (uid) {
@@ -829,7 +899,7 @@ export async function listNotificationsForUser(params: {
   if (!db) return { notifications: [], unreadCount: 0 };
   const cap = Math.max(1, Math.min(100, params.limitCount ?? 50));
 
-  const [customerSnap, globalItems, adminSnap, userState] = await Promise.all([
+  const [customerSnap, globalItems, adminSnap, userState, accountCreatedAtMs] = await Promise.all([
     db
       .collection('notifications')
       .where('recipientUid', '==', params.uid)
@@ -852,6 +922,7 @@ export async function listNotificationsForUser(params: {
           )
       : Promise.resolve(null),
     getUserNotificationState(params.uid),
+    params.isAdmin ? Promise.resolve(null) : getUserCreatedAtMs(params.uid),
   ]);
 
   const seen = new Set<string>();
@@ -868,6 +939,9 @@ export async function listNotificationsForUser(params: {
   for (const item of globalItems) {
     if (seen.has(item.id)) continue;
     if (userState.dismissedGlobalIds.has(item.id)) continue;
+    if (!shouldIncludeGlobalBroadcastForUser(item.createdAt, accountCreatedAtMs, params.isAdmin)) {
+      continue;
+    }
     seen.add(item.id);
     items.push({ ...item, read: userState.readGlobalIds.has(item.id) });
   }
@@ -986,7 +1060,7 @@ export async function markAllNotificationsRead(params: {
   const db = getAdminFirestore();
   if (!db) return 0;
 
-  const [customerSnap, globalSnap, adminSnap, userState] = await Promise.all([
+  const [customerSnap, globalSnap, adminSnap, userState, accountCreatedAtMs] = await Promise.all([
     db
       .collection('notifications')
       .where('recipientUid', '==', params.uid)
@@ -1010,6 +1084,7 @@ export async function markAllNotificationsRead(params: {
           .catch(() => null)
       : Promise.resolve(null),
     getUserNotificationState(params.uid),
+    params.isAdmin ? Promise.resolve(null) : getUserCreatedAtMs(params.uid),
   ]);
 
   const batch = db.batch();
@@ -1025,6 +1100,10 @@ export async function markAllNotificationsRead(params: {
 
   let globalAdded = 0;
   for (const d of globalSnap?.docs ?? []) {
+    const raw = d.data() as Record<string, unknown>;
+    if (!shouldIncludeGlobalBroadcastForUser(toIso(raw.createdAt), accountCreatedAtMs, params.isAdmin)) {
+      continue;
+    }
     if (!userState.readGlobalIds.has(d.id)) {
       userState.readGlobalIds.add(d.id);
       globalAdded += 1;

@@ -1759,3 +1759,24 @@ export async function reconcileAuthWithFirebase(uids: string[]): Promise<{
   }
 }
 
+/**
+ * Returns the user's Firebase Auth account creation timestamp (epoch ms),
+ * or null if unavailable.
+ */
+export async function getUserAuthCreatedAtMs(uid: string): Promise<number | null> {
+  const cleanUid = String(uid ?? '').trim();
+  if (!cleanUid) return null;
+  try {
+    initAdminResources();
+    if (!adminApp) return null;
+    const record = await getAuth(adminApp).getUser(cleanUid);
+    const createdMs = record.metadata?.creationTime
+      ? Date.parse(record.metadata.creationTime)
+      : NaN;
+    return Number.isFinite(createdMs) ? createdMs : null;
+  } catch {
+    return null;
+  }
+}
+
+

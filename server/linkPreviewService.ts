@@ -8,7 +8,10 @@ import {
   type WAMediaUploadFunction,
   type WAUrlInfo,
 } from '@whiskeysockets/baileys';
-import { DEFAULT_PUBLIC_SITE_URL } from '../src/utils/branding.ts';
+import {
+  DEFAULT_PUBLIC_SITE_URL,
+  isHiddenRailwayOrigin,
+} from '../src/utils/branding.ts';
 import {
   extractAffiliateReferralCode,
   parsePageFromLocation,
@@ -118,7 +121,7 @@ function hostnameOfOrigin(raw: string | null | undefined): string | null {
  */
 export function registerPublicSiteOrigin(origin: string | null | undefined): void {
   const normalized = normalizeOrigin(origin);
-  if (!normalized) return;
+  if (!normalized || isHiddenRailwayOrigin(normalized)) return;
   if (registeredOrigins.has(normalized)) return;
   if (registeredOrigins.size >= 16) {
     const oldest = registeredOrigins.values().next().value;
@@ -128,11 +131,14 @@ export function registerPublicSiteOrigin(origin: string | null | undefined): voi
 }
 
 export function getRegisteredPrimaryOrigin(): string {
-  const fromEnv =
-    normalizeOrigin(process.env.APP_URL) || normalizeOrigin(process.env.PUBLIC_SITE_URL);
-  if (fromEnv) return fromEnv;
-  const first = registeredOrigins.values().next().value;
-  return first || DEFAULT_PUBLIC_SITE_URL;
+  const envApp = normalizeOrigin(process.env.APP_URL);
+  if (envApp && !isHiddenRailwayOrigin(envApp)) return envApp;
+  const envPublic = normalizeOrigin(process.env.PUBLIC_SITE_URL);
+  if (envPublic && !isHiddenRailwayOrigin(envPublic)) return envPublic;
+  for (const origin of registeredOrigins) {
+    if (!isHiddenRailwayOrigin(origin)) return origin;
+  }
+  return DEFAULT_PUBLIC_SITE_URL;
 }
 
 function getKnownPhantomHostnames(opts?: BuildLinkPreviewOptions): Set<string> {

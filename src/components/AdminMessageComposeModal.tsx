@@ -138,7 +138,7 @@ export function AdminMessageComposeModal({
         };
         if (!active) return;
         if (typeof data.publicSiteUrl === 'string' && /^https?:\/\//i.test(data.publicSiteUrl)) {
-          setPublicSiteUrl(data.publicSiteUrl.replace(/\/+$/, ''));
+          setPublicSiteUrl(resolveBaseSiteUrl(data.publicSiteUrl));
         }
         if (Array.isArray(data.templates)) {
           setSavedTemplates(data.templates);

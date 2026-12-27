@@ -1,4 +1,4 @@
-import { DEFAULT_PUBLIC_SITE_URL, PHANTOM_BRAND } from './branding.ts';
+import { PHANTOM_BRAND, sanitizePublicSiteUrl } from './branding.ts';
 import {
   OFFICIAL_SUPPORT_WHATSAPP,
   formatCountdownMMSS,
@@ -10,12 +10,9 @@ import {
 export function resolvePhantomPublicUrl(): string {
   const configured =
     typeof process !== 'undefined'
-      ? (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '').trim().replace(/\/+$/, '')
+      ? process.env.APP_URL || process.env.PUBLIC_SITE_URL || ''
       : '';
-  if (configured && /^https?:\/\//i.test(configured)) {
-    return configured;
-  }
-  return DEFAULT_PUBLIC_SITE_URL;
+  return sanitizePublicSiteUrl(configured);
 }
 
 export function formatPlanPrice(plan: Pick<SubscriptionPlan, 'price' | 'currency'>): string {
@@ -42,11 +39,11 @@ export function buildOwnerCardText(params: {
   isCloudBacked: boolean;
   siteUrl?: string;
 }): string {
-  const siteUrl = (params.siteUrl || resolvePhantomPublicUrl()).replace(/\/+$/, '');
+  const siteUrl = sanitizePublicSiteUrl(params.siteUrl || resolvePhantomPublicUrl());
   const contact = (params.ownerContact || OFFICIAL_SUPPORT_WHATSAPP).trim();
   const webUrl =
     params.ownerWebsite && /^https?:\/\//i.test(params.ownerWebsite.trim())
-      ? params.ownerWebsite.trim()
+      ? sanitizePublicSiteUrl(params.ownerWebsite.trim())
       : siteUrl;
 
   return [
@@ -69,7 +66,7 @@ export function buildSignatureCardText(params: {
   isAdmin?: boolean;
   siteUrl?: string;
 }): string {
-  const siteUrl = (params.siteUrl || resolvePhantomPublicUrl()).replace(/\/+$/, '');
+  const siteUrl = sanitizePublicSiteUrl(params.siteUrl || resolvePhantomPublicUrl());
   return [
     `✅ *${PHANTOM_BRAND.fullBrand} Official Signature*`,
     '',
@@ -81,7 +78,7 @@ export function buildSignatureCardText(params: {
 }
 
 export function buildShareCardText(siteUrl?: string): string {
-  const url = (siteUrl || resolvePhantomPublicUrl()).replace(/\/+$/, '');
+  const url = sanitizePublicSiteUrl(siteUrl || resolvePhantomPublicUrl());
   return [
     `⚡ *${PHANTOM_BRAND.fullBrand} — WhatsApp Automation*`,
     '',
@@ -105,7 +102,7 @@ export function buildPlansCardText(params: {
   instructions?: string | null;
   siteUrl?: string;
 }): string {
-  const url = (params.siteUrl || resolvePhantomPublicUrl()).replace(/\/+$/, '');
+  const url = sanitizePublicSiteUrl(params.siteUrl || resolvePhantomPublicUrl());
   const contact = (params.supportContact || OFFICIAL_SUPPORT_WHATSAPP).trim();
   const activePlans = params.plans.filter((p) => p.active !== false);
 
@@ -163,7 +160,7 @@ export interface LiveLicenseCardInput {
 
 export function buildExpireCardText(input: LiveLicenseCardInput): string {
   const nowMs = input.nowMs ?? Date.now();
-  const url = (input.siteUrl || resolvePhantomPublicUrl()).replace(/\/+$/, '');
+  const url = sanitizePublicSiteUrl(input.siteUrl || resolvePhantomPublicUrl());
   const effectiveExpiryIso =
     input.status === 'trial_active' || input.status === 'trial_expired'
       ? input.trialExpiresAt || input.expiresAt

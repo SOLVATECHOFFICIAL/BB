@@ -1,4 +1,8 @@
-import { DEFAULT_PUBLIC_SITE_URL } from './branding.ts';
+import {
+  DEFAULT_PUBLIC_SITE_URL,
+  isHiddenRailwayOrigin,
+  replaceHiddenRailwayUrlsInText,
+} from './branding.ts';
 
 export type TemplateLinkKey =
   | 'signin'
@@ -255,12 +259,12 @@ export function sanitizeTemplateTone(raw: unknown): TemplateTone {
 
 export function resolveBaseSiteUrl(overrideBaseUrl?: string | null): string {
   const raw = (overrideBaseUrl || '').trim().replace(/\/+$/, '');
-  if (raw && /^https?:\/\//i.test(raw)) {
+  if (raw && /^https?:\/\//i.test(raw) && !isHiddenRailwayOrigin(raw)) {
     return raw;
   }
   if (typeof window !== 'undefined' && window.location?.origin) {
     const origin = window.location.origin.replace(/\/+$/, '');
-    if (/^https?:\/\//i.test(origin)) {
+    if (/^https?:\/\//i.test(origin) && !isHiddenRailwayOrigin(origin)) {
       return origin;
     }
   }
@@ -316,7 +320,7 @@ export function composeMessageWithLink(
   linkKey: TemplateLinkKey,
   baseUrl?: string | null
 ): string {
-  const cleaned = stripTrailingAutoLink(body);
+  const cleaned = replaceHiddenRailwayUrlsInText(stripTrailingAutoLink(body));
   if (!cleaned) return '';
   if (linkKey === 'none') {
     return cleaned;

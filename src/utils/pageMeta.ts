@@ -1,5 +1,5 @@
 import type { AppTabId } from '../types/whatsapp.ts';
-import { DEFAULT_PUBLIC_SITE_URL } from './branding.ts';
+import { DEFAULT_PUBLIC_SITE_URL, isHiddenRailwayOrigin } from './branding.ts';
 
 export type PageMetaKey = 'home' | AppTabId | 'hud';
 
@@ -395,9 +395,11 @@ export function buildShortPageUrl(
   const shortPath = resolveShortPagePath(tab);
   const rawOrigin = (baseOrigin || '').trim().replace(/\/+$/, '');
   const origin =
-    rawOrigin && /^https?:\/\//i.test(rawOrigin)
+    rawOrigin && /^https?:\/\//i.test(rawOrigin) && !isHiddenRailwayOrigin(rawOrigin)
       ? rawOrigin
-      : typeof window !== 'undefined' && window.location?.origin
+      : typeof window !== 'undefined' &&
+          window.location?.origin &&
+          !isHiddenRailwayOrigin(window.location.origin)
         ? window.location.origin.replace(/\/+$/, '')
         : DEFAULT_PUBLIC_SITE_URL;
   return `${origin}${shortPath}`;

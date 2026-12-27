@@ -241,7 +241,11 @@ import {
 import { getStorageConfigStatus, getStorageMetrics } from './server/r2StorageProvider.ts';
 import { getFirestoreCostMetrics } from './server/groupSharedStateService.ts';
 import { isEncryptionConfigured } from './server/sessionEncryption.ts';
-import { DEFAULT_PUBLIC_SITE_URL } from './src/utils/branding.ts';
+import {
+  DEFAULT_PUBLIC_SITE_URL,
+  isHiddenRailwayOrigin,
+  sanitizePublicSiteUrl,
+} from './src/utils/branding.ts';
 import {
   isAuthOrKeyError,
   isQuotaOrRateLimitError,
@@ -268,7 +272,7 @@ function resolvePublicSiteUrl(req?: express.Request): string {
   const configured = (process.env.APP_URL || process.env.PUBLIC_SITE_URL || '')
     .trim()
     .replace(/\/+$/, '');
-  if (configured && /^https?:\/\//i.test(configured)) {
+  if (configured && /^https?:\/\//i.test(configured) && !isHiddenRailwayOrigin(configured)) {
     registerPublicSiteOrigin(configured);
     return configured;
   }
@@ -283,8 +287,10 @@ function resolvePublicSiteUrl(req?: express.Request): string {
         .toLowerCase();
       const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
       const origin = `${proto}://${rawHost}`;
-      registerPublicSiteOrigin(origin);
-      return origin;
+      if (!isHiddenRailwayOrigin(origin)) {
+        registerPublicSiteOrigin(origin);
+        return origin;
+      }
     }
   }
   return DEFAULT_PUBLIC_SITE_URL;
@@ -2897,7 +2903,7 @@ async function bootstrap() {
         : undefined;
     const requestedBaseUrl =
       typeof req.body?.baseUrl === 'string' && /^https?:\/\//i.test(req.body.baseUrl.trim())
-        ? req.body.baseUrl.trim()
+        ? sanitizePublicSiteUrl(req.body.baseUrl.trim())
         : resolvePublicSiteUrl(req);
     try {
       const templates = await generateAdminTemplatesWithAi({
@@ -5696,16 +5702,7 @@ async function bootstrap() {
     // Cloudflare frontend so users always land there and Railway never spends
     // egress serving the full site bundle. API, WebSocket, and health checks stay live.
     const resolveRedirectTargetOrigin = (): string => {
-      const raw = (process.env.PUBLIC_SITE_URL || process.env.APP_URL || DEFAULT_PUBLIC_SITE_URL).trim();
-      try {
-        const parsed = new URL(raw);
-        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-          return parsed.origin.replace(/\/+$/, '');
-        }
-      } catch {
-        // Fall through to default
-      }
-      return DEFAULT_PUBLIC_SITE_URL;
+      return sanitizePublicSiteUrl(process.env.PUBLIC_SITE_URL || process.env.APP_URL);
     };
     const publicFrontendOrigin = resolveRedirectTargetOrigin();
     let publicFrontendHost = '';

@@ -5,11 +5,14 @@ import {
   buildWhatsAppTextPayload,
   clearLinkPreviewCachesForTests,
   extractFirstHttpUrl,
+  getRegisteredPrimaryOrigin,
   isBlockedPreviewHost,
   registerPublicSiteOrigin,
 } from '../../server/linkPreviewService.ts';
+import { composeMessageWithLink, resolveBaseSiteUrl } from './adminMessageTemplates.ts';
 import { DEFAULT_PUBLIC_SITE_URL } from './branding.ts';
 import { buildExpireCardText, buildPlansCardText } from './brandCards.ts';
+import { buildShortPageUrl } from './pageMeta.ts';
 
 afterEach(() => {
   clearLinkPreviewCachesForTests();
@@ -152,5 +155,52 @@ describe('buildLinkPreviewForText', () => {
       siteUrl: DEFAULT_PUBLIC_SITE_URL,
     });
     assert.match(expireText, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev\/s/);
+  });
+
+  it('blocks hidden Railway hostnames across link preview registry, reminders, templates, and cards', () => {
+    const prevApp = process.env.APP_URL;
+    const prevPublic = process.env.PUBLIC_SITE_URL;
+    try {
+      delete process.env.APP_URL;
+      delete process.env.PUBLIC_SITE_URL;
+
+      registerPublicSiteOrigin('https://phantom-x.up.railway.app');
+      assert.equal(getRegisteredPrimaryOrigin(), DEFAULT_PUBLIC_SITE_URL);
+
+      process.env.APP_URL = 'https://phantom-x.up.railway.app';
+      assert.equal(getRegisteredPrimaryOrigin(), DEFAULT_PUBLIC_SITE_URL);
+
+      assert.equal(resolveBaseSiteUrl('https://phantom-x.up.railway.app'), DEFAULT_PUBLIC_SITE_URL);
+      assert.equal(
+        buildShortPageUrl('subscription', 'https://phantom-x.up.railway.app'),
+        `${DEFAULT_PUBLIC_SITE_URL}/s`
+      );
+      const composed = composeMessageWithLink(
+        'Verify your Gmail at https://phantom-x.up.railway.app/',
+        'signin',
+        'https://phantom-x.up.railway.app'
+      );
+      assert.doesNotMatch(composed, /up\.railway\.app/i);
+      assert.match(composed, /phantom-bot\.solvatechofficial\.workers\.dev/);
+
+      const expireWithRailway = buildExpireCardText({
+        planName: 'Weekly',
+        status: 'expired',
+        isAdmin: false,
+        isLifetime: false,
+        expiresAt: '2026-01-01T00:00:00.000Z',
+        trialExpiresAt: null,
+        accountSuspended: false,
+        source: 'firestore',
+        siteUrl: 'https://phantom-x.up.railway.app',
+      });
+      assert.doesNotMatch(expireWithRailway, /up\.railway\.app/i);
+      assert.match(expireWithRailway, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev\/s/);
+    } finally {
+      if (prevApp === undefined) delete process.env.APP_URL;
+      else process.env.APP_URL = prevApp;
+      if (prevPublic === undefined) delete process.env.PUBLIC_SITE_URL;
+      else process.env.PUBLIC_SITE_URL = prevPublic;
+    }
   });
 });

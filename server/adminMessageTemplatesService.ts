@@ -14,6 +14,7 @@ import {
   type GeneratedTemplateDraft,
   type TemplateLinkKey,
 } from '../src/utils/adminMessageTemplates.ts';
+import { replaceHiddenRailwayUrlsInText } from '../src/utils/branding.ts';
 import {
   FAST_CHAT_MODELS,
   buildFastGenerationConfig,
@@ -38,7 +39,10 @@ function normalizeSavedTemplate(raw: unknown): AdminMessageTemplate | null {
   const r = raw as Record<string, unknown>;
   const id = typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 80) : '';
   const title = typeof r.title === 'string' ? r.title.trim().slice(0, 64) : '';
-  const body = typeof r.body === 'string' ? stripTrailingAutoLink(r.body).trim().slice(0, 1800) : '';
+  const body =
+    typeof r.body === 'string'
+      ? replaceHiddenRailwayUrlsInText(stripTrailingAutoLink(r.body)).trim().slice(0, 1800)
+      : '';
   if (!id || !title || !body) return null;
   return {
     id,
