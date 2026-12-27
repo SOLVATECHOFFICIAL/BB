@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { getMessaging, getToken, isSupported, onMessage, type MessagePayload } from 'firebase/messaging';
 import { app } from '../lib/firebase';
+import { apiUrl } from './apiUrl';
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -309,7 +310,7 @@ export async function fetchPushPublicConfig(
       ?.VITE_FIREBASE_VAPID_KEY || ''
   ).trim();
   try {
-    const res = await fetchImpl('/api/notifications/push/config', {
+    const res = await fetchImpl(apiUrl('/api/notifications/push/config'), {
       cache: 'no-store',
     });
     if (res.ok) {
@@ -626,7 +627,7 @@ export async function unregisterCurrentPushToken(params: {
   try {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 2500);
-    await fetch('/api/notifications/push/unregister', {
+    await fetch(apiUrl('/api/notifications/push/unregister'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

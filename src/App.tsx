@@ -43,6 +43,7 @@ import {
   syncExistingPushToken,
 } from './utils/pwa';
 import { readLocalCache, writeLocalCache } from './utils/localSyncCache';
+import { apiUrl, getWebSocketUrl } from './utils/apiUrl';
 import {
   getPageMetaForTab,
   parsePageFromLocation,
@@ -493,7 +494,7 @@ export default function App() {
     let cancelled = false;
     const loadFreeAccess = async () => {
       try {
-        const res = await fetch('/api/free-access/status', { cache: 'no-store' });
+        const res = await fetch(apiUrl('/api/free-access/status'), { cache: 'no-store' });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as FreeAccessPublicStatus;
         if (typeof data?.active === 'boolean') {
@@ -1552,8 +1553,7 @@ export default function App() {
       ) {
         return;
       }
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      socket = new WebSocket(`${protocol}//${window.location.host}/ws/whatsapp`);
+      socket = new WebSocket(getWebSocketUrl('/ws/whatsapp'));
       socket.onopen = () => {
         void (async () => {
           const token = await getIdToken(false);

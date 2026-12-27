@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { type AppTabId } from '../types/whatsapp';
+import { apiUrl } from '../utils/apiUrl';
 import {
   MAX_AI_HISTORY_TURNS,
   MAX_AI_MESSAGE_LENGTH,
@@ -565,7 +566,7 @@ export function PhantomAiFloat({
             }),
           });
         } else {
-          res = await fetch('/api/ai/guest-chat', {
+          res = await fetch(apiUrl('/api/ai/guest-chat'), {
             method: 'POST',
             headers: reqHeaders,
             body: JSON.stringify({

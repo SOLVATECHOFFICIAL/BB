@@ -298,6 +298,7 @@ import {
   STATUS_LIKE_EMOJI,
   type HiddenStatusCollectionDiagnostic,
   type HiddenStatusContact,
+  type HiddenStatusKeyRequestStatus,
   type HiddenStatusRecentDecision,
   type HiddenStatusScanDiagnostics,
   type HiddenStatusState,
@@ -1259,7 +1260,12 @@ export class BaileysManager {
     if (this.contactsPersistTimer) {
       clearTimeout(this.contactsPersistTimer);
       this.contactsPersistTimer = null;
-      await this.persistContactsCache().catch(() => undefined);
+      await this.persistContactsCache(true).catch(() => undefined);
+    }
+    if (this.mongoContactsPendingTimer) {
+      clearTimeout(this.mongoContactsPendingTimer);
+      this.mongoContactsPendingTimer = null;
+      await this.persistContactsCache(true).catch(() => undefined);
     }
     if (this.groupRefreshTimer) {
       clearTimeout(this.groupRefreshTimer);
@@ -1416,6 +1422,9 @@ export class BaileysManager {
   private statusHiddenDiagnostics: HiddenStatusScanDiagnostics | null = null;
   private statusHiddenState: HiddenStatusState = { ...DEFAULT_HIDDEN_STATUS_STATE };
   private statusHiddenScanPromise: Promise<void> | null = null;
+  private appStateKeyRequestSentAtMs = new Map<string, number>();
+  private lastAppStateKeyShareInfo: { at: string; keyId: string } | null = null;
+  private pendingKeyShareRescanTimer: ReturnType<typeof setTimeout> | null = null;
   private authKeys: AuthenticationState['keys'] | null = null;
   private pendingStatuses: PendingStatusItem[] = [];
   private pendingStatusMessages = new Map<string, WAMessage>();
@@ -1569,7 +1578,11 @@ export class BaileysManager {
   private contactsPersistTimer: NodeJS.Timeout | null = null;
   private contactsPersistInFlight = false;
   private contactsPersistDirty = false;
+  private lastMongoContactsHash = '';
+  private lastMongoContactsUploadAtMs = 0;
+  private mongoContactsPendingTimer: NodeJS.Timeout | null = null;
   private emitStateTimer: NodeJS.Timeout | null = null;
+  private lastEmitStateAtMs = 0;
   private groupRefreshTimer: NodeJS.Timeout | null = null;
   private mediaPruneTimer: NodeJS.Timeout | null = null;
   private expiryGuardTimer: NodeJS.Timeout | null = null;
@@ -1960,14 +1973,26 @@ export class BaileysManager {
     if (this.contactsPersistTimer) return;
     this.contactsPersistTimer = setTimeout(() => {
       this.contactsPersistTimer = null;
-      void this.persistContactsCache();
-    }, 4000);
+      void this.persistContactsCache(false);
+    }, 10_000);
     if (typeof this.contactsPersistTimer.unref === 'function') {
       this.contactsPersistTimer.unref();
     }
   }
 
-  private async persistContactsCache(): Promise<void> {
+  private scheduleMongoContactsFlush(delayMs: number): void {
+    if (this.mongoContactsPendingTimer) return;
+    const waitMs = Math.max(5_000, delayMs);
+    this.mongoContactsPendingTimer = setTimeout(() => {
+      this.mongoContactsPendingTimer = null;
+      void this.persistContactsCache(false);
+    }, waitMs);
+    if (typeof this.mongoContactsPendingTimer.unref === 'function') {
+      this.mongoContactsPendingTimer.unref();
+    }
+  }
+
+  private async persistContactsCache(forceMongo = false): Promise<void> {
     if (this.contactsPersistInFlight) {
       this.contactsPersistDirty = true;
       return;
@@ -1991,6 +2016,7 @@ export class BaileysManager {
           const MAX_MONGO_KNOWN_CHATS = 15_000;
           const MAX_MONGO_LID_MAPPINGS = 20_000;
           const MAX_MONGO_CONTACTS = 15_000;
+          const MONGO_CONTACTS_MIN_INTERVAL_MS = 5 * 60 * 1000;
           const sortedKnownChats =
             knownDirectChats.length > MAX_MONGO_KNOWN_CHATS
               ? [...knownDirectChats]
@@ -2001,12 +2027,35 @@ export class BaileysManager {
             lidToPn.length > MAX_MONGO_LID_MAPPINGS ? lidToPn.slice(-MAX_MONGO_LID_MAPPINGS) : lidToPn;
           const cappedContacts =
             contacts.length > MAX_MONGO_CONTACTS ? contacts.slice(-MAX_MONGO_CONTACTS) : contacts;
+          const digestSource = JSON.stringify({
+            contacts: cappedContacts,
+            lidToPn: cappedLidToPn,
+            knownDirectChats: sortedKnownChats,
+          });
+          const nextHash = crypto.createHash('sha256').update(digestSource).digest('hex');
+          if (!forceMongo && nextHash === this.lastMongoContactsHash) {
+            continue;
+          }
+          const elapsedMs = Date.now() - this.lastMongoContactsUploadAtMs;
+          if (!forceMongo && this.lastMongoContactsUploadAtMs > 0 && elapsedMs < MONGO_CONTACTS_MIN_INTERVAL_MS) {
+            this.scheduleMongoContactsFlush(MONGO_CONTACTS_MIN_INTERVAL_MS - elapsedMs);
+            continue;
+          }
+          if (this.mongoContactsPendingTimer) {
+            clearTimeout(this.mongoContactsPendingTimer);
+            this.mongoContactsPendingTimer = null;
+          }
           await mongoUpsertAppStateDoc(`contacts_cache:${this.ownerUid}`, 'contacts_cache', {
             contacts: cappedContacts,
             lidToPn: cappedLidToPn,
             knownDirectChats: sortedKnownChats,
             updatedAt: new Date().toISOString(),
-          }).catch(() => undefined);
+          })
+            .then(() => {
+              this.lastMongoContactsHash = nextHash;
+              this.lastMongoContactsUploadAtMs = Date.now();
+            })
+            .catch(() => undefined);
         }
       } while (this.contactsPersistDirty);
     } catch {
@@ -3286,22 +3335,36 @@ export class BaileysManager {
     };
   }
 
-  private emitState(): void {
+  private emitState(immediate = false): void {
+    if (this.listeners.size === 0) {
+      if (this.emitStateTimer) {
+        clearTimeout(this.emitStateTimer);
+        this.emitStateTimer = null;
+      }
+      return;
+    }
+    const MIN_EMIT_INTERVAL_MS = 250;
+    const elapsed = Date.now() - this.lastEmitStateAtMs;
+    if (!immediate && this.lastEmitStateAtMs > 0 && elapsed < MIN_EMIT_INTERVAL_MS) {
+      this.scheduleEmitState(MIN_EMIT_INTERVAL_MS - elapsed);
+      return;
+    }
     if (this.emitStateTimer) {
       clearTimeout(this.emitStateTimer);
       this.emitStateTimer = null;
     }
+    this.lastEmitStateAtMs = Date.now();
     const snapshot = this.getSnapshot();
     for (const listener of this.listeners) {
       listener(snapshot);
     }
   }
 
-  private scheduleEmitState(delayMs = 100): void {
-    if (this.emitStateTimer) return;
+  private scheduleEmitState(delayMs = 150): void {
+    if (this.listeners.size === 0 || this.emitStateTimer) return;
     this.emitStateTimer = setTimeout(() => {
       this.emitStateTimer = null;
-      this.emitState();
+      this.emitState(true);
     }, delayMs);
     if (typeof this.emitStateTimer.unref === 'function') {
       this.emitStateTimer.unref();
@@ -5581,13 +5644,35 @@ export class BaileysManager {
       log: (m) => console.log('[PHANTOM][view-once]', m),
     });
 
-    sock.ev.on('creds.update', async () => {
+    sock.ev.on('creds.update', async (update) => {
       if (forceAndroidPlatform(state.creds, this.deviceProfile)) {
         console.log('[PHANTOM][android-ua] forced creds.platform = android');
       }
       await saveCreds();
       this.hasSavedSession = Boolean(state.creds?.registered);
       this.authStateUpdateListener?.();
+
+      // Automatically re-scan hidden statuses when the phone delivers new app-state sync keys
+      if (update?.myAppStateKeyId && mySeq === this.sessionSeq && !this.disposed) {
+        const receivedKeyId = String(update.myAppStateKeyId);
+        this.lastAppStateKeyShareInfo = {
+          at: new Date().toISOString(),
+          keyId: receivedKeyId,
+        };
+        console.log('[hidden-status][key-share] phone delivered app-state sync key:', receivedKeyId);
+        if (this.pendingKeyShareRescanTimer) {
+          clearTimeout(this.pendingKeyShareRescanTimer);
+        }
+        this.pendingKeyShareRescanTimer = setTimeout(() => {
+          this.pendingKeyShareRescanTimer = null;
+          if (mySeq === this.sessionSeq && !this.disposed && this.isSocketLive()) {
+            void this.scanHiddenStatuses(false);
+          }
+        }, 2_500);
+        if (typeof this.pendingKeyShareRescanTimer.unref === 'function') {
+          this.pendingKeyShareRescanTimer.unref();
+        }
+      }
     });
 
     sock.ev.on('messaging-history.set', ({ chats, messages, contacts, lidPnMappings, syncType }) => {
@@ -12450,6 +12535,23 @@ export class BaileysManager {
     lines.push(
       `[result] discovered=${diag.discoveredCount} activeHiddenSet=${diag.activeHiddenSetSize} (pn=${diag.pnCount}, lid=${diag.lidCount}) exempted=${diag.exemptedCount} rateLimited=${diag.rateLimited} mergedPartial=${diag.mergedPartialScan} preservedPrev=${diag.preservedPreviousList}`
     );
+    if (diag.keyRequestStatus) {
+      const kr = diag.keyRequestStatus;
+      lines.push(
+        `[key-request] attempted=${kr.attempted} sent=${kr.requestedIds.length} skippedCooldown=${kr.skippedCooldownIds.length}${kr.msgId ? ` msgId=${kr.msgId}` : ''}${kr.sentAt ? ` at=${kr.sentAt.slice(11, 19)}` : ''}${kr.error ? ` error=${kr.error}` : ''}`
+      );
+      if (kr.requestedIds.length > 0) {
+        lines.push(`  requestedIds=[${kr.requestedIds.join(', ')}]`);
+      }
+      if (kr.skippedCooldownIds.length > 0) {
+        lines.push(`  cooldownIds=[${kr.skippedCooldownIds.join(', ')}]`);
+      }
+    }
+    if (diag.lastKeyShareAt && diag.lastKeyShareId) {
+      lines.push(
+        `[last-key-share] at=${diag.lastKeyShareAt.slice(11, 19)} keyId=${diag.lastKeyShareId}`
+      );
+    }
     for (const c of diag.collections) {
       lines.push(
         `[col:${c.name}] status=${c.status} ver=${c.finalVersion} pages=${c.pagesFetched} more=${c.hasMorePatches} snapRecs=${c.snapshotRecords} patches=${c.patchCount}(muts=${c.patchMutations},ext=${c.externalPatchDownloads}) decoded=${c.decodedCount} missKey=${c.missingKeyCount} decErr=${c.decryptErrorCount} statusMuteHits=${c.statusMuteMatches}`
@@ -12610,8 +12712,10 @@ export class BaileysManager {
           if (keyCache.has(id)) {
             return keyCache.get(id) ?? undefined;
           }
-          const res = await authKeys.get('app-state-sync-key', [id]);
-          const raw = res[id];
+          // Mirror Baileys app-state.ts: also check rotated key versions (.1, .2, .3)
+          const versionIds = [id, `${id}.1`, `${id}.2`, `${id}.3`];
+          const res = await authKeys.get('app-state-sync-key', versionIds);
+          const raw = versionIds.map((vid) => res[vid]).find((v) => Boolean(v));
           if (!raw) {
             keyCache.set(id, null);
             return undefined;
@@ -12699,6 +12803,7 @@ export class BaileysManager {
           }
         };
 
+        let keyRequestStatus: HiddenStatusKeyRequestStatus | null = null;
         const finalizeDiag = (extraError?: string | null) => {
           const diag: HiddenStatusScanDiagnostics = {
             scannedAt: new Date().toISOString(),
@@ -12713,6 +12818,9 @@ export class BaileysManager {
             lidCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@lid')).length,
             exemptedCount: this.statusHiddenExemptedJids.size,
             mediaHost,
+            keyRequestStatus,
+            lastKeyShareAt: this.lastAppStateKeyShareInfo?.at ?? null,
+            lastKeyShareId: this.lastAppStateKeyShareInfo?.keyId ?? null,
             collections: collectionDiagnostics,
             recentDecisions: [...this.statusHiddenRecentDecisions],
             rawLogLines: [],
@@ -13018,11 +13126,26 @@ export class BaileysManager {
           this.schedulePersistContacts();
         }
 
+        // Ask the primary phone directly for any missing app-state sync keys
+        // (Baileys handles receiving APP_STATE_SYNC_KEY_SHARE, but never sends the request itself)
+        const uniqueMissingKeyIds = Array.from(
+          new Set(collectionDiagnostics.flatMap((c) => c.missingKeyIds).filter(Boolean))
+        );
+        if (uniqueMissingKeyIds.length > 0 && !rateLimited && this.isSocketLive()) {
+          keyRequestStatus = await this.requestMissingAppStateSyncKeys(sock, uniqueMissingKeyIds);
+        }
+
         const buildFriendlyScanError = (): string => {
           if (rateLimited) {
             return 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.';
           }
           if (missingKeyCollections.length > 0 && otherCollectionErrors.length === 0) {
+            if (keyRequestStatus?.requestedIds?.length) {
+              return 'Some sync keys were missing — PHANTOM just requested them from your phone. Keep WhatsApp open on your phone for a few seconds, then tap Refresh.';
+            }
+            if (keyRequestStatus?.skippedCooldownIds?.length) {
+              return 'Waiting for your phone to share the missing sync keys. Keep WhatsApp open on your phone and tap Refresh in a minute.';
+            }
             return 'Some sync keys for hidden statuses are missing on this linked session. Tap Raw Logs below for details.';
           }
           return 'Could not fully sync hidden statuses from WhatsApp. Tap Raw Logs below for details.';
@@ -13105,6 +13228,119 @@ export class BaileysManager {
     this.statusHiddenScanPromise = run();
     await this.statusHiddenScanPromise;
     return this.getSnapshot();
+  }
+
+  private async requestMissingAppStateSyncKeys(
+    sock: WASocket,
+    missingKeyIds: string[]
+  ): Promise<HiddenStatusKeyRequestStatus> {
+    const COOLDOWN_MS = 2 * 60_000;
+    const MAX_KEYS_PER_REQUEST = 25;
+    const now = Date.now();
+    const uniqueIds = Array.from(new Set(missingKeyIds.map((id) => id.trim()).filter(Boolean)));
+    const toRequest: string[] = [];
+    const skippedCooldownIds: string[] = [];
+
+    for (const id of uniqueIds) {
+      const lastSent = this.appStateKeyRequestSentAtMs.get(id) ?? 0;
+      if (now - lastSent < COOLDOWN_MS) {
+        skippedCooldownIds.push(id);
+        continue;
+      }
+      if (toRequest.length < MAX_KEYS_PER_REQUEST) {
+        toRequest.push(id);
+      }
+    }
+
+    if (toRequest.length === 0) {
+      return {
+        attempted: false,
+        requestedIds: [],
+        skippedCooldownIds,
+      };
+    }
+
+    const meJid = normalizeOwnerDmJid(sock.user?.id);
+    if (!meJid) {
+      return {
+        attempted: false,
+        requestedIds: [],
+        skippedCooldownIds,
+        error: 'Missing own WhatsApp JID for key request.',
+      };
+    }
+
+    try {
+      const keyIdsPayload: proto.Message.IAppStateSyncKeyId[] = toRequest.map((b64) => ({
+        keyId: Buffer.from(b64, 'base64'),
+      }));
+      const msgId = await sock.relayMessage(
+        meJid,
+        {
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
+            appStateSyncKeyRequest: {
+              keyIds: keyIdsPayload,
+            },
+          },
+        },
+        {
+          additionalAttributes: {
+            category: 'peer',
+            push_priority: 'high_force',
+          },
+          additionalNodes: [
+            {
+              tag: 'meta',
+              attrs: { appdata: 'default' },
+            },
+          ],
+        }
+      );
+
+      for (const id of toRequest) {
+        this.appStateKeyRequestSentAtMs.set(id, now);
+      }
+      if (this.appStateKeyRequestSentAtMs.size > 200) {
+        for (const [k, ts] of this.appStateKeyRequestSentAtMs.entries()) {
+          if (now - ts > COOLDOWN_MS * 5) {
+            this.appStateKeyRequestSentAtMs.delete(k);
+          }
+        }
+      }
+
+      console.log('[hidden-status][key-request] requested missing app-state sync keys from phone:', {
+        ownerUid: this.ownerUid,
+        count: toRequest.length,
+        keyIds: toRequest,
+        msgId,
+      });
+
+      return {
+        attempted: true,
+        requestedIds: toRequest,
+        skippedCooldownIds,
+        msgId,
+        sentAt: new Date(now).toISOString(),
+      };
+    } catch (err) {
+      if (isWhatsAppRateLimitError(err)) {
+        this.noteWhatsAppRateLimit('appStateKeyRequest', 120_000);
+      }
+      const error = err instanceof Error ? err.message : String(err);
+      console.warn('[hidden-status][key-request] failed:', {
+        ownerUid: this.ownerUid,
+        keyIds: toRequest,
+        error,
+      });
+      return {
+        attempted: true,
+        requestedIds: [],
+        skippedCooldownIds,
+        error,
+        sentAt: new Date(now).toISOString(),
+      };
+    }
   }
 
   public async setHiddenStatusExemption(

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { BaileysManager } from './server/baileysManager.ts';
@@ -439,10 +440,122 @@ async function bootstrap() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
-  app.use((_req, res, next) => {
+  const allowedCorsOrigins = new Set<string>();
+  const addAllowedOrigin = (raw: string | undefined) => {
+    if (!raw) return;
+    for (const token of raw.split(',')) {
+      const trimmed = token.trim().replace(/\/+$/, '');
+      if (!trimmed || trimmed === '*') continue;
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          allowedCorsOrigins.add(parsed.origin);
+        }
+      } catch {
+        // Ignore invalid origin entries
+      }
+    }
+  };
+  addAllowedOrigin(process.env.ALLOWED_ORIGINS);
+  addAllowedOrigin(process.env.PUBLIC_SITE_URL);
+  addAllowedOrigin(process.env.APP_URL);
+
+  const isAllowedOrigin = (originHeader: string | undefined, hostHeader: string | undefined): boolean => {
+    if (!originHeader) return true;
+    const normalized = originHeader.trim().replace(/\/+$/, '');
+    if (!normalized) return true;
+    try {
+      const parsedOrigin = new URL(normalized);
+      if (hostHeader && parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) {
+        return true;
+      }
+      if (allowedCorsOrigins.has(parsedOrigin.origin)) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && allowedCorsOrigins.size > 0) {
+      res.setHeader('Vary', 'Origin');
+      if (isAllowedOrigin(reqOrigin, req.headers.host)) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, X-Requested-With, Cache-Control'
+        );
+        res.setHeader(
+          'Access-Control-Allow-Methods',
+          'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(isAllowedOrigin(reqOrigin, req.headers.host) ? 204 : 403).end();
+        return;
+      }
+    }
+    next();
+  });
+
+  // Lightweight built-in gzip compression (zero extra dependencies) to cut egress
+  // for JSON API payloads, HTML, JS, CSS, and SVG without buffering SSE streams.
+  const COMPRESSIBLE_TYPE_RE =
+    /^(?:application\/(?:json|javascript|manifest\+json)|text\/(?:html|css|javascript|plain|xml)|image\/svg\+xml)/i;
+  app.use((req, res, next) => {
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (req.method === 'HEAD' || !acceptEncoding.includes('gzip')) {
+      next();
+      return;
+    }
+    const origSend = res.send.bind(res);
+    res.send = function (body?: unknown) {
+      if (
+        res.headersSent ||
+        res.getHeader('Content-Encoding') ||
+        body === undefined ||
+        body === null
+      ) {
+        return origSend(body);
+      }
+      const contentType = String(res.getHeader('Content-Type') || '');
+      if (contentType.includes('text/event-stream')) {
+        return origSend(body);
+      }
+      let buf: Buffer | null = null;
+      if (Buffer.isBuffer(body)) {
+        buf = body;
+      } else if (typeof body === 'string') {
+        buf = Buffer.from(body, 'utf8');
+      } else if (typeof body === 'object') {
+        const serialized = JSON.stringify(body);
+        if (!contentType) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        }
+        buf = Buffer.from(serialized, 'utf8');
+      }
+      const effectiveType = String(res.getHeader('Content-Type') || '');
+      if (!buf || buf.length < 1024 || !COMPRESSIBLE_TYPE_RE.test(effectiveType)) {
+        return origSend(body);
+      }
+      const compressed = zlib.gzipSync(buf, { level: 4 });
+      if (compressed.length >= buf.length) {
+        return origSend(body);
+      }
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.removeHeader('Content-Length');
+      res.setHeader('Content-Length', String(compressed.length));
+      return origSend(compressed);
+    };
     next();
   });
   const defaultJsonParser = express.json({
@@ -5584,7 +5697,101 @@ async function bootstrap() {
     const cachedIndexHtml = fs.existsSync(indexHtmlPath)
       ? fs.readFileSync(indexHtmlPath, 'utf8')
       : '';
-    app.use(express.static(distDir, { index: false }));
+    const STATIC_GZIP_EXT_RE = /\.(?:js|mjs|css|svg|json|webmanifest|xml|txt)$/i;
+    app.use((req, res, next) => {
+      if (
+        req.method !== 'GET' ||
+        req.headers.range ||
+        !String(req.headers['accept-encoding'] || '').includes('gzip')
+      ) {
+        next();
+        return;
+      }
+      const reqPath = req.path || '';
+      if (!STATIC_GZIP_EXT_RE.test(reqPath)) {
+        next();
+        return;
+      }
+      const safeRel = path.normalize(reqPath).replace(/^(\.\.(\/|\\|$))+/, '').replace(/^[/\\]+/, '');
+      const fullPath = path.resolve(distDir, safeRel);
+      if (!fullPath.startsWith(distDir + path.sep)) {
+        next();
+        return;
+      }
+      fs.stat(fullPath, (err, stat) => {
+        if (err || !stat.isFile() || stat.size < 1024) {
+          next();
+          return;
+        }
+        const ext = path.extname(fullPath).toLowerCase();
+        const mimeMap: Record<string, string> = {
+          '.js': 'application/javascript; charset=utf-8',
+          '.mjs': 'application/javascript; charset=utf-8',
+          '.css': 'text/css; charset=utf-8',
+          '.svg': 'image/svg+xml',
+          '.json': 'application/json; charset=utf-8',
+          '.webmanifest': 'application/manifest+json; charset=utf-8',
+          '.xml': 'application/xml; charset=utf-8',
+          '.txt': 'text/plain; charset=utf-8',
+        };
+        const contentType = mimeMap[ext];
+        if (!contentType) {
+          next();
+          return;
+        }
+        const normalizedPath = fullPath.replace(/\\/g, '/');
+        if (normalizedPath.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (
+          normalizedPath.endsWith('/sw.js') ||
+          normalizedPath.endsWith('/manifest.webmanifest')
+        ) {
+          res.setHeader('Cache-Control', 'no-cache');
+        } else {
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+        }
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        const readStream = fs.createReadStream(fullPath);
+        const gzipStream = zlib.createGzip({ level: 4 });
+        readStream.on('error', () => {
+          if (!res.headersSent) next();
+          else res.end();
+        });
+        gzipStream.on('error', () => {
+          if (!res.headersSent) next();
+          else res.end();
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            readStream.destroy();
+            gzipStream.destroy();
+          }
+        });
+        readStream.pipe(gzipStream).pipe(res);
+      });
+    });
+    app.use(
+      express.static(distDir, {
+        index: false,
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          const normalizedPath = filePath.replace(/\\/g, '/');
+          if (normalizedPath.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            normalizedPath.endsWith('/sw.js') ||
+            normalizedPath.endsWith('/manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      })
+    );
     app.get('*', async (req, res) => {
       const rawHtml =
         cachedIndexHtml ||
@@ -5644,12 +5851,31 @@ async function bootstrap() {
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws/whatsapp' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws/whatsapp',
+    perMessageDeflate: {
+      threshold: 1024,
+      zlibDeflateOptions: { level: 4 },
+      clientNoContextTakeover: true,
+      serverNoContextTakeover: true,
+    },
+    verifyClient: (info, done) => {
+      const originHeader = typeof info.req.headers.origin === 'string' ? info.req.headers.origin : '';
+      if (!originHeader || allowedCorsOrigins.size === 0) {
+        done(true);
+        return;
+      }
+      const allowed = isAllowedOrigin(originHeader, info.req.headers.host);
+      done(allowed, allowed ? undefined : 403, allowed ? undefined : 'Origin not allowed');
+    },
+  });
 
   wss.on('connection', (ws) => {
     let authenticated = false;
     let unsubscribe: (() => void) | null = null;
     let pingInterval: ReturnType<typeof setInterval> | null = null;
+    let lastStateHash = '';
 
     const authTimeout = setTimeout(() => {
       if (!authenticated && ws.readyState === WebSocket.OPEN) {
@@ -5740,9 +5966,12 @@ async function bootstrap() {
 
           try {
             unsubscribe = await sessionManager.subscribeCustomer(decoded.uid, (snapshot) => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: 'state', payload: snapshot }));
-              }
+              if (ws.readyState !== WebSocket.OPEN) return;
+              const serialized = JSON.stringify({ type: 'state', payload: snapshot });
+              const nextHash = crypto.createHash('sha256').update(serialized).digest('hex');
+              if (nextHash === lastStateHash) return;
+              lastStateHash = nextHash;
+              ws.send(serialized);
             });
           } catch (err) {
             if (ws.readyState === WebSocket.OPEN) {

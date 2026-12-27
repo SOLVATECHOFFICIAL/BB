@@ -10,6 +10,7 @@ import {
   type VideoGuidePlacement,
   type VideoGuidesSnapshot,
 } from './videoGuides';
+import { apiUrl } from './apiUrl';
 
 const WATCHED_STORAGE_KEY = 'phantom_watched_video_guides_v1';
 
@@ -109,7 +110,7 @@ export function applyVideoGuidesUpdate(payload: Partial<VideoGuidesSnapshot> | n
 
 export async function refreshVideoGuides(): Promise<void> {
   try {
-    const res = await fetch('/api/video-guides', { cache: 'no-store' });
+    const res = await fetch(apiUrl('/api/video-guides'), { cache: 'no-store' });
     if (!res.ok) return;
     const data = (await res.json()) as Partial<VideoGuidesSnapshot>;
     applyVideoGuidesUpdate(data);

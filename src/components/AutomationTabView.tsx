@@ -1427,20 +1427,15 @@ export const AutomationTabView = memo(function AutomationTabView({
 
             {hiddenState.scanError && (
               <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200 shrink-0">
-                <span className="truncate">
+                <span className="leading-snug">
                   {sanitizeUserErrorMessage(hiddenState.scanError)}
                 </span>
                 <button
                   type="button"
-                  onClick={() =>
-                    showErrorPopup(
-                      sanitizeUserErrorMessage(hiddenState.scanError || ''),
-                      'Hidden Status Sync'
-                    )
-                  }
+                  onClick={() => setHiddenLogsOpen(true)}
                   className="text-amber-300 hover:text-white underline font-semibold shrink-0"
                 >
-                  Details
+                  Raw Logs
                 </button>
               </div>
             )}

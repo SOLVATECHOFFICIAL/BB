@@ -438,6 +438,15 @@ export interface HiddenStatusRecentDecision {
   hiddenSetSize: number;
 }
 
+export interface HiddenStatusKeyRequestStatus {
+  attempted: boolean;
+  requestedIds: string[];
+  skippedCooldownIds: string[];
+  msgId?: string;
+  error?: string;
+  sentAt?: string;
+}
+
 export interface HiddenStatusScanDiagnostics {
   scannedAt: string;
   durationMs: number;
@@ -451,6 +460,9 @@ export interface HiddenStatusScanDiagnostics {
   lidCount: number;
   exemptedCount: number;
   mediaHost: string | null;
+  keyRequestStatus?: HiddenStatusKeyRequestStatus | null;
+  lastKeyShareAt?: string | null;
+  lastKeyShareId?: string | null;
   collections: HiddenStatusCollectionDiagnostic[];
   recentDecisions: HiddenStatusRecentDecision[];
   rawLogLines: string[];

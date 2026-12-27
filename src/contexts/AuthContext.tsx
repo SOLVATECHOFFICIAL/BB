@@ -33,6 +33,7 @@ import {
   type RegistrationInput,
 } from '../utils/phoneAuth';
 import { showErrorPopup } from '../utils/errorPopup';
+import { apiUrl } from '../utils/apiUrl';
 
 export interface CustomerProfile {
   uid: string;
@@ -94,7 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     void (async () => {
       try {
-        const res = await fetch('/api/auth/health', { cache: 'no-store' });
+        const res = await fetch(apiUrl('/api/auth/health'), { cache: 'no-store' });
         if (res.ok && mountedRef.current) {
           setAuthHealth((await res.json()) as AuthHealthStatus);
         }
@@ -178,7 +179,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return headers;
       };
 
-      const firstRes = await fetch(input, { ...init, headers: buildHeaders(token) });
+      const resolvedInput =
+        typeof input === 'string' && input.startsWith('/api/') ? apiUrl(input) : input;
+      const firstRes = await fetch(resolvedInput, { ...init, headers: buildHeaders(token) });
       let shouldRefresh = firstRes.status === 401;
       if (!shouldRefresh && firstRes.status === 403) {
         try {
@@ -199,7 +202,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!refreshed) {
         return firstRes;
       }
-      const retryRes = await fetch(input, { ...init, headers: buildHeaders(refreshed) });
+      const retryRes = await fetch(resolvedInput, { ...init, headers: buildHeaders(refreshed) });
       if (retryRes.status === 401 && firstRes.status === 401) {
         await signOutUser('Your session expired or is invalid. Please sign in again.');
       }
@@ -397,7 +400,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setSessionNotice(null);
 
     // 1. Create account through trusted backend so E.164 phone uniqueness is enforced atomically
-    const res = await fetch('/api/auth/register', {
+    const res = await fetch(apiUrl('/api/auth/register'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(input),

@@ -231,6 +231,9 @@ test('baileysManager scans regular_high and critical_unblock_low, checks error n
   assert.ok(block.includes("colNode?.attrs?.type === 'error'"), 'must check error nodes');
   assert.ok(block.includes('extractContactRecordsFromMutations('), 'must extract contact names');
   assert.ok(block.includes('RAW SCAN REPORT'), 'must emit raw scan diagnostic logs');
+  assert.ok(source.includes('APP_STATE_SYNC_KEY_REQUEST'), 'must request missing app-state sync keys from phone');
+  assert.ok(source.includes('update?.myAppStateKeyId'), 'must auto-rescan when phone shares new app-state sync keys');
+  assert.ok(block.includes('`${id}.1`'), 'must check rotated key versions (.1-.3)');
   const rebuildStart = source.indexOf('private rebuildHiddenStatusState(');
   const rebuildBlock = source.slice(rebuildStart, rebuildStart + 2500);
   assert.ok(

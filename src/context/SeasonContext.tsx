@@ -9,6 +9,7 @@ import {
   writeLocalCache,
   type VersionedLocalEntry,
 } from '../utils/localSyncCache';
+import { apiUrl } from '../utils/apiUrl';
 
 const SEASON_CACHE_KEY = 'phantom_season_cache_v1';
 
@@ -68,7 +69,7 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
 
   const refreshSeason = useCallback(async (knownConfigVersion?: number) => {
     try {
-      const res = await fetch('/api/season/status', { cache: 'no-store' });
+      const res = await fetch(apiUrl('/api/season/status'), { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as SeasonUpdatePublicStatus;
       if (typeof data?.enabled === 'boolean') {
@@ -88,7 +89,7 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
     const checkVersionAndSync = async () => {
       if (document.hidden) return;
       try {
-        const res = await fetch('/api/public/sync-version', { cache: 'no-store' });
+        const res = await fetch(apiUrl('/api/public/sync-version'), { cache: 'no-store' });
         if (!res.ok || cancelled) return;
         const payload = (await res.json()) as { configVersion?: number };
         const remoteVersion = typeof payload?.configVersion === 'number' ? payload.configVersion : 0;
