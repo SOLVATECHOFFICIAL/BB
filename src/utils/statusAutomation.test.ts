@@ -10,7 +10,9 @@ import {
   buildHiddenStatusStateSummary,
   classifyIncomingStatus,
   extractContactRecordsFromMutations,
+  extractUserStatusMuteChangesFromMutations,
   extractUserStatusMuteJidsFromMutations,
+  inspectAppStateMutationMeta,
   isPendingStatusExpired,
   isPosterHiddenFromAutomation,
   isStatusBroadcastJid,
@@ -65,7 +67,11 @@ test('baileysManager never likes a status when Auto-View is OFF or before viewin
   );
   const start = source.indexOf('private async handleIncomingStatus(');
   assert.ok(start >= 0);
-  const block = source.slice(start, start + 5500);
+  const nextPriv = source.indexOf('\n  private ', start + 35);
+  const nextPub = source.indexOf('\n  public ', start + 35);
+  const candidates = [nextPriv, nextPub].filter((n) => n > start);
+  const end = candidates.length > 0 ? Math.min(...candidates) : start + 12000;
+  const block = source.slice(start, end);
 
   // Inside the !autoViewEnabled branch, there must be no react/sendMessage call
   const offStart = block.indexOf('if (!this.statusAutomationConfig.autoViewEnabled)');
@@ -218,14 +224,45 @@ test('baileysManager scans regular_high and critical_unblock_low, checks error n
   assert.ok(block.includes("'regular_low'"), 'must scan regular_low');
   assert.ok(block.includes("'regular'"), 'must scan regular');
   assert.ok(block.includes("'critical_unblock_low'"), 'must scan critical_unblock_low for contact names');
+  assert.ok(block.includes("'critical_block'"), 'must scan critical_block as well');
+  assert.ok(block.includes('decodeSyncdMutations('), 'must decode records resiliently without aborting collection');
+  assert.ok(block.includes('getMediaHost'), 'must pass socket mediaHost for external app-state blobs');
+  assert.ok(block.includes('persistStatusHiddenJids'), 'must persist discovered hidden JIDs across restarts');
   assert.ok(block.includes("colNode?.attrs?.type === 'error'"), 'must check error nodes');
   assert.ok(block.includes('extractContactRecordsFromMutations('), 'must extract contact names');
+  assert.ok(block.includes('RAW SCAN REPORT'), 'must emit raw scan diagnostic logs');
   const rebuildStart = source.indexOf('private rebuildHiddenStatusState(');
   const rebuildBlock = source.slice(rebuildStart, rebuildStart + 2500);
   assert.ok(
     rebuildBlock.includes('for (const a of aliases) seen.add(a);'),
     'must deduplicate across all PN/LID aliases'
   );
+});
+
+test('inspectAppStateMutationMeta and extractUserStatusMuteChangesFromMutations capture raw metadata and statusMute variants', () => {
+  const sample = {
+    operation: 0,
+    index: ['statusMute', '2348099998888@s.whatsapp.net'],
+    syncAction: { value: { userStatusMuteAction: { muted: true } } },
+  };
+  const meta = inspectAppStateMutationMeta(sample);
+  assert.equal(meta.indexName, 'statusMute');
+  assert.equal(meta.targetJid, '2348099998888@s.whatsapp.net');
+  assert.deepEqual(meta.actionKeys, ['userStatusMuteAction']);
+  assert.equal(meta.operation, 'SET');
+  assert.equal(meta.mutedValue, true);
+
+  const changes = extractUserStatusMuteChangesFromMutations([
+    sample,
+    {
+      operation: 0,
+      index: ['user_status_mute', '2348077776666@s.whatsapp.net'],
+      syncAction: { value: { userStatusMuteAction: { muted: false } } },
+    },
+  ]);
+  assert.equal(changes.rawMatches, 2);
+  assert.deepEqual([...changes.muted], ['2348099998888@s.whatsapp.net']);
+  assert.deepEqual([...changes.unmuted], ['2348077776666@s.whatsapp.net']);
 });
 
 test('classifyIncomingStatus ignores non-content status@broadcast stubs and accepts real statuses', () => {

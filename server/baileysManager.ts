@@ -21,15 +21,17 @@ import makeWASocket, {
   type WASocket,
   aesEncryptCTR,
   bytesToCrockford,
-  decodePatches,
-  decodeSyncdSnapshot,
+  decodeSyncdMutations,
   derivePairingCodeKey,
   downloadContentFromMessage,
+  downloadExternalPatch,
   downloadMediaMessage,
   extractDeviceJids,
   extractSyncdPatches,
   fetchLatestBaileysVersion,
   generateMessageIDV2,
+  isMissingKeyError,
+  newLTHashState,
   generateWAMessage,
   generateWAMessageFromContent,
   getBinaryNodeChild,
@@ -294,7 +296,10 @@ import {
   MAX_PENDING_STATUSES,
   STATUS_EXPIRY_MS,
   STATUS_LIKE_EMOJI,
+  type HiddenStatusCollectionDiagnostic,
   type HiddenStatusContact,
+  type HiddenStatusRecentDecision,
+  type HiddenStatusScanDiagnostics,
   type HiddenStatusState,
   type PendingStatusItem,
   type PendingStatusProgress,
@@ -304,7 +309,8 @@ import {
   buildHiddenStatusStateSummary,
   classifyIncomingStatus,
   extractContactRecordsFromMutations,
-  extractUserStatusMuteJidsFromMutations,
+  extractUserStatusMuteChangesFromMutations,
+  inspectAppStateMutationMeta,
   isPendingStatusExpired,
   isPosterHiddenFromAutomation,
   isStatusBroadcastJid,
@@ -738,6 +744,7 @@ interface BaileysPaths {
   ANTI_EDIT_LOGS_PATH: string;
   STATUS_AUTOMATION_CONFIG_PATH: string;
   STATUS_HIDDEN_EXEMPTIONS_PATH: string;
+  STATUS_HIDDEN_JIDS_PATH: string;
   AUTO_REPLY_CONFIG_PATH: string;
   GROUP_GREETINGS_CONFIG_PATH: string;
   GROUP_PARTICIPANTS_SNAPSHOT_PATH: string;
@@ -780,6 +787,7 @@ function createBaileysPaths(baseDir?: string): BaileysPaths {
     ANTI_EDIT_LOGS_PATH: path.resolve(authDir, 'anti-edit-logs.json'),
     STATUS_AUTOMATION_CONFIG_PATH: path.resolve(authDir, 'status-automation.json'),
     STATUS_HIDDEN_EXEMPTIONS_PATH: path.resolve(authDir, 'status-hidden-exemptions.json'),
+    STATUS_HIDDEN_JIDS_PATH: path.resolve(authDir, 'status-hidden-jids.json'),
     AUTO_REPLY_CONFIG_PATH: path.resolve(authDir, 'auto-reply.json'),
     GROUP_GREETINGS_CONFIG_PATH: path.resolve(authDir, 'group-greetings.json'),
     GROUP_PARTICIPANTS_SNAPSHOT_PATH: path.resolve(authDir, 'group-participants-snapshot.json'),
@@ -1404,6 +1412,8 @@ export class BaileysManager {
   private statusHiddenJids = new Set<string>();
   private statusHiddenExemptedJids = new Set<string>();
   private statusHiddenLastSeenAtMs = new Map<string, number>();
+  private statusHiddenRecentDecisions: HiddenStatusRecentDecision[] = [];
+  private statusHiddenDiagnostics: HiddenStatusScanDiagnostics | null = null;
   private statusHiddenState: HiddenStatusState = { ...DEFAULT_HIDDEN_STATUS_STATE };
   private statusHiddenScanPromise: Promise<void> | null = null;
   private authKeys: AuthenticationState['keys'] | null = null;
@@ -11314,14 +11324,26 @@ export class BaileysManager {
     }
 
     try {
+      if (await fileExists(this.paths.STATUS_HIDDEN_JIDS_PATH)) {
+        const rawHidden = await fs.readFile(this.paths.STATUS_HIDDEN_JIDS_PATH, 'utf8');
+        const parsedHidden = sanitizeExemptedHiddenJids(JSON.parse(rawHidden));
+        this.statusHiddenJids = new Set(parsedHidden);
+      }
+    } catch {
+      // Ignore corrupt hidden status JIDs cache
+    }
+
+    try {
       if (await fileExists(this.paths.STATUS_HIDDEN_EXEMPTIONS_PATH)) {
         const rawEx = await fs.readFile(this.paths.STATUS_HIDDEN_EXEMPTIONS_PATH, 'utf8');
         const parsedEx = sanitizeExemptedHiddenJids(JSON.parse(rawEx));
         this.statusHiddenExemptedJids = new Set(parsedEx);
-        this.rebuildHiddenStatusState();
       }
     } catch {
       // Ignore corrupt hidden status exemptions cache
+    }
+    if (this.statusHiddenJids.size > 0 || this.statusHiddenExemptedJids.size > 0) {
+      this.rebuildHiddenStatusState();
     }
 
     try {
@@ -12367,13 +12389,144 @@ export class BaileysManager {
       });
     }
 
+    const diagnostics = this.statusHiddenDiagnostics
+      ? {
+          ...this.statusHiddenDiagnostics,
+          activeHiddenSetSize: this.statusHiddenJids.size,
+          exemptedCount: this.statusHiddenExemptedJids.size,
+          recentDecisions: [...this.statusHiddenRecentDecisions],
+          rawLogLines: this.buildHiddenStatusRawLogLines(this.statusHiddenDiagnostics),
+        }
+      : this.statusHiddenRecentDecisions.length > 0
+        ? this.buildEmptyHiddenStatusDiagnostics()
+        : null;
+
     this.statusHiddenState = buildHiddenStatusStateSummary({
       contacts,
       exemptedJids: [...this.statusHiddenExemptedJids],
       scanning: overrides?.scanning ?? this.statusHiddenState.scanning,
       lastScannedAt: overrides?.lastScannedAt ?? this.statusHiddenState.lastScannedAt,
       scanError: overrides?.scanError !== undefined ? overrides.scanError : this.statusHiddenState.scanError,
+      diagnostics,
     });
+  }
+
+  private maskDiagJid(raw?: string | null): string {
+    const norm = normalizeStatusContactJid(raw);
+    if (!norm) return 'none';
+    const [user, domain] = norm.split('@');
+    if (!user || !domain) return norm;
+    if (user.length <= 6) return `${user}@${domain}`;
+    return `${user.slice(0, 4)}***${user.slice(-3)}@${domain}`;
+  }
+
+  private buildEmptyHiddenStatusDiagnostics(): HiddenStatusScanDiagnostics {
+    const base: HiddenStatusScanDiagnostics = {
+      scannedAt: this.statusHiddenState.lastScannedAt || new Date().toISOString(),
+      durationMs: 0,
+      availableKeyCount: 0,
+      rateLimited: false,
+      preservedPreviousList: false,
+      mergedPartialScan: false,
+      discoveredCount: this.statusHiddenJids.size,
+      activeHiddenSetSize: this.statusHiddenJids.size,
+      pnCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@s.whatsapp.net')).length,
+      lidCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@lid')).length,
+      exemptedCount: this.statusHiddenExemptedJids.size,
+      mediaHost: null,
+      collections: [],
+      recentDecisions: [...this.statusHiddenRecentDecisions],
+      rawLogLines: [],
+    };
+    base.rawLogLines = this.buildHiddenStatusRawLogLines(base);
+    return base;
+  }
+
+  private buildHiddenStatusRawLogLines(diag: HiddenStatusScanDiagnostics): string[] {
+    const lines: string[] = [];
+    lines.push(
+      `[scan] at=${diag.scannedAt} dur=${diag.durationMs}ms keysOnDisk=${diag.availableKeyCount} mediaHost=${diag.mediaHost || 'default'}`
+    );
+    lines.push(
+      `[result] discovered=${diag.discoveredCount} activeHiddenSet=${diag.activeHiddenSetSize} (pn=${diag.pnCount}, lid=${diag.lidCount}) exempted=${diag.exemptedCount} rateLimited=${diag.rateLimited} mergedPartial=${diag.mergedPartialScan} preservedPrev=${diag.preservedPreviousList}`
+    );
+    for (const c of diag.collections) {
+      lines.push(
+        `[col:${c.name}] status=${c.status} ver=${c.finalVersion} pages=${c.pagesFetched} more=${c.hasMorePatches} snapRecs=${c.snapshotRecords} patches=${c.patchCount}(muts=${c.patchMutations},ext=${c.externalPatchDownloads}) decoded=${c.decodedCount} missKey=${c.missingKeyCount} decErr=${c.decryptErrorCount} statusMuteHits=${c.statusMuteMatches}`
+      );
+      if (c.missingKeyIds.length > 0) {
+        lines.push(`  missingKeys=[${c.missingKeyIds.join(', ')}]`);
+      }
+      if (c.error) {
+        lines.push(`  error=${c.error}`);
+      }
+      const topIndexes = Object.entries(c.indexCounts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12)
+        .map(([k, v]) => `${k}:${v}`);
+      if (topIndexes.length > 0) {
+        lines.push(`  indexes={${topIndexes.join(', ')}}`);
+      }
+      const topActions = Object.entries(c.actionKeyCounts)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12)
+        .map(([k, v]) => `${k}:${v}`);
+      if (topActions.length > 0) {
+        lines.push(`  actions={${topActions.join(', ')}}`);
+      }
+    }
+    if (this.statusHiddenRecentDecisions.length > 0) {
+      lines.push('[recent-status-decisions]');
+      for (const d of this.statusHiddenRecentDecisions.slice(0, 10)) {
+        lines.push(
+          `  ${d.at.slice(11, 19)} | ${d.decision} | ${d.kind} | jid=${d.posterJid}${d.posterPn ? ` pn=${d.posterPn}` : ''} | aliases=${d.aliasCount} lidMapped=${d.lidMapped} hiddenSet=${d.hiddenSetSize}`
+        );
+      }
+    }
+    return lines;
+  }
+
+  private recordHiddenStatusDecision(params: {
+    kind: 'broadcast' | 'group_status' | 'status_mention';
+    decision: 'SKIP_HIDDEN' | 'ALLOW_EXEMPT' | 'ALLOW_NOT_HIDDEN';
+    posterJid: string;
+    posterPn?: string | null;
+    aliasCount: number;
+    lidMapped: boolean;
+  }): void {
+    this.statusHiddenRecentDecisions.unshift({
+      at: new Date().toISOString(),
+      kind: params.kind,
+      decision: params.decision,
+      posterJid: this.maskDiagJid(params.posterJid),
+      ...(params.posterPn ? { posterPn: this.maskDiagJid(params.posterPn) } : {}),
+      aliasCount: params.aliasCount,
+      lidMapped: params.lidMapped,
+      hiddenSetSize: this.statusHiddenJids.size,
+    });
+    if (this.statusHiddenRecentDecisions.length > 15) {
+      this.statusHiddenRecentDecisions.length = 15;
+    }
+    if (this.statusHiddenDiagnostics) {
+      this.statusHiddenDiagnostics.recentDecisions = [...this.statusHiddenRecentDecisions];
+      this.statusHiddenDiagnostics.rawLogLines = this.buildHiddenStatusRawLogLines(
+        this.statusHiddenDiagnostics
+      );
+    }
+  }
+
+  private async persistStatusHiddenJids(): Promise<void> {
+    const list = sanitizeExemptedHiddenJids([...this.statusHiddenJids]);
+    try {
+      await fs.mkdir(this.paths.AUTH_DIR, { recursive: true });
+      await fs.writeFile(
+        this.paths.STATUS_HIDDEN_JIDS_PATH,
+        JSON.stringify(list, null, 2),
+        'utf8'
+      );
+    } catch {
+      // Non-fatal disk cache write failure
+    }
   }
 
   private async persistStatusHiddenExemptions(): Promise<void> {
@@ -12433,33 +12586,149 @@ export class BaileysManager {
     }
 
     const run = async () => {
+      const scanStartedAtMs = Date.now();
       this.rebuildHiddenStatusState({ scanning: true, scanError: null });
       this.emitState();
 
+      const collectionDiagnostics: HiddenStatusCollectionDiagnostic[] = [];
+      let availableKeyCount = 0;
+      let mediaHost: string | null = null;
+      let rateLimited = false;
+      let preservedPreviousList = false;
+      let mergedPartialScan = false;
+
       try {
+        try {
+          const authFiles = await fs.readdir(this.paths.AUTH_DIR);
+          availableKeyCount = authFiles.filter((f) => f.startsWith('app-state-sync-key-')).length;
+        } catch {
+          availableKeyCount = 0;
+        }
+
+        const keyCache = new Map<string, proto.Message.IAppStateSyncKeyData | null>();
         const getAppStateSyncKey = async (id: string) => {
+          if (keyCache.has(id)) {
+            return keyCache.get(id) ?? undefined;
+          }
           const res = await authKeys.get('app-state-sync-key', [id]);
           const raw = res[id];
-          if (!raw) return undefined;
-          if (raw instanceof proto.Message.AppStateSyncKeyData) return raw;
-          return proto.Message.AppStateSyncKeyData.fromObject(raw);
+          if (!raw) {
+            keyCache.set(id, null);
+            return undefined;
+          }
+          const decoded =
+            raw instanceof proto.Message.AppStateSyncKeyData
+              ? raw
+              : proto.Message.AppStateSyncKeyData.fromObject(raw);
+          keyCache.set(id, decoded);
+          return decoded;
         };
+
+        const rawMediaHost = (sock as unknown as { getMediaHost?: () => string }).getMediaHost?.();
+        mediaHost = typeof rawMediaHost === 'string' && rawMediaHost.trim() ? rawMediaHost.trim() : null;
 
         const collectionsToScan = [
           'regular_high',
           'regular_low',
           'regular',
           'critical_unblock_low',
+          'critical_block',
         ] as const;
-        const discovered = new Set<string>();
+        const hiddenCandidateCollections = new Set<string>([
+          'regular_high',
+          'regular_low',
+          'regular',
+          'critical_block',
+        ]);
+        const discoveredMuted = new Set<string>();
+        const discoveredUnmuted = new Set<string>();
         const missingKeyCollections: string[] = [];
         const otherCollectionErrors: string[] = [];
-        let rateLimited = false;
-        let collectionsWithData = 0;
+        let hiddenCollectionsHadErrorOrMissing = false;
+        let hiddenCollectionsDecodedAny = false;
         let syncedContactsCount = 0;
         let syncedStatusPrivacy: StatusPrivacySettings | null = null;
 
+        const bumpCount = (map: Record<string, number>, key: string) => {
+          map[key] = (map[key] ?? 0) + 1;
+        };
+
+        const extractMissingKeyId = (errMsg: string): string | null => {
+          const m = errMsg.match(/failed to find key\s+["']([^"']+)["']/i);
+          return m?.[1] ?? null;
+        };
+
+        const decodeSingleRecordList = async (
+          records: Array<proto.ISyncdMutation | proto.ISyncdRecord>,
+          colDiag: HiddenStatusCollectionDiagnostic,
+          missingKeyIdSet: Set<string>,
+          collectedMutations: UserStatusMuteMutationLike[]
+        ) => {
+          const scratchState = newLTHashState();
+          for (const rec of records) {
+            try {
+              await decodeSyncdMutations(
+                [rec],
+                scratchState,
+                getAppStateSyncKey,
+                (mutation) => {
+                  colDiag.decodedCount++;
+                  const mutLike = mutation as unknown as UserStatusMuteMutationLike;
+                  collectedMutations.push(mutLike);
+                  const meta = inspectAppStateMutationMeta(mutLike);
+                  if (meta.indexName) bumpCount(colDiag.indexCounts, meta.indexName);
+                  for (const ak of meta.actionKeys) {
+                    bumpCount(colDiag.actionKeyCounts, ak);
+                  }
+                },
+                false
+              );
+            } catch (recErr) {
+              const recMsg = recErr instanceof Error ? recErr.message : String(recErr);
+              if (
+                isMissingKeyError(recErr) ||
+                /failed to find key\s+["'][^"']+["']\s+to decode/i.test(recMsg)
+              ) {
+                colDiag.missingKeyCount++;
+                const keyId = extractMissingKeyId(recMsg);
+                if (keyId) missingKeyIdSet.add(keyId);
+              } else {
+                colDiag.decryptErrorCount++;
+              }
+            }
+          }
+        };
+
+        const finalizeDiag = (extraError?: string | null) => {
+          const diag: HiddenStatusScanDiagnostics = {
+            scannedAt: new Date().toISOString(),
+            durationMs: Date.now() - scanStartedAtMs,
+            availableKeyCount,
+            rateLimited,
+            preservedPreviousList,
+            mergedPartialScan,
+            discoveredCount: discoveredMuted.size,
+            activeHiddenSetSize: this.statusHiddenJids.size,
+            pnCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@s.whatsapp.net')).length,
+            lidCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@lid')).length,
+            exemptedCount: this.statusHiddenExemptedJids.size,
+            mediaHost,
+            collections: collectionDiagnostics,
+            recentDecisions: [...this.statusHiddenRecentDecisions],
+            rawLogLines: [],
+          };
+          diag.rawLogLines = this.buildHiddenStatusRawLogLines(diag);
+          this.statusHiddenDiagnostics = diag;
+          console.log(
+            `[hidden-status] RAW SCAN REPORT (${this.ownerUid})\n${diag.rawLogLines.join('\n')}`
+          );
+          void extraError;
+        };
+
         if (this.isRateLimitBackoffActive()) {
+          rateLimited = true;
+          preservedPreviousList = this.statusHiddenJids.size > 0;
+          finalizeDiag('rate-limit-backoff');
           this.rebuildHiddenStatusState({
             scanning: false,
             scanError:
@@ -12469,14 +12738,30 @@ export class BaileysManager {
         }
 
         for (const collectionName of collectionsToScan) {
+          const colDiag: HiddenStatusCollectionDiagnostic = {
+            name: collectionName,
+            status: 'empty',
+            pagesFetched: 0,
+            finalVersion: 0,
+            hasMorePatches: false,
+            snapshotRecords: 0,
+            patchCount: 0,
+            patchMutations: 0,
+            externalPatchDownloads: 0,
+            decodedCount: 0,
+            missingKeyCount: 0,
+            missingKeyIds: [],
+            decryptErrorCount: 0,
+            statusMuteMatches: 0,
+            indexCounts: {},
+            actionKeyCounts: {},
+          };
+          const missingKeyIdSet = new Set<string>();
+          collectionDiagnostics.push(colDiag);
+
           try {
             const collectedMutations: UserStatusMuteMutationLike[] = [];
             let version = 0;
-            let state = {
-              version: 0,
-              hash: Buffer.alloc(128),
-              indexValueMap: {} as Record<string, { valueMac: Uint8Array }>,
-            };
 
             for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
               const prevVersion = version;
@@ -12500,6 +12785,7 @@ export class BaileysManager {
                   },
                 ],
               });
+              colDiag.pagesFetched++;
 
               // extractSyncdPatches does NOT throw on <collection type="error"> nodes
               type SyncNodeLike = {
@@ -12533,46 +12819,102 @@ export class BaileysManager {
                 throw new Error(`${collectionName} sync rejected (${code}: ${text})`);
               }
 
-              const extracted = await extractSyncdPatches(reply, {}, undefined);
+              const nodeVer = Number(colNode?.attrs?.version ?? NaN);
+              if (Number.isFinite(nodeVer) && nodeVer > version) {
+                version = nodeVer;
+              }
+
+              const extracted = await extractSyncdPatches(reply, {}, mediaHost ?? undefined);
               const page = extracted?.[collectionName];
               if (!page) break;
+              colDiag.hasMorePatches = Boolean(page.hasMorePatches);
 
               if (page.snapshot) {
-                collectionsWithData++;
-                const snapResult = await decodeSyncdSnapshot(
-                  collectionName,
-                  page.snapshot,
-                  getAppStateSyncKey,
-                  undefined,
-                  false
-                );
-                state = snapResult.state as typeof state;
-                version = state.version;
-                for (const mut of Object.values(snapResult.mutationMap)) {
-                  collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+                const snapVer = Number(page.snapshot.version?.version ?? NaN);
+                if (Number.isFinite(snapVer) && snapVer > version) {
+                  version = snapVer;
                 }
+                const snapRecords = Array.isArray(page.snapshot.records)
+                  ? page.snapshot.records
+                  : [];
+                colDiag.snapshotRecords += snapRecords.length;
+                await decodeSingleRecordList(
+                  snapRecords,
+                  colDiag,
+                  missingKeyIdSet,
+                  collectedMutations
+                );
               }
 
               if (Array.isArray(page.patches) && page.patches.length > 0) {
-                collectionsWithData++;
-                const patchResult = await decodePatches(
-                  collectionName,
-                  page.patches,
-                  state,
-                  getAppStateSyncKey,
-                  {},
-                  undefined,
-                  undefined,
-                  false
-                );
-                state = patchResult.state as typeof state;
-                version = state.version;
-                for (const mut of Object.values(patchResult.mutationMap)) {
-                  collectedMutations.push(mut as unknown as UserStatusMuteMutationLike);
+                colDiag.patchCount += page.patches.length;
+                for (const syncd of page.patches) {
+                  const patchVer = Number(syncd.version?.version ?? NaN);
+                  if (Number.isFinite(patchVer) && patchVer > version) {
+                    version = patchVer;
+                  }
+                  const patchMuts: proto.ISyncdMutation[] = Array.isArray(syncd.mutations)
+                    ? [...syncd.mutations]
+                    : [];
+                  if (syncd.externalMutations) {
+                    try {
+                      const ext = await downloadExternalPatch(
+                        syncd.externalMutations,
+                        {},
+                        mediaHost ?? undefined
+                      );
+                      colDiag.externalPatchDownloads++;
+                      if (Array.isArray(ext?.mutations)) {
+                        patchMuts.push(...ext.mutations);
+                      }
+                    } catch (extErr) {
+                      colDiag.decryptErrorCount++;
+                      if (!colDiag.error) {
+                        colDiag.error = `externalPatch: ${
+                          extErr instanceof Error ? extErr.message : String(extErr)
+                        }`;
+                      }
+                    }
+                  }
+                  colDiag.patchMutations += patchMuts.length;
+                  if (patchMuts.length > 0) {
+                    await decodeSingleRecordList(
+                      patchMuts,
+                      colDiag,
+                      missingKeyIdSet,
+                      collectedMutations
+                    );
+                  }
                 }
               }
 
               if (!page.hasMorePatches || (pageIdx > 0 && version === prevVersion)) break;
+            }
+
+            colDiag.finalVersion = version;
+            colDiag.missingKeyIds = [...missingKeyIdSet].slice(0, 20);
+
+            if (colDiag.missingKeyCount > 0) {
+              missingKeyCollections.push(
+                `${collectionName}: ${colDiag.missingKeyCount} record(s) missing key(s) [${colDiag.missingKeyIds.join(', ')}]`
+              );
+            }
+
+            if (colDiag.decodedCount > 0 && colDiag.missingKeyCount === 0 && !colDiag.error) {
+              colDiag.status = 'ok';
+            } else if (colDiag.decodedCount > 0) {
+              colDiag.status = 'partial';
+            } else if (colDiag.missingKeyCount > 0 || colDiag.error) {
+              colDiag.status = 'error';
+            } else {
+              colDiag.status = 'empty';
+            }
+
+            if (hiddenCandidateCollections.has(collectionName)) {
+              if (colDiag.decodedCount > 0) hiddenCollectionsDecodedAny = true;
+              if (colDiag.missingKeyCount > 0 || colDiag.error || colDiag.hasMorePatches) {
+                hiddenCollectionsHadErrorOrMissing = true;
+              }
             }
 
             // Hydrate exact saved WhatsApp contact names & LID↔PN pairs from contactAction/lidContactAction
@@ -12589,18 +12931,35 @@ export class BaileysManager {
             }
 
             if (collectionName !== 'critical_unblock_low') {
-              const mutedInCollection = extractUserStatusMuteJidsFromMutations(collectedMutations);
-              for (const jid of mutedInCollection) {
-                discovered.add(jid);
+              const changes = extractUserStatusMuteChangesFromMutations(collectedMutations);
+              colDiag.statusMuteMatches = changes.rawMatches;
+              for (const jid of changes.muted) {
+                discoveredUnmuted.delete(jid);
+                discoveredMuted.add(jid);
+              }
+              for (const jid of changes.unmuted) {
+                discoveredMuted.delete(jid);
+                discoveredUnmuted.add(jid);
               }
             }
           } catch (colErr) {
+            colDiag.missingKeyIds = [...missingKeyIdSet].slice(0, 20);
             if (isWhatsAppRateLimitError(colErr)) {
+              colDiag.status = 'rate_limited';
+              colDiag.error = colErr instanceof Error ? colErr.message : String(colErr);
               this.noteWhatsAppRateLimit('scanHiddenStatuses', 120_000);
               rateLimited = true;
+              if (hiddenCandidateCollections.has(collectionName)) {
+                hiddenCollectionsHadErrorOrMissing = true;
+              }
               break;
             }
             const msg = colErr instanceof Error ? colErr.message : String(colErr);
+            colDiag.status = 'error';
+            colDiag.error = msg;
+            if (hiddenCandidateCollections.has(collectionName)) {
+              hiddenCollectionsHadErrorOrMissing = true;
+            }
             if (/failed to find key\s+["'][^"']+["']\s+to decode/i.test(msg)) {
               missingKeyCollections.push(`${collectionName}: ${msg}`);
             } else {
@@ -12609,27 +12968,39 @@ export class BaileysManager {
           }
         }
 
-        // Resolve any remaining @lid JIDs via Baileys' internal LID↔PN mapping store
+        // Resolve LID↔PN pairs in BOTH directions via Baileys' internal mapping store
         const lidMapping = (
           sock as unknown as {
             signalRepository?: {
               lidMapping?: {
                 getPNForLID?: (lid: string) => Promise<string | null | undefined>;
+                getLIDForPN?: (pn: string) => Promise<string | null | undefined>;
               };
             };
           }
         )?.signalRepository?.lidMapping;
-        if (lidMapping?.getPNForLID) {
-          for (const jid of discovered) {
-            if (!jid.endsWith('@lid') || this.lidToPn.has(jid)) continue;
+        if (lidMapping) {
+          for (const jid of discoveredMuted) {
             try {
-              const pn = await lidMapping.getPNForLID(jid);
-              if (pn) {
-                this.recordLidPnMapping(jid, pn);
-                syncedContactsCount++;
+              if (jid.endsWith('@lid') && !this.lidToPn.has(jid) && lidMapping.getPNForLID) {
+                const pn = await lidMapping.getPNForLID(jid);
+                if (pn) {
+                  this.recordLidPnMapping(jid, pn);
+                  syncedContactsCount++;
+                }
+              } else if (
+                jid.endsWith('@s.whatsapp.net') &&
+                !this.getContactAliases(jid).some((a) => a.endsWith('@lid')) &&
+                lidMapping.getLIDForPN
+              ) {
+                const lid = await lidMapping.getLIDForPN(jid);
+                if (lid) {
+                  this.recordLidPnMapping(lid, jid);
+                  syncedContactsCount++;
+                }
               }
             } catch {
-              // Ignore per-LID lookup failures
+              // Ignore per-contact mapping failures
             }
           }
         }
@@ -12647,61 +13018,83 @@ export class BaileysManager {
           this.schedulePersistContacts();
         }
 
-        if (missingKeyCollections.length > 0 || otherCollectionErrors.length > 0 || rateLimited) {
-          console.warn('[hidden-status] scan notes', {
-            rateLimited,
-            missingKeyCount: missingKeyCollections.length,
-            otherErrorCount: otherCollectionErrors.length,
-            missingKeyCollections,
-            otherCollectionErrors,
-          });
-        }
-
         const buildFriendlyScanError = (): string => {
           if (rateLimited) {
             return 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.';
           }
           if (missingKeyCollections.length > 0 && otherCollectionErrors.length === 0) {
-            return 'Your phone has not shared the sync keys for hidden statuses with this linked session yet. Refresh later or re-link WhatsApp if needed.';
+            return 'Some sync keys for hidden statuses are missing on this linked session. Tap Raw Logs below for details.';
           }
-          return 'Could not sync hidden statuses from WhatsApp right now. Please try again in a moment.';
+          return 'Could not fully sync hidden statuses from WhatsApp. Tap Raw Logs below for details.';
         };
 
-        // Do not wipe previously discovered hidden contacts if every collection failed
-        if (
-          discovered.size === 0 &&
-          collectionsWithData === 0 &&
-          (rateLimited || missingKeyCollections.length > 0 || otherCollectionErrors.length > 0)
-        ) {
-          this.rebuildHiddenStatusState({
-            scanning: false,
-            scanError: buildFriendlyScanError(),
-          });
-          return;
+        // Never wipe previously discovered hidden contacts when hidden-status collections
+        // failed or decoded only partially (e.g. missing older sync keys or rate-limit).
+        if (hiddenCollectionsHadErrorOrMissing || rateLimited) {
+          if (!hiddenCollectionsDecodedAny && discoveredMuted.size === 0) {
+            preservedPreviousList = this.statusHiddenJids.size > 0;
+            finalizeDiag(buildFriendlyScanError());
+            this.rebuildHiddenStatusState({
+              scanning: false,
+              scanError: buildFriendlyScanError(),
+            });
+            return;
+          }
+          const merged = new Set(this.statusHiddenJids);
+          for (const jid of discoveredUnmuted) merged.delete(jid);
+          for (const jid of discoveredMuted) merged.add(jid);
+          mergedPartialScan = true;
+          this.statusHiddenJids = merged;
+        } else {
+          this.statusHiddenJids = discoveredMuted;
         }
 
-        this.statusHiddenJids = discovered;
+        await this.persistStatusHiddenJids();
         this.lastStatusPrivacySyncAtMs = Date.now();
         this.pruneHiddenPendingStatuses();
+        const scanError =
+          this.statusHiddenJids.size === 0 &&
+          (rateLimited || otherCollectionErrors.length > 0 || missingKeyCollections.length > 0)
+            ? buildFriendlyScanError()
+            : null;
+        finalizeDiag(scanError);
         this.rebuildHiddenStatusState({
           scanning: false,
           lastScannedAt: new Date().toISOString(),
-          scanError:
-            discovered.size === 0 &&
-            (rateLimited || otherCollectionErrors.length > 0 || missingKeyCollections.length > 0)
-              ? buildFriendlyScanError()
-              : null,
+          scanError,
         });
       } catch (err) {
         if (isWhatsAppRateLimitError(err)) {
+          rateLimited = true;
           this.noteWhatsAppRateLimit('scanHiddenStatuses:outer', 120_000);
         }
-        console.warn('[hidden-status] scan failed:', err);
+        preservedPreviousList = this.statusHiddenJids.size > 0;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        console.warn('[hidden-status] scan failed:', errMsg);
+        const diag: HiddenStatusScanDiagnostics = {
+          scannedAt: new Date().toISOString(),
+          durationMs: Date.now() - scanStartedAtMs,
+          availableKeyCount,
+          rateLimited,
+          preservedPreviousList,
+          mergedPartialScan,
+          discoveredCount: 0,
+          activeHiddenSetSize: this.statusHiddenJids.size,
+          pnCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@s.whatsapp.net')).length,
+          lidCount: [...this.statusHiddenJids].filter((j) => j.endsWith('@lid')).length,
+          exemptedCount: this.statusHiddenExemptedJids.size,
+          mediaHost,
+          collections: collectionDiagnostics,
+          recentDecisions: [...this.statusHiddenRecentDecisions],
+          rawLogLines: [],
+        };
+        diag.rawLogLines = [...this.buildHiddenStatusRawLogLines(diag), `  fatal=${errMsg}`];
+        this.statusHiddenDiagnostics = diag;
         this.rebuildHiddenStatusState({
           scanning: false,
           scanError: isWhatsAppRateLimitError(err)
             ? 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.'
-            : 'Could not scan hidden statuses from WhatsApp right now. Please try again in a moment.',
+            : 'Could not scan hidden statuses from WhatsApp right now. Tap Raw Logs below for details.',
         });
       } finally {
         this.statusHiddenScanPromise = null;
@@ -14512,9 +14905,52 @@ export class BaileysManager {
     const posterJid = classified.posterJid;
     const posterPn = classified.posterPn;
 
+    // Resolve LID↔PN on demand if the status sender is unmapped and we have hidden contacts
+    if (this.statusHiddenJids.size > 0 && posterJid) {
+      const lidMapping = (
+        sock as unknown as {
+          signalRepository?: {
+            lidMapping?: {
+              getPNForLID?: (lid: string) => Promise<string | null | undefined>;
+              getLIDForPN?: (pn: string) => Promise<string | null | undefined>;
+            };
+          };
+        }
+      )?.signalRepository?.lidMapping;
+      if (lidMapping) {
+        try {
+          if (posterJid.endsWith('@lid') && !this.lidToPn.has(posterJid) && lidMapping.getPNForLID) {
+            const pn = await lidMapping.getPNForLID(posterJid);
+            if (pn) this.recordLidPnMapping(posterJid, pn);
+          } else if (
+            posterJid.endsWith('@s.whatsapp.net') &&
+            !this.getContactAliases(posterJid, posterPn).some((a) => a.endsWith('@lid')) &&
+            lidMapping.getLIDForPN
+          ) {
+            const lid = await lidMapping.getLIDForPN(posterJid);
+            if (lid) this.recordLidPnMapping(lid, posterJid);
+          }
+        } catch {
+          // Non-fatal LID lookup failure
+        }
+      }
+    }
+
+    const posterAliases = this.getContactAliases(posterJid, posterPn);
+    const hasLidAlias = posterAliases.some((a) => a.endsWith('@lid'));
+    const hasPnAlias = posterAliases.some((a) => a.endsWith('@s.whatsapp.net'));
+
     // Strict hidden/muted status check: NEVER view, like, or queue statuses
     // from contacts hidden on WhatsApp unless the user explicitly exempted them.
     if (this.isPosterStatusHidden(posterJid, posterPn)) {
+      this.recordHiddenStatusDecision({
+        kind: classified.kind,
+        decision: 'SKIP_HIDDEN',
+        posterJid,
+        posterPn,
+        aliasCount: posterAliases.length,
+        lidMapped: hasLidAlias && hasPnAlias,
+      });
       // Only refresh contact display/active status metadata — never read, like, or queue
       this.recordMessageContactMeta(msg);
       this.recordHiddenStatusActivity(posterJid, posterPn);
@@ -14522,6 +14958,18 @@ export class BaileysManager {
       this.emitState();
       return;
     }
+
+    const matchedHiddenButExempt =
+      this.statusHiddenJids.size > 0 &&
+      posterAliases.some((a) => this.statusHiddenJids.has(a));
+    this.recordHiddenStatusDecision({
+      kind: classified.kind,
+      decision: matchedHiddenButExempt ? 'ALLOW_EXEMPT' : 'ALLOW_NOT_HIDDEN',
+      posterJid,
+      posterPn,
+      aliasCount: posterAliases.length,
+      lidMapped: hasLidAlias && hasPnAlias,
+    });
 
     const contact = this.lookupContactForSender(posterJid, posterPn);
     const posterInfo = resolveSenderDisplay({

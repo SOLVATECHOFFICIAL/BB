@@ -3,7 +3,9 @@ import {
   AlertTriangle,
   BellOff,
   CalendarClock,
+  Check,
   ChevronDown,
+  Copy,
   Eye,
   EyeOff,
   Heart,
@@ -22,6 +24,7 @@ import {
   Shuffle,
   Square,
   Sticker,
+  Terminal,
   Trash2,
   Undo2,
   UserPlus,
@@ -419,6 +422,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   const [hiddenSearch, setHiddenSearch] = useState('');
   const [hiddenBusyJid, setHiddenBusyJid] = useState<string | null>(null);
   const [hiddenActionError, setHiddenActionError] = useState<string | null>(null);
+  const [hiddenLogsOpen, setHiddenLogsOpen] = useState(false);
+  const [hiddenLogsCopied, setHiddenLogsCopied] = useState(false);
   useEffect(() => {
     if (!hiddenActionError) return;
     showErrorPopup(hiddenActionError, 'Hidden Status Error');
@@ -1524,11 +1529,68 @@ export const AutomationTabView = memo(function AutomationTabView({
               )}
             </div>
 
-            {hiddenState.lastScannedAt && (
-              <p className="text-[10px] font-mono text-zinc-500 text-right shrink-0">
-                Last scanned: {formatShortTime(hiddenState.lastScannedAt)}
-              </p>
-            )}
+            <div className="space-y-2 shrink-0">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setHiddenLogsOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono rounded-lg bg-[#181824] hover:bg-[#222233] text-zinc-300 border border-white/[0.1]"
+                >
+                  <Terminal className="w-3.5 h-3.5 text-[#A78BFA]" aria-hidden="true" />
+                  {hiddenLogsOpen ? 'Hide Raw Logs' : 'Raw Logs'}
+                  {hiddenState.diagnostics?.rawLogLines?.length ? (
+                    <span className="text-[10px] text-zinc-500">
+                      ({hiddenState.diagnostics.rawLogLines.length})
+                    </span>
+                  ) : null}
+                </button>
+                {hiddenState.lastScannedAt && (
+                  <p className="text-[10px] font-mono text-zinc-500 text-right">
+                    Last scanned: {formatShortTime(hiddenState.lastScannedAt)}
+                  </p>
+                )}
+              </div>
+
+              {hiddenLogsOpen && (
+                <div className="rounded-xl bg-[#09090F] border border-white/[0.1] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-400">
+                      Raw Hidden Status Sync & Decision Logs
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!hiddenState.diagnostics?.rawLogLines?.length}
+                      onClick={() => {
+                        const text = (hiddenState.diagnostics?.rawLogLines ?? []).join('\n');
+                        if (!text) return;
+                        void navigator.clipboard?.writeText(text).then(() => {
+                          setHiddenLogsCopied(true);
+                          setTimeout(() => setHiddenLogsCopied(false), 1800);
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-mono rounded bg-[#181824] hover:bg-[#222233] disabled:opacity-40 text-[#C4B5FD] border border-white/[0.1]"
+                    >
+                      {hiddenLogsCopied ? (
+                        <>
+                          <Check className="w-3 h-3" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="max-h-40 overflow-auto text-[10px] leading-relaxed font-mono text-zinc-300 whitespace-pre-wrap break-all select-text">
+                    {hiddenState.diagnostics?.rawLogLines?.length
+                      ? hiddenState.diagnostics.rawLogLines.join('\n')
+                      : 'No scan logs yet. Connect WhatsApp and tap Refresh.'}
+                  </pre>
+                </div>
+              )}
+            </div>
             </div>
           </div>
         </ModalPortal>

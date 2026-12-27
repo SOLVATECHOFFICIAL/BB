@@ -407,6 +407,55 @@ export interface HiddenStatusContact {
   exempted: boolean;
 }
 
+export interface HiddenStatusCollectionDiagnostic {
+  name: string;
+  status: 'ok' | 'partial' | 'empty' | 'error' | 'rate_limited';
+  pagesFetched: number;
+  finalVersion: number;
+  hasMorePatches: boolean;
+  snapshotRecords: number;
+  patchCount: number;
+  patchMutations: number;
+  externalPatchDownloads: number;
+  decodedCount: number;
+  missingKeyCount: number;
+  missingKeyIds: string[];
+  decryptErrorCount: number;
+  statusMuteMatches: number;
+  error?: string;
+  indexCounts: Record<string, number>;
+  actionKeyCounts: Record<string, number>;
+}
+
+export interface HiddenStatusRecentDecision {
+  at: string;
+  kind: IncomingStatusKind;
+  decision: 'SKIP_HIDDEN' | 'ALLOW_EXEMPT' | 'ALLOW_NOT_HIDDEN';
+  posterJid: string;
+  posterPn?: string;
+  aliasCount: number;
+  lidMapped: boolean;
+  hiddenSetSize: number;
+}
+
+export interface HiddenStatusScanDiagnostics {
+  scannedAt: string;
+  durationMs: number;
+  availableKeyCount: number;
+  rateLimited: boolean;
+  preservedPreviousList: boolean;
+  mergedPartialScan: boolean;
+  discoveredCount: number;
+  activeHiddenSetSize: number;
+  pnCount: number;
+  lidCount: number;
+  exemptedCount: number;
+  mediaHost: string | null;
+  collections: HiddenStatusCollectionDiagnostic[];
+  recentDecisions: HiddenStatusRecentDecision[];
+  rawLogLines: string[];
+}
+
 export interface HiddenStatusState {
   scanning: boolean;
   lastScannedAt: string | null;
@@ -417,6 +466,7 @@ export interface HiddenStatusState {
   activeStatusCount?: number;
   blockedCount: number;
   exemptedCount: number;
+  diagnostics?: HiddenStatusScanDiagnostics | null;
 }
 
 export const DEFAULT_HIDDEN_STATUS_STATE: HiddenStatusState = {
@@ -429,6 +479,7 @@ export const DEFAULT_HIDDEN_STATUS_STATE: HiddenStatusState = {
   activeStatusCount: 0,
   blockedCount: 0,
   exemptedCount: 0,
+  diagnostics: null,
 };
 
 export function normalizeStatusContactJid(raw?: string | null): string | null {
@@ -526,7 +577,86 @@ function parseMutationIndexParts(mutation: UserStatusMuteMutationLike): Array<un
 function isUserStatusMuteIndexName(name: unknown): boolean {
   if (typeof name !== 'string') return false;
   const lower = name.trim().toLowerCase();
-  return lower === 'userstatusmute' || lower === 'user_status_mute';
+  return (
+    lower === 'userstatusmute' ||
+    lower === 'user_status_mute' ||
+    lower === 'statusmute' ||
+    lower === 'status_mute'
+  );
+}
+
+/**
+ * Inspects a decoded app-state mutation and returns its raw index name and
+ * active `syncAction.value` field names for diagnostic logging (no message content).
+ */
+export function inspectAppStateMutationMeta(mutation: UserStatusMuteMutationLike): {
+  indexName: string | null;
+  targetJid: string | null;
+  actionKeys: string[];
+  operation: 'SET' | 'REMOVE' | 'UNKNOWN';
+  mutedValue?: boolean;
+} {
+  const parts = parseMutationIndexParts(mutation);
+  const indexName = typeof parts?.[0] === 'string' && parts[0].trim() ? parts[0].trim() : null;
+  const targetJid =
+    typeof parts?.[1] === 'string' ? normalizeStatusContactJid(parts[1]) : null;
+  const value = mutation?.syncAction?.value;
+  const actionKeys: string[] = [];
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== null && v !== undefined && k !== 'timestamp') {
+        actionKeys.push(k);
+      }
+    }
+  }
+  const opRaw = mutation?.operation;
+  const operation: 'SET' | 'REMOVE' | 'UNKNOWN' =
+    opRaw === 1 || opRaw === 'REMOVE'
+      ? 'REMOVE'
+      : opRaw === 0 || opRaw === 'SET' || opRaw === undefined || opRaw === null
+        ? 'SET'
+        : 'UNKNOWN';
+  const mutedRaw = value?.userStatusMuteAction?.muted;
+  return {
+    indexName,
+    targetJid,
+    actionKeys,
+    operation,
+    ...(typeof mutedRaw === 'boolean' ? { mutedValue: mutedRaw } : {}),
+  };
+}
+
+/**
+ * Tracks explicit mute additions AND explicit unmute/REMOVE removals from decoded
+ * app-state mutations so partial scans can safely merge without wiping known hidden contacts.
+ */
+export function extractUserStatusMuteChangesFromMutations(
+  mutations: UserStatusMuteMutationLike[]
+): { muted: Set<string>; unmuted: Set<string>; rawMatches: number } {
+  const muted = new Set<string>();
+  const unmuted = new Set<string>();
+  let rawMatches = 0;
+  for (const mutation of mutations) {
+    const action = mutation?.syncAction?.value?.userStatusMuteAction;
+    const rawIndex = parseMutationIndexParts(mutation);
+    if (!action && !isUserStatusMuteIndexName(rawIndex?.[0])) continue;
+
+    rawMatches++;
+    const rawJid = typeof rawIndex?.[1] === 'string' ? rawIndex[1] : null;
+    const normJid = normalizeStatusContactJid(rawJid);
+    if (!normJid) continue;
+
+    // SyncdOperation.REMOVE is 1 in WAProto
+    const isRemove = mutation?.operation === 1 || mutation?.operation === 'REMOVE';
+    if (isRemove || action?.muted === false) {
+      muted.delete(normJid);
+      unmuted.add(normJid);
+    } else if (action?.muted === true) {
+      unmuted.delete(normJid);
+      muted.add(normJid);
+    }
+  }
+  return { muted, unmuted, rawMatches };
 }
 
 /**
@@ -536,25 +666,7 @@ function isUserStatusMuteIndexName(name: unknown): boolean {
 export function extractUserStatusMuteJidsFromMutations(
   mutations: UserStatusMuteMutationLike[]
 ): Set<string> {
-  const hidden = new Set<string>();
-  for (const mutation of mutations) {
-    const action = mutation?.syncAction?.value?.userStatusMuteAction;
-    const rawIndex = parseMutationIndexParts(mutation);
-    if (!action && !isUserStatusMuteIndexName(rawIndex?.[0])) continue;
-
-    const rawJid = typeof rawIndex?.[1] === 'string' ? rawIndex[1] : null;
-    const normJid = normalizeStatusContactJid(rawJid);
-    if (!normJid) continue;
-
-    // SyncdOperation.REMOVE is 1 in WAProto
-    const isRemove = mutation?.operation === 1 || mutation?.operation === 'REMOVE';
-    if (isRemove || action?.muted === false) {
-      hidden.delete(normJid);
-    } else if (action?.muted === true) {
-      hidden.add(normJid);
-    }
-  }
-  return hidden;
+  return extractUserStatusMuteChangesFromMutations(mutations).muted;
 }
 
 /**
@@ -683,6 +795,7 @@ export function buildHiddenStatusStateSummary(params: {
   scanning: boolean;
   lastScannedAt: string | null;
   scanError: string | null;
+  diagnostics?: HiddenStatusScanDiagnostics | null;
 }): HiddenStatusState {
   const sorted = [...params.contacts].sort((a, b) => {
     if (a.exempted !== b.exempted) return a.exempted ? 1 : -1;
@@ -707,6 +820,7 @@ export function buildHiddenStatusStateSummary(params: {
     activeStatusCount,
     blockedCount: Math.max(0, totalHiddenCount - exemptedCount),
     exemptedCount,
+    ...(params.diagnostics !== undefined ? { diagnostics: params.diagnostics } : {}),
   };
 }
 
