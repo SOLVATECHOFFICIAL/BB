@@ -1,5 +1,5 @@
 {
-  "name": "bb",
+  "name": "phantom-bot",
   "compatibility_date": "2025-12-01",
   "assets": {
     "directory": "./dist",

@@ -57,7 +57,7 @@ describe('isBlockedPreviewHost (SSRF protection)', () => {
 
   it('allows public HTTPS URLs', () => {
     assert.equal(isBlockedPreviewHost('https://example.com/page'), false);
-    assert.equal(isBlockedPreviewHost('https://phantom-bot.up.railway.app/g'), false);
+    assert.equal(isBlockedPreviewHost('https://phantom-bot.solvatechofficial.workers.dev/g'), false);
   });
 });
 
@@ -138,7 +138,7 @@ describe('buildLinkPreviewForText', () => {
       source: 'firestore',
       siteUrl: DEFAULT_PUBLIC_SITE_URL,
     });
-    assert.match(plansText, /https:\/\/phantom-bot\.up\.railway\.app\/s/);
+    assert.match(plansText, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev\/s/);
 
     const expireText = buildExpireCardText({
       planName: 'Weekly',
@@ -151,6 +151,6 @@ describe('buildLinkPreviewForText', () => {
       source: 'firestore',
       siteUrl: DEFAULT_PUBLIC_SITE_URL,
     });
-    assert.match(expireText, /https:\/\/phantom-bot\.up\.railway\.app\/s/);
+    assert.match(expireText, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev\/s/);
   });
 });

@@ -1,7 +1,7 @@
 // Central PHANTOM by PSYCHO branding configuration.
 // Update product name, developer brand, or logo asset here so website and bot stay in sync.
 
-export const DEFAULT_PUBLIC_SITE_URL = 'https://phantom-bot.up.railway.app';
+export const DEFAULT_PUBLIC_SITE_URL = 'https://phantom-bot.solvatechofficial.workers.dev';
 
 export const PHANTOM_BRAND = {
   productName: 'PHANTOM',

@@ -36,7 +36,7 @@ import { loadEncryptionKeyRing } from '../../server/sessionEncryption.ts';
 import { MultiCustomerSessionManager } from '../../server/sessionManager.ts';
 
 const ROOT = process.cwd();
-const EXPECTED_URL = 'https://phantom-bot.up.railway.app';
+const EXPECTED_URL = 'https://phantom-bot.solvatechofficial.workers.dev';
 
 const SAMPLE_SA = {
   type: 'service_account',
@@ -46,7 +46,7 @@ const SAMPLE_SA = {
 };
 
 describe('PHANTOM permanent production URL & SEO metadata', () => {
-  it('uses https://phantom-bot.up.railway.app as the central production URL', () => {
+  it('uses https://phantom-bot.solvatechofficial.workers.dev as the central production URL', () => {
     assert.equal(DEFAULT_PUBLIC_SITE_URL, EXPECTED_URL);
     assert.equal(PHANTOM_BRAND.productionUrl, EXPECTED_URL);
   });

@@ -5692,6 +5692,59 @@ async function bootstrap() {
   });
 
   if (isProd) {
+    // Redirect direct browser visits on Railway hostnames straight to the public
+    // Cloudflare frontend so users always land there and Railway never spends
+    // egress serving the full site bundle. API, WebSocket, and health checks stay live.
+    const resolveRedirectTargetOrigin = (): string => {
+      const raw = (process.env.PUBLIC_SITE_URL || process.env.APP_URL || DEFAULT_PUBLIC_SITE_URL).trim();
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          return parsed.origin.replace(/\/+$/, '');
+        }
+      } catch {
+        // Fall through to default
+      }
+      return DEFAULT_PUBLIC_SITE_URL;
+    };
+    const publicFrontendOrigin = resolveRedirectTargetOrigin();
+    let publicFrontendHost = '';
+    try {
+      publicFrontendHost = new URL(publicFrontendOrigin).host.toLowerCase();
+    } catch {
+      publicFrontendHost = '';
+    }
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      const reqHost = String(req.headers.host || '').split(':')[0].toLowerCase();
+      if (
+        !reqHost.endsWith('.up.railway.app') ||
+        !publicFrontendHost ||
+        reqHost === publicFrontendHost.split(':')[0]
+      ) {
+        next();
+        return;
+      }
+      const reqPath = req.path || '/';
+      if (reqPath.startsWith('/api/') || reqPath.startsWith('/ws/') || reqPath === '/healthz') {
+        next();
+        return;
+      }
+      const accept = String(req.headers.accept || '');
+      if (!accept.includes('text/html')) {
+        next();
+        return;
+      }
+      const safePath =
+        req.originalUrl && req.originalUrl.startsWith('/') && !req.originalUrl.startsWith('//')
+          ? req.originalUrl
+          : '/';
+      res.redirect(302, `${publicFrontendOrigin}${safePath}`);
+    });
+
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexHtmlPath = path.resolve(distDir, 'index.html');
     const cachedIndexHtml = fs.existsSync(indexHtmlPath)

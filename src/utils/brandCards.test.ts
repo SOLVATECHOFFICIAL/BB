@@ -15,7 +15,7 @@ import { buildBotMenuText } from './antiDelete.ts';
 import type { SubscriptionPlan } from './subscription.ts';
 
 const ROOT = process.cwd();
-const SITE_URL = 'https://phantom-bot.up.railway.app';
+const SITE_URL = 'https://phantom-bot.solvatechofficial.workers.dev';
 
 describe('Brand card command parsing & menu text', () => {
   it('parses .plan, .plans, .buy, .expire, .owner, .share, .website, and .signature', () => {
@@ -107,14 +107,14 @@ describe('PHANTOM branded card builders', () => {
     assert.match(text, /1 Day.*₦200.*1 day/);
     assert.match(text, /1 Month.*₦3,000.*30 days/);
     assert.doesNotMatch(text, /Hidden/);
-    assert.match(text, /https:\/\/phantom-bot\.up\.railway\.app/);
+    assert.match(text, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev/);
     assert.match(text, /09063285877/);
   });
 
   it('builds .share card with permanent website URL', () => {
     const share = buildShareCardText(SITE_URL);
     assert.match(share, /PHANTOM by PSYCHO/);
-    assert.match(share, /https:\/\/phantom-bot\.up\.railway\.app/);
+    assert.match(share, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev/);
     assert.match(share, /Anti-Delete/);
   });
 
@@ -130,7 +130,7 @@ describe('PHANTOM branded card builders', () => {
     assert.match(owner, /09063285877/);
     assert.match(owner, /Verified/);
     assert.doesNotMatch(owner, /Local Preview/);
-    assert.match(owner, /https:\/\/phantom-bot\.up\.railway\.app/);
+    assert.match(owner, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev/);
 
     const sig = buildSignatureCardText({
       ownerName: 'PSYCHO',
@@ -139,7 +139,7 @@ describe('PHANTOM branded card builders', () => {
       siteUrl: SITE_URL,
     });
     assert.match(sig, /∞ Admin Unlimited/);
-    assert.match(sig, /https:\/\/phantom-bot\.up\.railway\.app/);
+    assert.match(sig, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev/);
   });
 
   it('builds .expire card accurately for every per-user subscription state', () => {
@@ -206,7 +206,7 @@ describe('PHANTOM branded card builders', () => {
       siteUrl: SITE_URL,
     });
     assert.match(clockExpiredText, /Expired/);
-    assert.match(clockExpiredText, /https:\/\/phantom-bot\.up\.railway\.app/);
+    assert.match(clockExpiredText, /https:\/\/phantom-bot\.solvatechofficial\.workers\.dev/);
 
     const suspendedText = buildExpireCardText({
       planName: '1 Month',
