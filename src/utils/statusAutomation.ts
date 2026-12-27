@@ -230,7 +230,10 @@ export function classifyIncomingStatus(msg: {
   // 1. Personal / Broadcast status (`status@broadcast`)
   if (isStatusBroadcastJid(remoteJid)) {
     if (message.protocolMessage) return null;
-    const posterJid = typeof key.participant === 'string' ? key.participant : '';
+    const posterJid =
+      (typeof key.participant === 'string' && key.participant.trim()) ||
+      posterPn ||
+      '';
     return {
       kind: 'broadcast',
       statusId: msgId,
@@ -278,7 +281,10 @@ export function classifyIncomingStatus(msg: {
   if (isGroupStatusMessageLike(msg)) {
     if (message.protocolMessage) return null;
     const inner = unwrapGroupStatusContainer(message) ?? message;
-    const posterJid = typeof key.participant === 'string' ? key.participant : '';
+    const posterJid =
+      (typeof key.participant === 'string' && key.participant.trim()) ||
+      posterPn ||
+      '';
     return {
       kind: 'group_status',
       statusId: msgId,

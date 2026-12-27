@@ -58,28 +58,39 @@ test('sanitizeStatusAutomationConfig makes autoViewEnabled the owner of autoLike
   assert.equal(turnedOffView.likeEmoji, '💚');
 });
 
-test('baileysManager never likes a status when Auto-View is OFF or before viewing it', () => {
+test('baileysManager never likes a status when Auto-View is OFF or before viewing it, and only marks processed after completion', () => {
   const source = fs.readFileSync(
     path.resolve(process.cwd(), 'server/baileysManager.ts'),
     'utf8'
   );
   const start = source.indexOf('private async handleIncomingStatus(');
   assert.ok(start >= 0);
-  const block = source.slice(start, start + 4500);
+  const block = source.slice(start, start + 5500);
 
   // Inside the !autoViewEnabled branch, there must be no react/sendMessage call
   const offStart = block.indexOf('if (!this.statusAutomationConfig.autoViewEnabled)');
-  const offEnd = block.indexOf('this.statusProcessedIds.add(msgId);');
+  const offEnd = block.indexOf('this.pendingStatuses = this.pendingStatuses.filter(', offStart);
   assert.ok(offStart >= 0 && offEnd > offStart);
   const offBranch = block.slice(offStart, offEnd);
   assert.ok(!offBranch.includes('sendMessage('), 'must not send like when Auto-View is OFF');
-
-  // When Auto-View is ON, liking must require viewed === true and autoViewEnabled === true
   assert.ok(
-    block.includes('viewed &&') &&
-      block.includes('this.statusAutomationConfig.autoViewEnabled &&') &&
-      block.includes('this.statusAutomationConfig.autoLikeEnabled &&'),
+    !offBranch.includes('sendStatusLikeReaction('),
+    'must not call sendStatusLikeReaction when Auto-View is OFF'
+  );
+
+  // When Auto-View is ON, liking must require viewed && autoViewEnabled && autoLikeEnabled
+  assert.ok(
+    block.includes('this.statusAutomationConfig.autoViewEnabled &&') &&
+      block.includes('this.statusAutomationConfig.autoLikeEnabled &&') &&
+      block.includes('viewed && wantLike && !liked'),
     'must require viewed && autoViewEnabled && autoLikeEnabled before liking'
+  );
+
+  // Must only mark statusProcessedIds after completion and schedule retries on failure
+  assert.ok(
+    block.includes('const fullyCompleted = viewed && (!wantLike || liked);') &&
+      block.includes('this.scheduleStatusAutoLikeRetry('),
+    'must defer statusProcessedIds until completion and retry failures'
   );
 });
 
@@ -470,5 +481,13 @@ test('classifyIncomingStatus detects broadcast, group statuses, and status menti
     }),
     null
   );
+
+  // Falls back to participantPn / senderPn when key.participant is omitted
+  const bcPnFallback = classifyIncomingStatus({
+    key: { remoteJid: 'status@broadcast', id: 'S_PN_1', fromMe: false, participantPn: '234809@s.whatsapp.net' },
+    message: { imageMessage: { caption: 'From PN' } },
+  });
+  assert.equal(bcPnFallback?.kind, 'broadcast');
+  assert.equal(bcPnFallback?.posterJid, '234809@s.whatsapp.net');
 });
 

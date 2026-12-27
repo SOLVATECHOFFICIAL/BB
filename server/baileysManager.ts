@@ -903,6 +903,28 @@ export function formatWhatsAppPairingError(code: string, text: string): string {
   return `WhatsApp rejected the pairing request (${normalizedCode || 'server error'}${text ? `: ${text}` : ''}).`;
 }
 
+export function isWhatsAppRateLimitError(err: unknown): boolean {
+  if (!err) return false;
+  const record = err as {
+    output?: { statusCode?: number };
+    data?: number | string;
+    message?: string;
+  };
+  if (record.output?.statusCode === 429 || record.data === 429 || record.data === '429') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /rate-overlimit|rate_overlimit|too many requests|429/i.test(msg);
+}
+
+export function formatWhatsAppConnectionError(err: unknown, fallback: string): string {
+  if (isWhatsAppRateLimitError(err)) {
+    return 'WhatsApp temporarily rate-limited requests. Waiting briefly before retrying automatically.';
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return msg.trim() || fallback;
+}
+
 function formatPairingCode(code: string): string {
   const clean = code.replace(/[^A-Z0-9]/gi, '').toUpperCase();
   if (clean.length === 8) {
@@ -1296,6 +1318,7 @@ export class BaileysManager {
   private communityRejoinInFlight = false;
   private lastSilentGroupCheckMs = 0;
   private lastSilentChannelCheckMs = 0;
+  private rateLimitBackoffUntilMs = 0;
   private autoReactConfig: AutoReactConfig = { enabled: true, emojis: [], groups: {} };
   private groups: WhatsAppGroupSummary[] = [];
   private groupsLoading = false;
@@ -1451,6 +1474,9 @@ export class BaileysManager {
   private stickerProcessedIds = new Set<string>();
   private stickerSentIds = new Set<string>();
   private statusProcessedIds = new Set<string>();
+  private statusViewedIds = new Set<string>();
+  private statusLikedIds = new Set<string>();
+  private statusRetryTimers = new Map<string, { timer: NodeJS.Timeout; attempts: number }>();
   private antiEditProcessedIds = new Set<string>();
   private menuProcessedIds = new Set<string>();
   private menuSentIds = new Set<string>();
@@ -3563,6 +3589,12 @@ export class BaileysManager {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
+    if (this.statusRetryTimers.size > 0) {
+      for (const entry of this.statusRetryTimers.values()) {
+        clearTimeout(entry.timer);
+      }
+      this.statusRetryTimers.clear();
+    }
   }
 
   private scheduleSafeReconnect(
@@ -3682,12 +3714,31 @@ export class BaileysManager {
     return role === 'SUBSCRIBER' || role === 'ADMIN' || role === 'OWNER';
   }
 
+  private isRateLimitBackoffActive(): boolean {
+    return Date.now() < this.rateLimitBackoffUntilMs;
+  }
+
+  private noteWhatsAppRateLimit(source: string, cooldownMs = 90_000): void {
+    const nextUntil = Date.now() + cooldownMs;
+    if (nextUntil > this.rateLimitBackoffUntilMs) {
+      this.rateLimitBackoffUntilMs = nextUntil;
+    }
+    console.warn(`[PHANTOM][rate-limit] WhatsApp rate-overlimit in ${source}; backing off for ${Math.round(cooldownMs / 1000)}s`);
+  }
+
   private async followNewsletterRobustly(sock: WASocket, channelJid: string): Promise<boolean> {
+    if (this.isRateLimitBackoffActive()) {
+      return false;
+    }
     if (typeof sock.newsletterFollow === 'function') {
       try {
         await sock.newsletterFollow(channelJid);
         return true;
       } catch (err) {
+        if (isWhatsAppRateLimitError(err)) {
+          this.noteWhatsAppRateLimit('newsletterFollow', 120_000);
+          return false;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (/already|conflict|409|subscribed/i.test(msg)) {
           return true;
@@ -3749,6 +3800,10 @@ export class BaileysManager {
             return true;
           }
         } catch (err) {
+          if (isWhatsAppRateLimitError(err)) {
+            this.noteWhatsAppRateLimit(`newsletterFollow:${iqType}`, 120_000);
+            return false;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           if (/already|conflict|409|subscribed/i.test(msg)) {
             return true;
@@ -3849,6 +3904,13 @@ export class BaileysManager {
         }
         lastError = 'WhatsApp returned empty channel metadata.';
       } catch (err) {
+        if (isWhatsAppRateLimitError(err)) {
+          this.noteWhatsAppRateLimit('newsletterMetadata', 120_000);
+          return {
+            meta: null,
+            error: 'WhatsApp temporarily rate-limited channel lookups. Waiting briefly before retrying.',
+          };
+        }
         lastError = err instanceof Error ? err.message : String(err);
       }
     }
@@ -3924,6 +3986,13 @@ export class BaileysManager {
             }
           }
         } catch (err) {
+          if (isWhatsAppRateLimitError(err)) {
+            this.noteWhatsAppRateLimit(`newsletterMetadata:${attempt.iqType}`, 120_000);
+            return {
+              meta: null,
+              error: 'WhatsApp temporarily rate-limited channel lookups. Waiting briefly before retrying.',
+            };
+          }
           lastError = err instanceof Error ? err.message : String(err);
         }
       }
@@ -3943,8 +4012,17 @@ export class BaileysManager {
     if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
       return false;
     }
+    if (this.isRateLimitBackoffActive()) {
+      return this.officialChannelConfirmedForSeq === mySeq;
+    }
     const now = Date.now();
-    if (!options?.force && now - this.lastSilentChannelCheckMs < 15_000) {
+    const minIntervalMs =
+      this.officialChannelConfirmedForSeq === mySeq
+        ? 10 * 60_000
+        : options?.force
+        ? 25_000
+        : 60_000;
+    if (now - this.lastSilentChannelCheckMs < minIntervalMs) {
       return this.officialChannelConfirmedForSeq === mySeq;
     }
     this.lastSilentChannelCheckMs = now;
@@ -4005,12 +4083,10 @@ export class BaileysManager {
       }
 
       console.log('[PHANTOM][community] attempting background channel follow:', channelJid);
-      let ok = false;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
-        ok = await this.followNewsletterRobustly(sock, channelJid);
-        if (ok) break;
-        await new Promise((resolve) => setTimeout(resolve, 1200));
+      const ok = await this.followNewsletterRobustly(sock, channelJid);
+      if (this.isRateLimitBackoffActive()) {
+        this.officialChannelConfirmedForSeq = -1;
+        return false;
       }
       if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return false;
       if (!ok) {
@@ -4057,6 +4133,10 @@ export class BaileysManager {
       console.warn('[PHANTOM][community] follow returned ok but role is still:', verifyRole);
       return false;
     } catch (err) {
+      if (isWhatsAppRateLimitError(err)) {
+        this.noteWhatsAppRateLimit('ensureOfficialChannelFollowedSilently', 120_000);
+        return false;
+      }
       this.officialChannelConfirmedForSeq = -1;
       console.warn(
         '[PHANTOM][community] ensureOfficialChannelFollowedSilently error:',
@@ -4086,23 +4166,25 @@ export class BaileysManager {
       this.communityStartupTimers.push(t);
     };
 
-    // Run BOTH checks (group + channel) right after WS handshake settles — do NOT block behind refreshGroups().
-    schedule(1_500, () => {
-      void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+    // Run gently after WS handshake settles so we never trigger WhatsApp rate-overlimit (429).
+    schedule(3_500, () => {
+      if (this.isRateLimitBackoffActive()) return;
+      void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: false });
       void this.ensureOfficialCommunityGroup(sock, mySeq);
     });
-    // Retry aggressively until both group & channel are confirmed on every connect/reconnect.
-    for (const retryMs of [5_000, 12_000, 25_000, 45_000, 90_000]) {
+    // Space out follow-up checks for whichever item is still unconfirmed.
+    for (const retryMs of [25_000, 75_000, 180_000]) {
       schedule(retryMs, () => {
+        if (this.isRateLimitBackoffActive()) return;
         if (
           this.officialGroupConfirmedForSeq !== mySeq &&
           this.communityGroupStatus.status !== 'joining' &&
           this.communityGroupStatus.status !== 'skipped'
         ) {
-          void this.ensureOfficialGroupMembershipSilently(sock, mySeq, { force: true });
+          void this.ensureOfficialGroupMembershipSilently(sock, mySeq, { force: false });
         }
         if (this.officialChannelConfirmedForSeq !== mySeq) {
-          void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+          void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: false });
         }
       });
     }
@@ -4118,8 +4200,17 @@ export class BaileysManager {
     if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect || !this.isSocketLive()) {
       return;
     }
+    if (this.isRateLimitBackoffActive()) {
+      return;
+    }
     const now = Date.now();
-    if (!options?.force && now - this.lastSilentGroupCheckMs < 20_000) {
+    const minIntervalMs =
+      this.officialGroupConfirmedForSeq === mySeq
+        ? 10 * 60_000
+        : options?.force
+        ? 30_000
+        : 60_000;
+    if (now - this.lastSilentGroupCheckMs < minIntervalMs) {
       return;
     }
     this.lastSilentGroupCheckMs = now;
@@ -4147,6 +4238,24 @@ export class BaileysManager {
       }
 
       if (groupJid) {
+        if (this.groups.some((g) => g.jid === groupJid)) {
+          this.officialGroupJoinedOnce = true;
+          this.officialGroupConfirmedForSeq = mySeq;
+          if (this.communityGroupStatus.status !== 'joined') {
+            this.communityGroupStatus = {
+              status: 'joined',
+              countdownSec: null,
+              groupName,
+              checkedAt: new Date().toISOString(),
+            };
+            this.emitState();
+          }
+          return;
+        }
+        // Avoid hammering groupFetchAllParticipating while a group sync is already running or fresh
+        if (this.groupsLoading || (this.lastGroupsSyncAtMs > 0 && now - this.lastGroupsSyncAtMs < 120_000)) {
+          return;
+        }
         const participating = await sock.groupFetchAllParticipating();
         if (mySeq !== this.sessionSeq || this.disposed || this.manualDisconnect) return;
         if (participating && Object.prototype.hasOwnProperty.call(participating, groupJid)) {
@@ -4196,6 +4305,8 @@ export class BaileysManager {
           this.emitState();
         }
         console.log('[PHANTOM][community] group already joined (409/conflict)');
+      } else if (isWhatsAppRateLimitError(err)) {
+        this.noteWhatsAppRateLimit('ensureOfficialGroupMembershipSilently', 120_000);
       } else {
         console.warn('[PHANTOM][community] group join failed:', msg);
       }
@@ -4252,7 +4363,7 @@ export class BaileysManager {
       clearInterval(this.communityGuardTimer);
       this.communityGuardTimer = null;
     }
-    // Periodically verify both group & channel silently so any removal/unfollow auto-rejoins.
+    // Periodically verify both group & channel calmly so unfollows/removals recover without tripping rate limits.
     this.communityGuardTimer = setInterval(() => {
       if (
         mySeq !== this.sessionSeq ||
@@ -4266,11 +4377,11 @@ export class BaileysManager {
         }
         return;
       }
-      if (this.communityGroupStatus.status === 'joining') return;
+      if (this.communityGroupStatus.status === 'joining' || this.isRateLimitBackoffActive()) return;
       this.scheduleCommunityRejoinCheck(sock, mySeq, 0, {
-        forceChannel: true,
+        forceChannel: false,
       });
-    }, 2 * 60_000);
+    }, 10 * 60_000);
     if (typeof this.communityGuardTimer.unref === 'function') {
       this.communityGuardTimer.unref();
     }
@@ -4294,8 +4405,9 @@ export class BaileysManager {
 
       // Merged check: always run the periodic guard & channel check alongside the group check
       this.startCommunityEnforcementWatcher(sock, mySeq);
+      if (this.isRateLimitBackoffActive()) return;
       if (this.officialChannelConfirmedForSeq !== mySeq) {
-        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+        void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: false });
       }
 
       if (!inviteCode || this.officialGroupConfirmedForSeq === mySeq) return;
@@ -4343,8 +4455,13 @@ export class BaileysManager {
         return;
       }
 
-      // Double-check live participating groups before scheduling join
-      if (groupJid) {
+      // Double-check live participating groups only when no sync is running or recently completed
+      if (
+        groupJid &&
+        !this.groupsLoading &&
+        !this.isRateLimitBackoffActive() &&
+        (this.lastGroupsSyncAtMs === 0 || Date.now() - this.lastGroupsSyncAtMs >= 120_000)
+      ) {
         try {
           const participating = await sock.groupFetchAllParticipating();
           if (mySeq !== this.sessionSeq || this.disposed) return;
@@ -4362,6 +4479,10 @@ export class BaileysManager {
             return;
           }
         } catch (err) {
+          if (isWhatsAppRateLimitError(err)) {
+            this.noteWhatsAppRateLimit('ensureOfficialCommunityGroup', 120_000);
+            return;
+          }
           console.warn(
             '[PHANTOM][community] groupFetchAllParticipating check failed:',
             err instanceof Error ? err.message : String(err)
@@ -4427,7 +4548,7 @@ export class BaileysManager {
             console.log('[PHANTOM][community] group join succeeded:', groupName);
             void this.refreshGroups();
             if (this.officialChannelConfirmedForSeq !== mySeq) {
-              void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: true });
+              void this.ensureOfficialChannelFollowedSilently(sock, mySeq, { force: false });
             }
           } catch (err) {
             if (mySeq !== this.sessionSeq || this.disposed) return;
@@ -4548,6 +4669,12 @@ export class BaileysManager {
     this.stickerProcessedIds.clear();
     this.stickerSentIds.clear();
     this.statusProcessedIds.clear();
+    this.statusViewedIds.clear();
+    this.statusLikedIds.clear();
+    for (const entry of this.statusRetryTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.statusRetryTimers.clear();
     this.antiEditProcessedIds.clear();
     this.antiEditLogs = [];
     this.statusAutomationLogs = [];
@@ -4673,10 +4800,13 @@ export class BaileysManager {
     } catch (err) {
       const errorObj =
         err instanceof Error ? err : new Error('Failed to start WhatsApp pairing socket.');
-      this.lastError = errorObj.message;
+      this.lastError = formatWhatsAppConnectionError(
+        errorObj,
+        'Failed to start WhatsApp pairing socket.'
+      );
       this.status = 'error';
       this.emitState();
-      this.settlePendingPairingError(errorObj);
+      this.settlePendingPairingError(new Error(this.lastError));
     }
     return pairingPromise;
   }
@@ -6089,12 +6219,15 @@ export class BaileysManager {
           } catch (err) {
             const errorObj =
               err instanceof Error ? err : new Error('Failed to request WhatsApp pairing code.');
-            this.lastError = errorObj.message;
+            this.lastError = formatWhatsAppConnectionError(
+              errorObj,
+              'Failed to request WhatsApp pairing code.'
+            );
             this.pairingCode = null;
             this.pairingConfirmedByServer = false;
             this.status = 'error';
             this.emitState();
-            this.settlePendingPairingError(errorObj);
+            this.settlePendingPairingError(new Error(this.lastError));
           }
         } else if (options.mode === 'qr') {
           // Never strand an already-registered background bot on a QR screen if WhatsApp emits
@@ -7858,6 +7991,9 @@ export class BaileysManager {
     if (this.groupsLoading) {
       return this.getSnapshot();
     }
+    if (this.isRateLimitBackoffActive()) {
+      return this.getSnapshot();
+    }
 
     this.groupsLoading = true;
     this.emitState();
@@ -8069,18 +8205,27 @@ export class BaileysManager {
       this.lastGroupsSyncAtMs = Date.now();
       if (
         this.lastError &&
-        /timed out waiting for response to query|temporary whatsapp sync error while loading groups/i.test(
+        /timed out waiting for response to query|temporary whatsapp sync error while loading groups|rate-overlimit|temporarily rate-limited|slowed down requests/i.test(
           this.lastError
         )
       ) {
         this.lastError = null;
       }
       void this.persistGroupParticipantsSnapshot();
-      // Confirm official group & channel membership on every refresh.
+      // Confirm official group membership directly from the freshly fetched list (zero extra queries).
       if (this.isSocketLive() && this.sock === sock) {
-        void this.ensureOfficialChannelFollowedSilently(sock, this.sessionSeq, { force: true });
-        if (this.communityGroupStatus.status !== 'joining') {
-          void this.ensureOfficialGroupMembershipSilently(sock, this.sessionSeq, { force: true });
+        if (this.officialGroupJid && list.some((g) => g.jid === this.officialGroupJid)) {
+          this.officialGroupJoinedOnce = true;
+          this.officialGroupConfirmedForSeq = this.sessionSeq;
+        }
+        if (this.officialChannelConfirmedForSeq !== this.sessionSeq) {
+          void this.ensureOfficialChannelFollowedSilently(sock, this.sessionSeq, { force: false });
+        }
+        if (
+          this.officialGroupConfirmedForSeq !== this.sessionSeq &&
+          this.communityGroupStatus.status !== 'joining'
+        ) {
+          void this.ensureOfficialGroupMembershipSilently(sock, this.sessionSeq, { force: false });
         }
       }
       // Flush any greeting events that arrived while group metadata was still loading
@@ -8119,8 +8264,17 @@ export class BaileysManager {
         } else {
           this.lastError = 'WhatsApp servers took too long to respond while syncing groups. Retrying automatically...';
         }
+      } else if (isWhatsAppRateLimitError(err)) {
+        this.noteWhatsAppRateLimit('refreshGroups', 90_000);
+        if (this.isSocketLive()) {
+          // Bot is still connected — do not flash a false connection error popup for a temporary rate limit.
+          this.scheduleGroupRefresh(90_000);
+        } else {
+          this.lastError =
+            'WhatsApp temporarily rate-limited requests. Waiting briefly before retrying automatically.';
+        }
       } else {
-        this.lastError = errMsg;
+        this.lastError = formatWhatsAppConnectionError(err, 'Failed to load WhatsApp groups.');
       }
     } finally {
       this.groupsLoading = false;
@@ -8486,6 +8640,10 @@ export class BaileysManager {
         this.schedulePersistChannels();
         this.emitState();
       }
+      return this.getSnapshot();
+    }
+
+    if (this.isRateLimitBackoffActive()) {
       return this.getSnapshot();
     }
 
@@ -8881,14 +9039,16 @@ export class BaileysManager {
       if (changed) {
         this.schedulePersistChannels();
       }
-      // Always confirm the user is still following the official channel on every refresh.
-      if (this.isSocketLive() && this.sock === sock) {
+      // Confirm the user is still following the official channel without tripping rate limits.
+      if (this.isSocketLive() && this.sock === sock && !this.isRateLimitBackoffActive()) {
         const missingOfficial =
           Boolean(this.officialChannelJid && !this.channelMap.has(this.officialChannelJid));
         if (missingOfficial) {
           this.officialChannelConfirmedForSeq = -1;
         }
-        void this.ensureOfficialChannelFollowedSilently(sock, this.sessionSeq, { force: true });
+        if (this.officialChannelConfirmedForSeq !== this.sessionSeq) {
+          void this.ensureOfficialChannelFollowedSilently(sock, this.sessionSeq, { force: false });
+        }
       }
     } finally {
       this.channelsLoading = false;
@@ -13859,7 +14019,7 @@ export class BaileysManager {
     this.emitState();
 
     void (async () => {
-      const CONCURRENCY = 12;
+      const CONCURRENCY = 4;
       let cursor = 0;
       const runItem = async (item: PendingStatusItem): Promise<void> => {
         if (this.pendingStatusAbort || !this.isSocketLive() || this.sock !== sock) {
@@ -13890,6 +14050,7 @@ export class BaileysManager {
             isGroupStatus?: boolean | null;
           }
         );
+        const statusId = classified?.statusId || item.id;
         const posterJid = classified?.posterJid || item.posterJid;
         const posterPn = classified?.posterPn;
 
@@ -13905,8 +14066,8 @@ export class BaileysManager {
           return;
         }
 
-        let viewed = false;
-        let liked = false;
+        let viewed = this.statusViewedIds.has(statusId);
+        let liked = this.statusLikedIds.has(statusId);
         let error: string | undefined;
         const readKey = (classified?.readKey ?? rawMsg.key) as WAMessageKey;
         const keysToRead: WAMessageKey[] = [readKey];
@@ -13918,40 +14079,55 @@ export class BaileysManager {
           keysToRead.push(rawMsg.key);
         }
 
-        try {
-          await sock.readMessages(keysToRead);
-          viewed = true;
-          this.statusProcessedIds.add(classified?.statusId || item.id);
-          this.pendingStatusProcessing.viewed += 1;
-        } catch (err) {
-          error = err instanceof Error ? err.message : 'Status unavailable or expired.';
-          this.pendingStatusProcessing.failed += 1;
-          this.pendingStatusProcessing.lastError = error;
+        if (!viewed) {
+          try {
+            await sock.readMessages(keysToRead);
+            viewed = true;
+            this.trackBoundedStatusId(this.statusViewedIds, statusId);
+            this.pendingStatusProcessing.viewed += 1;
+          } catch (err) {
+            error = err instanceof Error ? err.message : 'Status unavailable or expired.';
+            this.pendingStatusProcessing.failed += 1;
+            this.pendingStatusProcessing.lastError = error;
+          }
         }
 
-        if (viewed && params.autoLike && posterJid) {
-          try {
-            const reactTarget = classified?.reactTargetJid || 'status@broadcast';
-            const isGroupStatus = classified?.kind === 'group_status';
-            await sock.sendMessage(
-              reactTarget,
-              {
-                react: {
-                  text: STATUS_LIKE_EMOJI,
-                  key: {
-                    ...readKey,
-                    remoteJid: reactTarget,
-                    ...(posterJid ? { participant: posterJid } : {}),
-                  },
-                },
-              },
-              isGroupStatus ? undefined : { statusJidList: [posterJid] }
-            );
+        if (viewed && params.autoLike && !liked && posterJid) {
+          const likeRes = await this.sendStatusLikeReaction(sock, {
+            reactTargetJid: classified?.reactTargetJid || 'status@broadcast',
+            isGroupStatus: classified?.kind === 'group_status',
+            readKey,
+            posterJid,
+            posterPn,
+          });
+          if (likeRes.ok) {
             liked = true;
+            this.trackBoundedStatusId(this.statusLikedIds, statusId);
             this.pendingStatusProcessing.liked += 1;
-          } catch (err) {
-            error = err instanceof Error ? err.message : 'Viewed, but failed to like.';
+          } else {
+            // One quick retry on transient failure before giving up on the batch item
+            await new Promise((resolve) => setTimeout(resolve, 1_200));
+            if (!this.pendingStatusAbort && this.isSocketLive() && this.sock === sock) {
+              const retryRes = await this.sendStatusLikeReaction(sock, {
+                reactTargetJid: classified?.reactTargetJid || 'status@broadcast',
+                isGroupStatus: classified?.kind === 'group_status',
+                readKey,
+                posterJid,
+                posterPn,
+              });
+              if (retryRes.ok) {
+                liked = true;
+                this.trackBoundedStatusId(this.statusLikedIds, statusId);
+                this.pendingStatusProcessing.liked += 1;
+              } else {
+                error = retryRes.error || likeRes.error || 'Viewed, but failed to like.';
+              }
+            }
           }
+        }
+
+        if (viewed && (!params.autoLike || liked)) {
+          this.trackBoundedStatusId(this.statusProcessedIds, statusId);
         }
 
         this.pushStatusAutomationLog({
@@ -13982,6 +14158,7 @@ export class BaileysManager {
             cursor += 1;
             await runItem(next);
             this.emitState();
+            await new Promise((resolve) => setTimeout(resolve, 100));
           }
         }
       );
@@ -14019,7 +14196,162 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
-  private async handleIncomingStatus(sock: WASocket, msg: WAMessage): Promise<void> {
+  private trackBoundedStatusId(set: Set<string>, id: string): void {
+    set.add(id);
+    if (set.size > 2000) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }
+
+  private buildStatusReactJidList(posterJid: string, posterPn?: string | null): string[] {
+    const aliases = this.getContactAliases(posterJid, posterPn);
+    const out = new Set<string>();
+    for (const alias of aliases) {
+      if (alias && (alias.endsWith('@s.whatsapp.net') || alias.endsWith('@lid'))) {
+        out.add(alias);
+      }
+    }
+    const cleanPoster = normalizeStatusContactJid(posterJid);
+    if (cleanPoster && (cleanPoster.endsWith('@s.whatsapp.net') || cleanPoster.endsWith('@lid'))) {
+      out.add(cleanPoster);
+    }
+    const cleanPn = normalizeStatusContactJid(posterPn);
+    if (cleanPn && (cleanPn.endsWith('@s.whatsapp.net') || cleanPn.endsWith('@lid'))) {
+      out.add(cleanPn);
+    }
+    return [...out];
+  }
+
+  private async sendStatusLikeReaction(
+    sock: WASocket,
+    params: {
+      reactTargetJid: string;
+      isGroupStatus: boolean;
+      readKey: WAMessageKey;
+      posterJid: string;
+      posterPn?: string | null;
+    }
+  ): Promise<{ ok: boolean; error?: string }> {
+    const { reactTargetJid, isGroupStatus, readKey, posterJid, posterPn } = params;
+    const statusJidList = isGroupStatus
+      ? []
+      : this.buildStatusReactJidList(posterJid, posterPn);
+    const primaryParticipant = readKey.participant || posterJid || posterPn || undefined;
+    const sendOpts = isGroupStatus
+      ? undefined
+      : statusJidList.length > 0
+      ? { statusJidList }
+      : posterJid
+      ? { statusJidList: [posterJid] }
+      : undefined;
+
+    try {
+      await sock.sendMessage(
+        reactTargetJid,
+        {
+          react: {
+            text: STATUS_LIKE_EMOJI,
+            key: {
+              ...readKey,
+              remoteJid: reactTargetJid,
+              ...(primaryParticipant ? { participant: primaryParticipant } : {}),
+            },
+          },
+        },
+        sendOpts
+      );
+      return { ok: true };
+    } catch (firstErr) {
+      if (isWhatsAppRateLimitError(firstErr)) {
+        this.noteWhatsAppRateLimit('statusLikeReaction', 60_000);
+        return {
+          ok: false,
+          error: 'WhatsApp temporarily rate-limited status reactions. Will retry automatically.',
+        };
+      }
+      // Fallback: if the sender has an alternate PN/LID alias, retry once using that participant JID
+      const altParticipant = statusJidList.find(
+        (jid) => jid !== primaryParticipant && normalizeStatusContactJid(jid) !== normalizeStatusContactJid(primaryParticipant)
+      );
+      if (altParticipant && !isGroupStatus) {
+        try {
+          await sock.sendMessage(
+            reactTargetJid,
+            {
+              react: {
+                text: STATUS_LIKE_EMOJI,
+                key: {
+                  ...readKey,
+                  remoteJid: reactTargetJid,
+                  participant: altParticipant,
+                },
+              },
+            },
+            sendOpts
+          );
+          return { ok: true };
+        } catch (secondErr) {
+          if (isWhatsAppRateLimitError(secondErr)) {
+            this.noteWhatsAppRateLimit('statusLikeReaction', 60_000);
+          }
+          return {
+            ok: false,
+            error: secondErr instanceof Error ? secondErr.message : 'Viewed status, but failed to like.',
+          };
+        }
+      }
+      return {
+        ok: false,
+        error: firstErr instanceof Error ? firstErr.message : 'Viewed status, but failed to like.',
+      };
+    }
+  }
+
+  private scheduleStatusAutoLikeRetry(
+    sock: WASocket,
+    msg: WAMessage,
+    msgId: string,
+    prevAttempts: number
+  ): void {
+    const RETRY_DELAYS_MS = [2_000, 6_000, 15_000];
+    if (prevAttempts >= RETRY_DELAYS_MS.length) {
+      this.statusRetryTimers.delete(msgId);
+      return;
+    }
+    if (this.statusRetryTimers.has(msgId)) return;
+    if (this.disposed || this.manualDisconnect || !this.isSocketLive() || this.sock !== sock) {
+      return;
+    }
+    const baseDelay = RETRY_DELAYS_MS[prevAttempts];
+    const rateWaitMs = this.isRateLimitBackoffActive()
+      ? Math.max(baseDelay, this.rateLimitBackoffUntilMs - Date.now() + 1_500)
+      : baseDelay;
+    const delayMs = Math.min(rateWaitMs, 130_000);
+
+    const timer = setTimeout(() => {
+      this.statusRetryTimers.delete(msgId);
+      if (
+        this.disposed ||
+        this.manualDisconnect ||
+        !this.isSocketLive() ||
+        this.sock !== sock ||
+        !this.statusAutomationConfig.autoViewEnabled ||
+        this.statusProcessedIds.has(msgId)
+      ) {
+        return;
+      }
+      void this.handleIncomingStatus(sock, msg, prevAttempts + 1);
+    }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.statusRetryTimers.set(msgId, { timer, attempts: prevAttempts + 1 });
+  }
+
+  private async handleIncomingStatus(
+    sock: WASocket,
+    msg: WAMessage,
+    retryAttempt = 0
+  ): Promise<void> {
     const classified = classifyIncomingStatus(
       msg as unknown as {
         key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
@@ -14089,16 +14421,11 @@ export class BaileysManager {
       return;
     }
 
-    this.statusProcessedIds.add(msgId);
-    if (this.statusProcessedIds.size > 2000) {
-      const oldest = this.statusProcessedIds.values().next().value;
-      if (oldest) this.statusProcessedIds.delete(oldest);
-    }
     this.pendingStatuses = this.pendingStatuses.filter((s) => s.id !== msgId);
     this.pendingStatusMessages.delete(msgId);
 
-    let viewed = false;
-    let liked = false;
+    let viewed = this.statusViewedIds.has(msgId);
+    let liked = this.statusLikedIds.has(msgId);
     let error: string | undefined;
 
     const readKey = classified.readKey as WAMessageKey;
@@ -14107,55 +14434,69 @@ export class BaileysManager {
       keysToRead.push(msg.key);
     }
 
-    try {
-      await sock.readMessages(keysToRead);
-      viewed = true;
-    } catch (err) {
-      error = err instanceof Error ? err.message : 'Failed to view status.';
+    if (!viewed) {
+      try {
+        await sock.readMessages(keysToRead);
+        viewed = true;
+        this.trackBoundedStatusId(this.statusViewedIds, msgId);
+      } catch (err) {
+        if (isWhatsAppRateLimitError(err)) {
+          this.noteWhatsAppRateLimit('statusAutoView', 60_000);
+        }
+        error = err instanceof Error ? err.message : 'Failed to view status.';
+      }
     }
 
     // Auto-Like is strictly under Auto-View: only like after viewing succeeded.
-    const shouldLike =
-      viewed &&
+    const wantLike =
       this.statusAutomationConfig.autoViewEnabled &&
       this.statusAutomationConfig.autoLikeEnabled &&
       Boolean(posterJid);
+    const shouldLike = viewed && wantLike && !liked;
 
     const emoji = STATUS_LIKE_EMOJI;
 
     if (shouldLike) {
-      try {
-        const reactTarget = classified.reactTargetJid;
-        const isGroupStatus = classified.kind === 'group_status';
-        await sock.sendMessage(
-          reactTarget,
-          {
-            react: {
-              text: emoji,
-              key: {
-                ...readKey,
-                remoteJid: reactTarget,
-                ...(posterJid ? { participant: posterJid } : {}),
-              },
-            },
-          },
-          isGroupStatus ? undefined : { statusJidList: [posterJid] }
-        );
+      const likeRes = await this.sendStatusLikeReaction(sock, {
+        reactTargetJid: classified.reactTargetJid,
+        isGroupStatus: classified.kind === 'group_status',
+        readKey,
+        posterJid,
+        posterPn,
+      });
+      if (likeRes.ok) {
         liked = true;
-      } catch (err) {
-        error = err instanceof Error ? err.message : 'Viewed status, but failed to like.';
+        this.trackBoundedStatusId(this.statusLikedIds, msgId);
+      } else {
+        error = likeRes.error || 'Viewed status, but failed to like.';
       }
     }
 
-    this.pushStatusAutomationLog({
-      posterJid,
-      posterName: posterInfo.displayName,
-      statusType,
-      viewed,
-      liked,
-      ...(liked ? { emoji } : {}),
-      ...(error ? { error } : {}),
-    });
+    const fullyCompleted = viewed && (!wantLike || liked);
+    if (fullyCompleted) {
+      this.trackBoundedStatusId(this.statusProcessedIds, msgId);
+      const pendingRetry = this.statusRetryTimers.get(msgId);
+      if (pendingRetry) {
+        clearTimeout(pendingRetry.timer);
+        this.statusRetryTimers.delete(msgId);
+      }
+    } else {
+      // Never permanently skip a status whose view or like failed — retry automatically.
+      this.scheduleStatusAutoLikeRetry(sock, msg, msgId, retryAttempt);
+    }
+
+    // Only log final completion or final failure (plus initial attempt) to avoid noisy duplicate rows
+    if (fullyCompleted || retryAttempt === 0 || retryAttempt >= 3) {
+      this.pushStatusAutomationLog({
+        posterJid,
+        posterName: posterInfo.displayName,
+        statusType,
+        viewed,
+        liked,
+        ...(liked ? { emoji } : {}),
+        ...(error ? { error } : {}),
+      });
+    }
   }
 
   private async handleMessageEdit(

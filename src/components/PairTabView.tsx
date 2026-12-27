@@ -85,15 +85,20 @@ export function PairTabView({
       lastPoppedErrorRef.current = null;
       return;
     }
-    const isTransientLiveTimeout =
+    const isTransientLiveNoise =
       isReallyConnected &&
-      /timed out waiting for response to query/i.test(state.lastError);
-    if (isTransientLiveTimeout) {
+      /timed out waiting for response to query|rate-overlimit|temporarily rate-limited/i.test(
+        state.lastError
+      );
+    if (isTransientLiveNoise) {
       return;
     }
     if (lastPoppedErrorRef.current !== state.lastError) {
       lastPoppedErrorRef.current = state.lastError;
-      showErrorPopup(state.lastError, 'WhatsApp Connection Error');
+      const friendlyMessage = /rate-overlimit/i.test(state.lastError)
+        ? 'WhatsApp temporarily slowed down requests (rate limit). Wait a minute and try again.'
+        : state.lastError;
+      showErrorPopup(friendlyMessage, 'WhatsApp Connection Error');
     }
   }, [state.lastError, isReallyConnected]);
 
