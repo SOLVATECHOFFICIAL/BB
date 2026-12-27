@@ -6690,6 +6690,22 @@ export class BaileysManager {
           continue;
         }
 
+        // Do not let non-content status@broadcast stubs (e.g. senderKeyDistributionMessage-only)
+        // poison processedMsgIds so the real decrypted status can still be processed when it arrives.
+        const isRawStatusBroadcast = isStatusBroadcastJid(msg.key?.remoteJid);
+        const preClassifiedStatus = isRawStatusBroadcast
+          ? classifyIncomingStatus(
+              msg as unknown as {
+                key?: { remoteJid?: string | null; fromMe?: boolean | null; id?: string | null; participant?: string | null; participantPn?: string | null; senderPn?: string | null } | null;
+                message?: Record<string, unknown> | null;
+                isGroupStatus?: boolean | null;
+              }
+            )
+          : null;
+        if (isRawStatusBroadcast && !preClassifiedStatus) {
+          continue;
+        }
+
         if (this.processedMsgIds.has(msgId)) continue;
         this.processedMsgIds.add(msgId);
         if (this.processedMsgIds.size > 5000) {
@@ -11871,13 +11887,16 @@ export class BaileysManager {
 
     // Edit trigger message in place with plain-text confirmation (keeps added words) — NEVER delete
     const remainderText = extractSendRemainderText(rawText);
-    const editWithNote = (note: string) =>
-      this.editCommandReply(
-        sock,
-        chatJid,
-        msg.key,
-        remainderText ? `${remainderText}\n\n${note}` : note
-      ).catch(() => undefined);
+    const editWithNote = async (note: string) => {
+      const body = remainderText ? `${remainderText}\n\n${note}` : note;
+      const edited = await this.editCommandReply(sock, chatJid, msg.key, body).catch(() => undefined);
+      if (!edited) {
+        const dmTarget = ownerDmJid || ownerLidJid;
+        if (dmTarget && !chatJid.endsWith('@g.us') && dmTarget !== chatJid) {
+          await sock.sendMessage(dmTarget, { text: body }).catch(() => undefined);
+        }
+      }
+    };
     const editPromise = Promise.resolve();
     const triggerDeleted = false;
 
@@ -14171,12 +14190,12 @@ export class BaileysManager {
 
         if (!viewed) {
           try {
-            await sock.readMessages(keysToRead);
+            await this.markStatusKeysRead(sock, keysToRead);
             viewed = true;
             this.trackBoundedStatusId(this.statusViewedIds, statusId);
             this.pendingStatusProcessing.viewed += 1;
           } catch (err) {
-            error = err instanceof Error ? err.message : 'Status unavailable or expired.';
+            error = formatWhatsAppConnectionError(err, 'Status unavailable or expired.');
             this.pendingStatusProcessing.failed += 1;
             this.pendingStatusProcessing.lastError = error;
           }
@@ -14291,6 +14310,42 @@ export class BaileysManager {
     if (set.size > 2000) {
       const oldest = set.values().next().value;
       if (oldest) set.delete(oldest);
+    }
+  }
+
+  private async markStatusKeysRead(
+    sock: WASocket,
+    keysToRead: WAMessageKey[]
+  ): Promise<void> {
+    try {
+      await sock.readMessages(keysToRead);
+    } catch (primaryErr) {
+      // Do not bypass rate-limit backoff with extra receipts
+      if (isWhatsAppRateLimitError(primaryErr)) {
+        throw primaryErr;
+      }
+      // Baileys readMessages() calls fetchPrivacySettings() before every read;
+      // if that query times out transiently, send the read receipt directly.
+      const sendReceipt = (sock as unknown as {
+        sendReceipt?: (
+          jid: string,
+          participant: string | undefined,
+          messageIds: string[],
+          type: 'read' | 'read-self'
+        ) => Promise<void>;
+      }).sendReceipt;
+      if (typeof sendReceipt !== 'function') {
+        throw primaryErr;
+      }
+      let sentAny = false;
+      for (const k of keysToRead) {
+        if (!k?.remoteJid || !k?.id || k.fromMe) continue;
+        await sendReceipt(k.remoteJid, k.participant || undefined, [k.id], 'read');
+        sentAny = true;
+      }
+      if (!sentAny) {
+        throw primaryErr;
+      }
     }
   }
 
@@ -14526,14 +14581,14 @@ export class BaileysManager {
 
     if (!viewed) {
       try {
-        await sock.readMessages(keysToRead);
+        await this.markStatusKeysRead(sock, keysToRead);
         viewed = true;
         this.trackBoundedStatusId(this.statusViewedIds, msgId);
       } catch (err) {
         if (isWhatsAppRateLimitError(err)) {
           this.noteWhatsAppRateLimit('statusAutoView', 60_000);
         }
-        error = err instanceof Error ? err.message : 'Failed to view status.';
+        error = formatWhatsAppConnectionError(err, 'Failed to view status.');
       }
     }
 
@@ -16936,6 +16991,10 @@ export class BaileysManager {
               })
               .catch(() => undefined);
           }
+        } else if (key.fromMe) {
+          const sent = await sock.sendMessage(chatJid, payload).catch(() => undefined);
+          track(sent);
+          return sent;
         }
         return undefined;
       }
@@ -20352,7 +20411,10 @@ export class BaileysManager {
         }
 
         case 'admins': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const meta = await this.getCachedGroupMetadata(sock, chatJid);
           const admins = meta.participants
             .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
@@ -20367,7 +20429,10 @@ export class BaileysManager {
         }
 
         case 'kick': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await editReply('⚠️ Mention or reply to the user to kick.');
@@ -20398,7 +20463,10 @@ export class BaileysManager {
         }
 
         case 'add': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const jidToAdd = `${cmd.phone}@s.whatsapp.net`;
           const res = await this.verifiedGroupParticipantsUpdate(sock, chatJid, [jidToAdd], 'add');
           if (res.succeeded.length > 0) {
@@ -20426,7 +20494,10 @@ export class BaileysManager {
 
         case 'promote':
         case 'demote': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await editReply(`⚠️ Mention or reply to the user to ${cmd.kind}.`);
@@ -20462,7 +20533,10 @@ export class BaileysManager {
 
         case 'lock':
         case 'unlock': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           await sock.groupSettingUpdate(
             chatJid,
             cmd.kind === 'lock' ? 'announcement' : 'not_announcement'
@@ -20513,7 +20587,17 @@ export class BaileysManager {
             await editReply(`👁️ *Status Auto-View* is now *${stateWord}*.`);
           } else if (cmd.setting === 'statuslike') {
             await this.updateStatusAutomation({ autoLikeEnabled: cmd.enabled });
-            await editReply(`❤️ *Status Auto-Like* is now *${stateWord}*.`);
+            if (cmd.enabled && !this.statusAutomationConfig.autoViewEnabled) {
+              await editReply(
+                `${STATUS_LIKE_EMOJI} *Status Auto-Like* stays *OFF* because Status Auto-View is OFF.\n_Turn it on first with *.autostatus on*._`
+              );
+            } else {
+              await editReply(
+                `${STATUS_LIKE_EMOJI} *Status Auto-Like* is now *${
+                  this.statusAutomationConfig.autoLikeEnabled ? 'ON' : 'OFF'
+                }*.`
+              );
+            }
           } else if (cmd.setting === 'autoviewonce') {
             await this.updateVivAutoSendToDm(cmd.enabled);
             await editReply(`🔓 *Auto-Capture View-Once* is now *${stateWord}*.`);
@@ -20544,6 +20628,8 @@ export class BaileysManager {
               await editReply(
                 `🛡️ *Anti-Edit (1v1 chats)* is now *${cmd.enabled ? 'ON' : 'OFF'}*.`
               );
+            } else {
+              await editReply('⚠️ This command can only be used inside a WhatsApp group.');
             }
             return;
           }
@@ -20759,7 +20845,10 @@ export class BaileysManager {
         }
 
         case 'warn': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await editReply('⚠️ Mention or reply to a user to warn.');
@@ -20843,7 +20932,10 @@ export class BaileysManager {
         }
 
         case 'warns': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const map = this.groupSecurityConfig.warnings[chatJid] || {};
           const limit =
             this.groupSecurityConfig.groups[chatJid]?.warnLimit ??
@@ -20867,7 +20959,10 @@ export class BaileysManager {
         }
 
         case 'clearwarns': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           const targets = this.extractTargetParticipants(msg);
           if (targets.length === 0) {
             await editReply('⚠️ Mention or reply to the user whose warnings you want to clear.');
@@ -20905,7 +21000,10 @@ export class BaileysManager {
         }
 
         case 'resetwarns': {
-          if (!isGroup) return;
+          if (!isGroup) {
+            await editReply('⚠️ This command can only be used inside a WhatsApp group.');
+            return;
+          }
           await this.clearGroupWarnings(chatJid, undefined, {
             skipUnmuteReAdd: true,
             actorJid: ownerJid,
@@ -20976,7 +21074,10 @@ export class BaileysManager {
         }
       }
     } catch (err) {
-      const errText = `⚠️ ${err instanceof Error ? err.message : 'Command failed.'}`;
+      const errText = `⚠️ ${formatWhatsAppConnectionError(
+        err,
+        'Command could not be completed right now.'
+      )}`;
       await editReply(errText).catch(() => undefined);
     }
   }

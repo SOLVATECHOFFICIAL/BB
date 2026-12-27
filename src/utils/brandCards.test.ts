@@ -45,8 +45,8 @@ describe('Brand card command parsing & menu text', () => {
       autoReplyRuleCount: 2,
       deviceProfileLabel: 'Chrome · PHANTOM',
     });
-    assert.match(menu, /\.plan \/ \.plans/);
-    assert.match(menu, /\.share \/ \.website/);
+    assert.match(menu, /`?\.plan`? \/ `?\.plans`?/);
+    assert.match(menu, /`?\.share`? \/ `?\.website`?/);
     assert.match(menu, /\.expire/);
     assert.match(menu, /\.owner/);
     assert.match(menu, /\.signature/);

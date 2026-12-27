@@ -212,7 +212,8 @@ test('baileysManager scans regular_high and critical_unblock_low, checks error n
   );
   const start = source.indexOf('public async scanHiddenStatuses(');
   assert.ok(start >= 0);
-  const block = source.slice(start, start + 6500);
+  const end = source.indexOf('public async setHiddenStatusExemption(', start);
+  const block = source.slice(start, end > start ? end : start + 15000);
   assert.ok(block.includes("'regular_high'"), 'must scan regular_high');
   assert.ok(block.includes("'regular_low'"), 'must scan regular_low');
   assert.ok(block.includes("'regular'"), 'must scan regular');
@@ -224,6 +225,57 @@ test('baileysManager scans regular_high and critical_unblock_low, checks error n
   assert.ok(
     rebuildBlock.includes('for (const a of aliases) seen.add(a);'),
     'must deduplicate across all PN/LID aliases'
+  );
+});
+
+test('classifyIncomingStatus ignores non-content status@broadcast stubs and accepts real statuses', () => {
+  const baseKey = {
+    remoteJid: 'status@broadcast',
+    id: 'STATUS_STUB_1',
+    fromMe: false,
+    participant: '2348011111111@s.whatsapp.net',
+  };
+
+  assert.equal(
+    classifyIncomingStatus({
+      key: baseKey,
+      message: { senderKeyDistributionMessage: { groupId: 'status@broadcast' } },
+    }),
+    null
+  );
+  assert.equal(
+    classifyIncomingStatus({
+      key: baseKey,
+      message: { messageContextInfo: { deviceListMetadataVersion: 2 } },
+    }),
+    null
+  );
+  assert.equal(
+    classifyIncomingStatus({
+      key: baseKey,
+      message: { reactionMessage: { text: '💚' } },
+    }),
+    null
+  );
+  assert.equal(
+    classifyIncomingStatus({
+      key: baseKey,
+      message: { protocolMessage: { type: 0 } },
+    }),
+    null
+  );
+
+  assert.ok(
+    classifyIncomingStatus({
+      key: { ...baseKey, id: 'STATUS_REAL_TEXT' },
+      message: { extendedTextMessage: { text: 'Hello world' } },
+    })
+  );
+  assert.ok(
+    classifyIncomingStatus({
+      key: { ...baseKey, id: 'STATUS_REAL_IMG' },
+      message: { viewOnceMessageV2: { message: { imageMessage: { mimetype: 'image/jpeg' } } } },
+    })
   );
 });
 

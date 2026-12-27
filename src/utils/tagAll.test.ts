@@ -154,7 +154,10 @@ test('baileysManager strictly enforces owner-only commands and edit-in-place wit
   assert.match(bmSrc, /parseGroupMentionCommand\(text\)/);
   assert.match(bmSrc, /buildVisibleTagAllText\(parsed\.text, mentions, quotedText\)/);
   assert.match(bmSrc, /getHideTagEditText\(parsed\.text, quotedText\)/);
-  assert.match(bmSrc, /if \(options\?\.fallbackSend !== true\) \{\s*return undefined;\s*\}/);
+  assert.match(
+    bmSrc,
+    /if \(options\?\.fallbackSend !== true\) \{\s*if \(chatJid\.endsWith\('@g\.us'\)\) \{[\s\S]*?\.sendMessage\(dmTarget,[\s\S]*?return undefined;\s*\}/
+  );
   assert.doesNotMatch(bmSrc, /Fallback only if trigger cannot be edited/);
 });
 

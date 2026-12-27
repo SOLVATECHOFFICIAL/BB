@@ -203,6 +203,50 @@ export function extractStatusMentionInfo(
   return null;
 }
 
+const NON_CONTENT_STATUS_KEYS = new Set([
+  'protocolMessage',
+  'reactionMessage',
+  'encReactionMessage',
+  'senderKeyDistributionMessage',
+  'fastRatchetKeySenderKeyDistributionMessage',
+  'messageContextInfo',
+  'keepInChatMessage',
+  'pinInChatMessage',
+  'secretEncryptedMessage',
+  'messageHistoryBundle',
+  'pollUpdateMessage',
+]);
+
+export function hasViewableStatusPayload(
+  message: Record<string, unknown> | null | undefined,
+  depth = 0
+): boolean {
+  if (!message || typeof message !== 'object' || depth > 5) return false;
+  if (message.protocolMessage || message.reactionMessage || message.encReactionMessage) {
+    return false;
+  }
+
+  for (const key of STATUS_WRAPPER_KEYS) {
+    const inner = (message[key] as { message?: Record<string, unknown> } | undefined)?.message;
+    if (inner && typeof inner === 'object') {
+      if (hasViewableStatusPayload(inner, depth + 1)) return true;
+    }
+  }
+
+  for (const [key, val] of Object.entries(message)) {
+    if (val === undefined || val === null) continue;
+    if (STATUS_WRAPPER_KEYS.includes(key as (typeof STATUS_WRAPPER_KEYS)[number])) continue;
+    if (NON_CONTENT_STATUS_KEYS.has(key)) continue;
+    if (key === 'conversation') {
+      if (typeof val === 'string') return true;
+      continue;
+    }
+    if (typeof val === 'object') return true;
+  }
+
+  return false;
+}
+
 /**
  * Classifies any incoming WhatsApp status packet:
  * - personal broadcast status (`status@broadcast`)
@@ -229,7 +273,7 @@ export function classifyIncomingStatus(msg: {
 
   // 1. Personal / Broadcast status (`status@broadcast`)
   if (isStatusBroadcastJid(remoteJid)) {
-    if (message.protocolMessage) return null;
+    if (!hasViewableStatusPayload(message)) return null;
     const posterJid =
       (typeof key.participant === 'string' && key.participant.trim()) ||
       posterPn ||

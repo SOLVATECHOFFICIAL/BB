@@ -414,7 +414,10 @@ test('Scenario 8: Suspended account UI disables and greys out all non-admin cont
   const headerSrc = await fs.readFile(path.resolve('src/components/AppHeader.tsx'), 'utf8');
   const serverSrc = await fs.readFile(path.resolve('server.ts'), 'utf8');
 
-  assert.match(appSrc, /<fieldset[\s\S]*disabled=\{effectivelySuspended && activeTab !== 'admin'\}/);
+  assert.match(
+    appSrc,
+    /<fieldset[\s\S]*disabled=\{effectivelySuspended && activeTab !== 'admin' && activeTab !== 'affiliate'\}/
+  );
   assert.match(appSrc, /<SubscriptionTabView[\s\S]*<\/fieldset>/);
   assert.match(appSrc, /global-account-suspended-banner/);
   assert.match(pairSrc, /accountSuspended/);

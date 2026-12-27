@@ -7,6 +7,7 @@ interface IndexRule {
   key: Record<string, number>;
   unique: boolean;
   sparse: boolean;
+  partialFilterExpression?: Doc;
 }
 
 function clone<T>(val: T): T {
@@ -51,6 +52,30 @@ function makeDupError(colName: string, keys: string[]): Error & { code: number }
   return err;
 }
 
+function matchesPartialFilter(doc: Doc, filter: Doc): boolean {
+  for (const [key, cond] of Object.entries(filter)) {
+    const val = doc[key];
+    if (cond && typeof cond === 'object' && !(cond instanceof Date) && !Array.isArray(cond)) {
+      const ops = cond as Doc;
+      if ('$type' in ops) {
+        if (ops.$type === 'string' && typeof val !== 'string') return false;
+        if (ops.$type === 'number' && typeof val !== 'number') return false;
+        if (ops.$type === 'bool' && typeof val !== 'boolean') return false;
+        if (ops.$type === 'object' && (!val || typeof val !== 'object' || Array.isArray(val))) return false;
+      }
+      if ('$exists' in ops) {
+        const exists = val !== undefined;
+        if (Boolean(ops.$exists) !== exists) return false;
+      }
+      if ('$ne' in ops && val === ops.$ne) return false;
+      if ('$eq' in ops && val !== ops.$eq) return false;
+    } else if (val !== cond) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function checkUniqueConstraints(
   colName: string,
   docs: Doc[],
@@ -60,6 +85,9 @@ function checkUniqueConstraints(
 ): void {
   for (const rule of rules) {
     if (!rule.unique) continue;
+    if (rule.partialFilterExpression && !matchesPartialFilter(candidate, rule.partialFilterExpression)) {
+      continue;
+    }
     const keys = Object.keys(rule.key);
     const values = keys.map((k) => candidate[k]);
     if (rule.sparse && values.every((v) => v === undefined || v === null)) {
@@ -67,6 +95,9 @@ function checkUniqueConstraints(
     }
     for (const existing of docs) {
       if (ignoreId !== undefined && existing._id === ignoreId) continue;
+      if (rule.partialFilterExpression && !matchesPartialFilter(existing, rule.partialFilterExpression)) {
+        continue;
+      }
       const exValues = keys.map((k) => existing[k]);
       if (rule.sparse && exValues.every((v) => v === undefined || v === null)) {
         continue;
@@ -162,6 +193,9 @@ export function createInMemoryMongoContext(): MongoContext {
               key: desc.key as Record<string, number>,
               unique: Boolean(desc.unique),
               sparse: Boolean(desc.sparse),
+              ...(desc.partialFilterExpression
+                ? { partialFilterExpression: clone(desc.partialFilterExpression as Doc) }
+                : {}),
             });
           }
         },
