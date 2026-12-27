@@ -5719,7 +5719,8 @@ async function bootstrap() {
         next();
         return;
       }
-      const reqHost = String(req.headers.host || '').split(':')[0].toLowerCase();
+      const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const reqHost = rawHost.split(',')[0].trim().split(':')[0].toLowerCase();
       if (
         !reqHost.endsWith('.up.railway.app') ||
         !publicFrontendHost ||
@@ -5729,12 +5730,13 @@ async function bootstrap() {
         return;
       }
       const reqPath = req.path || '/';
-      if (reqPath.startsWith('/api/') || reqPath.startsWith('/ws/') || reqPath === '/healthz') {
-        next();
-        return;
-      }
-      const accept = String(req.headers.accept || '');
-      if (!accept.includes('text/html')) {
+      if (
+        reqPath === '/api' ||
+        reqPath.startsWith('/api/') ||
+        reqPath === '/ws' ||
+        reqPath.startsWith('/ws/') ||
+        reqPath === '/healthz'
+      ) {
         next();
         return;
       }
@@ -5742,6 +5744,7 @@ async function bootstrap() {
         req.originalUrl && req.originalUrl.startsWith('/') && !req.originalUrl.startsWith('//')
           ? req.originalUrl
           : '/';
+      res.setHeader('Cache-Control', 'public, max-age=300');
       res.redirect(302, `${publicFrontendOrigin}${safePath}`);
     });
 
