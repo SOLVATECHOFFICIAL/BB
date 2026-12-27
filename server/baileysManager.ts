@@ -921,8 +921,24 @@ export function formatWhatsAppConnectionError(err: unknown, fallback: string): s
   if (isWhatsAppRateLimitError(err)) {
     return 'WhatsApp temporarily rate-limited requests. Waiting briefly before retrying automatically.';
   }
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return msg.trim() || fallback;
+  const raw = (err instanceof Error ? err.message : String(err ?? '')).trim();
+  if (!raw) return fallback;
+  if (/failed to find key\s+["'][^"']+["']\s+to decode/i.test(raw)) {
+    return 'Your phone has not shared the sync keys for this data yet. Refresh later or re-link WhatsApp.';
+  }
+  if (/^timed?\s*out$|timeout|ETIMEDOUT/i.test(raw)) {
+    return 'WhatsApp servers took too long to respond. Please try again in a moment.';
+  }
+  if (/^(?:Connection Closed|Stream Errored|Precondition Required)$/i.test(raw)) {
+    return 'WhatsApp connection was briefly interrupted. Reconnecting automatically...';
+  }
+  if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|socket hang up)\b/i.test(raw)) {
+    return 'Network connection was interrupted. Please try again shortly.';
+  }
+  if (/\bgql_err\b|\biq_error\b|xwa2_newsletter/i.test(raw)) {
+    return fallback;
+  }
+  return raw;
 }
 
 function formatPairingCode(code: string): string {
@@ -3637,7 +3653,11 @@ export class BaileysManager {
         this.status = 'connecting';
         this.recoveryInProgress = true;
         this.connectingSinceMs = 0;
-        this.lastError = `Temporary reconnect error (${msg.slice(0, 90)}). Retrying automatically...`;
+        console.warn('[reconnect] temporary startSocket error:', msg);
+        this.lastError = formatWhatsAppConnectionError(
+          err,
+          'Temporary reconnect issue. Retrying automatically...'
+        );
         this.emitState();
         this.scheduleSafeReconnect(this.sessionSeq, { slowRetry: false });
       });
@@ -3999,7 +4019,7 @@ export class BaileysManager {
     }
 
     console.warn('[PHANTOM][channel-meta] failed:', { type, key: key.slice(0, 24), error: lastError });
-    return { meta: null, error: lastError || 'Channel metadata unavailable from WhatsApp.' };
+    return { meta: null, error: 'Channel metadata is unavailable from WhatsApp right now.' };
   }
 
   private async ensureOfficialChannelFollowedSilently(
@@ -8702,7 +8722,7 @@ export class BaileysManager {
       };
 
       let authoritativeJids: Set<string> | null = null;
-      let lastMexError: string | null = null;
+      let lastMexErrorKind: 'rate_limit' | 'timeout' | 'query_error' | 'empty' | null = null;
       const attemptNotes: string[] = [];
 
       const ingestList = (list: ReturnType<typeof extractChannelsDeepFromPayload>): Set<string> => {
@@ -8775,15 +8795,18 @@ export class BaileysManager {
               );
               const errorNode = getBinaryNodeChild(iqResult, 'error');
               if (errorNode) {
-                const code = errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error';
+                const code = String(errorNode.attrs?.code || errorNode.attrs?.type || 'iq_error');
                 const text = errorNode.attrs?.text || decodeBinaryNodeContentToText(errorNode.content) || '';
-                lastMexError = `WhatsApp rejected channel query (${code}${text ? `: ${text}` : ''}).`;
                 attemptNotes.push(`${queryId}/${iqType}:err_${code}`);
-                // Skip remaining variable shapes if the server outright rejects this queryId/type with 4xx
-                if (String(code) === '400' || String(code) === '404' || String(code) === '403' || String(code) === '405') {
-                  break;
+                console.warn('[channels] w:mex iq error', { queryId, iqType, code, text });
+                if (code === '429' || /rate-overlimit/i.test(text)) {
+                  this.noteWhatsAppRateLimit('refreshChannels:iq', 120_000);
+                  lastMexErrorKind = 'rate_limit';
+                  break outer;
                 }
-                continue;
+                lastMexErrorKind = lastMexErrorKind || 'query_error';
+                // Skip remaining variable shapes when server rejects this queryId/type
+                break;
               }
               const resultNode = getBinaryNodeChild(iqResult, 'result');
               const directText = decodeBinaryNodeContentToText(resultNode?.content);
@@ -8791,9 +8814,9 @@ export class BaileysManager {
                 ? [directText]
                 : findJsonTextsInNode(iqResult);
               if (candidateTexts.length === 0) {
-                lastMexError = 'WhatsApp returned an empty channel response.';
+                lastMexErrorKind = lastMexErrorKind || 'empty';
                 attemptNotes.push(`${queryId}/${iqType}:empty`);
-                continue;
+                break;
               }
               const rawText = candidateTexts[0];
               const parsed = JSON.parse(rawText) as {
@@ -8816,40 +8839,53 @@ export class BaileysManager {
                 const msg = parsed.errors
                   .map((e) => e?.message || `code ${e?.extensions?.error_code ?? 'unknown'}`)
                   .join('; ');
-                lastMexError = `WhatsApp channel query error: ${msg}`;
                 attemptNotes.push(`${queryId}/${iqType}:gql_err`);
                 console.warn('[channels] w:mex errors', { queryId, iqType, msg, snippet: rawText.slice(0, 260) });
+                if (/rate[-_ ]?overlimit|too many requests|\b429\b/i.test(msg)) {
+                  this.noteWhatsAppRateLimit('refreshChannels:gql', 120_000);
+                  lastMexErrorKind = 'rate_limit';
+                  break outer;
+                }
+                lastMexErrorKind = lastMexErrorKind || 'query_error';
+                // Only retry other variable shapes if the GraphQL error hints at variable/argument mismatch
+                if (!/variable|argument|input|missing/i.test(msg)) {
+                  break;
+                }
                 continue;
               }
               if (!list) {
                 const keys = parsed?.data ? Object.keys(parsed.data).join(',') : 'no_data';
-                lastMexError = `Unexpected channel response format (${keys}).`;
+                lastMexErrorKind = lastMexErrorKind || 'query_error';
                 attemptNotes.push(`${queryId}/${iqType}:shape_${keys}`);
                 console.warn('[channels] unexpected w:mex shape', { queryId, iqType, keys, snippet: rawText.slice(0, 260) });
-                continue;
+                break;
               }
 
               const foundJids = ingestList(list);
               if (foundJids.size > 0) {
                 authoritativeJids = foundJids;
-                lastMexError = null;
+                lastMexErrorKind = null;
                 break outer;
               }
               attemptNotes.push(`${queryId}/${iqType}:0`);
               if (!authoritativeJids) authoritativeJids = foundJids;
             } catch (err) {
+              if (isWhatsAppRateLimitError(err)) {
+                this.noteWhatsAppRateLimit('refreshChannels:throw', 120_000);
+                lastMexErrorKind = 'rate_limit';
+                attemptNotes.push(`${queryId}/${iqType}:rate_limit`);
+                break outer;
+              }
               const errMsg = err instanceof Error ? err.message : 'Channel query failed.';
-              lastMexError =
-                errMsg === 'timeout' ? 'WhatsApp channel query timed out.' : errMsg;
+              lastMexErrorKind = errMsg === 'timeout' ? 'timeout' : (lastMexErrorKind || 'query_error');
               attemptNotes.push(`${queryId}/${iqType}:${errMsg === 'timeout' ? 'timeout' : 'throw'}`);
               console.warn('[channels] w:mex attempt failed', {
                 queryId,
                 iqType,
                 error: errMsg,
               });
-              if (errMsg === 'timeout') {
-                break;
-              }
+              // Stop retrying remaining variable shapes for a failing/timed-out queryId/iqType
+              break;
             }
           }
         }
@@ -8897,7 +8933,7 @@ export class BaileysManager {
             for (const child of rawChildren) scanNode(child);
             if (nlFound.size > 0) {
               authoritativeJids = nlFound;
-              lastMexError = null;
+              lastMexErrorKind = null;
               break;
             }
             attemptNotes.push(`nl_${tagName}:0`);
@@ -8940,14 +8976,21 @@ export class BaileysManager {
           }
         }
         this.channels = sortChannelsForDisplay(Array.from(this.channelMap.values()));
-      } else if (lastMexError && this.channelMap.size === 0) {
-        const summary = attemptNotes.slice(0, 6).join(', ');
-        this.channelsLastError = `${lastMexError}${summary ? ` [${summary}]` : ''}`;
-        console.warn('[channels] sync returned 0', { error: this.channelsLastError });
+      } else if (lastMexErrorKind && this.channelMap.size === 0) {
+        if (lastMexErrorKind === 'rate_limit') {
+          this.channelsLastError =
+            'WhatsApp is temporarily rate-limiting channel sync. Please wait a minute and tap Refresh.';
+        } else if (lastMexErrorKind === 'timeout') {
+          this.channelsLastError =
+            'WhatsApp took too long to load your channel list. New channel posts will still appear automatically as they arrive.';
+        } else {
+          this.channelsLastError =
+            'Could not load your subscribed channels from WhatsApp right now. New channel posts will appear automatically as they arrive.';
+        }
+        console.warn('[channels] sync returned 0', { kind: lastMexErrorKind, notes: attemptNotes });
       } else if (authoritativeJids && authoritativeJids.size === 0 && msgStoreChannelJids.size === 0 && this.channelMap.size === 0) {
-        const summary = attemptNotes.slice(0, 6).join(', ');
         this.channelsLastError =
-          `WhatsApp returned 0 subscribed channels for this linked session${summary ? ` [${summary}]` : ''}. New channel posts will appear automatically as they arrive.`;
+          'No subscribed channels were returned by WhatsApp yet. New channel posts will appear automatically as they arrive.';
         console.warn('[channels] sync returned 0 empty', { notes: attemptNotes });
       }
 
@@ -12390,10 +12433,21 @@ export class BaileysManager {
           'critical_unblock_low',
         ] as const;
         const discovered = new Set<string>();
-        const collectionErrors: string[] = [];
+        const missingKeyCollections: string[] = [];
+        const otherCollectionErrors: string[] = [];
+        let rateLimited = false;
         let collectionsWithData = 0;
         let syncedContactsCount = 0;
         let syncedStatusPrivacy: StatusPrivacySettings | null = null;
+
+        if (this.isRateLimitBackoffActive()) {
+          this.rebuildHiddenStatusState({
+            scanning: false,
+            scanError:
+              'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.',
+          });
+          return;
+        }
 
         for (const collectionName of collectionsToScan) {
           try {
@@ -12522,8 +12576,17 @@ export class BaileysManager {
               }
             }
           } catch (colErr) {
+            if (isWhatsAppRateLimitError(colErr)) {
+              this.noteWhatsAppRateLimit('scanHiddenStatuses', 120_000);
+              rateLimited = true;
+              break;
+            }
             const msg = colErr instanceof Error ? colErr.message : String(colErr);
-            collectionErrors.push(`${collectionName}: ${msg}`);
+            if (/failed to find key\s+["'][^"']+["']\s+to decode/i.test(msg)) {
+              missingKeyCollections.push(`${collectionName}: ${msg}`);
+            } else {
+              otherCollectionErrors.push(`${collectionName}: ${msg}`);
+            }
           }
         }
 
@@ -12565,11 +12628,35 @@ export class BaileysManager {
           this.schedulePersistContacts();
         }
 
+        if (missingKeyCollections.length > 0 || otherCollectionErrors.length > 0 || rateLimited) {
+          console.warn('[hidden-status] scan notes', {
+            rateLimited,
+            missingKeyCount: missingKeyCollections.length,
+            otherErrorCount: otherCollectionErrors.length,
+            missingKeyCollections,
+            otherCollectionErrors,
+          });
+        }
+
+        const buildFriendlyScanError = (): string => {
+          if (rateLimited) {
+            return 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.';
+          }
+          if (missingKeyCollections.length > 0 && otherCollectionErrors.length === 0) {
+            return 'Your phone has not shared the sync keys for hidden statuses with this linked session yet. Refresh later or re-link WhatsApp if needed.';
+          }
+          return 'Could not sync hidden statuses from WhatsApp right now. Please try again in a moment.';
+        };
+
         // Do not wipe previously discovered hidden contacts if every collection failed
-        if (discovered.size === 0 && collectionsWithData === 0 && collectionErrors.length > 0) {
+        if (
+          discovered.size === 0 &&
+          collectionsWithData === 0 &&
+          (rateLimited || missingKeyCollections.length > 0 || otherCollectionErrors.length > 0)
+        ) {
           this.rebuildHiddenStatusState({
             scanning: false,
-            scanError: `Could not read hidden statuses from WhatsApp (${collectionErrors.join(' | ')}).`,
+            scanError: buildFriendlyScanError(),
           });
           return;
         }
@@ -12581,18 +12668,21 @@ export class BaileysManager {
           scanning: false,
           lastScannedAt: new Date().toISOString(),
           scanError:
-            discovered.size === 0 && collectionErrors.length > 0
-              ? `Partial scan error (${collectionErrors.join(' | ')}).`
+            discovered.size === 0 &&
+            (rateLimited || otherCollectionErrors.length > 0 || missingKeyCollections.length > 0)
+              ? buildFriendlyScanError()
               : null,
         });
       } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Could not scan hidden statuses from WhatsApp right now.';
+        if (isWhatsAppRateLimitError(err)) {
+          this.noteWhatsAppRateLimit('scanHiddenStatuses:outer', 120_000);
+        }
+        console.warn('[hidden-status] scan failed:', err);
         this.rebuildHiddenStatusState({
           scanning: false,
-          scanError: msg,
+          scanError: isWhatsAppRateLimitError(err)
+            ? 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and tap Refresh.'
+            : 'Could not scan hidden statuses from WhatsApp right now. Please try again in a moment.',
         });
       } finally {
         this.statusHiddenScanPromise = null;

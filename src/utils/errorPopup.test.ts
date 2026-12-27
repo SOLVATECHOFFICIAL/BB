@@ -57,3 +57,45 @@ test('showErrorPopup deduplicates identical active popups and updates on new err
     null,
   ]);
 });
+
+test('normalizePopupError sanitizes raw WhatsApp app-state key and channel query debug errors', () => {
+  assert.deepEqual(
+    normalizePopupError(
+      'Partial scan error (regular_high: failed to find key "AAAAAOpx" to decode mutation | regular_low: failed to find key "AAAAAOpw" to decode mutation).',
+      'Hidden Status Sync'
+    ),
+    {
+      title: 'Hidden Status Sync',
+      message:
+        'Your phone has not shared the sync keys for this data with this linked session yet. Refresh later or re-link WhatsApp if needed.',
+    }
+  );
+
+  assert.deepEqual(
+    normalizePopupError(
+      'WhatsApp channel query timed out. [6388546374527196/get:throw, 6388546374527196/get:throw, 6388546374527196/set:timeout, 6802993616466335/get:gql_err]',
+      'Channel Sync'
+    ),
+    {
+      title: 'Channel Sync',
+      message:
+        'WhatsApp took too long to load your channel list. New channel posts will still appear automatically as they arrive.',
+    }
+  );
+
+  assert.deepEqual(normalizePopupError('rate-overlimit'), {
+    title: 'Action Could Not Be Completed',
+    message: 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and try again.',
+  });
+
+  assert.deepEqual(normalizePopupError('Connection Closed'), {
+    title: 'Action Could Not Be Completed',
+    message: 'WhatsApp connection was briefly interrupted. Please try again in a moment.',
+  });
+
+  assert.deepEqual(normalizePopupError('MongoNetworkError: ETIMEDOUT'), {
+    title: 'Action Could Not Be Completed',
+    message: 'Connection was interrupted. Please check your internet and try again.',
+  });
+});
+

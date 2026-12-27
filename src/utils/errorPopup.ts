@@ -14,32 +14,73 @@ export function sanitizeUserErrorMessage(raw: string): string {
   const cleaned = raw.trim().replace(/\s+/g, ' ');
   if (!cleaned) return '';
 
+  // Strip raw bracketed diagnostic arrays such as [6388546374527196/get:throw, ...]
+  const withoutDebugBrackets = cleaned
+    .replace(/\s*\[(?:[^\]]*(?:\/(?:get|set):|gql_err|err_\d+|shape_|nl_|timeout|throw)[^\]]*)\]\s*\.?$/i, '')
+    .trim();
+
   if (
-    /^(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError):/i.test(cleaned) ||
-    /Cannot read propert(?:y|ies) of (?:undefined|null)/i.test(cleaned) ||
-    /Cannot set propert(?:y|ies) of (?:undefined|null)/i.test(cleaned) ||
-    /Cannot find\b.*\bundefined\b/i.test(cleaned) ||
-    /\bis not defined\b/i.test(cleaned) ||
-    /\bis not a function\b/i.test(cleaned) ||
-    /undefined is not an object/i.test(cleaned) ||
-    /null is not an object/i.test(cleaned)
+    /^(?:TypeError|ReferenceError|SyntaxError|RangeError|URIError):/i.test(withoutDebugBrackets) ||
+    /Cannot read propert(?:y|ies) of (?:undefined|null)/i.test(withoutDebugBrackets) ||
+    /Cannot set propert(?:y|ies) of (?:undefined|null)/i.test(withoutDebugBrackets) ||
+    /Cannot find\b.*\bundefined\b/i.test(withoutDebugBrackets) ||
+    /\bis not defined\b/i.test(withoutDebugBrackets) ||
+    /\bis not a function\b/i.test(withoutDebugBrackets) ||
+    /undefined is not an object/i.test(withoutDebugBrackets) ||
+    /null is not an object/i.test(withoutDebugBrackets)
   ) {
     return 'A temporary issue prevented this action from completing. Please refresh the page and try again.';
   }
 
-  if (/^(?:Failed to fetch|Load failed|NetworkError when attempting to fetch)/i.test(cleaned)) {
+  if (/failed to find key\s+["'][^"']+["']\s+to decode/i.test(withoutDebugBrackets)) {
+    return 'Your phone has not shared the sync keys for this data with this linked session yet. Refresh later or re-link WhatsApp if needed.';
+  }
+
+  if (/Partial scan error\s*\(|(?:regular_high|regular_low|critical_unblock_low|critical_block)\s*:/i.test(withoutDebugBrackets)) {
+    return 'Could not finish syncing this list from WhatsApp right now. Please try again in a moment.';
+  }
+
+  if (/rate[-_ ]?overlimit|too many requests|\b429\b/i.test(withoutDebugBrackets)) {
+    return 'WhatsApp is temporarily rate-limiting requests. Please wait a moment and try again.';
+  }
+
+  if (/channel query timed out|newsletter.*timed? ?out/i.test(withoutDebugBrackets)) {
+    return 'WhatsApp took too long to load your channel list. New channel posts will still appear automatically as they arrive.';
+  }
+
+  if (
+    /WhatsApp (?:rejected|returned an empty) channel|WhatsApp channel query error|Unexpected channel response format|\bgql_err\b|\biq_error\b|xwa2_newsletter/i.test(
+      withoutDebugBrackets
+    )
+  ) {
+    return 'Could not load channel details from WhatsApp right now. Please try again shortly.';
+  }
+
+  if (/^(?:Failed to fetch|Load failed|NetworkError when attempting to fetch)/i.test(withoutDebugBrackets)) {
     return 'Unable to reach the server right now. Check your connection and try again.';
   }
 
-  if (/^Unexpected token\b|is not valid JSON/i.test(cleaned)) {
+  if (/\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up)\b/i.test(withoutDebugBrackets)) {
+    return 'Connection was interrupted. Please check your internet and try again.';
+  }
+
+  if (/^(?:Connection Closed|Stream Errored|Precondition Required|Timed Out)$/i.test(withoutDebugBrackets)) {
+    return 'WhatsApp connection was briefly interrupted. Please try again in a moment.';
+  }
+
+  if (/\b(?:MongoServerError|MongoNetworkError|MongoTimeoutError|BSONError)\b/i.test(withoutDebugBrackets)) {
+    return 'Storage is temporarily busy. Please try again in a moment.';
+  }
+
+  if (/^Unexpected token\b|is not valid JSON/i.test(withoutDebugBrackets)) {
     return 'Received an invalid response from the server. Please try again shortly.';
   }
 
-  if (/^AbortError|The operation was aborted/i.test(cleaned)) {
+  if (/^AbortError|The operation was aborted/i.test(withoutDebugBrackets)) {
     return 'The request timed out. Please try again.';
   }
 
-  return cleaned;
+  return withoutDebugBrackets;
 }
 
 let nextPopupId = 1;

@@ -2479,7 +2479,7 @@ export const AdminPanelView = memo(function AdminPanelView({
                 } catch (err) {
                   const msg = err instanceof Error ? err.message : 'Could not clean unused storage.';
                   setNotice({ tone: 'error', text: msg });
-                  showErrorPopup('Cleanup Failed', msg);
+                  showErrorPopup(msg, 'Cleanup Failed');
                 } finally {
                   setFlushingStorage(false);
                 }
