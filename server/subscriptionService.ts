@@ -2771,10 +2771,51 @@ export async function getAdminOverview(options?: { forceRefresh?: boolean }) {
       .map((d) => mapPaymentDoc(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => Date.parse(b.createdAt || '0') - Date.parse(a.createdAt || '0'));
 
+    const freeState = await getFreeAccessState();
+    const overviewNowMs = Date.now();
     const subCounts = { active: 0, pending_payment: 0, expired: 0, suspended: 0 };
     for (const d of subsSnap.docs) {
-      const s = String(d.data()?.status || 'none');
-      if (s in subCounts) subCounts[s as keyof typeof subCounts] += 1;
+      const subData = d.data() as Record<string, unknown>;
+      const rawStatus = String(subData?.status || 'none');
+      const isLifetimeDoc = Boolean(subData?.isLifetime || subData?.planId === LIFETIME_PLAN_ID);
+      if (
+        !isLifetimeDoc &&
+        !freeState.active &&
+        (rawStatus === 'active' || rawStatus === 'trial_active')
+      ) {
+        const rawExp = toIso(subData?.expiresAt);
+        const rawTrialExp = toIso(subData?.trialExpiresAt);
+        const pauseInfo = resolveSubscriptionPauseInfo({
+          status: rawStatus,
+          isLifetime: false,
+          expiresAt: rawExp,
+          trialExpiresAt: rawTrialExp,
+          trialStartedAt: toIso(subData?.trialStartedAt),
+          activatedAt: toIso(subData?.activatedAt),
+          updatedAt: toIso(subData?.updatedAt),
+          freeAccessClockAnchorMs:
+            typeof subData?.freeAccessClockAnchorMs === 'number'
+              ? subData.freeAccessClockAnchorMs
+              : null,
+          freeState,
+          nowMs: overviewNowMs,
+        });
+        const effIso =
+          pauseInfo.effectiveExpiresAtIso ||
+          (rawStatus === 'trial_active' ? rawTrialExp || rawExp : rawExp);
+        const effMs = effIso ? Date.parse(effIso) : NaN;
+        if (Number.isFinite(effMs) && effMs <= overviewNowMs) {
+          subCounts.expired += 1;
+          continue;
+        }
+      }
+      if (rawStatus === 'trial_active') {
+        subCounts.active += 1;
+      } else if (rawStatus === 'trial_expired') {
+        subCounts.expired += 1;
+      } else if (rawStatus in subCounts) {
+        subCounts[rawStatus as keyof typeof subCounts] += 1;
+      }
     }
 
     const licenses: LicenseCodeRecord[] = licensesSnap.docs
@@ -3319,10 +3360,10 @@ export async function runCachedSubscriptionExpirySweep(
         code: 'SUBSCRIPTION_REQUIRED',
         error: expiredMessage,
       });
-      // Persist expired status directly in MongoDB so Admin & user dashboard never stay stuck on "active"
+      // Persist expired status BEFORE firing onLicenseExpired so Admin re-fetches never see stale "active"
       const db = getAdminFirestore();
       if (db && isMongoAppStateConfigured()) {
-        void db
+        await db
           .collection('subscriptions')
           .doc(uid)
           .set(

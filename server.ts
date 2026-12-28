@@ -178,6 +178,7 @@ import {
   getAdminPaymentOrdersAndSuspensions,
   getCustomerPaymentOrders,
   invalidateAdminPaymentOrdersCache,
+  patchCachedAdminCustomer,
   isAccountSuspended,
   reinstateAccountByAdmin,
   rejectPaymentOrderByAdmin,
@@ -831,6 +832,7 @@ async function bootstrap() {
     onLicenseExpired: (uid, reason) => {
       clearAutoReconnectCache(uid);
       connectingQueueRef?.markUserNoLicense(uid, reason);
+      patchCachedAdminCustomer(uid, { subscriptionStatus: 'expired' });
       invalidateAdminPaymentOrdersCache({ hard: true });
       invalidateAdminOverviewCache({ hard: true });
       notifyUserLicenseChanged(uid, reason);

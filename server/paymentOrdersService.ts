@@ -1293,12 +1293,54 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
     }
   }
 
+  const freeState = await getFreeAccessState();
   const customers = usersSnap.docs.map((u) => {
     const data = u.data() as Record<string, unknown>;
     const sub = subsByUid.get(u.id);
     const sess = sessionsByUid.get(u.id);
     const email = typeof data.email === 'string' ? data.email : '';
     const isAdminRow = data.role === 'admin' || isSuperAdminEmail(email);
+    const rawSubStatus = typeof sub?.status === 'string' ? sub.status : 'none';
+    const isLifetimeRow = isAdminRow
+      ? true
+      : Boolean(sub?.isLifetime || sub?.planId === LIFETIME_PLAN_ID);
+    const rawExpiresAt = isAdminRow ? null : toIso(sub?.expiresAt);
+    const rawTrialExpiresAt = isAdminRow ? null : toIso(sub?.trialExpiresAt);
+    let effectiveSubStatus = isAdminRow ? 'active' : rawSubStatus;
+    let effectiveExpiresAt = rawExpiresAt;
+    if (
+      !isAdminRow &&
+      !isLifetimeRow &&
+      (rawSubStatus === 'active' || rawSubStatus === 'trial_active')
+    ) {
+      const pauseInfo = resolveSubscriptionPauseInfo({
+        status: rawSubStatus,
+        isLifetime: false,
+        expiresAt: rawExpiresAt,
+        trialExpiresAt: rawTrialExpiresAt,
+        trialStartedAt: toIso(sub?.trialStartedAt),
+        activatedAt: toIso(sub?.activatedAt),
+        updatedAt: toIso(sub?.updatedAt),
+        freeAccessClockAnchorMs:
+          typeof sub?.freeAccessClockAnchorMs === 'number'
+            ? sub.freeAccessClockAnchorMs
+            : null,
+        freeState,
+        nowMs,
+      });
+      const expiryIso =
+        pauseInfo.effectiveExpiresAtIso ||
+        (rawSubStatus === 'trial_active'
+          ? rawTrialExpiresAt || rawExpiresAt
+          : rawExpiresAt);
+      if (pauseInfo.effectiveExpiresAtIso) {
+        effectiveExpiresAt = pauseInfo.effectiveExpiresAtIso;
+      }
+      const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
+      if (!freeState.active && Number.isFinite(expiryMs) && expiryMs <= nowMs) {
+        effectiveSubStatus = rawSubStatus === 'trial_active' ? 'trial_expired' : 'expired';
+      }
+    }
     return {
       uid: u.id,
       fullName: typeof data.fullName === 'string' ? data.fullName : '',
@@ -1316,21 +1358,15 @@ export async function getAdminPaymentOrdersAndSuspensions(options?: {
         : typeof data.suspensionReason === 'string'
         ? data.suspensionReason
         : null,
-      subscriptionStatus: isAdminRow
-        ? 'active'
-        : typeof sub?.status === 'string'
-        ? sub.status
-        : 'none',
+      subscriptionStatus: effectiveSubStatus,
       planName: isAdminRow
         ? 'Admin Unlimited'
         : typeof sub?.planName === 'string'
         ? sub.planName
         : null,
-      isLifetime: isAdminRow
-        ? true
-        : Boolean(sub?.isLifetime || sub?.planId === LIFETIME_PLAN_ID),
-      expiresAt: isAdminRow ? null : toIso(sub?.expiresAt),
-      trialExpiresAt: isAdminRow ? null : toIso(sub?.trialExpiresAt),
+      isLifetime: isLifetimeRow,
+      expiresAt: effectiveExpiresAt,
+      trialExpiresAt: rawTrialExpiresAt,
       hasSavedSession: Boolean(sess?.lastBackupAt || sess?.latestObjectKey),
       sessionRevoked: Boolean(sess?.sessionRevoked),
       createdAt: toIso(data.createdAt),

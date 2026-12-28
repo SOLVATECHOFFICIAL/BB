@@ -10,9 +10,9 @@ export const FAKE_TYPING_RESET_GAP_MS = 5_000;
 export const FAKE_TYPING_MAX_BURST_QUEUE = 3;
 
 export interface FakeTypingConfig {
-  /** Parent Fake Online switch (ON by default for old and new users). Turning OFF locks Fake Typing OFF. */
+  /** Parent Fake Online switch (OFF by default for new users & users who never toggled it; preserved if saved as true). Turning OFF locks Fake Typing OFF. */
   onlineEnabled: boolean;
-  /** Child Fake Typing switch (ON by default for old and new users; can be OFF while Fake Online stays ON). */
+  /** Child Fake Typing switch (OFF by default alongside Fake Online; can be OFF while Fake Online stays ON). */
   enabled: boolean;
   /** 1-on-1 chats (uses 5s per-person reset gap between queued pulses). */
   directEnabled: boolean;
@@ -27,8 +27,8 @@ export interface FakeTypingConfig {
 }
 
 export const DEFAULT_FAKE_TYPING_CONFIG: FakeTypingConfig = {
-  onlineEnabled: true,
-  enabled: true,
+  onlineEnabled: false,
+  enabled: false,
   directEnabled: true,
   groupEveryone: false,
   groupReplyTo: true,
@@ -37,8 +37,9 @@ export const DEFAULT_FAKE_TYPING_CONFIG: FakeTypingConfig = {
 };
 
 /**
- * Safely merges saved or incoming config while preserving default-ON behavior
- * for old users who don't have fakeTypingConfig or onlineEnabled saved yet,
+ * Safely merges saved or incoming config while keeping Fake Online OFF by default
+ * for new users and old users who never touched the Fake Online switch (while
+ * preserving onlineEnabled: true for users who already turned it ON),
  * enforcing the Fake Online -> Fake Typing parent lock, and enforcing group mutual exclusion.
  */
 export function sanitizeFakeTypingConfig(

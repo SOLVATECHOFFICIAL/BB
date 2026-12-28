@@ -22,10 +22,16 @@ import { hasGroupBroadcastMention } from './autoReact.ts';
 import { parseExtendedCommand } from './groupSecurity.ts';
 import { buildBotMenuText } from './antiDelete.ts';
 
-test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with Fake Online + 1v1 + Reply/TagAll/Mention', () => {
+const ACTIVE_FAKE_TYPING_CONFIG = {
+  ...DEFAULT_FAKE_TYPING_CONFIG,
+  onlineEnabled: true,
+  enabled: true,
+};
+
+test('DEFAULT_FAKE_TYPING_CONFIG starts OFF for new users & users who never toggled Fake Online, preserving saved ON', () => {
   assert.equal(FAKE_ONLINE_KEEPALIVE_MS, 8_000);
-  assert.equal(DEFAULT_FAKE_TYPING_CONFIG.onlineEnabled, true);
-  assert.equal(DEFAULT_FAKE_TYPING_CONFIG.enabled, true);
+  assert.equal(DEFAULT_FAKE_TYPING_CONFIG.onlineEnabled, false);
+  assert.equal(DEFAULT_FAKE_TYPING_CONFIG.enabled, false);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.directEnabled, true);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.groupEveryone, false);
   assert.equal(DEFAULT_FAKE_TYPING_CONFIG.groupReplyTo, true);
@@ -36,12 +42,22 @@ test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with Fake Online 
   // 1-on-1 Fake Typing (calm 5s gap) is always locked ON in the background
   assert.equal(sanitizeFakeTypingConfig({ directEnabled: false }).directEnabled, true);
   assert.equal(
-    applyFakeTypingPatch(DEFAULT_FAKE_TYPING_CONFIG, { directEnabled: false }).directEnabled,
+    applyFakeTypingPatch(ACTIVE_FAKE_TYPING_CONFIG, { directEnabled: false }).directEnabled,
     true
   );
-  // Legacy config missing onlineEnabled still defaults Fake Online ON
-  assert.equal(sanitizeFakeTypingConfig({ enabled: false }).onlineEnabled, true);
-  assert.equal(sanitizeFakeTypingConfig({ enabled: false }).enabled, false);
+  // Legacy config missing onlineEnabled defaults Fake Online OFF and locks Fake Typing OFF
+  assert.equal(sanitizeFakeTypingConfig({ enabled: true }).onlineEnabled, false);
+  assert.equal(sanitizeFakeTypingConfig({ enabled: true }).enabled, false);
+  assert.equal(sanitizeFakeTypingConfig({ enabled: false }).onlineEnabled, false);
+  // Users who previously turned Fake Online ON keep onlineEnabled: true untouched
+  const preservedOn = sanitizeFakeTypingConfig({
+    onlineEnabled: true,
+    enabled: true,
+    groupMention: false,
+  });
+  assert.equal(preservedOn.onlineEnabled, true);
+  assert.equal(preservedOn.enabled, true);
+  assert.equal(preservedOn.groupMention, false);
   // Saved onlineEnabled: false forces enabled: false
   assert.equal(
     sanitizeFakeTypingConfig({ onlineEnabled: false, enabled: true }).enabled,
@@ -51,13 +67,13 @@ test('DEFAULT_FAKE_TYPING_CONFIG starts ON for old & new users with Fake Online 
 
 test('Fake Online acts as parent switch over Fake Typing while allowing Fake Online ON + Fake Typing OFF', () => {
   // Keep Fake Online ON, turn Fake Typing OFF alone
-  const onlineOnly = applyFakeTypingPatch(DEFAULT_FAKE_TYPING_CONFIG, { enabled: false });
+  const onlineOnly = applyFakeTypingPatch(ACTIVE_FAKE_TYPING_CONFIG, { enabled: false });
   assert.equal(onlineOnly.onlineEnabled, true);
   assert.equal(onlineOnly.enabled, false);
   assert.equal(formatFakeTypingSummary(onlineOnly), 'Online only · Typing OFF');
 
   // Turn Fake Online OFF -> forces Fake Typing OFF
-  const allOff = applyFakeTypingPatch(DEFAULT_FAKE_TYPING_CONFIG, { onlineEnabled: false });
+  const allOff = applyFakeTypingPatch(ACTIVE_FAKE_TYPING_CONFIG, { onlineEnabled: false });
   assert.equal(allOff.onlineEnabled, false);
   assert.equal(allOff.enabled, false);
   assert.equal(formatFakeTypingSummary(allOff), 'Offline · Typing locked');
@@ -118,7 +134,7 @@ test('parseExtendedCommand parses .fake online and .fakeonline variants and menu
     antiDeleteDirectEnabled: true,
     antiDeleteEnabledGroups: 1,
     fakeOnlineEnabled: true,
-    fakeTypingSummary: formatFakeTypingSummary(DEFAULT_FAKE_TYPING_CONFIG),
+    fakeTypingSummary: formatFakeTypingSummary(ACTIVE_FAKE_TYPING_CONFIG),
   });
   assert.match(menu, /`\.fake online`/);
   assert.match(menu, /\*Fake Online:\* _ON \(Always Online\)_/);
@@ -270,9 +286,15 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
     isMentionedOwner: false,
   };
 
-  // 1v1 uses 5s timer and allows stickers
+  // Default (OFF) never triggers
+  assert.equal(
+    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG }).shouldTrigger,
+    false
+  );
+
+  // 1v1 uses 5s timer and allows stickers when active
   assert.deepEqual(
-    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG, isSticker: true }),
+    classifyFakeTypingTrigger({ ...base, config: ACTIVE_FAKE_TYPING_CONFIG, isSticker: true }),
     { shouldTrigger: true, useResetTimer: true, reason: 'direct' }
   );
 
@@ -280,24 +302,24 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.equal(
     classifyFakeTypingTrigger({
       ...base,
-      config: { ...DEFAULT_FAKE_TYPING_CONFIG, enabled: false },
+      config: { ...ACTIVE_FAKE_TYPING_CONFIG, enabled: false },
     }).shouldTrigger,
     false
   );
   assert.equal(
-    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG, fromMe: true }).shouldTrigger,
+    classifyFakeTypingTrigger({ ...base, config: ACTIVE_FAKE_TYPING_CONFIG, fromMe: true }).shouldTrigger,
     false
   );
   assert.equal(
-    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG, isLiveNotify: false }).shouldTrigger,
+    classifyFakeTypingTrigger({ ...base, config: ACTIVE_FAKE_TYPING_CONFIG, isLiveNotify: false }).shouldTrigger,
     false
   );
   assert.equal(
-    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG, isSelfChat: true }).shouldTrigger,
+    classifyFakeTypingTrigger({ ...base, config: ACTIVE_FAKE_TYPING_CONFIG, isSelfChat: true }).shouldTrigger,
     false
   );
   assert.equal(
-    classifyFakeTypingTrigger({ ...base, config: DEFAULT_FAKE_TYPING_CONFIG, isChannelOrStatus: true }).shouldTrigger,
+    classifyFakeTypingTrigger({ ...base, config: ACTIVE_FAKE_TYPING_CONFIG, isChannelOrStatus: true }).shouldTrigger,
     false
   );
 
@@ -305,7 +327,7 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.deepEqual(
     classifyFakeTypingTrigger({
       ...base,
-      config: DEFAULT_FAKE_TYPING_CONFIG,
+      config: ACTIVE_FAKE_TYPING_CONFIG,
       isGroup: true,
       isReplyToOwner: true,
     }),
@@ -314,7 +336,7 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.deepEqual(
     classifyFakeTypingTrigger({
       ...base,
-      config: DEFAULT_FAKE_TYPING_CONFIG,
+      config: ACTIVE_FAKE_TYPING_CONFIG,
       isGroup: true,
       isTagAll: true,
     }),
@@ -323,7 +345,7 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.deepEqual(
     classifyFakeTypingTrigger({
       ...base,
-      config: DEFAULT_FAKE_TYPING_CONFIG,
+      config: ACTIVE_FAKE_TYPING_CONFIG,
       isGroup: true,
       isMentionedOwner: true,
     }),
@@ -334,14 +356,14 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.equal(
     classifyFakeTypingTrigger({
       ...base,
-      config: DEFAULT_FAKE_TYPING_CONFIG,
+      config: ACTIVE_FAKE_TYPING_CONFIG,
       isGroup: true,
     }).shouldTrigger,
     false
   );
 
   // Group Everyone uses 5s reset timer and skips stickers
-  const everyoneCfg = applyFakeTypingPatch(DEFAULT_FAKE_TYPING_CONFIG, { groupEveryone: true });
+  const everyoneCfg = applyFakeTypingPatch(ACTIVE_FAKE_TYPING_CONFIG, { groupEveryone: true });
   assert.deepEqual(
     classifyFakeTypingTrigger({
       ...base,
@@ -363,12 +385,13 @@ test('classifyFakeTypingTrigger applies 5s timer only to 1v1 and group Everyone,
   assert.equal(
     classifyFakeTypingTrigger({
       ...base,
-      config: { ...DEFAULT_FAKE_TYPING_CONFIG, onlineEnabled: false },
+      config: { ...ACTIVE_FAKE_TYPING_CONFIG, onlineEnabled: false },
     }).shouldTrigger,
     false
   );
+  assert.equal(formatFakeTypingSummary(DEFAULT_FAKE_TYPING_CONFIG), 'Offline · Typing locked');
   assert.equal(
-    formatFakeTypingSummary(DEFAULT_FAKE_TYPING_CONFIG),
+    formatFakeTypingSummary(ACTIVE_FAKE_TYPING_CONFIG),
     'Online · Typing: 1v1 · Groups: Reply, TagAll, Mention'
   );
   assert.equal(formatFakeTypingSummary(everyoneCfg), 'Online · Typing: 1v1 · All Groups');

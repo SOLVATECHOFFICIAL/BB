@@ -830,8 +830,63 @@ export const AdminPanelView = memo(function AdminPanelView({
         void loadAdminData(true);
       }, 250);
     };
+    const onLiveQueue = (event: Event) => {
+      const payload = (
+        event as CustomEvent<{
+          users?: Array<{ uid: string; status: string }>;
+        }>
+      ).detail;
+      if (!payload || !Array.isArray(payload.users) || payload.users.length === 0) return;
+      const byUid = new Map<string, string>();
+      for (const qUser of payload.users) {
+        if (qUser && typeof qUser.uid === 'string' && typeof qUser.status === 'string') {
+          byUid.set(qUser.uid, qUser.status);
+        }
+      }
+      if (byUid.size === 0) return;
+      setUsers((prev) => {
+        let changed = false;
+        const next = prev.map((u) => {
+          const qStatus = byUid.get(u.uid);
+          if (!qStatus) return u;
+          let nextBotStatus: AdminUserRow['botStatus'] = u.botStatus;
+          let nextSocketLive = u.socketLive;
+          if (qStatus === 'connected') {
+            nextBotStatus = 'connected';
+            nextSocketLive = true;
+          } else if (qStatus === 'connecting') {
+            nextBotStatus = 'connecting';
+            nextSocketLive = false;
+          } else if (qStatus === 'logged_out') {
+            nextBotStatus = 'revoked';
+            nextSocketLive = false;
+          } else if (qStatus === 'eliminated_never_linked') {
+            nextBotStatus = 'no_session';
+            nextSocketLive = false;
+          } else if (
+            qStatus === 'waiting' ||
+            qStatus === 'paused' ||
+            qStatus === 'needs_attention' ||
+            qStatus === 'eliminated_no_license' ||
+            qStatus === 'eliminated_suspended'
+          ) {
+            nextSocketLive = false;
+            nextBotStatus = u.hasSavedSession
+              ? 'offline'
+              : u.botStatus === 'connected' || u.botStatus === 'connecting'
+              ? 'offline'
+              : u.botStatus;
+          }
+          if (nextBotStatus === u.botStatus && nextSocketLive === u.socketLive) return u;
+          changed = true;
+          return { ...u, botStatus: nextBotStatus, socketLive: nextSocketLive };
+        });
+        return changed ? next : prev;
+      });
+    };
     window.addEventListener('phantom:sync-admin', triggerLiveRefresh);
     window.addEventListener('phantom:sync-config', triggerLiveRefresh);
+    window.addEventListener('phantom:connecting-queue', onLiveQueue);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         triggerLiveRefresh();
@@ -842,6 +897,7 @@ export const AdminPanelView = memo(function AdminPanelView({
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       window.removeEventListener('phantom:sync-admin', triggerLiveRefresh);
       window.removeEventListener('phantom:sync-config', triggerLiveRefresh);
+      window.removeEventListener('phantom:connecting-queue', onLiveQueue);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [loadAdminData]);
@@ -886,14 +942,39 @@ export const AdminPanelView = memo(function AdminPanelView({
   const isUserUnverified = (u: AdminUserRow): boolean =>
     u.emailVerified === false || (u.emailVerified === undefined && u.accountStatus === 'pending_verification');
 
+  const getEffectiveSubStatus = (u: AdminUserRow): AdminUserRow['subscriptionStatus'] => {
+    if (u.role === 'admin' || (Boolean(currentUid) && u.uid === currentUid)) return 'active';
+    if (u.accountStatus === 'suspended' || u.subscriptionStatus === 'suspended') {
+      return 'suspended';
+    }
+    if (u.isLifetime && u.subscriptionStatus === 'active') return 'active';
+    if (
+      !freeAccess?.active &&
+      (u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active')
+    ) {
+      const expiryIso =
+        u.subscriptionStatus === 'trial_active'
+          ? u.trialExpiresAt || u.expiresAt
+          : u.expiresAt;
+      const expiryMs = expiryIso ? Date.parse(expiryIso) : NaN;
+      if (Number.isFinite(expiryMs) && expiryMs <= Date.now()) {
+        return u.subscriptionStatus === 'trial_active' ? 'trial_expired' : 'expired';
+      }
+    }
+    return u.subscriptionStatus;
+  };
+
   const isUserExpired = (u: AdminUserRow): boolean => {
     if (freeAccess?.active && u.accountStatus !== 'suspended') return false;
-    return u.subscriptionStatus === 'expired' || u.subscriptionStatus === 'trial_expired';
+    const eff = getEffectiveSubStatus(u);
+    return eff === 'expired' || eff === 'trial_expired';
   };
 
   const isUserActiveSub = (u: AdminUserRow): boolean => {
-    if (freeAccess?.active && u.accountStatus !== 'suspended') return true;
-    return u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active';
+    if (u.accountStatus === 'suspended') return false;
+    if (freeAccess?.active) return true;
+    const eff = getEffectiveSubStatus(u);
+    return eff === 'active' || eff === 'trial_active';
   };
 
   const isUserActiveNotConnected = (u: AdminUserRow): boolean =>
@@ -2733,25 +2814,26 @@ export const AdminPanelView = memo(function AdminPanelView({
                 const isSuspended = !isProtectedAdmin && u.accountStatus === 'suspended';
                 const busy = busyUserUid === u.uid;
                 const freeLabel = freeAccess?.active ? freeAccess.title || 'Free Access' : null;
+                const effSubStatus = getEffectiveSubStatus(u);
                 const licenceSummary = isProtectedAdmin
                   ? '∞ Admin Unlimited'
                   : isSuspended
                   ? 'Paused (Suspended)'
-                  : u.isLifetime && u.subscriptionStatus === 'active'
+                  : u.isLifetime && effSubStatus === 'active'
                   ? '∞ Lifetime'
                   : freeLabel
-                  ? u.subscriptionStatus === 'active' || u.subscriptionStatus === 'trial_active'
+                  ? effSubStatus === 'active' || effSubStatus === 'trial_active'
                     ? `Free Access (${freeLabel}) · Plan paused`
                     : `Free Access (${freeLabel}) · Active now`
-                  : u.subscriptionStatus === 'active'
+                  : effSubStatus === 'active'
                   ? `${u.planName || 'Active'} · exp ${formatDateTime(u.expiresAt)}`
-                  : u.subscriptionStatus === 'trial_active'
+                  : effSubStatus === 'trial_active'
                   ? `Trial · exp ${formatDateTime(u.trialExpiresAt || u.expiresAt)}`
-                  : u.subscriptionStatus === 'trial_expired'
+                  : effSubStatus === 'trial_expired'
                   ? 'Trial Expired'
-                  : u.subscriptionStatus === 'expired'
+                  : effSubStatus === 'expired'
                   ? 'Expired'
-                  : u.subscriptionStatus === 'suspended'
+                  : effSubStatus === 'suspended'
                   ? 'Paused (Suspended)'
                   : 'No Licence';
 
@@ -2815,11 +2897,14 @@ export const AdminPanelView = memo(function AdminPanelView({
                           Licence:{' '}
                           <span
                             className={
-                              u.isLifetime
+                              u.isLifetime && effSubStatus === 'active'
                                 ? 'font-semibold text-[#C4B5FD]'
-                                : u.subscriptionStatus === 'active' ||
-                                  u.subscriptionStatus === 'trial_active'
+                                : effSubStatus === 'active' ||
+                                  effSubStatus === 'trial_active'
                                 ? 'text-emerald-300 font-medium'
+                                : effSubStatus === 'expired' ||
+                                  effSubStatus === 'trial_expired'
+                                ? 'text-rose-300 font-medium'
                                 : 'text-zinc-300'
                             }
                           >

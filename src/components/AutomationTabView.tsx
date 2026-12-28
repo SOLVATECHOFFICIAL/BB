@@ -2003,7 +2003,7 @@ export const AutomationTabView = memo(function AutomationTabView({
               </div>
             </section>
 
-            {/* Fake Online & Typing (Universal, ON by default for old & new users, parent -> child like Status Auto-View -> Auto-Like) */}
+            {/* Fake Online & Typing (Universal, OFF by default for new users & users who never toggled it; preserved if already ON) */}
             <section
               data-testid="controls-fake-typing-card"
               className="rounded-xl bg-[#12121A] border border-white/[0.08] transition-colors p-4 space-y-2.5"
