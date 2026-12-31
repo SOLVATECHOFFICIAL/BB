@@ -32,6 +32,10 @@ import {
   type AutoReplyConfig,
 } from '../src/utils/autoReply.ts';
 import {
+  sanitizeNewYearWishConfig,
+  type NewYearWishConfig,
+} from '../src/utils/newYearWish.ts';
+import {
   sanitizeFakeTypingConfig,
   type FakeTypingConfig,
 } from '../src/utils/fakeTyping.ts';
@@ -99,6 +103,8 @@ export interface PersistedUserBotConfig {
   statusPrivacy?: StatusPrivacySettings;
   autoReplyConfig?: AutoReplyConfig;
   fakeTypingConfig?: FakeTypingConfig;
+  newYearWishConfig?: NewYearWishConfig;
+  newYearWishSentJids2027?: string[];
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
   spamDelayMs?: number;
@@ -1815,6 +1821,20 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
           fakeTypingConfig: sanitizeFakeTypingConfig(
             data.fakeTypingConfig as Partial<FakeTypingConfig>
           ),
+        }
+      : {}),
+    ...(data.newYearWishConfig && typeof data.newYearWishConfig === 'object'
+      ? {
+          newYearWishConfig: sanitizeNewYearWishConfig(
+            data.newYearWishConfig as Partial<NewYearWishConfig>
+          ),
+        }
+      : {}),
+    ...(Array.isArray(data.newYearWishSentJids2027)
+      ? {
+          newYearWishSentJids2027: data.newYearWishSentJids2027
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .slice(-2000),
         }
       : {}),
     ...(typeof data.greetingsMasterEnabled === 'boolean'

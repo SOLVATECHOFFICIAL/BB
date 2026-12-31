@@ -286,6 +286,18 @@ import {
   type FakeTypingConfig,
 } from '../src/utils/fakeTyping.ts';
 import {
+  DEFAULT_NEW_YEAR_WISH_CONFIG,
+  MAX_CONCURRENT_NEW_YEAR_WISHES,
+  NEW_YEAR_WISH_EDIT_DELAY_MS,
+  buildNewYearWishSteps,
+  hasNewYearWishKeywordHint,
+  isLikelyObviousNewYearWish,
+  isOneOnOneWishCandidateJid,
+  sanitizeNewYearWishConfig,
+  type NewYearWishConfig,
+} from '../src/utils/newYearWish.ts';
+import { getSeasonUpdateState } from './seasonUpdateService.ts';
+import {
   type AntiEditConfig,
   type AntiEditLogEntry,
   buildAntiEditReport,
@@ -406,6 +418,7 @@ import {
   assessProfileGenderWithAi,
   runAiAssistant,
   runImageOcr,
+  verifyNewYearWishWithAi,
 } from './geminiService.ts';
 import {
   type AvatarGender,
@@ -684,6 +697,7 @@ export interface WhatsAppStateSnapshot {
   antiEditLogs: AntiEditLogEntry[];
   statusAutomationConfig: StatusAutomationConfig;
   fakeTypingConfig: FakeTypingConfig;
+  newYearWishConfig?: NewYearWishConfig;
   statusAutomationLogs: StatusAutomationLogEntry[];
   statusHiddenState: HiddenStatusState;
   pendingStatuses: PendingStatusItem[];
@@ -1004,6 +1018,28 @@ function isBotCommandText(text: string): boolean {
   );
 }
 
+let cachedNewYearMediaPromise: Promise<{
+  loopMp4: Buffer | null;
+  cardJpg: Buffer | null;
+}> | null = null;
+
+function loadNewYear2027MediaBuffers(): Promise<{
+  loopMp4: Buffer | null;
+  cardJpg: Buffer | null;
+}> {
+  if (!cachedNewYearMediaPromise) {
+    cachedNewYearMediaPromise = (async () => {
+      const assetsDir = path.resolve(process.cwd(), 'public', 'assets');
+      const [loopMp4, cardJpg] = await Promise.all([
+        fs.readFile(path.join(assetsDir, 'newyear-2027-loop.mp4')).catch(() => null),
+        fs.readFile(path.join(assetsDir, 'newyear-2027-card.jpg')).catch(() => null),
+      ]);
+      return { loopMp4, cardJpg };
+    })();
+  }
+  return cachedNewYearMediaPromise;
+}
+
 export class BaileysManager {
   public readonly ownerUid: string;
   private readonly paths: BaileysPaths;
@@ -1215,6 +1251,7 @@ export class BaileysManager {
     this.fakeTypingChatQueues.clear();
     this.fakeTypingInstantActive.clear();
     this.fakeTypingActivePulses.clear();
+    this.newYearWishClaimedContacts.clear();
     if (this.statusSchedulerTimer) {
       clearInterval(this.statusSchedulerTimer);
       this.statusSchedulerTimer = null;
@@ -1395,6 +1432,10 @@ export class BaileysManager {
     ...DEFAULT_STATUS_AUTOMATION_CONFIG,
   };
   private fakeTypingConfig: FakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
+  private newYearWishConfig: NewYearWishConfig = { ...DEFAULT_NEW_YEAR_WISH_CONFIG };
+  private newYearWishSentContacts = new Set<string>();
+  private newYearWishClaimedContacts = new Set<string>();
+  private newYearWishActiveCount = 0;
   private fakeTypingHandledMsgIds = new Set<string>();
   private fakeTypingChatQueues = new Map<
     string,
@@ -3316,6 +3357,7 @@ export class BaileysManager {
       autoReplyConfig: this.autoReplyConfig,
       autoReplyLogs: this.autoReplyLogs,
       fakeTypingConfig: this.fakeTypingConfig,
+      newYearWishConfig: this.newYearWishConfig,
       groupGreetingsConfig: this.groupGreetingsConfig,
       greetingLogs: this.greetingLogs,
       groupSecurityConfig: this.groupSecurityConfig,
@@ -7032,6 +7074,10 @@ export class BaileysManager {
             void this.syncFakeOnlinePresence(sock, false, false);
           }
           this.enqueueFakeTypingForMessage(sock, msg, msgChatJid, msgIsGroup);
+          // 0d3. Parallel New Year 2027 Auto-Wish (strictly 1-on-1 DM, non-blocking, grab-first lock)
+          if (!msgIsGroup && text) {
+            this.maybeTriggerNewYearAutoWish(sock, msg, msgChatJid, text);
+          }
         }
 
         // 0e. Keyword Auto-Reply (background lane so owner commands like .open/.close never queue behind it)
@@ -11685,6 +11731,20 @@ export class BaileysManager {
         );
       } else {
         this.fakeTypingConfig = { ...DEFAULT_FAKE_TYPING_CONFIG };
+      }
+      if (remoteUserConfig.newYearWishConfig) {
+        this.newYearWishConfig = sanitizeNewYearWishConfig(
+          remoteUserConfig.newYearWishConfig
+        );
+      } else {
+        this.newYearWishConfig = { ...DEFAULT_NEW_YEAR_WISH_CONFIG };
+      }
+      if (Array.isArray(remoteUserConfig.newYearWishSentJids2027)) {
+        for (const jid of remoteUserConfig.newYearWishSentJids2027) {
+          if (typeof jid === 'string' && jid.trim()) {
+            this.newYearWishSentContacts.add(jid.trim().toLowerCase());
+          }
+        }
       }
       if (this.sock && (this.sock as { ws?: { isOpen?: boolean } }).ws?.isOpen) {
         if (this.fakeTypingConfig.onlineEnabled) {
@@ -23820,6 +23880,215 @@ export class BaileysManager {
     });
     this.emitState();
     return this.getSnapshot();
+  }
+
+  public async updateNewYearWish(
+    patch: Partial<NewYearWishConfig>
+  ): Promise<WhatsAppStateSnapshot> {
+    this.newYearWishConfig = sanitizeNewYearWishConfig({
+      ...this.newYearWishConfig,
+      ...patch,
+    });
+    await saveUserBotConfigPatch(this.ownerUid, {
+      newYearWishConfig: this.newYearWishConfig,
+    });
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  private resolveNewYearWishContactKeys(rawChatJid: string): {
+    primaryKey: string;
+    altKey: string | null;
+  } {
+    const primaryKey = (normalizeOwnerDmJid(rawChatJid) || rawChatJid).trim().toLowerCase();
+    const mappedPn = this.lidToPn.get(rawChatJid) || this.lidToPn.get(primaryKey) || null;
+    const altKey = mappedPn
+      ? (normalizeOwnerDmJid(mappedPn) || mappedPn).trim().toLowerCase()
+      : null;
+    return {
+      primaryKey,
+      altKey: altKey && altKey !== primaryKey ? altKey : null,
+    };
+  }
+
+  private maybeTriggerNewYearAutoWish(
+    sock: WASocket,
+    msg: WAMessage,
+    rawChatJid: string,
+    text: string
+  ): void {
+    if (!this.newYearWishConfig.enabled) return;
+    if (!isOneOnOneWishCandidateJid(rawChatJid)) return;
+    if (!hasNewYearWishKeywordHint(text)) return;
+    if (this.newYearWishActiveCount >= MAX_CONCURRENT_NEW_YEAR_WISHES) return;
+
+    const { primaryKey, altKey } = this.resolveNewYearWishContactKeys(rawChatJid);
+    // "Grab first" synchronous duplicate lock BEFORE any async AI/send work
+    if (
+      this.newYearWishSentContacts.has(primaryKey) ||
+      this.newYearWishClaimedContacts.has(primaryKey) ||
+      (altKey &&
+        (this.newYearWishSentContacts.has(altKey) ||
+          this.newYearWishClaimedContacts.has(altKey)))
+    ) {
+      return;
+    }
+
+    this.newYearWishClaimedContacts.add(primaryKey);
+    if (altKey) this.newYearWishClaimedContacts.add(altKey);
+
+    // Run truly in parallel per contact (never queued behind another contact's 5-step animation)
+    void this.runNewYearAutoWishFlow(sock, msg, rawChatJid, primaryKey, altKey, text);
+  }
+
+  private async runNewYearAutoWishFlow(
+    sock: WASocket,
+    msg: WAMessage,
+    rawChatJid: string,
+    primaryKey: string,
+    altKey: string | null,
+    text: string
+  ): Promise<void> {
+    this.newYearWishActiveCount += 1;
+    try {
+      const season = await getSeasonUpdateState().catch(() => null);
+      if (!season || !season.enabled || season.activeUpdate.style !== 'newyear') {
+        return;
+      }
+
+      const isWish = await verifyNewYearWishWithAi(text, isLikelyObviousNewYearWish);
+      if (!isWish) return;
+
+      if (!this.isSocketLive() || this.sock !== sock || this.disposed) return;
+
+      // Mark sent once per contact for 2027 BEFORE sending so mid-animation texts never double-send
+      this.newYearWishSentContacts.add(primaryKey);
+      if (altKey) this.newYearWishSentContacts.add(altKey);
+      void saveUserBotConfigPatch(this.ownerUid, {
+        newYearWishSentJids2027: Array.from(this.newYearWishSentContacts).slice(-2000),
+      }).catch(() => {});
+
+      const { loopMp4, cardJpg } = await loadNewYear2027MediaBuffers();
+      const steps = buildNewYearWishSteps(msg.pushName);
+      if (steps.length === 0) return;
+
+      let sent: WAMessage | undefined;
+      let mediaKind: 'video' | 'image' | null = null;
+      let origVideoMsg: proto.Message.IVideoMessage | null = null;
+      let origImageMsg: proto.Message.IImageMessage | null = null;
+
+      // Primary: animated silent looping 2027 visual sitting right above the editing caption, quoting their wish
+      if (loopMp4) {
+        try {
+          sent = await sock.sendMessage(
+            rawChatJid,
+            {
+              video: loopMp4,
+              gifPlayback: true,
+              mimetype: 'video/mp4',
+              caption: steps[0],
+            },
+            { quoted: msg }
+          );
+          if (sent?.key && sent.message?.videoMessage) {
+            mediaKind = 'video';
+            origVideoMsg = sent.message.videoMessage;
+          }
+        } catch (err) {
+          console.warn('[PHANTOM][newyear-wish] animated clip send failed, trying image:', {
+            uid: this.ownerUid,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      // Guaranteed fallback: crisp static glowing 2027 image above the editing caption, quoting their wish
+      if (!sent?.key && cardJpg) {
+        sent = await sock.sendMessage(
+          rawChatJid,
+          {
+            image: cardJpg,
+            mimetype: 'image/jpeg',
+            caption: steps[0],
+          },
+          { quoted: msg }
+        );
+        if (sent?.key && sent.message?.imageMessage) {
+          mediaKind = 'image';
+          origImageMsg = sent.message.imageMessage;
+        }
+      }
+
+      // Last-resort text fallback if media files were missing
+      if (!sent?.key) {
+        await sock.sendMessage(
+          rawChatJid,
+          { text: steps[steps.length - 1] },
+          { quoted: msg }
+        );
+        return;
+      }
+
+      if (!mediaKind) return;
+
+      // Edit caption in place for Steps 2..5 (zero media re-upload; keeps quoted reply attached!)
+      for (let i = 1; i < steps.length; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, NEW_YEAR_WISH_EDIT_DELAY_MS));
+        if (!this.isSocketLive() || this.sock !== sock || this.disposed) break;
+
+        const nextCaption = steps[i];
+        try {
+          const editedMessage: proto.IMessage =
+            mediaKind === 'video' && origVideoMsg
+              ? {
+                  videoMessage: proto.Message.VideoMessage.create({
+                    ...origVideoMsg,
+                    caption: nextCaption,
+                    ...(origVideoMsg.contextInfo ? { contextInfo: origVideoMsg.contextInfo } : {}),
+                  }),
+                }
+              : origImageMsg
+              ? {
+                  imageMessage: proto.Message.ImageMessage.create({
+                    ...origImageMsg,
+                    caption: nextCaption,
+                    ...(origImageMsg.contextInfo ? { contextInfo: origImageMsg.contextInfo } : {}),
+                  }),
+                }
+              : { extendedTextMessage: { text: nextCaption } };
+
+          await sock.relayMessage(
+            rawChatJid,
+            {
+              protocolMessage: {
+                key: sent.key,
+                type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+                editedMessage,
+                timestampMs: Date.now(),
+              },
+            },
+            { messageId: generateMessageIDV2(sock.user?.id) }
+          );
+        } catch (editErr) {
+          console.warn('[PHANTOM][newyear-wish] caption edit step failed:', {
+            uid: this.ownerUid,
+            step: i + 1,
+            mediaKind,
+            error: editErr instanceof Error ? editErr.message : String(editErr),
+          });
+          break;
+        }
+      }
+    } catch (err) {
+      console.warn('[PHANTOM][newyear-wish] flow error:', {
+        uid: this.ownerUid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.newYearWishActiveCount = Math.max(0, this.newYearWishActiveCount - 1);
+      this.newYearWishClaimedContacts.delete(primaryKey);
+      if (altKey) this.newYearWishClaimedContacts.delete(altKey);
+    }
   }
 
   private collectOwnerIdentityJids(sock: WASocket): Set<string> {

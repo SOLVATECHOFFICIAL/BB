@@ -76,6 +76,7 @@ import {
   DEFAULT_FAKE_TYPING_CONFIG,
   type FakeTypingConfig,
 } from './utils/fakeTyping';
+import { type NewYearWishConfig } from './utils/newYearWish';
 import {
   getAutoReplyLiveCacheKey,
   LEGACY_AUTOREPLY_DRAFT_KEY,
@@ -2610,6 +2611,30 @@ export default function App() {
     []
   );
 
+  const handleUpdateNewYearWish = useCallback(
+    async (patch: Partial<NewYearWishConfig>) => {
+      setWhatsappActionError(null);
+      try {
+        const res = await apiFetch('/api/whatsapp/new-year-wish', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setWhatsappActionError(data.error || 'Failed to update New Year Auto-Wish.');
+        } else {
+          setServerOnline(true);
+          setWhatsappState(data as WhatsAppStateSnapshot);
+        }
+      } catch {
+        setServerOnline(false);
+        setWhatsappActionError('Network error while updating New Year Auto-Wish.');
+      }
+    },
+    []
+  );
+
   const handleUpdateChannelAutoReact = useCallback(
     async (patch: Partial<Pick<ChannelAutoReactConfig, 'enabled' | 'reactToAllByDefault' | 'emojis'>>) => {
       setWhatsappActionError(null);
@@ -4003,6 +4028,8 @@ export default function App() {
               onUpdateAntiEditDirect={handleUpdateAntiEditDirect}
               onUpdateStatusAutomation={handleUpdateStatusAutomation}
               onUpdateFakeTyping={handleUpdateFakeTyping}
+              newYearWishConfig={whatsappState.newYearWishConfig}
+              onUpdateNewYearWish={handleUpdateNewYearWish}
               onRefreshHiddenStatuses={handleRefreshHiddenStatuses}
               onSetHiddenStatusExemption={handleSetHiddenStatusExemption}
               onUpdateAutoReactGlobal={handleUpdateAutoReactGlobal}

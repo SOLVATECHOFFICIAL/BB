@@ -1,4 +1,5 @@
 import type { VivMediaType } from '../utils/vivParser.ts';
+import type { NewYearWishConfig } from '../utils/newYearWish.ts';
 import type {
   AutoReactConfig,
   AutoReactLogEntry,
@@ -209,6 +210,7 @@ export interface WhatsAppStateSnapshot {
   autoReplyConfig: AutoReplyConfig;
   autoReplyLogs: AutoReplyLogEntry[];
   fakeTypingConfig: FakeTypingConfig;
+  newYearWishConfig?: NewYearWishConfig;
   groupGreetingsConfig: GroupGreetingsConfig;
   greetingLogs: GreetingLogEntry[];
   groupSecurityConfig: GroupSecurityConfig;

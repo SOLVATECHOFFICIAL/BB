@@ -46,7 +46,7 @@ interface FreeAccessWizardModalProps {
 const INITIAL_AI_PROMPT: FreeAccessChatMessage = {
   role: 'assistant',
   content:
-    'What are you doing? Tell me the event (for example, "Christmas Eve") — you can turn it ON now or ask me to schedule automatic Lagos-time ON/OFF windows (like "4 PM to 6 PM, then ON at midnight for Christmas until further notice"). Scheduled auto-ON sends in-app + push notifications only, never WhatsApp.',
+    'What are you doing? Tell me the event (for example, "New Year\'s Eve") — you can turn it ON now or ask me to schedule automatic Lagos-time ON/OFF windows (like "4 PM to 6 PM, then ON at midnight for New Year\'s Day until further notice"). Scheduled auto-ON sends in-app + push notifications only, never WhatsApp.',
 };
 
 export function FreeAccessWizardModal({

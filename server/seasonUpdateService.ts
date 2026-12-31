@@ -84,7 +84,7 @@ async function ensureLoaded(): Promise<PersistedSeasonState> {
   }
 
   if (!resolved) {
-    // Default ON so the freshly added Merry Christmas update is live until toggled OFF in Admin
+    // Default ON so the freshly added Happy New Year 2027 update is live until toggled OFF in Admin
     resolved = {
       enabled: true,
       updatedAt: new Date().toISOString(),

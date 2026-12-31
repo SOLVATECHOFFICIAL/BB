@@ -3,20 +3,21 @@
  * PHANTOM — CENTRAL SEASONAL UPDATE FILE
  * ============================================================================
  * This is the SINGLE file that controls EVERYTHING for the active seasonal
- * theme: color palette, glowing rope lights, Christmas trees, hanging garlands,
- * ornaments, snowfall/particles, animated promo banner, and plan discount.
+ * theme: color palette, celebration lights, fireworks bursts, golden confetti
+ * sparkles, global Lagos countdown banner, and flat plan discount.
  *
  * How it works:
- * - Toggle Season ON in the Admin Console → the ENTIRE festive experience
- *   activates live across every screen + checkout prices apply the discount.
+ * - Toggle Season ON in the Admin Console → the ENTIRE New Year 2027
+ *   experience activates live across every screen + checkout prices apply
+ *   the flat 25% discount + New Year Auto-Wish becomes active (default ON).
  * - Toggle Season OFF in the Admin Console → website returns instantly to
- *   the normal PHANTOM look and untouched base plan prices.
+ *   the normal PHANTOM look, untouched base plan prices, and pauses Auto-Wish.
  * - For any future season (Easter, World Cup, Ramadan, Black Friday, etc.),
  *   simply replace ACTIVE_SEASON_UPDATE below.
  * ============================================================================
  */
 
-export type SeasonThemeStyle = 'christmas' | 'easter' | 'worldcup' | 'promo' | 'custom';
+export type SeasonThemeStyle = 'newyear' | 'easter' | 'worldcup' | 'promo' | 'custom';
 
 export interface SeasonThemePalette {
   /** Primary button / active tab / accent color */
@@ -27,9 +28,9 @@ export interface SeasonThemePalette {
   secondary: string;
   /** Lighter readable text accent shade on dark backgrounds */
   light: string;
-  /** Festive highlight accent (e.g., gold for Christmas) */
+  /** Festive highlight accent (champagne gold for New Year 2027) */
   accent: string;
-  /** Complementary festive accent (e.g., holly emerald green for Christmas) */
+  /** Complementary festive accent (ice sparkle cyan for New Year 2027) */
   tertiary: string;
   /** Soft RGB values used for atmospheric glows and rings */
   glowRgb: string;
@@ -41,19 +42,19 @@ export interface SeasonThemePalette {
 
 export interface SeasonDecorationsConfig {
   enabled: boolean;
-  /** Glowing curved fairy-light rope across the top edge of the screen */
+  /** Glowing curved champagne/gold celebration lights across top & sides */
   showLightRope: boolean;
-  /** Multicolor bulb colors used on ropes, trees, and banners */
+  /** Color palette used on lights, fireworks, confetti, and banners */
   bulbColors: string[];
-  /** Number of bulbs along the top viewport rope */
+  /** Number of lights along the top viewport strip */
   ropeBulbCount: number;
-  /** Glowing layered Christmas trees with lights, stars, and gifts */
+  /** Legacy flag kept false for non-tree themes */
   showTrees: boolean;
-  /** Hanging corner ornament garlands gently swaying on gold threads */
-  showHangingGarlands: boolean;
-  /** Animated falling snow / sparkling seasonal particles */
+  /** Subtle animated corner firework bursts on desktop & mobile */
+  showFireworks: boolean;
+  /** Animated golden sparkles and confetti particles */
   showParticles: boolean;
-  /** Total falling animated pieces */
+  /** Total floating animated pieces */
   floatingCount: number;
   /** Twinkling background sparkle stars */
   twinkleStarCount: number;
@@ -67,7 +68,7 @@ export interface SeasonUpdateConfig {
   name: string;
   /** Compact label for badges and toggle cards */
   shortLabel: string;
-  /** Short promo pill text shown on plan headers & banners */
+  /** Short promo text shown on plan headers & banners */
   badgeText: string;
   /** Banner headline */
   bannerTitle: string;
@@ -89,147 +90,179 @@ export interface SeasonUpdatePublicStatus {
   activeUpdate: SeasonUpdateConfig;
 }
 
+/** Global New Year 2027 target locked to Lagos, Nigeria (WAT = UTC+1, no DST). */
+export const NEW_YEAR_TARGET_YEAR = 2027;
+export const NEW_YEAR_TARGET_ISO = '2027-01-01T00:00:00+01:00';
+export const NEW_YEAR_TARGET_MS = Date.parse(NEW_YEAR_TARGET_ISO);
+export const NEW_YEAR_TIMEZONE_LABEL = 'Lagos time (WAT)';
+const LAGOS_OFFSET_MS = 60 * 60 * 1000;
+
 export const ACTIVE_SEASON_UPDATE: SeasonUpdateConfig = {
-  id: 'christmas',
-  style: 'christmas',
-  name: 'Merry Christmas Update',
-  shortLabel: 'Merry Christmas',
-  badgeText: 'Christmas Special · 20% Off',
-  bannerTitle: 'Merry Christmas & Happy Holidays!',
-  bannerSubtitle: 'Enjoy 20% off every plan while the lights are on this festive season.',
-  bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
-  discountPercent: 20,
+  id: 'newyear',
+  style: 'newyear',
+  name: 'Happy New Year 2027 Update',
+  shortLabel: 'New Year 2027',
+  badgeText: 'New Year 2027 · 25% Off',
+  bannerTitle: 'Happy New Year 2027!',
+  bannerSubtitle: 'Enjoy 25% off every plan while the New Year celebration lights are shining.',
+  bannerTagline: 'New Year 2027 Special · Flat 25% Discount Applied Automatically',
+  discountPercent: 25,
   theme: {
-    primary: '#EF4444',
-    primaryHover: '#DC2626',
-    secondary: '#10B981',
-    light: '#FECACA',
-    accent: '#FBBF24',
-    tertiary: '#22C55E',
-    glowRgb: '239, 68, 68',
-    secondaryGlowRgb: '251, 191, 36',
-    tertiaryGlowRgb: '16, 185, 129',
-    elevatedTint: '#261116',
+    primary: '#EAB308',
+    primaryHover: '#CA8A04',
+    secondary: '#A855F7',
+    light: '#FDE68A',
+    accent: '#F5D06B',
+    tertiary: '#2DD4BF',
+    glowRgb: '245, 208, 107',
+    secondaryGlowRgb: '168, 85, 247',
+    tertiaryGlowRgb: '56, 189, 248',
+    elevatedTint: '#161124',
   },
   decorations: {
     enabled: true,
     showLightRope: true,
     bulbColors: [
-      '#FF2E4C', // Bright Christmas Crimson
-      '#FFD93D', // Glowing Warm Gold
-      '#22E57A', // Emerald Tree Green
-      '#38BDF8', // Ice Fairy Cyan
-      '#FF69B4', // Candy Magenta
-      '#C084FC', // Festive Amethyst
-      '#FFF3C4', // Warm Fairy White
+      '#F5D06B', // Champagne Gold
+      '#F472B6', // Rose Gold Shimmer
+      '#A855F7', // Gala Violet
+      '#38BDF8', // Sapphire Cyan
+      '#2DD4BF', // Emerald Teal
+      '#F8FAFC', // Pearl Diamond
+      '#FBBF24', // Glimmering Gold
     ],
-    ropeBulbCount: 26,
-    showTrees: true,
-    showHangingGarlands: true,
+    ropeBulbCount: 24,
+    showTrees: false,
+    showFireworks: true,
     showParticles: true,
     floatingCount: 22,
-    twinkleStarCount: 16,
+    twinkleStarCount: 20,
   },
 };
 
-export interface ChristmasPhaseInfo {
-  phase: 'countdown' | 'eve' | 'day' | 'after' | 'wrapup' | 'other';
+export interface NewYearCountdown {
+  reached: boolean;
+  days: number;
+  hours: number;
+  minutes: number;
+  seconds: number;
+  targetIso: string;
+  targetYear: number;
+  timezoneLabel: string;
+  formatted: string;
+}
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+/**
+ * Computes the global countdown strictly to Jan 1, 2027 00:00:00 Africa/Lagos (WAT / UTC+1).
+ */
+export function getNewYearCountdown(nowMs: number = Date.now()): NewYearCountdown {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const remainingMs = Math.max(0, NEW_YEAR_TARGET_MS - safeNow);
+  if (remainingMs <= 0) {
+    return {
+      reached: true,
+      days: 0,
+      hours: 0,
+      minutes: 0,
+      seconds: 0,
+      targetIso: NEW_YEAR_TARGET_ISO,
+      targetYear: NEW_YEAR_TARGET_YEAR,
+      timezoneLabel: NEW_YEAR_TIMEZONE_LABEL,
+      formatted: '00 : 00 : 00 : 00',
+    };
+  }
+
+  const totalSeconds = Math.floor(remainingMs / 1000);
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+
+  return {
+    reached: false,
+    days,
+    hours,
+    minutes,
+    seconds,
+    targetIso: NEW_YEAR_TARGET_ISO,
+    targetYear: NEW_YEAR_TARGET_YEAR,
+    timezoneLabel: NEW_YEAR_TIMEZONE_LABEL,
+    formatted: `${pad2(days)} : ${pad2(hours)} : ${pad2(minutes)} : ${pad2(seconds)}`,
+  };
+}
+
+export interface NewYearPhaseInfo {
+  phase: 'countdown' | 'day' | 'celebration';
   badgeText: string;
   bannerTitle: string;
   bannerSubtitle: string;
   bannerTagline: string;
   discountPercent: number;
-  isChristmasDay: boolean;
+  isNewYearDay: boolean;
+  reached: boolean;
 }
 
 /**
- * Resolves live Christmas copy & discount using the real calendar date:
- * - Before Dec 24: "Christmas is in X days!" (base discount, 20%)
- * - Dec 24: "Christmas is in a day!" (base discount, 20%)
- * - Dec 25 (00:00–23:59): "Merry Christmas! Christmas is NOW!" (25% off!)
- * - Dec 26: "Christmas was yesterday — enjoy the holiday period!" (base discount, 20%)
- * - Dec 27+: "Hope you had a great Christmas!" (stays on until toggled OFF in Admin)
+ * Resolves live New Year 2027 copy & flat discount using global Lagos time (WAT / UTC+1):
+ * - Before Jan 1, 2027 00:00 WAT: live countdown to 2027 (flat 25% off)
+ * - Jan 1, 2027 00:00–23:59 WAT: "Happy New Year 2027!" celebration day (flat 25% off)
+ * - Jan 2, 2027+ WAT: "Welcome to 2027!" (stays active with 25% off until Admin turns switch OFF)
  */
-export function resolveChristmasSchedule(
+export function resolveNewYearSchedule(
   nowMs: number = Date.now(),
-  baseDiscountPercent = 20
-): ChristmasPhaseInfo {
+  baseDiscountPercent = 25
+): NewYearPhaseInfo {
   const safeBase = Number.isFinite(baseDiscountPercent)
     ? Math.max(0, Math.min(90, Math.round(baseDiscountPercent)))
-    : 20;
-  const now = new Date(nowMs);
-  const month = now.getMonth(); // 11 = December
-  const day = now.getDate();
+    : 25;
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const countdown = getNewYearCountdown(safeNow);
 
-  if (month === 11 && day === 25) {
-    return {
-      phase: 'day',
-      badgeText: 'Christmas Day · 25% Off',
-      bannerTitle: 'Merry Christmas! Christmas is NOW!',
-      bannerSubtitle: 'Today only (Dec 25): enjoy 25% off every plan automatically while the lights shine.',
-      bannerTagline: 'Christmas Day Special · 25% Off Ends at Midnight',
-      discountPercent: 25,
-      isChristmasDay: true,
-    };
-  }
-
-  if (month === 11 && day === 24) {
-    return {
-      phase: 'eve',
-      badgeText: `Christmas Eve · ${safeBase}% Off`,
-      bannerTitle: 'Christmas is in a day!',
-      bannerSubtitle: `Enjoy ${safeBase}% off today — 25% Christmas Day discount unlocks at midnight (Dec 25).`,
-      bannerTagline: 'Christmas Eve Countdown · Holiday Lights Live',
-      discountPercent: safeBase,
-      isChristmasDay: false,
-    };
-  }
-
-  if (month === 11 && day === 26) {
-    return {
-      phase: 'after',
-      badgeText: `Holiday Period · ${safeBase}% Off`,
-      bannerTitle: 'Christmas was yesterday!',
-      bannerSubtitle: `Hope you had a wonderful Christmas! Enjoy ${safeBase}% off during the holiday period.`,
-      bannerTagline: 'Boxing Day · Festive Lights Still Glowing',
-      discountPercent: safeBase,
-      isChristmasDay: false,
-    };
-  }
-
-  if (month === 11 && day >= 27) {
-    return {
-      phase: 'wrapup',
-      badgeText: `Holiday Wrap-Up · ${safeBase}% Off`,
-      bannerTitle: 'Season’s Greetings & Happy Holidays!',
-      bannerSubtitle: `Christmas was a few days ago — festive ${safeBase}% off stays active until Admin turns it off.`,
-      bannerTagline: 'Festive Period · Enjoy the Lights',
-      discountPercent: safeBase,
-      isChristmasDay: false,
-    };
-  }
-
-  if (month === 11 && day < 24) {
-    const daysLeft = 25 - day;
+  if (!countdown.reached) {
     return {
       phase: 'countdown',
-      badgeText: `Christmas in ${daysLeft}d · ${safeBase}% Off`,
-      bannerTitle: daysLeft === 1 ? 'Christmas is in a day!' : `Christmas is in ${daysLeft} days!`,
-      bannerSubtitle: `Enjoy ${safeBase}% off right now — 25% Christmas Day special unlocks on Dec 25.`,
-      bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
+      badgeText: `New Year 2027 · ${safeBase}% Off`,
+      bannerTitle: 'Countdown to 2027',
+      bannerSubtitle: `Celebrate early with ${safeBase}% off every plan before the midnight fireworks in Lagos.`,
+      bannerTagline: 'Global Lagos Midnight Countdown · Flat 25% Discount Applied Automatically',
       discountPercent: safeBase,
-      isChristmasDay: false,
+      isNewYearDay: false,
+      reached: false,
+    };
+  }
+
+  // Shift UTC ms by +1 hour so getUTC* fields represent Lagos wall clock accurately on any server timezone
+  const lagosDate = new Date(safeNow + LAGOS_OFFSET_MS);
+  const lagosYear = lagosDate.getUTCFullYear();
+  const lagosMonth = lagosDate.getUTCMonth();
+  const lagosDay = lagosDate.getUTCDate();
+
+  if (lagosYear === NEW_YEAR_TARGET_YEAR && lagosMonth === 0 && lagosDay === 1) {
+    return {
+      phase: 'day',
+      badgeText: `Happy New Year 2027 · ${safeBase}% Off`,
+      bannerTitle: 'Happy New Year 2027!',
+      bannerSubtitle: `Cheers to fresh wins in 2027 — enjoy ${safeBase}% off every plan automatically today.`,
+      bannerTagline: 'New Year’s Day Celebration · Auto-Wish Active in 1-on-1 Chats',
+      discountPercent: safeBase,
+      isNewYearDay: true,
+      reached: true,
     };
   }
 
   return {
-    phase: 'other',
-    badgeText: `Christmas Special · ${safeBase}% Off`,
-    bannerTitle: 'Merry Christmas & Happy Holidays!',
-    bannerSubtitle: `Enjoy ${safeBase}% off every plan while the lights are on this festive season.`,
-    bannerTagline: 'Limited Holiday Promo · Instant Discount Applied Automatically',
+    phase: 'celebration',
+    badgeText: `New Year 2027 · ${safeBase}% Off`,
+    bannerTitle: 'Welcome to 2027!',
+    bannerSubtitle: `Happy New Year! Enjoy ${safeBase}% off every plan while the celebration stays live.`,
+    bannerTagline: 'New Year 2027 Promo · Flat 25% Discount Applied Automatically',
     discountPercent: safeBase,
-    isChristmasDay: false,
+    isNewYearDay: false,
+    reached: true,
   };
 }
 
@@ -237,8 +270,8 @@ export function resolveEffectiveSeasonConfig(
   config: SeasonUpdateConfig = ACTIVE_SEASON_UPDATE,
   nowMs: number = Date.now()
 ): SeasonUpdateConfig {
-  if (config.style !== 'christmas') return config;
-  const schedule = resolveChristmasSchedule(nowMs, config.discountPercent);
+  if (config.style !== 'newyear') return config;
+  const schedule = resolveNewYearSchedule(nowMs, config.discountPercent);
   return {
     ...config,
     badgeText: schedule.badgeText,
@@ -259,7 +292,7 @@ export interface DiscountedPriceResult {
 
 /**
  * Computes the effective price for a plan without ever mutating its base price.
- * Applies 25% strictly on December 25 when Christmas theme is active; otherwise config.discountPercent.
+ * Applies the active season's flat discountPercent (25% for New Year 2027) while enabled.
  */
 export function computeSeasonalPrice(
   basePrice: number,

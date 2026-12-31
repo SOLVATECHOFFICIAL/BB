@@ -148,7 +148,7 @@ interface LiveSitePulse {
     bannerTitle: string;
     bannerSubtitle: string;
     discountPercent: number;
-    isChristmasDay: boolean;
+    isNewYear2027: boolean;
     phase: string;
   } | null;
   freeAccess: {
@@ -212,9 +212,8 @@ async function loadLiveSitePulse(): Promise<LiveSitePulse> {
         bannerTitle: eff.bannerTitle,
         bannerSubtitle: eff.bannerSubtitle,
         discountPercent: seasonRaw.enabled ? eff.discountPercent : 0,
-        isChristmasDay:
-          eff.style === 'christmas' && eff.discountPercent >= 25,
-        phase: eff.style === 'christmas' ? eff.badgeText : eff.shortLabel,
+        isNewYear2027: eff.style === 'newyear',
+        phase: eff.style === 'newyear' ? eff.badgeText : eff.shortLabel,
       };
     }
 
@@ -416,7 +415,7 @@ HUMAN-STYLE BREVITY RULE (ALWAYS OBEY):
 
 CONTEXT:
 - User is NOT logged in (or email unverified). You have a live, password-free snapshot of their screen/form AND a **LIVE SITE PULSE** (live festive season, discounts, Global Free Access, and published Video Guides) below.
-- Use LIVE SITE PULSE directly to answer questions about Christmas / festive promos, discounts, Free Access, or available tutorial videos! Call \`getLivePromosAndGuides\` if you need fresh details.
+- Use LIVE SITE PULSE directly to answer questions about New Year 2027 / festive promos (flat 25% off while ON), global Lagos countdown, New Year Auto-Wish (default ON for 1-on-1 DMs while New Year season is ON), Free Access, or available tutorial videos! Call \`getLivePromosAndGuides\` if you need fresh details.
 - NEVER ask for or repeat passwords.
 - Tell them clearly in 1–2 short lines: which stage they're on, what's filled right, and the exact next fix.
 - Add clickable buttons via \`addGuestActionButton\` (\`switch_login\`, \`switch_register\`, \`switch_forgot\`, \`resend_verification\`, \`check_verification\`).

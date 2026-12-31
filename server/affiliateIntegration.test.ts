@@ -165,26 +165,32 @@ test('2. Automatic order & bank transfer with seasonal discount use discounted s
 test('3 & 4. Manual PAID key uses live discounted redemption snapshot (₦300 -> 4,500 kobo) with zero transaction reference', () => {
   const promoFixture = {
     id: 'test-promo',
-    style: 'christmas',
+    style: 'newyear',
     name: 'Seasonal Promo',
     shortLabel: 'Seasonal 50%',
     badgeText: '50% OFF',
     bannerTitle: 'Promo',
     bannerSubtitle: '',
-    greeting: '',
+    bannerTagline: '',
     discountPercent: 50,
-    highlights: [],
-    accentColor: '#22c55e',
-    enabledByDefault: true,
-    startAtIso: '2026-01-01T00:00:00.000Z',
-    endAtIso: '2027-01-01T00:00:00.000Z',
+    theme: {} as unknown,
+    decorations: {} as unknown,
   } as unknown as Parameters<typeof computeSeasonalPrice>[2];
 
-  const dec24 = computeSeasonalPrice(600, true, promoFixture, Date.parse('2026-12-24T12:00:00.000Z'));
-  const dec25 = computeSeasonalPrice(600, true, promoFixture, Date.parse('2026-12-25T12:00:00.000Z'));
+  const dec31 = computeSeasonalPrice(600, true, promoFixture, Date.parse('2026-12-31T12:00:00.000Z'));
+  const promoFixture25 = {
+    ...(promoFixture as unknown as Record<string, unknown>),
+    discountPercent: 25,
+  } as unknown as Parameters<typeof computeSeasonalPrice>[2];
+  const jan01 = computeSeasonalPrice(
+    600,
+    true,
+    promoFixture25,
+    Date.parse('2027-01-01T12:00:00.000Z')
+  );
 
-  assert.equal(dec24.finalPrice, 300);
-  assert.equal(dec25.finalPrice, 450);
+  assert.equal(dec31.finalPrice, 300);
+  assert.equal(jan01.finalPrice, 450);
 
   const snapshot = {
     basePriceMinor: 60_000,

@@ -22,6 +22,7 @@ import {
   Shield,
   ShieldAlert,
   Shuffle,
+  Sparkles,
   Square,
   Sticker,
   Terminal,
@@ -31,6 +32,7 @@ import {
   Wifi,
   Zap,
 } from 'lucide-react';
+import { useSeason } from '../context/SeasonContext';
 import {
   type AntiDeleteConfig,
   type AntiDeleteLogEntry,
@@ -68,6 +70,10 @@ import {
   sanitizeFakeTypingConfig,
   type FakeTypingConfig,
 } from '../utils/fakeTyping';
+import {
+  sanitizeNewYearWishConfig,
+  type NewYearWishConfig,
+} from '../utils/newYearWish';
 import {
   DEFAULT_AUTO_REPLY_COOLDOWN_SECONDS,
   DEFAULT_SIMILARITY_PERCENT,
@@ -199,6 +205,8 @@ interface AutomationTabViewProps {
   onUpdateStatusAutomation: (patch: Partial<StatusAutomationConfig>) => void;
   fakeTypingConfig?: FakeTypingConfig;
   onUpdateFakeTyping?: (patch: Partial<FakeTypingConfig>) => void;
+  newYearWishConfig?: NewYearWishConfig;
+  onUpdateNewYearWish?: (patch: Partial<NewYearWishConfig>) => void;
   onRefreshHiddenStatuses: () => Promise<void>;
   onSetHiddenStatusExemption: (jid: string, exempted: boolean) => Promise<string | null>;
   onUpdateAutoReactGlobal: (enabled: boolean) => void;
@@ -347,6 +355,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   onUpdateStatusAutomation,
   fakeTypingConfig,
   onUpdateFakeTyping,
+  newYearWishConfig,
+  onUpdateNewYearWish,
   onRefreshHiddenStatuses,
   onSetHiddenStatusExemption,
   onUpdateAutoReactGlobal,
@@ -418,6 +428,10 @@ export const AutomationTabView = memo(function AutomationTabView({
     setExpandedCards((prev) => ({ ...prev, [key]: !prev[key] }));
   };
   const effectiveFakeTyping = sanitizeFakeTypingConfig(fakeTypingConfig);
+  const effectiveNewYearWish = sanitizeNewYearWishConfig(newYearWishConfig);
+  const season = useSeason();
+  const isNewYearSeasonActive =
+    season.enabled && season.activeUpdate.style === 'newyear';
   const fakeTypingActive = effectiveFakeTyping.onlineEnabled && effectiveFakeTyping.enabled;
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
@@ -2002,6 +2016,42 @@ export const AutomationTabView = memo(function AutomationTabView({
                 )}
               </div>
             </section>
+
+            {/* New Year 2027 Auto-Wish (shown while New Year season is ON; default ON for everyone) */}
+            {isNewYearSeasonActive && (
+              <section
+                data-testid="controls-newyear-wish-card"
+                className="rounded-xl bg-[#14111D] border border-amber-400/30 transition-colors p-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex flex-1 items-start gap-2.5 min-w-0">
+                    <Sparkles
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        effectiveNewYearWish.enabled ? 'text-amber-300' : 'text-zinc-500'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <h2 className="text-sm font-semibold text-amber-100">
+                        New Year 2027 Auto-Wish
+                      </h2>
+                      <p className="text-[11px] text-zinc-300/85 mt-0.5 leading-relaxed">
+                        Automatically replies once per 1-on-1 chat when someone genuinely wishes you Happy New Year (AI-verified). Sends the animated 2027 card and edits the caption 5 times — handles 20+ contacts at once.
+                      </p>
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={effectiveNewYearWish.enabled}
+                    label="New Year 2027 Auto-Wish"
+                    testId="newyear-wish-toggle"
+                    size="sm"
+                    onChange={(next) => {
+                      onUpdateNewYearWish?.({ enabled: next });
+                    }}
+                  />
+                </div>
+              </section>
+            )}
 
             {/* Fake Online & Typing (Universal, OFF by default for new users & users who never toggled it; preserved if already ON) */}
             <section

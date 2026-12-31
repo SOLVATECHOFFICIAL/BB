@@ -741,7 +741,7 @@ const FREE_ACCESS_ASSISTANT_SCHEMA = {
       properties: {
         title: {
           type: 'string',
-          description: 'Short catchy title (e.g. Christmas Eve Free Access)',
+          description: 'Short catchy title (e.g. New Year Day Free Access)',
         },
         announcementMessage: {
           type: 'string',

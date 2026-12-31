@@ -391,8 +391,8 @@ export function FreeAccessSchedulePanel({
               onChange={(e) => setTitle(e.target.value)}
               placeholder={
                 kind === 'close_live'
-                  ? 'e.g. End Live Christmas Eve Event'
-                  : 'e.g. Christmas Day Free Access'
+                  ? 'e.g. End Live New Year Event'
+                  : 'e.g. New Year Day Free Access'
               }
               className="w-full rounded-lg bg-zinc-900 border border-zinc-700/80 px-3 py-2 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/70"
             />

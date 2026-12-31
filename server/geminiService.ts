@@ -943,3 +943,79 @@ export async function assessGroupReportWithAi(params: {
 
   return null;
 }
+
+const NEW_YEAR_WISH_SCHEMA = {
+  type: 'object',
+  properties: {
+    isNewYearWish: {
+      type: 'boolean',
+      description:
+        'True ONLY if the message is genuinely wishing the recipient a Happy New Year / welcoming 2027 / celebrating the crossover into 2027. False for scheduling, payments, business, or casual mentions like "I will pay you in the new year".',
+    },
+  },
+  required: ['isNewYearWish'],
+};
+
+/**
+ * Uses Gemini AI (with a fast 4.5s timeout and graceful fallback) to confirm
+ * whether an incoming 1-on-1 message is genuinely a New Year 2027 wish.
+ */
+export async function verifyNewYearWishWithAi(
+  messageText: string,
+  fallbackCheck: (text: string) => boolean
+): Promise<boolean> {
+  const cleaned = messageText.trim().slice(0, 420);
+  if (!cleaned) return false;
+
+  let ai: GoogleGenAI;
+  try {
+    ai = getGeminiClient();
+  } catch {
+    return fallbackCheck(cleaned);
+  }
+
+  for (let i = 0; i < FAST_CHAT_MODELS.length; i += 1) {
+    const candidate = FAST_CHAT_MODELS[i];
+    const generationConfig = buildFastGenerationConfig(candidate);
+    try {
+      const call = ai.interactions.create({
+        model: candidate.model,
+        input: `Message from a WhatsApp contact:\n"""\n${cleaned}\n"""\n\nIs this person genuinely wishing the recipient a Happy New Year 2027 (in English, Pidgin, Yoruba, Hausa, Igbo, French, Spanish, shorthand, or emojis)? Return false for transactional/scheduling mentions like "see you in the new year" or "I will pay in the new year".`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: NEW_YEAR_WISH_SCHEMA,
+        },
+        ...(generationConfig ? { generation_config: generationConfig } : {}),
+        store: false,
+      });
+
+      const interaction = await Promise.race([
+        call,
+        new Promise<null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), 4_500);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]);
+
+      if (!interaction) {
+        return fallbackCheck(cleaned);
+      }
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { isNewYearWish?: unknown };
+      if (typeof parsed.isNewYearWish === 'boolean') {
+        return parsed.isNewYearWish;
+      }
+    } catch (err) {
+      if (i < FAST_CHAT_MODELS.length - 1 && isFallbackableModelError(err)) {
+        continue;
+      }
+      return fallbackCheck(cleaned);
+    }
+  }
+
+  return fallbackCheck(cleaned);
+}
+

@@ -4730,6 +4730,24 @@ async function bootstrap() {
     }
   });
 
+  app.put('/api/whatsapp/new-year-wish', async (req, res) => {
+    const enabled = req.body?.enabled;
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({ error: 'Provide a boolean enabled value.' });
+      return;
+    }
+    try {
+      const baileys = await getCustomerWorker(req);
+      const state = await baileys.updateNewYearWish({ enabled });
+      res.json(state);
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to update New Year Auto-Wish settings.',
+      });
+    }
+  });
+
   app.post('/api/whatsapp/status-automation/hidden/refresh', async (req, res) => {
     try {
       const baileys = await getCustomerWorker(req);
