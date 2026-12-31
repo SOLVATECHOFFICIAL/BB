@@ -131,6 +131,7 @@ interface AdminPanelViewProps {
   onNavigatePair?: () => void;
   onHubStatsChange?: (attentionCount: number, pendingQueueCount: number) => void;
   onBroadcastStarted?: () => void;
+  onPreviewNewYearReveal?: () => void;
 }
 
 type UserFilter =
@@ -361,6 +362,7 @@ export const AdminPanelView = memo(function AdminPanelView({
   onNavigatePair,
   onHubStatsChange,
   onBroadcastStarted,
+  onPreviewNewYearReveal,
 }: AdminPanelViewProps) {
   const [initialCache] = useState<CachedAdminSnapshot | null>(() =>
     readCachedAdminSnapshot(currentUid || 'default')
@@ -2080,13 +2082,26 @@ export const AdminPanelView = memo(function AdminPanelView({
             </p>
           </div>
         </div>
-        <ToggleSwitch
-          checked={season.enabled}
-          disabled={togglingSeason}
-          label="Seasonal Update"
-          testId="admin-season-update-toggle"
-          onChange={(next) => void handleToggleSeason(next)}
-        />
+        <div className="flex items-center gap-2.5 shrink-0 flex-wrap justify-end">
+          {onPreviewNewYearReveal && season.activeUpdate.style === 'newyear' && (
+            <button
+              type="button"
+              data-testid="admin-test-newyear-reveal-btn"
+              onClick={onPreviewNewYearReveal}
+              className="min-h-[36px] px-3.5 rounded-xl bg-amber-400/15 hover:bg-amber-400/25 border border-amber-300/40 text-amber-200 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5"
+            >
+              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+              Test 2027 Animation
+            </button>
+          )}
+          <ToggleSwitch
+            checked={season.enabled}
+            disabled={togglingSeason}
+            label="Seasonal Update"
+            testId="admin-season-update-toggle"
+            onChange={(next) => void handleToggleSeason(next)}
+          />
+        </div>
       </section>
 
       {/* Global Free Access Switch (with 3-step AI wizard & exact licence pause) */}

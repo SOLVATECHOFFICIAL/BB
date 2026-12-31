@@ -134,12 +134,14 @@ export function DashboardView({
 
   return (
     <div className="space-y-6 phantom-view-enter">
-      <SeasonalBanner
-        enabled={season.enabled}
-        config={season.activeUpdate}
-        onAction={() => onNavigateTab('subscription')}
-        actionLabel="View Plans"
-      />
+      {season.activeUpdate.style !== 'newyear' && (
+        <SeasonalBanner
+          enabled={season.enabled}
+          config={season.activeUpdate}
+          onAction={() => onNavigateTab('subscription')}
+          actionLabel="View Plans"
+        />
+      )}
       <CommunityGroupBanner
         connected={connection.tone === 'connected'}
         status={state.communityGroupStatus}

@@ -8,7 +8,7 @@
  */
 
 export const NEW_YEAR_WISH_YEAR = 2027;
-export const NEW_YEAR_WISH_EDIT_DELAY_MS = 550;
+export const NEW_YEAR_WISH_EDIT_DELAY_MS = 2000;
 export const MAX_CONCURRENT_NEW_YEAR_WISHES = 25;
 
 export interface NewYearWishConfig {
@@ -133,7 +133,7 @@ export function sanitizeWishDisplayName(rawName: string | null | undefined): str
 /**
  * Builds the 5-step progressive animated caption frames shown directly beneath
  * the New Year 2027 visual in WhatsApp.
- * Frame 0 is sent with the media; Frames 1–4 edit the caption in place (~0.55s apart).
+ * Frame 0 is sent with the media; Frames 1–4 edit the caption in place (2.0s apart = ~8s total).
  */
 export function buildNewYearWishSteps(rawSenderName?: string | null): string[] {
   const safeName = sanitizeWishDisplayName(rawSenderName);
@@ -146,4 +146,27 @@ export function buildNewYearWishSteps(rawSenderName?: string | null): string[] {
     `🌟 *Happy New Year 2027${nameSuffix}!*\nMay 2027 bring you *good health*, *unstoppable progress*, *peace of mind*, and wins that speak louder than words.`,
     `🎉 *HAPPY NEW YEAR 2027${nameSuffix}!* 🥂\n\nWishing you a year overflowing with good health, breakthrough wins, deep peace, loyal blessings, and reasons to smile every single day.\n\nMay *2027* be your best, brightest, and most rewarding year yet! ✨\n— _With warm wishes for 2027_`,
   ];
+}
+
+export function formatNewYearWishStatusReply(
+  config: NewYearWishConfig,
+  seasonEnabled: boolean
+): string {
+  if (!seasonEnabled) {
+    return [
+      '🎆 *New Year 2027 Auto-Wish*',
+      `Personal switch: *${config.enabled ? 'ON' : 'OFF'}*`,
+      'Season switch: *OFF* _(Admin paused the New Year season)_',
+      '',
+      '_Toggle anytime with *.newyear on* or *.newyear off*._',
+    ].join('\n');
+  }
+  return [
+    `🎆 *New Year 2027 Auto-Wish* is now *${config.enabled ? 'ON' : 'OFF'}*`,
+    config.enabled
+      ? '_Replies once per 1-on-1 chat when someone genuinely wishes you Happy New Year (AI-verified). Sends the animated 2027 card and edits the caption over ~8 seconds._'
+      : '_Paused for your account. Other users are not affected._',
+    '',
+    '_Commands: *.newyear on|off|status* (aliases *.wish*, *.hny*)_',
+  ].join('\n');
 }

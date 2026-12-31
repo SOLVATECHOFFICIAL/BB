@@ -437,6 +437,7 @@ export function buildBotMenuText(params: {
     '┃ `.statuslike` `on|off` — _Status Auto-Like_',
     '┃ `.autoviewonce` `on|off` — _Auto-Capture (`.autovv`)_',
     '┃ `.greetings` `on|off` — _Global Greetings (`.autogreetings`)_',
+    '┃ `.newyear` `on|off|status` — _New Year 2027 Auto-Wish (`.wish`)_',
     '┃ `.yes` / `.no` — _Approve or skip catch-up alerts_',
     '',
     '▸ *GROUP TOOLS*',

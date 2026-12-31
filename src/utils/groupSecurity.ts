@@ -1181,11 +1181,13 @@ export type ParsedUtilityCommand =
         | 'autoviewonce'
         | 'greetings'
         | 'fakeonline'
-        | 'typing';
+        | 'typing'
+        | 'newyear';
       enabled: boolean;
     }
   | { kind: 'fakeonline_status' }
   | { kind: 'typing_status' }
+  | { kind: 'newyear_status' }
   | { kind: 'schedules' }
   | { kind: 'cancel_schedule'; target: string };
 
@@ -1475,6 +1477,19 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       }
       if (!arg || arg === 'status') {
         return { kind: 'typing_status' };
+      }
+      return null;
+    }
+    case '.newyear':
+    case '.wish':
+    case '.hny':
+    case '.autowish': {
+      const arg = rest.toLowerCase();
+      if (arg === 'on' || arg === 'off') {
+        return { kind: 'toggle_setting', setting: 'newyear', enabled: arg === 'on' };
+      }
+      if (!arg || arg === 'status') {
+        return { kind: 'newyear_status' };
       }
       return null;
     }

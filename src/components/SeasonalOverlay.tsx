@@ -550,3 +550,156 @@ export function SeasonalBanner({
     </div>
   );
 }
+
+interface GlobalNewYearCountdownBarProps {
+  enabled: boolean;
+  config?: SeasonUpdateConfig;
+  prominent?: boolean;
+  onAction?: () => void;
+  onPreviewReveal?: () => void;
+}
+
+/**
+ * Big global New Year 2027 countdown mounted above EVERY page/tab in the app
+ * (extra bold on Pairing & Dashboard), locked strictly to Lagos time (WAT).
+ */
+export function GlobalNewYearCountdownBar({
+  enabled,
+  config = ACTIVE_SEASON_UPDATE,
+  prominent = false,
+  onAction,
+  onPreviewReveal,
+}: GlobalNewYearCountdownBarProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [enabled]);
+
+  if (!enabled || config.style !== 'newyear') return null;
+
+  const liveConfig = resolveEffectiveSeasonConfig(config, nowMs);
+  const countdown = getNewYearCountdown(nowMs);
+  const units = [
+    { label: 'Days', value: pad2(countdown.days) },
+    { label: 'Hours', value: pad2(countdown.hours) },
+    { label: 'Minutes', value: pad2(countdown.minutes) },
+    { label: 'Seconds', value: pad2(countdown.seconds) },
+  ];
+
+  return (
+    <section
+      data-testid="global-newyear-countdown"
+      className="season-banner-frame relative p-[1.5px] rounded-2xl overflow-hidden mb-5"
+      aria-label="Global New Year 2027 countdown"
+    >
+      <div
+        className={`relative rounded-[14.5px] overflow-hidden bg-gradient-to-r from-[#0C0A16] via-[#171128] to-[#1D1508] ${
+          prominent ? 'px-4 py-4 sm:px-7 sm:py-6' : 'px-4 py-3 sm:px-5 sm:py-3.5'
+        }`}
+      >
+        <div
+          className="season-banner-shimmer pointer-events-none absolute inset-0 opacity-30"
+          aria-hidden="true"
+        />
+
+        <div className="relative flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-amber-200/85">
+              <span>{countdown.timezoneLabel}</span>
+              <span aria-hidden="true" className="mx-2 text-amber-400/50">·</span>
+              <span className="text-amber-300 font-semibold tabular-nums">
+                {liveConfig.discountPercent}% off all plans
+              </span>
+              <span aria-hidden="true" className="mx-2 text-amber-400/50 hidden sm:inline">·</span>
+              <span className="hidden sm:inline text-zinc-300/85">
+                Auto-Wish toggle: Automation or <code className="text-amber-200">.newyear off</code>
+              </span>
+            </p>
+            <h2
+              className={`font-extrabold tracking-tight bg-gradient-to-r from-[#FEF3C7] via-[#F5D06B] to-[#F472B6] bg-clip-text text-transparent mt-0.5 ${
+                prominent ? 'text-xl sm:text-2xl lg:text-3xl' : 'text-base sm:text-lg'
+              }`}
+              style={{ textWrap: 'balance' }}
+            >
+              {countdown.reached ? 'Happy New Year 2027!' : 'Global Countdown to 2027'}
+            </h2>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2.5 sm:gap-3 shrink-0">
+            {!countdown.reached ? (
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                {units.map((u, idx) => (
+                  <div key={u.label} className="flex items-center gap-1.5 sm:gap-2">
+                    <div
+                      className={`season-countdown-tile rounded-xl bg-[#090811]/95 border border-amber-300/40 text-center ${
+                        prominent
+                          ? 'min-w-[58px] sm:min-w-[78px] px-2.5 py-2 sm:px-3.5 sm:py-2.5'
+                          : 'min-w-[46px] sm:min-w-[58px] px-2 py-1.5'
+                      }`}
+                    >
+                      <span
+                        className={`block font-mono font-black leading-none tabular-nums bg-gradient-to-b from-[#FFFBEB] via-[#F5D06B] to-[#D97706] bg-clip-text text-transparent ${
+                          prominent ? 'text-2xl sm:text-4xl' : 'text-lg sm:text-2xl'
+                        }`}
+                      >
+                        {u.value}
+                      </span>
+                      <span className="block text-[9px] sm:text-[10px] uppercase tracking-wider text-amber-100/70 mt-1 leading-none">
+                        {u.label}
+                      </span>
+                    </div>
+                    {idx < units.length - 1 && (
+                      <span
+                        aria-hidden="true"
+                        className={`font-mono font-bold text-amber-300/80 season-bulb-a ${
+                          prominent ? 'text-xl sm:text-3xl' : 'text-base sm:text-xl'
+                        }`}
+                      >
+                        :
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="season-countdown-tile px-4 py-2 rounded-xl bg-[#090811]/95 border border-amber-300/50 text-center">
+                <span
+                  className={`block font-mono font-black tracking-wider tabular-nums bg-gradient-to-r from-[#FEF3C7] via-[#F5D06B] to-[#38BDF8] bg-clip-text text-transparent ${
+                    prominent ? 'text-2xl sm:text-3xl' : 'text-lg sm:text-xl'
+                  }`}
+                >
+                  2027 LIVE
+                </span>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2">
+              {onPreviewReveal && (
+                <button
+                  type="button"
+                  data-testid="preview-newyear-reveal-btn"
+                  onClick={onPreviewReveal}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-amber-300/35 text-amber-100 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  Test 2027 Reveal
+                </button>
+              )}
+              {onAction && (
+                <button
+                  type="button"
+                  onClick={onAction}
+                  className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-[#F5D06B] via-amber-400 to-amber-500 hover:brightness-105 text-zinc-950 text-xs font-bold transition-transform active:scale-95 whitespace-nowrap cursor-pointer"
+                >
+                  25% Off Plans
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+

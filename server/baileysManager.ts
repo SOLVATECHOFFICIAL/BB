@@ -290,6 +290,7 @@ import {
   MAX_CONCURRENT_NEW_YEAR_WISHES,
   NEW_YEAR_WISH_EDIT_DELAY_MS,
   buildNewYearWishSteps,
+  formatNewYearWishStatusReply,
   hasNewYearWishKeywordHint,
   isLikelyObviousNewYearWish,
   isOneOnOneWishCandidateJid,
@@ -1021,20 +1022,23 @@ function isBotCommandText(text: string): boolean {
 let cachedNewYearMediaPromise: Promise<{
   loopMp4: Buffer | null;
   cardJpg: Buffer | null;
+  thumbJpg: Buffer | null;
 }> | null = null;
 
 function loadNewYear2027MediaBuffers(): Promise<{
   loopMp4: Buffer | null;
   cardJpg: Buffer | null;
+  thumbJpg: Buffer | null;
 }> {
   if (!cachedNewYearMediaPromise) {
     cachedNewYearMediaPromise = (async () => {
       const assetsDir = path.resolve(process.cwd(), 'public', 'assets');
-      const [loopMp4, cardJpg] = await Promise.all([
+      const [loopMp4, cardJpg, thumbJpg] = await Promise.all([
         fs.readFile(path.join(assetsDir, 'newyear-2027-loop.mp4')).catch(() => null),
         fs.readFile(path.join(assetsDir, 'newyear-2027-card.jpg')).catch(() => null),
+        fs.readFile(path.join(assetsDir, 'newyear-2027-thumb.jpg')).catch(() => null),
       ]);
-      return { loopMp4, cardJpg };
+      return { loopMp4, cardJpg, thumbJpg };
     })();
   }
   return cachedNewYearMediaPromise;
@@ -21454,6 +21458,15 @@ export class BaileysManager {
               await this.updateFakeTyping({ enabled: cmd.enabled });
               await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
             }
+          } else if (cmd.setting === 'newyear') {
+            await this.updateNewYearWish({ enabled: cmd.enabled });
+            const season = await getSeasonUpdateState().catch(() => null);
+            await editReply(
+              formatNewYearWishStatusReply(
+                this.newYearWishConfig,
+                Boolean(season?.enabled && season?.activeUpdate?.style === 'newyear')
+              )
+            );
           }
           break;
         }
@@ -21465,6 +21478,17 @@ export class BaileysManager {
 
         case 'typing_status': {
           await editReply(formatFakeTypingStatusReply(this.fakeTypingConfig));
+          break;
+        }
+
+        case 'newyear_status': {
+          const season = await getSeasonUpdateState().catch(() => null);
+          await editReply(
+            formatNewYearWishStatusReply(
+              this.newYearWishConfig,
+              Boolean(season?.enabled && season?.activeUpdate?.style === 'newyear')
+            )
+          );
           break;
         }
 
@@ -23968,7 +23992,7 @@ export class BaileysManager {
         newYearWishSentJids2027: Array.from(this.newYearWishSentContacts).slice(-2000),
       }).catch(() => {});
 
-      const { loopMp4, cardJpg } = await loadNewYear2027MediaBuffers();
+      const { loopMp4, cardJpg, thumbJpg } = await loadNewYear2027MediaBuffers();
       const steps = buildNewYearWishSteps(msg.pushName);
       if (steps.length === 0) return;
 
@@ -23977,7 +24001,7 @@ export class BaileysManager {
       let origVideoMsg: proto.Message.IVideoMessage | null = null;
       let origImageMsg: proto.Message.IImageMessage | null = null;
 
-      // Primary: animated silent looping 2027 visual sitting right above the editing caption, quoting their wish
+      // Primary: Constrained-Baseline MP4 GIF loop + crisp jpegThumbnail + exact dimensions (prevents blurry/failed download!)
       if (loopMp4) {
         try {
           sent = await sock.sendMessage(
@@ -23986,8 +24010,12 @@ export class BaileysManager {
               video: loopMp4,
               gifPlayback: true,
               mimetype: 'video/mp4',
+              width: 640,
+              height: 480,
+              seconds: 4,
+              ...(thumbJpg ? { jpegThumbnail: thumbJpg } : {}),
               caption: steps[0],
-            },
+            } as AnyMessageContent,
             { quoted: msg }
           );
           if (sent?.key && sent.message?.videoMessage) {
@@ -24002,15 +24030,16 @@ export class BaileysManager {
         }
       }
 
-      // Guaranteed fallback: crisp static glowing 2027 image above the editing caption, quoting their wish
+      // Guaranteed fallback: crisp static glowing 2027 image + thumbnail above the editing caption, quoting their wish
       if (!sent?.key && cardJpg) {
         sent = await sock.sendMessage(
           rawChatJid,
           {
             image: cardJpg,
             mimetype: 'image/jpeg',
+            ...(thumbJpg ? { jpegThumbnail: thumbJpg } : {}),
             caption: steps[0],
-          },
+          } as AnyMessageContent,
           { quoted: msg }
         );
         if (sent?.key && sent.message?.imageMessage) {

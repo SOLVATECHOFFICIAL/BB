@@ -4,12 +4,14 @@ import {
   DEFAULT_NEW_YEAR_WISH_CONFIG,
   NEW_YEAR_WISH_EDIT_DELAY_MS,
   buildNewYearWishSteps,
+  formatNewYearWishStatusReply,
   hasNewYearWishKeywordHint,
   isLikelyObviousNewYearWish,
   isOneOnOneWishCandidateJid,
   sanitizeNewYearWishConfig,
   sanitizeWishDisplayName,
 } from './newYearWish';
+import { parseExtendedCommand } from './groupSecurity';
 
 test('New Year Auto-Wish defaults ON and honors saved false toggle', () => {
   assert.equal(DEFAULT_NEW_YEAR_WISH_CONFIG.enabled, true);
@@ -59,5 +61,29 @@ test('buildNewYearWishSteps produces 5 clean progressive frames and skips raw ph
   assert.equal(withoutName.length, 5);
   assert.doesNotMatch(withoutName[4], /2348012345678/);
   assert.match(withoutName[4], /HAPPY NEW YEAR 2027!/);
-  assert.ok(NEW_YEAR_WISH_EDIT_DELAY_MS <= 600);
+  assert.equal(NEW_YEAR_WISH_EDIT_DELAY_MS, 2000);
+});
+
+test('parseExtendedCommand supports .newyear/.wish/.hny/.autowish on/off/status', () => {
+  assert.deepEqual(parseExtendedCommand('.newyear off'), {
+    kind: 'toggle_setting',
+    setting: 'newyear',
+    enabled: false,
+  });
+  assert.deepEqual(parseExtendedCommand('.newyear on'), {
+    kind: 'toggle_setting',
+    setting: 'newyear',
+    enabled: true,
+  });
+  assert.deepEqual(parseExtendedCommand('.wish status'), { kind: 'newyear_status' });
+  assert.deepEqual(parseExtendedCommand('.hny off'), {
+    kind: 'toggle_setting',
+    setting: 'newyear',
+    enabled: false,
+  });
+  assert.deepEqual(parseExtendedCommand('.autowish'), { kind: 'newyear_status' });
+
+  assert.match(formatNewYearWishStatusReply({ enabled: true }, true), /ON/i);
+  assert.match(formatNewYearWishStatusReply({ enabled: false }, true), /OFF/i);
+  assert.match(formatNewYearWishStatusReply({ enabled: true }, false), /off|paused|inactive/i);
 });

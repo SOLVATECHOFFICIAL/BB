@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Clock3, Gift, Loader2, Radio, X } from 'lucide-react';
 import { AppHeader } from './components/AppHeader';
 import { AuthScreen } from './components/AuthScreen';
@@ -23,7 +23,15 @@ import { InstallPromptBanner } from './components/InstallPromptBanner';
 import { ModalPortal } from './components/ModalPortal';
 import { PhantomLogo } from './components/PhantomBrand';
 import { PhantomAiFloat } from './components/PhantomAiFloat';
-import { SeasonalOverlay } from './components/SeasonalOverlay';
+import {
+  GlobalNewYearCountdownBar,
+  SeasonalOverlay,
+} from './components/SeasonalOverlay';
+import {
+  NewYear2027Reveal,
+  type NewYearRecapProfile,
+} from './components/NewYear2027Reveal';
+import { NEW_YEAR_TARGET_MS } from './config/update';
 import { AdminLiveConnectedBar } from './components/AdminLiveConnectedBar';
 import { LiveSubscriptionBanner } from './components/LiveSubscriptionBanner';
 import { VideoGuidesView } from './components/VideoGuidesView';
@@ -3267,6 +3275,120 @@ export default function App() {
     whatsappState.status === 'connected' &&
     whatsappState.socketLive;
 
+  const [newYearRevealOpen, setNewYearRevealOpen] = useState(false);
+  const [newYearRevealPreview, setNewYearRevealPreview] = useState(false);
+
+  const handlePreviewNewYearReveal = useCallback(() => {
+    setNewYearRevealPreview(true);
+    setNewYearRevealOpen(true);
+  }, []);
+
+  const handleFinishNewYearReveal = useCallback(() => {
+    setNewYearRevealOpen(false);
+    if (!newYearRevealPreview && user?.uid) {
+      try {
+        window.localStorage.setItem(`phantom:ny2027:reveal:seen:${user.uid}`, '1');
+      } catch {
+        // Ignore storage write errors (e.g. private browsing)
+      }
+    }
+  }, [newYearRevealPreview, user?.uid]);
+
+  useEffect(() => {
+    if (!user?.uid || !season.enabled || season.activeUpdate.style !== 'newyear') {
+      return;
+    }
+    const seenKey = `phantom:ny2027:reveal:seen:${user.uid}`;
+    let alreadySeen = false;
+    try {
+      alreadySeen = window.localStorage.getItem(seenKey) === '1';
+    } catch {
+      alreadySeen = false;
+    }
+    if (alreadySeen) return;
+
+    const triggerReveal = () => {
+      setNewYearRevealPreview(false);
+      setNewYearRevealOpen(true);
+    };
+
+    const remainingMs = NEW_YEAR_TARGET_MS - Date.now();
+    if (remainingMs <= 0) {
+      triggerReveal();
+      return;
+    }
+    // If user is already on the site within 24h of Lagos midnight, launch right at 12:00:00 AM WAT
+    if (remainingMs <= 24 * 60 * 60 * 1000) {
+      const timerId = window.setTimeout(triggerReveal, Math.min(remainingMs, 2_147_483_647));
+      return () => window.clearTimeout(timerId);
+    }
+  }, [user?.uid, season.enabled, season.activeUpdate.style]);
+
+  const realRecapProfile = useMemo<NewYearRecapProfile>(() => {
+    const rawName = (profile?.fullName || user?.displayName || '').trim();
+    const firstName = rawName.split(/\s+/)[0] || 'Friend';
+
+    const parseYear = (val: unknown): number | null => {
+      if (!val) return null;
+      if (typeof val === 'string' || typeof val === 'number') {
+        const d = new Date(val);
+        return Number.isFinite(d.getTime()) ? d.getFullYear() : null;
+      }
+      if (val instanceof Date && Number.isFinite(val.getTime())) {
+        return val.getFullYear();
+      }
+      if (typeof val === 'object') {
+        const obj = val as { toDate?: () => Date; seconds?: number };
+        if (typeof obj.toDate === 'function') {
+          const d = obj.toDate();
+          return d && Number.isFinite(d.getTime()) ? d.getFullYear() : null;
+        }
+        if (typeof obj.seconds === 'number') {
+          const d = new Date(obj.seconds * 1000);
+          return Number.isFinite(d.getTime()) ? d.getFullYear() : null;
+        }
+      }
+      return null;
+    };
+
+    const memberSinceYear =
+      parseYear(profile?.createdAt) ?? parseYear(user?.metadata?.creationTime);
+
+    return {
+      firstName,
+      memberSinceYear,
+      groupsCount: whatsappState.groups.length,
+      channelsCount: whatsappState.channels.length,
+      vaultItemsCount: whatsappState.decryptedMedia.length,
+      antiDeleteCount: whatsappState.antiDeleteLogs.length,
+      autoReactCount:
+        whatsappState.autoReactLogs.length + whatsappState.channelAutoReactLogs.length,
+      autoReplyCount: whatsappState.autoReplyLogs.length,
+      statusLogsCount:
+        whatsappState.statusAutomationLogs.length + whatsappState.sendStatusLogs.length,
+      isPaidOrActive:
+        isAdmin || subscriptionStatus === 'active' || subscriptionStatus === 'trial_active',
+      botConnected: isReallyConnected,
+    };
+  }, [
+    profile?.fullName,
+    profile?.createdAt,
+    user?.displayName,
+    user?.metadata?.creationTime,
+    whatsappState.groups.length,
+    whatsappState.channels.length,
+    whatsappState.decryptedMedia.length,
+    whatsappState.antiDeleteLogs.length,
+    whatsappState.autoReactLogs.length,
+    whatsappState.channelAutoReactLogs.length,
+    whatsappState.autoReplyLogs.length,
+    whatsappState.statusAutomationLogs.length,
+    whatsappState.sendStatusLogs.length,
+    isAdmin,
+    subscriptionStatus,
+    isReallyConnected,
+  ]);
+
   // Automatically fetch groups when entering Groups tab while connected if none are loaded yet
   useEffect(() => {
     if (
@@ -3394,6 +3516,13 @@ export default function App() {
         </div>
 
         <main className="flex-1 w-full max-w-[1600px] min-w-0 mx-auto px-3 sm:px-6 lg:px-8 xl:px-10 pt-3.5 sm:pt-5 pb-24 lg:pb-10 overflow-x-clip">
+          <GlobalNewYearCountdownBar
+            enabled={season.enabled}
+            config={season.activeUpdate}
+            prominent={activeTab === 'pair' || activeTab === 'dashboard'}
+            onAction={() => handleNavigateTab('subscription')}
+            onPreviewReveal={handlePreviewNewYearReveal}
+          />
           {!emailVerified && <VerifyEmailBanner variant="banner" />}
 
           {isAdmin && adminBroadcastJob && (
@@ -4269,6 +4398,7 @@ export default function App() {
               onNavigatePair={() => handleNavigateTab('pair')}
               onHubStatsChange={(attention) => setCompanyAttentionCount(attention)}
               onBroadcastStarted={() => void fetchAdminBroadcastStatus()}
+              onPreviewNewYearReveal={handlePreviewNewYearReveal}
             />
           )}
 
@@ -4482,6 +4612,13 @@ export default function App() {
         unreadNotificationCount={unreadNotificationCount}
         isAdmin={isAdmin}
         companyAttentionCount={companyAttentionCount}
+      />
+      <NewYear2027Reveal
+        open={newYearRevealOpen}
+        isPreview={newYearRevealPreview}
+        allowSampleSwitch={isAdmin}
+        realProfile={realRecapProfile}
+        onFinish={handleFinishNewYearReveal}
       />
       <VideoGuideModal />
     </div>
