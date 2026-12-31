@@ -360,7 +360,7 @@ export function FreeAccessWizardModal({
                         void handleSendChat();
                       }
                     }}
-                    placeholder='e.g. "Christmas Eve — keep on for 3 days. Today say Christmas Eve, tomorrow say Christmas Day."'
+                    placeholder='e.g. "New Year 2027 — keep on for 2 days. Today say New Year’s Eve, tomorrow say Happy New Year 2027."'
                     className="flex-1 resize-none rounded-xl bg-zinc-900 border border-zinc-700/80 px-3.5 py-2.5 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/70"
                     data-testid="free-access-chat-input"
                   />
@@ -399,7 +399,7 @@ export function FreeAccessWizardModal({
                       type="text"
                       value={draft.title}
                       onChange={(e) => setDraft((prev) => ({ ...prev, title: e.target.value }))}
-                      placeholder="Event title (e.g. Christmas Eve Free Access)"
+                      placeholder="Event title (e.g. New Year 2027 Free Access)"
                       className="w-full rounded-lg bg-zinc-900 border border-zinc-700/80 px-3 py-2 text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-emerald-400/70"
                     />
                     <textarea
