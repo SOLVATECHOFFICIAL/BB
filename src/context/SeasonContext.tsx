@@ -5,13 +5,23 @@ import {
   type SeasonUpdatePublicStatus,
 } from '../config/update';
 import {
+  clearLocalCache,
   readLocalCache,
   writeLocalCache,
   type VersionedLocalEntry,
 } from '../utils/localSyncCache';
 import { apiUrl } from '../utils/apiUrl';
 
-const SEASON_CACHE_KEY = 'phantom_season_cache_v1';
+const LEGACY_SEASON_CACHE_KEY = 'phantom_season_cache_v1';
+const SEASON_CACHE_KEY = 'phantom_season_cache_v2';
+
+function isMatchingActiveSeason(candidate: SeasonUpdateConfig | null | undefined): boolean {
+  return Boolean(
+    candidate &&
+      candidate.id === ACTIVE_SEASON_UPDATE.id &&
+      candidate.style === ACTIVE_SEASON_UPDATE.style
+  );
+}
 
 interface SeasonContextValue {
   enabled: boolean;
@@ -33,12 +43,19 @@ const SeasonContext = createContext<SeasonContextValue>({
 
 export function SeasonProvider({ children }: { children: ReactNode }) {
   const initialCache = readLocalCache<VersionedLocalEntry<SeasonUpdatePublicStatus>>(SEASON_CACHE_KEY);
+  const validInitialCache =
+    initialCache?.data &&
+    typeof initialCache.data.enabled === 'boolean' &&
+    isMatchingActiveSeason(initialCache.data.activeUpdate)
+      ? initialCache
+      : null;
+
   const [state, setState] = useState<SeasonUpdatePublicStatus>(() => {
-    if (initialCache?.data && typeof initialCache.data.enabled === 'boolean') {
+    if (validInitialCache) {
       return {
-        enabled: Boolean(initialCache.data.enabled),
-        updatedAt: initialCache.data.updatedAt ?? null,
-        activeUpdate: initialCache.data.activeUpdate ?? ACTIVE_SEASON_UPDATE,
+        enabled: Boolean(validInitialCache.data.enabled),
+        updatedAt: validInitialCache.data.updatedAt ?? null,
+        activeUpdate: validInitialCache.data.activeUpdate,
       };
     }
     return {
@@ -47,14 +64,16 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
       activeUpdate: ACTIVE_SEASON_UPDATE,
     };
   });
-  const [loaded, setLoaded] = useState(() => Boolean(initialCache?.data));
-  const cachedVersionRef = useRef<number>(initialCache?.version ?? 0);
+  const [loaded, setLoaded] = useState(() => Boolean(validInitialCache));
+  const cachedVersionRef = useRef<number>(validInitialCache?.version ?? 0);
 
   const applyServerState = useCallback((next: SeasonUpdatePublicStatus, configVersion?: number) => {
     const normalized: SeasonUpdatePublicStatus = {
       enabled: Boolean(next.enabled),
       updatedAt: next.updatedAt ?? null,
-      activeUpdate: next.activeUpdate ?? ACTIVE_SEASON_UPDATE,
+      activeUpdate: isMatchingActiveSeason(next.activeUpdate)
+        ? next.activeUpdate
+        : ACTIVE_SEASON_UPDATE,
     };
     setState(normalized);
     setLoaded(true);
@@ -82,10 +101,27 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
     }
   }, [applyServerState]);
 
-  // Real-time version-gated sync: reads local cache immediately (0 flicker) and
-  // only re-fetches /api/season/status when the server's zero-DB-read configVersion bumps.
+  // Clear legacy v1 cache (which could pin stale Christmas data across server restarts
+  // when in-memory configVersion resets to 1) and always re-validate once on cold load.
   useEffect(() => {
+    clearLocalCache(LEGACY_SEASON_CACHE_KEY);
     let cancelled = false;
+    const syncOnceOnMount = async () => {
+      try {
+        const verRes = await fetch(apiUrl('/api/public/sync-version'), { cache: 'no-store' });
+        const payload = verRes.ok
+          ? ((await verRes.json()) as { configVersion?: number })
+          : undefined;
+        const remoteVersion = typeof payload?.configVersion === 'number' ? payload.configVersion : 0;
+        if (!cancelled) {
+          await refreshSeason(remoteVersion > 0 ? remoteVersion : undefined);
+        }
+      } catch {
+        if (!cancelled) {
+          await refreshSeason();
+        }
+      }
+    };
     const checkVersionAndSync = async () => {
       if (document.hidden) return;
       try {
@@ -102,7 +138,7 @@ export function SeasonProvider({ children }: { children: ReactNode }) {
         }
       }
     };
-    void checkVersionAndSync();
+    void syncOnceOnMount();
     const id = window.setInterval(() => {
       void checkVersionAndSync();
     }, 20_000);

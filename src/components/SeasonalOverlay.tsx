@@ -493,31 +493,24 @@ export function SeasonalBanner({
           </div>
 
           {/* Global Shining Countdown to 2027 (Lagos Time / WAT) */}
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3 w-full lg:w-auto min-w-0">
             {showCountdown ? (
               <div
                 data-testid="newyear-countdown"
                 aria-label={`Countdown to 2027 Lagos time: ${countdown.formatted}`}
-                className="flex items-center gap-1.5 sm:gap-2"
+                className="grid grid-cols-4 gap-1.5 sm:gap-2 w-full sm:w-auto min-w-0"
               >
-                {units.map((u, idx) => (
-                  <div key={u.label} className="flex items-center gap-1.5 sm:gap-2">
-                    <div className="season-countdown-tile relative overflow-hidden min-w-[44px] sm:min-w-[54px] px-2 py-1.5 rounded-lg bg-[#0A0912]/90 border border-amber-300/35 text-center">
-                      <span className="block font-mono text-base sm:text-lg font-bold leading-none tabular-nums bg-gradient-to-b from-amber-100 via-amber-300 to-amber-500 bg-clip-text text-transparent">
-                        {u.value}
-                      </span>
-                      <span className="block text-[9px] uppercase tracking-wider text-amber-100/70 mt-1 leading-none">
-                        {u.label}
-                      </span>
-                    </div>
-                    {idx < units.length - 1 && (
-                      <span
-                        aria-hidden="true"
-                        className="font-mono text-sm font-bold text-amber-300/80 season-bulb-a"
-                      >
-                        :
-                      </span>
-                    )}
+                {units.map((u) => (
+                  <div
+                    key={u.label}
+                    className="season-countdown-tile relative overflow-hidden min-w-0 sm:min-w-[54px] px-1.5 sm:px-2 py-1.5 rounded-lg bg-[#0A0912]/90 border border-amber-300/35 text-center"
+                  >
+                    <span className="block font-mono text-base sm:text-lg font-bold leading-none tabular-nums bg-gradient-to-b from-amber-100 via-amber-300 to-amber-500 bg-clip-text text-transparent">
+                      {u.value}
+                    </span>
+                    <span className="block text-[9px] uppercase tracking-wider text-amber-100/70 mt-1 leading-none truncate">
+                      {u.label}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -539,7 +532,7 @@ export function SeasonalBanner({
               <button
                 type="button"
                 onClick={onAction}
-                className="shrink-0 min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 hover:brightness-105 text-zinc-950 text-xs font-bold tracking-wide transition-transform active:scale-95 cursor-pointer whitespace-nowrap"
+                className="min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-amber-400 via-yellow-400 to-amber-500 hover:brightness-105 text-zinc-950 text-xs font-bold tracking-wide transition-transform active:scale-95 cursor-pointer whitespace-nowrap"
               >
                 {actionLabel}
               </button>
@@ -581,22 +574,22 @@ export function GlobalNewYearCountdownBar({
 
   const liveConfig = resolveEffectiveSeasonConfig(config, nowMs);
   const countdown = getNewYearCountdown(nowMs);
-  const units = [
+  const compactUnits = [
     { label: 'Days', value: pad2(countdown.days) },
-    { label: 'Hours', value: pad2(countdown.hours) },
-    { label: 'Minutes', value: pad2(countdown.minutes) },
-    { label: 'Seconds', value: pad2(countdown.seconds) },
+    { label: 'Hrs', value: pad2(countdown.hours) },
+    { label: 'Min', value: pad2(countdown.minutes) },
+    { label: 'Sec', value: pad2(countdown.seconds) },
   ];
 
   return (
     <section
       data-testid="global-newyear-countdown"
-      className="season-banner-frame relative p-[1.5px] rounded-2xl overflow-hidden mb-5"
+      className="season-banner-frame relative w-full max-w-full min-w-0 p-[1.5px] rounded-2xl overflow-hidden mb-5"
       aria-label="Global New Year 2027 countdown"
     >
       <div
-        className={`relative rounded-[14.5px] overflow-hidden bg-gradient-to-r from-[#0C0A16] via-[#171128] to-[#1D1508] ${
-          prominent ? 'px-4 py-4 sm:px-7 sm:py-6' : 'px-4 py-3 sm:px-5 sm:py-3.5'
+        className={`relative w-full min-w-0 rounded-[14.5px] overflow-hidden bg-gradient-to-r from-[#0C0A16] via-[#171128] to-[#1D1508] ${
+          prominent ? 'px-3 py-3.5 sm:px-6 sm:py-5' : 'px-3 py-3 sm:px-5 sm:py-3.5'
         }`}
       >
         <div
@@ -604,22 +597,22 @@ export function GlobalNewYearCountdownBar({
           aria-hidden="true"
         />
 
-        <div className="relative flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
-          <div className="min-w-0">
-            <p className="text-[11px] font-medium text-amber-200/85">
+        <div className="relative flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 sm:gap-4 w-full min-w-0">
+          <div className="min-w-0 flex-1">
+            <p className="text-[11px] font-medium text-amber-200/85 leading-snug break-words">
               <span>{countdown.timezoneLabel}</span>
-              <span aria-hidden="true" className="mx-2 text-amber-400/50">·</span>
+              <span aria-hidden="true" className="mx-1.5 text-amber-400/50">·</span>
               <span className="text-amber-300 font-semibold tabular-nums">
                 {liveConfig.discountPercent}% off all plans
               </span>
-              <span aria-hidden="true" className="mx-2 text-amber-400/50 hidden sm:inline">·</span>
+              <span aria-hidden="true" className="mx-1.5 text-amber-400/50 hidden sm:inline">·</span>
               <span className="hidden sm:inline text-zinc-300/85">
                 Auto-Wish toggle: Automation or <code className="text-amber-200">.newyear off</code>
               </span>
             </p>
             <h2
-              className={`font-extrabold tracking-tight bg-gradient-to-r from-[#FEF3C7] via-[#F5D06B] to-[#F472B6] bg-clip-text text-transparent mt-0.5 ${
-                prominent ? 'text-xl sm:text-2xl lg:text-3xl' : 'text-base sm:text-lg'
+              className={`font-extrabold tracking-tight bg-gradient-to-r from-[#FEF3C7] via-[#F5D06B] to-[#F472B6] bg-clip-text text-transparent mt-0.5 leading-tight ${
+                prominent ? 'text-lg sm:text-2xl lg:text-[28px]' : 'text-base sm:text-lg'
               }`}
               style={{ textWrap: 'balance' }}
             >
@@ -627,47 +620,39 @@ export function GlobalNewYearCountdownBar({
             </h2>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2.5 sm:gap-3 shrink-0">
+          <div className="flex flex-col md:flex-row md:items-center gap-2.5 sm:gap-3 w-full xl:w-auto min-w-0">
             {!countdown.reached ? (
-              <div className="flex items-center gap-1.5 sm:gap-2">
-                {units.map((u, idx) => (
-                  <div key={u.label} className="flex items-center gap-1.5 sm:gap-2">
-                    <div
-                      className={`season-countdown-tile rounded-xl bg-[#090811]/95 border border-amber-300/40 text-center ${
-                        prominent
-                          ? 'min-w-[58px] sm:min-w-[78px] px-2.5 py-2 sm:px-3.5 sm:py-2.5'
-                          : 'min-w-[46px] sm:min-w-[58px] px-2 py-1.5'
+              <div
+                aria-label={`Countdown to 2027 Lagos time: ${countdown.formatted}`}
+                className="grid grid-cols-4 gap-1.5 sm:gap-2 w-full md:w-auto min-w-0"
+              >
+                {compactUnits.map((u) => (
+                  <div
+                    key={u.label}
+                    className={`season-countdown-tile min-w-0 rounded-xl bg-[#090811]/95 border border-amber-300/40 text-center overflow-hidden ${
+                      prominent
+                        ? 'px-1.5 py-2 sm:px-3 sm:py-2.5 md:min-w-[68px]'
+                        : 'px-1.5 py-1.5 sm:px-2.5 sm:py-2 md:min-w-[56px]'
+                    }`}
+                  >
+                    <span
+                      className={`block font-mono font-black leading-none tabular-nums bg-gradient-to-b from-[#FFFBEB] via-[#F5D06B] to-[#D97706] bg-clip-text text-transparent ${
+                        prominent ? 'text-xl sm:text-2xl md:text-3xl' : 'text-base sm:text-xl'
                       }`}
                     >
-                      <span
-                        className={`block font-mono font-black leading-none tabular-nums bg-gradient-to-b from-[#FFFBEB] via-[#F5D06B] to-[#D97706] bg-clip-text text-transparent ${
-                          prominent ? 'text-2xl sm:text-4xl' : 'text-lg sm:text-2xl'
-                        }`}
-                      >
-                        {u.value}
-                      </span>
-                      <span className="block text-[9px] sm:text-[10px] uppercase tracking-wider text-amber-100/70 mt-1 leading-none">
-                        {u.label}
-                      </span>
-                    </div>
-                    {idx < units.length - 1 && (
-                      <span
-                        aria-hidden="true"
-                        className={`font-mono font-bold text-amber-300/80 season-bulb-a ${
-                          prominent ? 'text-xl sm:text-3xl' : 'text-base sm:text-xl'
-                        }`}
-                      >
-                        :
-                      </span>
-                    )}
+                      {u.value}
+                    </span>
+                    <span className="block text-[9px] sm:text-[10px] uppercase tracking-wider text-amber-100/75 mt-1 leading-none truncate">
+                      {u.label}
+                    </span>
                   </div>
                 ))}
               </div>
             ) : (
-              <div className="season-countdown-tile px-4 py-2 rounded-xl bg-[#090811]/95 border border-amber-300/50 text-center">
+              <div className="season-countdown-tile px-4 py-2 rounded-xl bg-[#090811]/95 border border-amber-300/50 text-center w-full md:w-auto">
                 <span
                   className={`block font-mono font-black tracking-wider tabular-nums bg-gradient-to-r from-[#FEF3C7] via-[#F5D06B] to-[#38BDF8] bg-clip-text text-transparent ${
-                    prominent ? 'text-2xl sm:text-3xl' : 'text-lg sm:text-xl'
+                    prominent ? 'text-xl sm:text-2xl' : 'text-base sm:text-xl'
                   }`}
                 >
                   2027 LIVE
@@ -675,13 +660,13 @@ export function GlobalNewYearCountdownBar({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full md:w-auto min-w-0">
               {onPreviewReveal && (
                 <button
                   type="button"
                   data-testid="preview-newyear-reveal-btn"
                   onClick={onPreviewReveal}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-amber-300/35 text-amber-100 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  className="min-w-0 min-h-[38px] px-2.5 sm:px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-amber-300/35 text-amber-100 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap truncate cursor-pointer"
                 >
                   Test 2027 Reveal
                 </button>
@@ -690,7 +675,7 @@ export function GlobalNewYearCountdownBar({
                 <button
                   type="button"
                   onClick={onAction}
-                  className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-[#F5D06B] via-amber-400 to-amber-500 hover:brightness-105 text-zinc-950 text-xs font-bold transition-transform active:scale-95 whitespace-nowrap cursor-pointer"
+                  className="min-w-0 min-h-[38px] px-2.5 sm:px-3.5 rounded-xl bg-gradient-to-r from-[#F5D06B] via-amber-400 to-amber-500 hover:brightness-105 text-zinc-950 text-[11px] sm:text-xs font-bold transition-transform active:scale-95 whitespace-nowrap truncate cursor-pointer"
                 >
                   25% Off Plans
                 </button>
