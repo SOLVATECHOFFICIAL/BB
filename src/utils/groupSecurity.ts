@@ -1188,6 +1188,7 @@ export type ParsedUtilityCommand =
   | { kind: 'fakeonline_status' }
   | { kind: 'typing_status' }
   | { kind: 'newyear_status' }
+  | { kind: 'newyear_reset' }
   | { kind: 'schedules' }
   | { kind: 'cancel_schedule'; target: string };
 
@@ -1490,6 +1491,9 @@ export function parseExtendedCommand(rawText: string): ParsedUtilityCommand | nu
       }
       if (!arg || arg === 'status') {
         return { kind: 'newyear_status' };
+      }
+      if (arg === 'reset' || arg === 'clear') {
+        return { kind: 'newyear_reset' };
       }
       return null;
     }

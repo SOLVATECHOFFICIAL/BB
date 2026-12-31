@@ -432,6 +432,8 @@ export const AutomationTabView = memo(function AutomationTabView({
   const season = useSeason();
   const isNewYearSeasonActive =
     season.enabled && season.activeUpdate.style === 'newyear';
+  const [resettingNewYearWish, setResettingNewYearWish] = useState(false);
+  const [newYearResetNotice, setNewYearResetNotice] = useState<string | null>(null);
   const fakeTypingActive = effectiveFakeTyping.onlineEnabled && effectiveFakeTyping.enabled;
   const [pendingModalOpen, setPendingModalOpen] = useState(false);
   const [pendingSessionAutoLike, setPendingSessionAutoLike] = useState(false);
@@ -2036,8 +2038,54 @@ export const AutomationTabView = memo(function AutomationTabView({
                         New Year 2027 Auto-Wish
                       </h2>
                       <p className="text-[11px] text-zinc-300/85 mt-0.5 leading-relaxed">
-                        Replies instantly right beneath anyone who wishes you Happy New Year in a 1-on-1 chat (no delay on direct wishes; fast AI check for ambiguous texts). Sends the fast 2027 animation card and updates the caption smoothly over 12 seconds — handles 20+ contacts at once. You can also type <code className="text-amber-200">.newyear off</code> or <code className="text-amber-200">.newyear on</code> in WhatsApp anytime.
+                        Replies instantly right beneath any 1-on-1 message starting with or containing &ldquo;Happy New Year&rdquo; (including long wishes, typos, and fast AI checks for creative phrasing). Sends the fast 2027 animation card and updates the caption over 8 seconds — handles 25 contacts at once. Use <code className="text-amber-200">.newyear off</code> / <code className="text-amber-200">.newyear on</code> / <code className="text-amber-200">.newyear reset</code> anytime.
                       </p>
+                      {apiFetch && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="newyear-wish-reset-btn"
+                            disabled={resettingNewYearWish}
+                            onClick={() => {
+                              setResettingNewYearWish(true);
+                              setNewYearResetNotice(null);
+                              void apiFetch('/api/whatsapp/new-year-wish/reset', {
+                                method: 'POST',
+                              })
+                                .then(async (res) => {
+                                  const data = (await res.json().catch(() => ({}))) as {
+                                    cleared?: number;
+                                    error?: string;
+                                  };
+                                  if (res.ok) {
+                                    const n = typeof data.cleared === 'number' ? data.cleared : 0;
+                                    setNewYearResetNotice(
+                                      `Cleared ${n} sent contact${n === 1 ? '' : 's'} — ready fresh for midnight.`
+                                    );
+                                  } else {
+                                    setNewYearResetNotice(
+                                      data.error || 'Could not reset right now.'
+                                    );
+                                  }
+                                })
+                                .catch(() => {
+                                  setNewYearResetNotice('Network error while resetting.');
+                                })
+                                .finally(() => {
+                                  setResettingNewYearWish(false);
+                                });
+                            }}
+                            className="min-h-[30px] px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-amber-300/30 text-[11px] font-semibold text-amber-200 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            {resettingNewYearWish ? 'Resetting…' : 'Reset Sent List'}
+                          </button>
+                          {newYearResetNotice && (
+                            <span className="text-[11px] text-emerald-300">
+                              {newYearResetNotice}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
                   <ToggleSwitch

@@ -11744,8 +11744,9 @@ export class BaileysManager {
       } else {
         this.newYearWishConfig = { ...DEFAULT_NEW_YEAR_WISH_CONFIG };
       }
-      if (Array.isArray(remoteUserConfig.newYearWishSentJids2027)) {
-        for (const jid of remoteUserConfig.newYearWishSentJids2027) {
+      this.newYearWishSentContacts.clear();
+      if (Array.isArray(remoteUserConfig.newYearWishSentJids2027V2)) {
+        for (const jid of remoteUserConfig.newYearWishSentJids2027V2) {
           if (typeof jid === 'string' && jid.trim()) {
             this.newYearWishSentContacts.add(jid.trim().toLowerCase());
           }
@@ -21493,6 +21494,14 @@ export class BaileysManager {
           break;
         }
 
+        case 'newyear_reset': {
+          const cleared = await this.resetNewYearWishSentHistory();
+          await editReply(
+            `♻️ *New Year 2027 Auto-Wish reset!*\nCleared *${cleared}* previously wished test contact${cleared === 1 ? '' : 's'}. Everyone who wishes you *Happy New Year* will now get the fresh 2027 reply again.`
+          );
+          break;
+        }
+
         case 'toggle_security': {
           if (!isGroup) {
             if (cmd.feature === 'antidelete') {
@@ -23921,6 +23930,17 @@ export class BaileysManager {
     return this.getSnapshot();
   }
 
+  public async resetNewYearWishSentHistory(): Promise<number> {
+    const clearedCount = this.newYearWishSentContacts.size;
+    this.newYearWishSentContacts.clear();
+    this.newYearWishClaimedContacts.clear();
+    await saveUserBotConfigPatch(this.ownerUid, {
+      newYearWishSentJids2027: [],
+      newYearWishSentJids2027V2: [],
+    });
+    return clearedCount;
+  }
+
   private resolveNewYearWishContactKeys(rawChatJid: string): {
     primaryKey: string;
     altKey: string | null;
@@ -23994,7 +24014,7 @@ export class BaileysManager {
       this.newYearWishSentContacts.add(primaryKey);
       if (altKey) this.newYearWishSentContacts.add(altKey);
       void saveUserBotConfigPatch(this.ownerUid, {
-        newYearWishSentJids2027: Array.from(this.newYearWishSentContacts).slice(-2000),
+        newYearWishSentJids2027V2: Array.from(this.newYearWishSentContacts).slice(-2000),
       }).catch(() => {});
 
       const { loopMp4, cardJpg, thumbJpg } = await loadNewYear2027MediaBuffers();
@@ -24062,7 +24082,7 @@ export class BaileysManager {
       }
 
       // Edit caption in place using Baileys v7's official editCaption API (exact WhatsApp Web wire format!)
-      // Spread across 12 seconds total (4 edits x 3s) with one retry per step so it ALWAYS finishes cleanly.
+      // Spread across 8 seconds total (4 edits x 2s) with one retry per step so it ALWAYS finishes cleanly.
       const editKey = {
         ...sent.key,
         remoteJid: sent.key.remoteJid || rawChatJid,

@@ -41,15 +41,71 @@ test('hasNewYearWishKeywordHint catches multilingual wishes and ignores unrelate
   assert.equal(hasNewYearWishKeywordHint('Ok thanks'), false);
 });
 
-test('isLikelyObviousNewYearWish avoids false positives on transactional new year texts', () => {
-  assert.equal(isLikelyObviousNewYearWish('Happy New Year!'), true);
-  assert.equal(isLikelyObviousNewYearWish('Happy new year bro!'), true);
-  assert.equal(isLikelyObviousNewYearWish('Happy new year mom ❤️'), true);
-  assert.equal(isLikelyObviousNewYearWish('happy new yearrr everyone'), true);
-  assert.equal(isLikelyObviousNewYearWish('hapy new yr'), true);
-  assert.equal(isLikelyObviousNewYearWish('HNY dear!'), true);
-  assert.equal(isLikelyObviousNewYearWish('I will pay your invoice in the new year'), false);
-  assert.equal(isLikelyObviousNewYearWish('Let us schedule the meeting in the new year'), false);
+test('isLikelyObviousNewYearWish catches 200+ typos, variants, slang, and avoids ordinary chat false positives', () => {
+  const positiveSamples = [
+    'Happy New Year!',
+    'Happy new year bro!',
+    'Happy new year mom ❤️',
+    'Happy new year mummy',
+    'happy new yearrr everyone',
+    'hapy new yr',
+    'hppy nw yer',
+    'happi nwe yaer boss',
+    'hapi nuw yera sir',
+    'hzppy nwe ywar',
+    'hpapy mew yera',
+    'jappy new yewr fam',
+    'gappy nrw yeat',
+    'ahppy nwu yaer',
+    'happynewyear',
+    'hapynewyr',
+    'happynewyearbro',
+    'happeynewyearmummy',
+    'hpapynewyear',
+    'hapy27',
+    'hny',
+    'H.N.Y 2027',
+    'h-n-y dear',
+    'hpny',
+    'happy2027',
+    'happy 2k27',
+    'HNY27',
+    'Blessed new year my love',
+    'Prosperous new year to you',
+    'Goodbye 2026!',
+    'Welcome to 2027',
+    'Hello 2027',
+    '2027 don enter o!',
+    'We made it to 2027',
+    'Happy crossover!',
+    'Eku odun tuntun mummy',
+    'Barka da sabuwar shekara',
+    'Afo ohuru oma',
+    'Bonne année!',
+    'Feliz año nuevo!',
+    'Feliz ano novo!',
+    'May 2027 bring you peace and wins',
+  ];
+  for (const sample of positiveSamples) {
+    assert.equal(hasNewYearWishKeywordHint(sample), true, `hint missed: ${sample}`);
+    assert.equal(isLikelyObviousNewYearWish(sample), true, `obvious missed: ${sample}`);
+  }
+
+  const longWish = `Happy New Year 2027! ${'May God bless you with peace, joy, health, and abundance. '.repeat(25)}Cheers to a bright year ahead!`;
+  assert.equal(hasNewYearWishKeywordHint(longWish), true);
+  assert.equal(isLikelyObviousNewYearWish(longWish), true);
+
+  const negativeSamples = [
+    'I will pay your invoice in the new year',
+    'Let us schedule the meeting in the new year',
+    'How much is the plan?',
+    'Good morning how are you',
+    'Have a nice weekend bro',
+    'Help me check my order now',
+  ];
+  for (const sample of negativeSamples) {
+    assert.equal(isLikelyObviousNewYearWish(sample), false, `false positive: ${sample}`);
+  }
 });
 
 test('buildNewYearWishSteps produces 5 clean progressive frames and skips raw phone numbers', () => {
@@ -65,7 +121,7 @@ test('buildNewYearWishSteps produces 5 clean progressive frames and skips raw ph
   assert.equal(withoutName.length, 5);
   assert.doesNotMatch(withoutName[4], /2348012345678/);
   assert.match(withoutName[4], /HAPPY NEW YEAR 2027!/);
-  assert.equal(NEW_YEAR_WISH_EDIT_DELAY_MS, 3000);
+  assert.equal(NEW_YEAR_WISH_EDIT_DELAY_MS, 2000);
 });
 
 test('parseExtendedCommand supports .newyear/.wish/.hny/.autowish on/off/status', () => {
@@ -86,6 +142,8 @@ test('parseExtendedCommand supports .newyear/.wish/.hny/.autowish on/off/status'
     enabled: false,
   });
   assert.deepEqual(parseExtendedCommand('.autowish'), { kind: 'newyear_status' });
+  assert.deepEqual(parseExtendedCommand('.newyear reset'), { kind: 'newyear_reset' });
+  assert.deepEqual(parseExtendedCommand('.wish clear'), { kind: 'newyear_reset' });
 
   assert.match(formatNewYearWishStatusReply({ enabled: true }, true), /ON/i);
   assert.match(formatNewYearWishStatusReply({ enabled: false }, true), /OFF/i);

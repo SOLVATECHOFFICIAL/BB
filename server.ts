@@ -4748,6 +4748,19 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/whatsapp/new-year-wish/reset', async (req, res) => {
+    try {
+      const baileys = await getCustomerWorker(req);
+      const cleared = await baileys.resetNewYearWishSentHistory();
+      res.json({ ok: true, cleared });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error ? err.message : 'Failed to reset New Year Auto-Wish history.',
+      });
+    }
+  });
+
   app.post('/api/whatsapp/status-automation/hidden/refresh', async (req, res) => {
     try {
       const baileys = await getCustomerWorker(req);

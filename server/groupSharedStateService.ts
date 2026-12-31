@@ -105,6 +105,7 @@ export interface PersistedUserBotConfig {
   fakeTypingConfig?: FakeTypingConfig;
   newYearWishConfig?: NewYearWishConfig;
   newYearWishSentJids2027?: string[];
+  newYearWishSentJids2027V2?: string[];
   greetingsMasterEnabled?: boolean;
   offlineBackupConfig?: OfflineBackupConfig;
   spamDelayMs?: number;
@@ -1833,6 +1834,13 @@ function mapUserBotConfigData(data: Record<string, unknown>): PersistedUserBotCo
     ...(Array.isArray(data.newYearWishSentJids2027)
       ? {
           newYearWishSentJids2027: data.newYearWishSentJids2027
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+            .slice(-2000),
+        }
+      : {}),
+    ...(Array.isArray(data.newYearWishSentJids2027V2)
+      ? {
+          newYearWishSentJids2027V2: data.newYearWishSentJids2027V2
             .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
             .slice(-2000),
         }
