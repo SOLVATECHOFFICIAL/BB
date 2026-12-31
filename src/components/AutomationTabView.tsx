@@ -2036,7 +2036,7 @@ export const AutomationTabView = memo(function AutomationTabView({
                         New Year 2027 Auto-Wish
                       </h2>
                       <p className="text-[11px] text-zinc-300/85 mt-0.5 leading-relaxed">
-                        Automatically replies directly to anyone who genuinely wishes you Happy New Year in a 1-on-1 chat (AI-verified). Sends the crisp animated 2027 card and updates the caption over ~8 seconds — handles 20+ contacts at once. You can also type <code className="text-amber-200">.newyear off</code> or <code className="text-amber-200">.newyear on</code> in WhatsApp anytime.
+                        Replies instantly right beneath anyone who wishes you Happy New Year in a 1-on-1 chat (no delay on direct wishes; fast AI check for ambiguous texts). Sends the fast 2027 animation card and updates the caption smoothly over 12 seconds — handles 20+ contacts at once. You can also type <code className="text-amber-200">.newyear off</code> or <code className="text-amber-200">.newyear on</code> in WhatsApp anytime.
                       </p>
                     </div>
                   </div>

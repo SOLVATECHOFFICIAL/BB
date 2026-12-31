@@ -43,6 +43,10 @@ test('hasNewYearWishKeywordHint catches multilingual wishes and ignores unrelate
 
 test('isLikelyObviousNewYearWish avoids false positives on transactional new year texts', () => {
   assert.equal(isLikelyObviousNewYearWish('Happy New Year!'), true);
+  assert.equal(isLikelyObviousNewYearWish('Happy new year bro!'), true);
+  assert.equal(isLikelyObviousNewYearWish('Happy new year mom ❤️'), true);
+  assert.equal(isLikelyObviousNewYearWish('happy new yearrr everyone'), true);
+  assert.equal(isLikelyObviousNewYearWish('hapy new yr'), true);
   assert.equal(isLikelyObviousNewYearWish('HNY dear!'), true);
   assert.equal(isLikelyObviousNewYearWish('I will pay your invoice in the new year'), false);
   assert.equal(isLikelyObviousNewYearWish('Let us schedule the meeting in the new year'), false);
@@ -61,7 +65,7 @@ test('buildNewYearWishSteps produces 5 clean progressive frames and skips raw ph
   assert.equal(withoutName.length, 5);
   assert.doesNotMatch(withoutName[4], /2348012345678/);
   assert.match(withoutName[4], /HAPPY NEW YEAR 2027!/);
-  assert.equal(NEW_YEAR_WISH_EDIT_DELAY_MS, 2000);
+  assert.equal(NEW_YEAR_WISH_EDIT_DELAY_MS, 3000);
 });
 
 test('parseExtendedCommand supports .newyear/.wish/.hny/.autowish on/off/status', () => {

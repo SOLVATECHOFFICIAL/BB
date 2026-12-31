@@ -993,7 +993,7 @@ export async function verifyNewYearWishWithAi(
       const interaction = await Promise.race([
         call,
         new Promise<null>((resolve) => {
-          const timer = setTimeout(() => resolve(null), 4_500);
+          const timer = setTimeout(() => resolve(null), 1_800);
           if (typeof timer.unref === 'function') timer.unref();
         }),
       ]);

@@ -8,7 +8,7 @@
  */
 
 export const NEW_YEAR_WISH_YEAR = 2027;
-export const NEW_YEAR_WISH_EDIT_DELAY_MS = 2000;
+export const NEW_YEAR_WISH_EDIT_DELAY_MS = 3000;
 export const MAX_CONCURRENT_NEW_YEAR_WISHES = 25;
 
 export interface NewYearWishConfig {
@@ -92,19 +92,21 @@ export function hasNewYearWishKeywordHint(text: string | null | undefined): bool
 export function isLikelyObviousNewYearWish(text: string | null | undefined): boolean {
   if (!text || typeof text !== 'string') return false;
   const normalized = text.trim().toLowerCase().replace(/\s+/g, ' ');
-  if (normalized.length < 2 || normalized.length > 320) return false;
+  if (normalized.length < 2 || normalized.length > 360) return false;
 
-  // Reject clear transactional/scheduling sentences about the new year
+  // Reject clear transactional/scheduling sentences about the new year unless paired with an explicit wish
   if (
     /\b(pay|invoice|rent|debt|salary|meeting|deadline|project|deliver|ship|refund|owe|borrow|loan|price|order|fix|update|submit|schedule|call me|resume|reopen)\b/i.test(
       normalized
     ) &&
-    !/\bhappy\s+new\s*y(?:ea)?r\b|\bhny\b|\bhappy\s+2027\b/i.test(normalized)
+    !/\bh+a+p+p+[yi]+\s+n+e+w\s*y+(?:e+a+)?r+|\bh\.?n\.?y\.?\b|\bh+a+p+p+[yi]+\s+2027\b/i.test(
+      normalized
+    )
   ) {
     return false;
   }
 
-  return /\b(happy\s+new\s*y(?:ea)?r|h\.?n\.?y\.?|happy\s+2027|prosperous\s+new\s*y(?:ea)?r|blessed\s+new\s*y(?:ea)?r|welcome\s+to\s+2027|cheers\s+to\s+2027|happy\s+crossover|odun\s+tuntun|barka\s+da\s+sabuwar\s+shekara|afo\s+ohuru|bonne\s+ann[eé]e|feliz\s+a[nñ]o\s+nuevo)\b/i.test(
+  return /\b(h+a+p+p+[yi]+\s+n+e+w\s*y+(?:e+a+)?r+|h+a+p+y+\s+n+e+w\s*y+(?:e+a+)?r+|h\.?n\.?y\.?|h+a+p+p+[yi]+\s+2027|prosperous\s+new\s*y(?:ea)?r|blessed\s+new\s*y(?:ea)?r|wonderful\s+new\s*y(?:ea)?r|new\s*y(?:ea)?r\s+blessings?|welcome\s+to\s+2027|cheers\s+to\s+2027|happy\s+crossover|odun\s+tuntun|eku\s+odun|barka\s+da\s+sabuwar\s+shekara|afo\s+ohuru|bonne\s+ann[eé]e|feliz\s+a[nñ]o\s+nuevo)\b/i.test(
     normalized
   );
 }
@@ -133,7 +135,7 @@ export function sanitizeWishDisplayName(rawName: string | null | undefined): str
 /**
  * Builds the 5-step progressive animated caption frames shown directly beneath
  * the New Year 2027 visual in WhatsApp.
- * Frame 0 is sent with the media; Frames 1–4 edit the caption in place (2.0s apart = ~8s total).
+ * Frame 0 is sent immediately with the media; Frames 1–4 edit the caption in place (3.0s apart = 12s total).
  */
 export function buildNewYearWishSteps(rawSenderName?: string | null): string[] {
   const safeName = sanitizeWishDisplayName(rawSenderName);
@@ -164,7 +166,7 @@ export function formatNewYearWishStatusReply(
   return [
     `🎆 *New Year 2027 Auto-Wish* is now *${config.enabled ? 'ON' : 'OFF'}*`,
     config.enabled
-      ? '_Replies once per 1-on-1 chat when someone genuinely wishes you Happy New Year (AI-verified). Sends the animated 2027 card and edits the caption over ~8 seconds._'
+      ? '_Replies instantly in 1-on-1 chats when someone wishes you Happy New Year. Sends the fast 2027 card and edits the caption over 12 seconds._'
       : '_Paused for your account. Other users are not affected._',
     '',
     '_Commands: *.newyear on|off|status* (aliases *.wish*, *.hny*)_',

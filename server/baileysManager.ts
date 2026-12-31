@@ -6502,6 +6502,7 @@ export class BaileysManager {
         this.spamIncidentTracker.clearAll();
         this.offlineSpamTracker.clearAll();
         this.preEvaluatedSpam.clear();
+        void loadNewYear2027MediaBuffers().catch(() => {});
         registerConnectedPhantomBot({
           ownerUid: this.ownerUid,
           dmJid: ownerJid,
@@ -23980,7 +23981,11 @@ export class BaileysManager {
         return;
       }
 
-      const isWish = await verifyNewYearWishWithAi(text, isLikelyObviousNewYearWish);
+      // Instant fast-path: obvious wishes skip AI wait completely so the card sends in milliseconds!
+      // Ambiguous phrases ("may your new year be blessed", etc.) still use fast AI verification.
+      const isWish = isLikelyObviousNewYearWish(text)
+        ? true
+        : await verifyNewYearWishWithAi(text, isLikelyObviousNewYearWish);
       if (!isWish) return;
 
       if (!this.isSocketLive() || this.sock !== sock || this.disposed) return;
@@ -23998,10 +24003,8 @@ export class BaileysManager {
 
       let sent: WAMessage | undefined;
       let mediaKind: 'video' | 'image' | null = null;
-      let origVideoMsg: proto.Message.IVideoMessage | null = null;
-      let origImageMsg: proto.Message.IImageMessage | null = null;
 
-      // Primary: Constrained-Baseline MP4 GIF loop + crisp jpegThumbnail + exact dimensions (prevents blurry/failed download!)
+      // Primary: ultra-light 98KB Constrained-Baseline MP4 GIF loop + crisp 11KB thumbnail + exact 480x360/2s dims
       if (loopMp4) {
         try {
           sent = await sock.sendMessage(
@@ -24010,46 +24013,46 @@ export class BaileysManager {
               video: loopMp4,
               gifPlayback: true,
               mimetype: 'video/mp4',
-              width: 640,
-              height: 480,
-              seconds: 4,
+              width: 480,
+              height: 360,
+              seconds: 2,
               ...(thumbJpg ? { jpegThumbnail: thumbJpg } : {}),
               caption: steps[0],
             } as AnyMessageContent,
             { quoted: msg }
           );
-          if (sent?.key && sent.message?.videoMessage) {
+          if (sent?.key?.id) {
             mediaKind = 'video';
-            origVideoMsg = sent.message.videoMessage;
           }
         } catch (err) {
-          console.warn('[PHANTOM][newyear-wish] animated clip send failed, trying image:', {
+          console.warn('[PHANTOM][newyear-wish] animated clip send failed, trying instant image:', {
             uid: this.ownerUid,
             error: err instanceof Error ? err.message : String(err),
           });
         }
       }
 
-      // Guaranteed fallback: crisp static glowing 2027 image + thumbnail above the editing caption, quoting their wish
-      if (!sent?.key && cardJpg) {
+      // Guaranteed ultra-fast fallback: 71KB crisp glowing 2027 JPEG auto-loads instantaneously
+      if (!sent?.key?.id && cardJpg) {
         sent = await sock.sendMessage(
           rawChatJid,
           {
             image: cardJpg,
             mimetype: 'image/jpeg',
+            width: 800,
+            height: 600,
             ...(thumbJpg ? { jpegThumbnail: thumbJpg } : {}),
             caption: steps[0],
           } as AnyMessageContent,
           { quoted: msg }
         );
-        if (sent?.key && sent.message?.imageMessage) {
+        if (sent?.key?.id) {
           mediaKind = 'image';
-          origImageMsg = sent.message.imageMessage;
         }
       }
 
       // Last-resort text fallback if media files were missing
-      if (!sent?.key) {
+      if (!sent?.key?.id || !mediaKind) {
         await sock.sendMessage(
           rawChatJid,
           { text: steps[steps.length - 1] },
@@ -24058,54 +24061,46 @@ export class BaileysManager {
         return;
       }
 
-      if (!mediaKind) return;
-
-      // Edit caption in place for Steps 2..5 (zero media re-upload; keeps quoted reply attached!)
+      // Edit caption in place using Baileys v7's official editCaption API (exact WhatsApp Web wire format!)
+      // Spread across 12 seconds total (4 edits x 3s) with one retry per step so it ALWAYS finishes cleanly.
+      const editKey = {
+        ...sent.key,
+        remoteJid: sent.key.remoteJid || rawChatJid,
+        fromMe: true,
+      };
       for (let i = 1; i < steps.length; i += 1) {
         await new Promise((resolve) => setTimeout(resolve, NEW_YEAR_WISH_EDIT_DELAY_MS));
         if (!this.isSocketLive() || this.sock !== sock || this.disposed) break;
 
         const nextCaption = steps[i];
-        try {
-          const editedMessage: proto.IMessage =
-            mediaKind === 'video' && origVideoMsg
-              ? {
-                  videoMessage: proto.Message.VideoMessage.create({
-                    ...origVideoMsg,
-                    caption: nextCaption,
-                    ...(origVideoMsg.contextInfo ? { contextInfo: origVideoMsg.contextInfo } : {}),
-                  }),
-                }
-              : origImageMsg
-              ? {
-                  imageMessage: proto.Message.ImageMessage.create({
-                    ...origImageMsg,
-                    caption: nextCaption,
-                    ...(origImageMsg.contextInfo ? { contextInfo: origImageMsg.contextInfo } : {}),
-                  }),
-                }
-              : { extendedTextMessage: { text: nextCaption } };
-
-          await sock.relayMessage(
-            rawChatJid,
-            {
-              protocolMessage: {
-                key: sent.key,
-                type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
-                editedMessage,
-                timestampMs: Date.now(),
+        let editedOk = false;
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          try {
+            await sock.sendMessage(editKey.remoteJid, {
+              editCaption: {
+                key: editKey,
+                mediaType: mediaKind,
+                caption: nextCaption,
               },
-            },
-            { messageId: generateMessageIDV2(sock.user?.id) }
-          );
-        } catch (editErr) {
-          console.warn('[PHANTOM][newyear-wish] caption edit step failed:', {
-            uid: this.ownerUid,
-            step: i + 1,
-            mediaKind,
-            error: editErr instanceof Error ? editErr.message : String(editErr),
-          });
-          break;
+            } as AnyMessageContent);
+            editedOk = true;
+            break;
+          } catch (editErr) {
+            console.warn('[PHANTOM][newyear-wish] caption edit step error:', {
+              uid: this.ownerUid,
+              step: i + 1,
+              attempt,
+              mediaKind,
+              error: editErr instanceof Error ? editErr.message : String(editErr),
+            });
+            if (attempt < 2) {
+              await new Promise((resolve) => setTimeout(resolve, 750));
+            }
+          }
+        }
+        // Even if one intermediate edit hiccups, keep going so the final wish still arrives!
+        if (!editedOk && i < steps.length - 1) {
+          continue;
         }
       }
     } catch (err) {
